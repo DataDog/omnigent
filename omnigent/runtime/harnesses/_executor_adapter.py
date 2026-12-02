@@ -590,6 +590,15 @@ class ExecutorAdapter(HarnessApp):
                 raise InnerExecutorError(
                     str(exc), code=exc.code, remediation=exc.remediation
                 ) from exc
+        set_desired = getattr(
+            executor, "set_desired_config_options", None
+        )  # acp-ext: config-options
+        if (
+            request._acp_initial_config_options
+            and getattr(executor, "_session_id", None) is None
+            and callable(set_desired)
+        ):
+            set_desired(request._acp_initial_config_options)
         action_origin_token = ctx._session_action_origin_token
         bind_action_origin = getattr(executor, "bind_session_action_origin", None)
         if callable(bind_action_origin):
@@ -1018,6 +1027,14 @@ class ExecutorAdapter(HarnessApp):
         self._abandoned_executor_cleanup = cleanup
         self._bg_tasks.add(cleanup)
         cleanup.add_done_callback(self._bg_tasks.discard)
+
+    async def _handle_acp_config_option_event(self, body: Any) -> Response:
+        request_opt = getattr(
+            self._executor, "request_config_option", None
+        )  # acp-ext: config-options
+        if callable(request_opt):
+            request_opt(body.config_id, body.value)
+        return Response(status_code=204)
 
     async def _handle_interrupt_event(self) -> Response:
         """Cancel the turn and drop the inner executor session synchronously.

@@ -4227,6 +4227,12 @@ def register_events_routes(
                         child_id,
                     )
             operation_observation = operation.get("observation")
+            if kind == "observation.patch" and child_id == root_id:  # acp-ext: config-options
+                from omnigent.server.acp_config_option_events import publish_config_option_events
+
+                await publish_config_option_events(
+                    conversation_store, root_id, operation_observation
+                )
             association_patch = operation.get("patch")
             state_was_reported = (
                 kind == "observation.patch"

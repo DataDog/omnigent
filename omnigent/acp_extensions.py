@@ -414,7 +414,174 @@ def apply_runner_acp_settings(
         target_body.setdefault(key, value)
 
 
+def find_config_option(options: object, config_id: str) -> dict[str, Any] | None:
+    """Return the first ACP ``SessionConfigOption`` dict matching *config_id*."""
+    if not isinstance(options, list):
+        return None
+    for opt in options:
+        if isinstance(opt, dict) and opt.get("id") == config_id:
+            return opt
+    return None
+
+
+def advertised_option_values(option: Mapping[str, Any]) -> set[str] | None:
+    """Return advertised string values from a flat or grouped ACP select option.
+
+    Returns ``None`` when the option does not declare an ``options`` list (so
+    callers skip value-membership validation for non-select option types).
+    """
+    raw_opts = option.get("options")
+    if not isinstance(raw_opts, list):
+        return None
+    values: set[str] = set()
+    for item in raw_opts:
+        if not isinstance(item, Mapping):
+            continue
+        val = item.get("value")
+        if isinstance(val, str):
+            values.add(val)
+            continue
+        grouped = item.get("options")
+        if isinstance(grouped, list):
+            for sub in grouped:
+                if isinstance(sub, Mapping) and isinstance(sub.get("value"), str):
+                    values.add(sub["value"])
+    return values
+
+
+def save_acp_config_desired(
+    store: Any,
+    conversation_id: str,
+    config_id: str,
+    value: str,
+    *,
+    max_entries: int = 16,
+) -> dict[str, Any] | None:
+    """Atomically merge ``config_desired[config_id] = value`` on an ACP-observed session.
+
+    Returns the updated private ACP settings dict, or ``None`` if the session
+    does not exist or is not ACP-observed. Enforces *max_entries* atomically
+    inside the write transaction.
+    """
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.db.utils import run_write_transaction
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _decode_session_state_private,
+        _encode_session_state,
+    )
+
+    session_maker = getattr(store, "_session_immediate", None)
+    if session_maker is None:
+        return None
+    supports_for_update = bool(getattr(store, "_meta_supports_for_update", False))
+
+    def write(session: Any) -> dict[str, Any] | None:
+        query = select(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == conversation_id,
+        )
+        if supports_for_update:
+            query = query.with_for_update()
+        meta = session.scalars(query).first()
+        if meta is None:
+            return None
+        state, todos, origins = _decode_session_state_private(meta.session_state)
+        raw_settings = state.get(ACP_SESSION_SETTINGS_STATE_KEY)
+        if not isinstance(raw_settings, dict):
+            return None
+        raw_ext = raw_settings.get("extensions")
+        raw_desired = raw_settings.get("config_desired")
+        is_observed = bool(raw_ext) or isinstance(raw_desired, dict)
+        if not is_observed:
+            return None
+        desired = (
+            {
+                str(k): str(v)
+                for k, v in raw_desired.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            if isinstance(raw_desired, dict)
+            else {}
+        )
+        if config_id not in desired and len(desired) >= max_entries:
+            raise OmnigentError(
+                f"acp_config_options exceeds maximum of {max_entries} entries",
+                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+            )
+        desired[config_id] = value
+        updated_settings = dict(raw_settings)
+        updated_settings["config_desired"] = desired
+        updated_state = dict(state)
+        updated_state[ACP_SESSION_SETTINGS_STATE_KEY] = updated_settings
+        meta.session_state = _encode_session_state(updated_state, todos, origins)
+        return updated_settings
+
+    return run_write_transaction(session_maker, "merge_acp_config_desired", write)
+
+
+async def forward_runner_acp_config_option(
+    process_manager: Any,
+    conversation_id: str,
+    body: Any,
+    acp_cfg_cache: dict[str, dict[str, Any]],
+    forward_response: Any,
+) -> Any:
+    """Update cached recovery config options and forward to a live harness (204 if none)."""
+    from fastapi import Response
+    from fastapi.responses import JSONResponse
+
+    from omnigent.runtime.harnesses.process_manager import NoLiveHarnessError
+
+    config_id = body.get("config_id") if isinstance(body, dict) else None
+    value = body.get("value") if isinstance(body, dict) else None
+    if not isinstance(config_id, str) or not config_id or not isinstance(value, str) or not value:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "invalid_input",
+                "detail": "Body 'config_id' and 'value' must be non-empty strings",
+            },
+        )
+    saved = acp_cfg_cache.get(conversation_id)
+    if saved is not None:
+        initial = dict(saved.get("_omnigent_acp_initial_config_options") or {})
+        initial[config_id] = value
+        saved["_omnigent_acp_initial_config_options"] = initial
+    try:
+        harness_client = await process_manager.get_client(conversation_id, "any")
+    except NoLiveHarnessError:
+        return Response(status_code=204)
+    except RuntimeError:
+        return Response(status_code=204)
+    try:
+        resp = await harness_client.post(
+            f"/v1/sessions/{conversation_id}/events",
+            json={"type": "acp_config_option", "config_id": config_id, "value": value},
+            timeout=10.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning(
+            "Failed to forward acp_config_option %s for %s: %s",
+            config_id,
+            conversation_id,
+            exc,
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": "harness_forward_failed",
+                "detail": "Failed to forward acp_config_option to live harness",
+                "event_type": "acp_config_option",
+            },
+        )
+    return forward_response(resp)
+
+
 OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
 apply_acp = apply_runner_acp_settings
 create_tx = AtomicCreateTx
+fwd_cfg = forward_runner_acp_config_option
 merge_state = merge_acp_session_state
