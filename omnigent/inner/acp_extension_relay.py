@@ -233,8 +233,11 @@ class ExtensionRelay:
             )
             return
 
-        # Pre-bind or missing context generation: transient retryable error, never fatal.
-        if not self._port.report_identity_ready():
+        # Pre-bind / pre-negotiation guard: transient retryable error, never fatal.
+        relay_ready = getattr(
+            self._port, "extension_relay_ready", self._port.report_identity_ready
+        )
+        if not relay_ready():
             await self._port.reply_error(
                 req_id,
                 -32603,
