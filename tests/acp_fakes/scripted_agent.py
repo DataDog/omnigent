@@ -10,6 +10,7 @@ Supported step dicts inside ``prompt_steps`` (or per-turn list in ``turns``):
 - ``{"op": "request", "id": 101, "method": "...", "params": {...}}`` — send agent request
 - ``{"op": "permission", "id": 601, "title": "shell", "options": [...]}`` — send permission ask
 - ``{"op": "wait_replies", "ids": [601]}`` — wait until client replies arrive for those ids
+- ``{"op": "wait_notification", "method": "..."}`` — wait for a client notification
 - ``{"op": "done", "stop_reason": "end_turn"}`` — answer ``session/prompt`` with a result
 - ``{"op": "prompt_error", "code": -32000, "message": "..."}`` — answer prompt with an error
 - ``{"op": "sleep", "seconds": 0.1}`` — pause before the next step
@@ -149,16 +150,25 @@ active_sid = SESSION_ID
 remaining_steps = []
 waiting_reply_ids = set()
 received_reply_ids = set()
+waiting_notification = None
+received_notifications = set()
 
 
 def drain_steps():
-    global remaining_steps, waiting_reply_ids
+    global remaining_steps, waiting_reply_ids, waiting_notification
     while remaining_steps:
         step = remaining_steps[0]
         if step["op"] == "wait_replies":
             needed = set(step["ids"]) - received_reply_ids
             if needed:
                 waiting_reply_ids = needed
+                return
+            remaining_steps.pop(0)
+            continue
+        if step["op"] == "wait_notification":
+            target = step["method"]
+            if target not in received_notifications:
+                waiting_notification = target
                 return
             remaining_steps.pop(0)
             continue
@@ -195,11 +205,17 @@ for raw_line in sys.stdin:
         turn_index += 1
         remaining_steps = list(TURNS[idx])
         waiting_reply_ids = set()
+        waiting_notification = None
         drain_steps()
     elif mid is not None and method is None:
         received_reply_ids.add(mid)
         waiting_reply_ids.discard(mid)
-        if not waiting_reply_ids:
+        if not waiting_reply_ids and waiting_notification is None:
+            drain_steps()
+    elif mid is None and method is not None:
+        received_notifications.add(method)
+        if waiting_notification == method:
+            waiting_notification = None
             drain_steps()
 """
 
@@ -247,6 +263,27 @@ class ScriptedAcpAgent:
                     f"Timed out waiting for replies to {sorted(expected_ids)}; "
                     f"received {sorted(by_id)}"
                 )
+            await asyncio.sleep(0.01)
+
+    async def wait_for_barrier(
+        self, tag: str = "barrier", *, timeout: float = 2.0
+    ) -> dict[Any, list[dict[str, Any]]]:
+        """Send a FIFO sentinel notification and wait until the agent logs it."""
+        await self.executor._send(
+            {"jsonrpc": "2.0", "method": "test/barrier", "params": {"tag": tag}}
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            received = self.received()
+            if any(
+                msg.get("method") == "test/barrier"
+                and isinstance(msg.get("params"), dict)
+                and msg["params"].get("tag") == tag
+                for msg in received
+            ):
+                return self.responses_by_id()
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Timed out waiting for barrier {tag!r}")
             await asyncio.sleep(0.01)
 
 
