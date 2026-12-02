@@ -539,7 +539,7 @@ def request_option(executor: Any, config_id: str, value: str) -> None:
     state = state_of(executor)
     state.desired[config_id] = value
     session_id = executor.root_session_id
-    if session_id is None:
+    if session_id is None or not state.startup_ready:
         return
     epoch = state.session_epoch
     task = asyncio.create_task(
@@ -601,41 +601,54 @@ async def after_session_new(executor: Any, result: object) -> None:
     raw_options = result.get("configOptions") if isinstance(result, Mapping) else None
     noted_new = state.note_at(raw_options, 0)
 
-    startup_noted: list[list[dict[str, Any]]] = []
+    pre_binding_noted: list[list[dict[str, Any]]] = []
     if observed:
         _install_ordered_send_set(executor)
         staged_ids = set(state.staged_startup_ids)
-        staged_updates = list(state.pending_startup_updates)
-        state.pending_startup_updates.clear()
         state.staged_startup_ids.clear()
-        state.startup_ready = True
         if session_id is not None:
-            # Collect pre-binding buffered updates followed by live updates staged
-            # during negotiation journaling before awaiting journal writes.
-            pre_binding = _pop_buffered_config_updates(executor, session_id, staged_ids)
-            for raw_upd in (*pre_binding, *staged_updates):
+            for raw_upd in _pop_buffered_config_updates(executor, session_id, staged_ids):
                 seq = state.next_wire_seq()
                 noted_upd = state.note_at(raw_upd, seq)
                 if noted_upd is not None:
                     executor._note_config_options(noted_upd)
-                    startup_noted.append(noted_upd)
+                    pre_binding_noted.append(noted_upd)
 
-        if (
-            session_id is not None
-            and (noted_new is not None or startup_noted)
-            and executor.report_identity_ready()
-        ):
-            async with state.journal_lock:
+        # Keep startup_ready=False until session_new, pre-binding updates, and any
+        # staged live updates have been journaled in order under journal_lock.
+        async with state.journal_lock:
+            if (
+                session_id is not None
+                and noted_new is not None
+                and _session_matches(executor, state, session_id, epoch)
+                and executor.report_identity_ready()
+            ):
+                await executor.append_root_observation(
+                    observation_patch(noted_new, "session_new", None),
+                    latch_on_failure=True,
+                )
+            for noted_upd in pre_binding_noted:
                 if (
-                    noted_new is not None
+                    session_id is not None
                     and _session_matches(executor, state, session_id, epoch)
                     and executor.report_identity_ready()
                 ):
                     await executor.append_root_observation(
-                        observation_patch(noted_new, "session_new", None),
+                        observation_patch(noted_upd, "agent_update", None),
                         latch_on_failure=True,
                     )
-                for noted_upd in startup_noted:
+            while state.pending_startup_updates:
+                batch = list(state.pending_startup_updates)
+                state.pending_startup_updates.clear()
+                state.staged_startup_ids.clear()
+                if session_id is None or not _session_matches(executor, state, session_id, epoch):
+                    break
+                for raw_upd in batch:
+                    seq = state.next_wire_seq()
+                    noted_upd = state.note_at(raw_upd, seq)
+                    if noted_upd is None:
+                        continue
+                    executor._note_config_options(noted_upd)
                     if (
                         _session_matches(executor, state, session_id, epoch)
                         and executor.report_identity_ready()
@@ -644,6 +657,8 @@ async def after_session_new(executor: Any, result: object) -> None:
                             observation_patch(noted_upd, "agent_update", None),
                             latch_on_failure=True,
                         )
+            if session_id is None or _session_matches(executor, state, session_id, epoch):
+                state.startup_ready = True
     else:
         state.startup_ready = True
 
