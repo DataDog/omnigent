@@ -299,7 +299,13 @@ while True:
             trigger = record_path + ".go"
             while not os.path.exists(trigger):
                 time.sleep(0.005)
-            send_ext("ext-race", "_com.example/demo/run_state", 1, {"phase": "startup"})
+            send_ext("ext-pre", "_com.example/demo/run_state", 1, {"phase": "pre"})
+            _pre_reply = read_msg()
+            # Wait until test signals negotiation committed, then retry with same seq.
+            retry_trigger = record_path + ".retry"
+            while not os.path.exists(retry_trigger):
+                time.sleep(0.005)
+            send_ext("ext-retry", "_com.example/demo/run_state", 1, {"phase": "startup"})
     elif method == "session/prompt":
         turn += 1
         prompt_id = msg["id"]
@@ -353,6 +359,15 @@ while True:
             else:
                 send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
         elif mode == "startup-race":
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+        elif mode == "cancel-lock":
+            send_ext("ext-in-flight", "_com.example/demo/run_state", 1, {"phase": "first"})
+            trigger = record_path + ".go2"
+            while not os.path.exists(trigger):
+                time.sleep(0.005)
+            send_ext("ext-queued", "_com.example/demo/run_state", 2, {"phase": "second"})
+            _ = read_msg()
+            _ = read_msg()
             send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
         elif mode == "std-subagents":
             # Associate child-1, park a child permission gate, then send extension request.
@@ -631,45 +646,64 @@ async def test_run_state_before_bind_gets_retryable(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_startup_negotiation_append_serialized_with_immediate_relay(
+async def test_pre_lock_startup_relay_returns_retryable_then_succeeds_after_negotiation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Holding ingress 1 (negotiation) open while an immediate relay arrives must not conflict."""
+    """Relay arriving before initial negotiation acquires the lock gets retryable -32603."""
     ex, journal, record = _setup_executor(tmp_path, "startup-race", opted=True)
-    real_append = journal.append
-    ingress1_started = threading.Event()
-    release_ingress1 = threading.Event()
+    orig_call_sink = ex._call_report_sink
+    neg_paused = asyncio.Event()
+    release_neg = asyncio.Event()
 
-    def _gated_append(report: Any) -> Any:
-        if report.ingress_sequence == 1:
-            ingress1_started.set()
-            release_ingress1.wait(timeout=5.0)
-        return real_append(report)
+    async def _pause_before_lock(operation: Any, *args: Any) -> Any:
+        if getattr(operation, "__name__", "") == "_locked" and not neg_paused.is_set():
+            neg_paused.set()
+            await release_neg.wait()
+        return await orig_call_sink(operation, *args)
 
-    monkeypatch.setattr(journal, "append", _gated_append)
+    monkeypatch.setattr(ex, "_call_report_sink", _pause_before_lock)
 
     async def _drive() -> list[Any]:
         return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
 
     task = asyncio.create_task(_drive())
     try:
-        # Wait until ingress 1 (extension_negotiation) is held in sink.append.
-        await asyncio.to_thread(ingress1_started.wait, 5.0)
-        assert ingress1_started.is_set()
-        # Trigger the agent to send ext-race while ingress 1 is in flight.
+        # Pause negotiation BEFORE it acquires _report_append_lock.
+        await asyncio.wait_for(neg_paused.wait(), timeout=5.0)
+        # Dispatch ext-pre while negotiation has not committed yet.
         Path(f"{record}.go").write_text("go", encoding="utf-8")
-        # Give stdout reader time to dispatch ext-race against the append lock.
-        await asyncio.sleep(0.15)
-        release_ingress1.set()
+        for _ in range(100):
+            if any(m.get("id") == "ext-pre" for m in _wire_messages(record)):
+                break
+            await asyncio.sleep(0.02)
+        pre_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-pre")
+        assert pre_reply["error"]["code"] == -32603
+        assert pre_reply["error"]["data"] == {"reason": "journal_failed", "retryable": True}
+        assert journal.get_after(0, subscriber_generation="sub-1").records == ()
+        # Release negotiation so ingress 1 commits, then trigger the retry.
+        release_neg.set()
+        for _ in range(100):
+            if ex.extension_relay_ready():
+                break
+            await asyncio.sleep(0.02)
+        assert ex.extension_relay_ready() is True
+        Path(f"{record}.retry").write_text("retry", encoding="utf-8")
+        for _ in range(100):
+            if any(m.get("id") == "ext-retry" for m in _wire_messages(record)):
+                break
+            await asyncio.sleep(0.02)
         events = await asyncio.wait_for(task, timeout=5.0)
     finally:
-        release_ingress1.set()
+        release_neg.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await ex.close()
 
     assert any(isinstance(ev, TurnComplete) for ev in events)
     assert ex._report_failure is None
-    race_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-race")
-    assert race_reply["result"] == {"persistedSeq": 1}
+    retry_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-retry")
+    assert retry_reply["result"] == {"persistedSeq": 1}
     records = journal.get_after(0, subscriber_generation="sub-1").records
     assert [r.ingress_sequence for r in records] == [1, 2]
     assert "extension_negotiation" in records[0].data["operation"]["observation"]
@@ -677,11 +711,11 @@ async def test_startup_negotiation_append_serialized_with_immediate_relay(
 
 
 @pytest.mark.asyncio
-async def test_canceled_startup_append_does_not_allow_relay_to_overtake_ingress_sequence(
+async def test_canceled_append_does_not_allow_concurrent_append_to_overtake_ingress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Canceling run_turn while ingress 1 is in sink.append must not let relay overtake it."""
-    ex, journal, record = _setup_executor(tmp_path, "startup-race", opted=True)
+    """Canceling an awaiting append while sink.append runs keeps thread lock until finish."""
+    ex, journal, _record = _setup_executor(tmp_path, "startup-race", opted=True)
     real_append = journal.append
     ingress1_started = threading.Event()
     release_ingress1 = threading.Event()
@@ -700,33 +734,36 @@ async def test_canceled_startup_append_does_not_allow_relay_to_overtake_ingress_
         return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
 
     task = asyncio.create_task(_drive())
+    second_append: asyncio.Task[None] | None = None
     try:
         await asyncio.to_thread(ingress1_started.wait, 5.0)
         assert ingress1_started.is_set()
-        # Queue the immediate relay append against the thread lock while ingress 1 is held.
-        Path(f"{record}.go").write_text("go", encoding="utf-8")
-        await asyncio.sleep(0.1)
+        # Queue a second append directly on the thread lock while ingress 1 is in flight.
+        second_append = asyncio.create_task(
+            ex.append_root_observation(
+                {"extensions": {"com.example/demo/run_state": {"seq": 1, "value": {"p": 1}}}},
+                latch_on_failure=False,
+            )
+        )
         # Cancel run_turn BEFORE releasing ingress 1.
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        # Relay must still be blocked behind ingress 1 while ingress 1 has not finished.
+        # Second append must remain blocked behind ingress 1 while ingress 1 is in flight.
         await asyncio.sleep(0.1)  # custom-lint: disable=sleep-then-assert -- hold window
         assert observed_order == [1]
         release_ingress1.set()
-        # Wait for the relay frame to commit as ingress 2 and ack inline.
-        for _ in range(100):
-            if any(m.get("id") == "ext-race" for m in _wire_messages(record)):
-                break
-            await asyncio.sleep(0.02)
+        await asyncio.wait_for(second_append, timeout=5.0)
+        assert ex.extension_relay_ready() is True
     finally:
         release_ingress1.set()
+        if second_append is not None and not second_append.done():
+            second_append.cancel()
+            await asyncio.gather(second_append, return_exceptions=True)
         await ex.close()
 
     assert ex._report_failure is None
     assert observed_order == [1, 2]
-    race_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-race")
-    assert race_reply["result"] == {"persistedSeq": 1}
     records = journal.get_after(0, subscriber_generation="sub-1").records
     assert [r.ingress_sequence for r in records] == [1, 2]
     assert "extension_negotiation" in records[0].data["operation"]["observation"]
