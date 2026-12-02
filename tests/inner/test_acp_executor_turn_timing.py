@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import shlex
 import sys
 import time
@@ -51,6 +52,7 @@ def done_msg(prompt_id):
 prompt_id = None
 session_id = "timing-session-1"
 waiting_permission = False
+turn_count = 0
 
 for raw_line in sys.stdin:
     line = raw_line.strip()
@@ -120,6 +122,14 @@ for raw_line in sys.stdin:
             time.sleep(0.45)
             send(chunk_msg(sid, "done"))
             send(done_msg(prompt_id))
+        elif SCENARIO == "two_turns":
+            turn_count += 1
+            send(chunk_msg(sid, f"turn{turn_count}-a "))
+            send(chunk_msg(sid, f"turn{turn_count}-b"))
+            send(done_msg(prompt_id))
+        elif SCENARIO == "exit_after_delay":
+            time.sleep(0.35)
+            sys.exit(0)
     elif mid == 601 and method is None and waiting_permission:
         waiting_permission = False
         send(done_msg(prompt_id))
@@ -162,22 +172,31 @@ async def test_response_in_last_window_is_not_timeout(
 
 
 @pytest.mark.asyncio
-async def test_turn_completes_within_50ms_of_response(tmp_path: Path) -> None:
+async def test_turn_completes_within_50ms_of_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """TurnComplete is yielded within 50 ms of the prompt response resolving."""
     ex = _make_executor(tmp_path, "delayed_done")
     response_resolved_at: list[float] = []
     completed_at: float | None = None
     events = []
 
+    # Attach the completion timestamp callback before session/prompt is written so
+    # a fast response cannot resolve and pop the future before the test observes it.
+    orig_send = ex._send
+
+    async def _attach_on_prompt_send(msg: dict[str, Any]) -> None:
+        if msg.get("method") == "session/prompt":
+            fut = ex._pending[msg["id"]]
+            fut.add_done_callback(lambda _: response_resolved_at.append(time.monotonic()))
+        await orig_send(msg)
+
+    monkeypatch.setattr(ex, "_send", _attach_on_prompt_send)
+
     try:
         async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
             events.append(ev)
-            if isinstance(ev, TextChunk) and not response_resolved_at:
-                req_id = ex._active_prompt_request_id
-                assert req_id is not None
-                fut = ex._pending[req_id]
-                fut.add_done_callback(lambda _: response_resolved_at.append(time.monotonic()))
-            elif isinstance(ev, TurnComplete):
+            if isinstance(ev, TurnComplete):
                 completed_at = time.monotonic()
     finally:
         await ex.close()
@@ -210,19 +229,21 @@ async def test_trailing_chunks_after_response_not_truncated(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_queue_item_not_lost_when_turn_returns(tmp_path: Path) -> None:
-    """An item already popped by the persistent getter is re-queued when run_turn exits early."""
+    """A prefetched getter item is restored to the front of _queue in FIFO order on exit."""
     ex = _make_executor(tmp_path, "delayed_done")
-    sentinel: dict[str, Any] = {
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": "timing-session-1",
-            "update": {
-                "sessionUpdate": "config_option_update",
-                "configOptions": [{"id": "model", "currentValue": "requeued-model"}],
+
+    def _config_update(model: str) -> dict[str, Any]:
+        return {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "timing-session-1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{"id": "model", "currentValue": model}],
+                },
             },
-        },
-    }
+        }
 
     gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
     assert isinstance(gen, AsyncGenerator)
@@ -231,22 +252,56 @@ async def test_queue_item_not_lost_when_turn_returns(tmp_path: Path) -> None:
         assert isinstance(first_event, TextChunk)
         assert first_event.text == "hello"
 
-        # Push an item while run_turn is paused at yield and let the persistent
-        # getter pop it out of _queue before closing the turn generator.
-        ex._queue.put_nowait(sentinel)
+        # Enqueue an older update, let the persistent getter pop it, then enqueue a
+        # newer update before closing the generator early.
+        ex._queue.put_nowait(_config_update("older-model"))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert ex._queue.empty()
+        ex._queue.put_nowait(_config_update("newer-model"))
 
         await gen.aclose()
 
-        # The finally block must put the already-popped item back on _queue so
-        # the next turn's _drain_stale_queue observes it.
-        assert not ex._queue.empty()
+        # Both updates must remain queued in FIFO order so newer-model wins.
+        assert ex._queue.qsize() == 2
         await ex._drain_stale_queue()
-        assert ex._active_model == "requeued-model"
+        assert ex._active_model == "newer-model"
     finally:
         await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_break_at_turn_complete_without_aclose_does_not_steal_next_turn(
+    tmp_path: Path,
+) -> None:
+    """Breaking at TurnComplete without aclose() must not leave getter stealing turn 2."""
+    ex = _make_executor(tmp_path, "two_turns")
+    gen1 = ex.run_turn([{"role": "user", "content": "first"}], [], "")
+    assert isinstance(gen1, AsyncGenerator)
+    turn1_events = []
+    turn2_events = []
+    try:
+        async for ev in gen1:
+            turn1_events.append(ev)
+            if isinstance(ev, TurnComplete):
+                break
+
+        # Retain gen1 without calling aclose() while driving a second turn.
+        async for ev in ex.run_turn([{"role": "user", "content": "second"}], [], ""):
+            turn2_events.append(ev)
+        assert gen1 is not None
+    finally:
+        await gen1.aclose()
+        await ex.close()
+
+    assert isinstance(turn1_events[-1], TurnComplete)
+    assert turn1_events[-1].response == "turn1-a turn1-b"
+    assert [ev.text for ev in turn2_events if isinstance(ev, TextChunk)] == [
+        "turn2-a ",
+        "turn2-b",
+    ]
+    assert isinstance(turn2_events[-1], TurnComplete)
+    assert turn2_events[-1].response == "turn2-a turn2-b"
 
 
 @pytest.mark.asyncio
@@ -300,3 +355,38 @@ async def test_idle_agent_still_times_out(tmp_path: Path, monkeypatch: pytest.Mo
     assert isinstance(events[0], ExecutorError)
     assert "Timeout" in events[0].message
     assert events[0].retryable is True
+
+
+@pytest.mark.asyncio
+async def test_timeout_followed_by_delayed_eof_has_no_unretrieved_future_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed EOF after a turn timeout must not trigger an unretrieved-exception warning."""
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 0.15)
+    ex = _make_executor(tmp_path, "exit_after_delay")
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+    events = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+
+        assert len(events) == 1
+        assert isinstance(events[0], ExecutorError)
+        assert "Timeout" in events[0].message
+
+        # Wait for the agent process to exit and stdout reader to fail the pending future.
+        reader_task = ex._reader_task
+        assert reader_task is not None
+        await asyncio.wait_for(reader_task, timeout=2.0)
+        ex._pending.clear()
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+        await ex.close()
+
+    assert loop_errors == []

@@ -3541,6 +3541,44 @@ class AcpExecutor(Executor):
         self._turn_activity_event = activity_event
         getter: asyncio.Future[_AcpJsonObject] = asyncio.ensure_future(self._queue.get())
         activity_waiter: asyncio.Task[bool] = asyncio.create_task(activity_event.wait())
+        waiters_stopped = False
+
+        async def _stop_waiters() -> None:
+            nonlocal waiters_stopped
+            if waiters_stopped:
+                return
+            waiters_stopped = True
+            if self._turn_activity_event is activity_event:
+                self._turn_activity_event = None
+            if fut.done():
+                if not fut.cancelled():
+                    fut.exception()
+            else:
+                # Consume any delayed EOF/reader error if this turn already exited.
+                fut.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            pending_cancels: list[asyncio.Future[Any]] = []
+            if getter.done():
+                if not getter.cancelled() and getter.exception() is None:
+                    # Restore the prefetched item to the front of _queue to preserve FIFO order.
+                    prefetched = getter.result()
+                    pending_items: list[_AcpJsonObject] = []
+                    while not self._queue.empty():
+                        try:
+                            pending_items.append(self._queue.get_nowait())
+                        except asyncio.QueueEmpty:
+                            break
+                    self._queue.put_nowait(prefetched)
+                    for item in pending_items:
+                        self._queue.put_nowait(item)
+            else:
+                getter.cancel()
+                pending_cancels.append(getter)
+            if not activity_waiter.done():
+                activity_waiter.cancel()
+                pending_cancels.append(activity_waiter)
+            for task in pending_cancels:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
         try:
             while True:
@@ -3552,6 +3590,7 @@ class AcpExecutor(Executor):
                     except Exception as exc:
                         logger.exception("ACP process response retrieval failed")
                         self._reset_session_state()
+                        await _stop_waiters()
                         yield ExecutorError(message=f"ACP process error: {exc}", retryable=True)
                         return
                     if "error" in response:
@@ -3561,6 +3600,7 @@ class AcpExecutor(Executor):
                         elif self._active_prompt_request_id == req_id:
                             self._active_prompt_request_id = None
                             self._active_prompt_response_received = False
+                        await _stop_waiters()
                         yield ExecutorError(message=error_msg, retryable=True)
                         return
                     result = response.get("result", {}) if isinstance(response, dict) else {}
@@ -3570,6 +3610,7 @@ class AcpExecutor(Executor):
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
+                    await _stop_waiters()
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
 
@@ -3581,6 +3622,7 @@ class AcpExecutor(Executor):
                     params = notification.get("params", {})
 
                     if notification.get("type") == "error":
+                        await _stop_waiters()
                         yield ExecutorError(
                             message=(
                                 "ACP stdout reader failed: "
@@ -3623,6 +3665,7 @@ class AcpExecutor(Executor):
 
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    await _stop_waiters()
                     yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
                     return
 
@@ -3632,21 +3675,7 @@ class AcpExecutor(Executor):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
         finally:
-            if self._turn_activity_event is activity_event:
-                self._turn_activity_event = None
-            if getter.done():
-                if not getter.cancelled() and getter.exception() is None:
-                    self._queue.put_nowait(getter.result())
-            else:
-                getter.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await getter
-            if not activity_waiter.done():
-                activity_waiter.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await activity_waiter
-            if fut.done() and not fut.cancelled():
-                fut.exception()
+            await _stop_waiters()
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
