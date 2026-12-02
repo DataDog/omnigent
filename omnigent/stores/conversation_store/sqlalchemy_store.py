@@ -1228,9 +1228,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        if len(payload) > _acp_ext.acp_payload_max_bytes(
-            field_name, _ACP_REPORT_PAYLOAD_MAX_BYTES
-        ):  # acp-ext: relay
+        if len(payload) > _acp_ext.max_blob_bytes(field_name):  # acp-ext: relay
             raise ValueError("ACP report payload exceeds its established size limit")
         digest_bytes = hashlib.sha256(payload).digest()
         digest = digest_bytes.hex()
@@ -1323,11 +1321,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             or not isinstance(value.get("key"), str)
             or isinstance(value.get("length"), bool)
             or not isinstance(value.get("length"), int)
-            or not 0
-            <= value["length"]
-            <= _acp_ext.acp_payload_max_bytes(
-                field_name, _ACP_REPORT_PAYLOAD_MAX_BYTES
-            )  # acp-ext: relay
+            or not 0 <= value["length"] <= _acp_ext.max_blob_bytes(field_name)  # acp-ext: relay
             or not isinstance(value.get("sha256"), str)
             or len(value["sha256"]) != 64
             or any(char not in "0123456789abcdef" for char in value["sha256"])
@@ -6399,7 +6393,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             item: ConversationItem | None = None
             association: dict[str, Any] | None = None
-            extensions_applied: list[str] = []  # acp-ext: relay
+            ext: list[str] = []  # acp-ext: relay
             if kind == "association.patch":
                 session_id = operation.get("session_id")
                 parent_id = operation.get("parent_session_id")
@@ -6545,9 +6539,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     current_protocol_extensions = current_observation.get("protocol_extensions")
                     incoming_protocol_extensions = observation.get("protocol_extensions")
-                    extensions_applied = _acp_ext.apply_observation_patch(  # acp-ext: relay
-                        current_observation, observation
-                    )
+                    ext = _acp_ext.patch_obs(current_observation, observation)  # acp-ext: relay
                     if isinstance(current_protocol_extensions, dict) and isinstance(
                         incoming_protocol_extensions, dict
                     ):
@@ -6628,9 +6620,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             else:
                 receipt.applied = True
-            return _acp_ext.acp_report_result(
-                association, item, extensions_applied
-            )  # acp-ext: relay
+            return _acp_ext.report_res(association, item, ext)  # acp-ext: relay
 
         with _acp_payload_write_attempt():
             return run_write_transaction(

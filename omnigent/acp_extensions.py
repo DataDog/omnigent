@@ -415,10 +415,13 @@ def apply_runner_acp_settings(
 
 
 MAX_EXTENSION_SEQ = (1 << 53) - 1
+DEFAULT_ACP_PAYLOAD_MAX_BYTES = 512 * 1024
 OBSERVATION_PAYLOAD_MAX_BYTES = 2 * 1024 * 1024 - 1024
 
 
-def acp_payload_max_bytes(field_name: str, default_max: int) -> int:
+def acp_payload_max_bytes(
+    field_name: str, default_max: int = DEFAULT_ACP_PAYLOAD_MAX_BYTES
+) -> int:
     """Return max canonical payload bytes for an ACP report blob field."""
     if field_name == "observation":
         return max(default_max, OBSERVATION_PAYLOAD_MAX_BYTES)
@@ -495,3 +498,6 @@ OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
 apply_acp = apply_runner_acp_settings
 create_tx = AtomicCreateTx
 merge_state = merge_acp_session_state
+max_blob_bytes = acp_payload_max_bytes
+patch_obs = apply_observation_patch
+report_res = acp_report_result
