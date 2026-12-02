@@ -17,7 +17,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/errors.py` | 25 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 25 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 320 | 31 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`) |
+| `omnigent/inner/acp_executor.py` | 320 | 33 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/inner/executor.py` | 10 | 0 | (reserved for I6) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
@@ -38,7 +38,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
 | `omnigent/server/schemas.py` | 100 | 10 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `SessionAcpExtensionEvent` (`sse-event`) |
 | `omnigent/stores/conversation_store/__init__.py` | 20 | 3 | `get_acp_session_settings` and atomic create `acp_session_settings` base hooks (`session-settings`) |
-| `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 17 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
+| `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 18 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |
 
 ## New Modules (No Line Budget)
