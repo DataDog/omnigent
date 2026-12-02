@@ -10,7 +10,6 @@ completes.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -71,6 +70,55 @@ def get_forward_timeouts_count() -> int:
     return _forward_timeouts_total
 
 
+async def _snapshot_bounded(
+    journal: SessionReportJournal,
+    subscriber_generation: str,
+    deadline: float,
+) -> tuple[int, int] | None:
+    """Read ``journal.snapshot`` bounded by *deadline*; return ``None`` on timeout."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(journal.snapshot, subscriber_generation=subscriber_generation),
+            timeout=remaining,
+        )
+    except TimeoutError:
+        return None
+
+
+async def _await_forwarded_until(
+    journal: SessionReportJournal,
+    *,
+    subscriber_generation: str,
+    through: int,
+    deadline: float,
+    poll_s: float,
+    on_progress: Callable[[], None] | None,
+    initial_acknowledged: int,
+) -> tuple[bool, int]:
+    """Poll until ``acknowledged >= through`` or *deadline* elapses, returning ``(ok, acked)``."""
+    last_acknowledged = initial_acknowledged
+    while True:
+        try:
+            snap = await _snapshot_bounded(journal, subscriber_generation, deadline)
+        except SessionReportJournalBusy:
+            snap = (-1, -1)
+        else:
+            if snap is None:
+                return False, last_acknowledged
+            last_acknowledged = snap[1]
+            if last_acknowledged >= through:
+                return True, last_acknowledged
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, last_acknowledged
+        if on_progress is not None:
+            on_progress()
+        await asyncio.sleep(min(poll_s, remaining))
+
+
 async def await_forwarded(
     journal: SessionReportJournal,
     *,
@@ -82,28 +130,23 @@ async def await_forwarded(
 ) -> bool:
     """Wait until *journal* acknowledges ``>= through`` for *subscriber_generation*.
 
-    Retries :class:`SessionReportJournalBusy` until *timeout_s* elapses, propagates
-    other :class:`SessionReportJournalError` subclasses, and returns ``False`` on
-    timeout without raising.
+    Uses one monotonic deadline bounding every ``journal.snapshot`` call, retries
+    :class:`SessionReportJournalBusy` until *timeout_s* elapses, propagates other
+    :class:`SessionReportJournalError` subclasses, and returns ``False`` on timeout.
     """
     if through <= 0:
         return True
     deadline = time.monotonic() + max(0.0, timeout_s)
-    while True:
-        try:
-            _, acknowledged = await asyncio.to_thread(
-                journal.snapshot, subscriber_generation=subscriber_generation
-            )
-        except SessionReportJournalBusy:
-            acknowledged = -1
-        if acknowledged >= through:
-            return True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        if on_progress is not None:
-            on_progress()
-        await asyncio.sleep(min(poll_s, remaining))
+    forwarded, _ = await _await_forwarded_until(
+        journal,
+        subscriber_generation=subscriber_generation,
+        through=through,
+        deadline=deadline,
+        poll_s=poll_s,
+        on_progress=on_progress,
+        initial_acknowledged=0,
+    )
+    return forwarded
 
 
 async def wait_turn_complete_barrier(
@@ -118,21 +161,18 @@ async def wait_turn_complete_barrier(
     """Await journal forwarding before ``TurnComplete`` for opted ACP sessions.
 
     Non-opted turns short-circuit immediately with zero ``journal.snapshot`` calls.
-    On timeout, logs a warning, increments ``acp_relay_forward_timeouts``, and
-    returns ``False`` without raising.
+    Uses a single monotonic deadline across the initial snapshot and every poll,
+    logging the last observed watermark on timeout with no post-deadline snapshot.
     """
     if not opted or journal is None or not subscriber_generation:
         return True
     effective_timeout = DEFAULT_FORWARD_BARRIER_TIMEOUT_S if timeout_s is None else timeout_s
     deadline = time.monotonic() + max(0.0, effective_timeout)
-    through: int | None = None
+    through = 0
     acknowledged = 0
     while True:
         try:
-            through, acknowledged = await asyncio.to_thread(
-                journal.snapshot, subscriber_generation=subscriber_generation
-            )
-            break
+            snap = await _snapshot_bounded(journal, subscriber_generation, deadline)
         except SessionReportJournalBusy:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -145,25 +185,30 @@ async def wait_turn_complete_barrier(
             if on_progress is not None:
                 on_progress()
             await asyncio.sleep(min(poll_s, remaining))
+            continue
+        if snap is None:
+            _logger.warning(
+                "ACP extension forward barrier timed out reading snapshot after %.2fs",
+                effective_timeout,
+            )
+            record_forward_timeout()
+            return False
+        through, acknowledged = snap
+        break
     if through <= 0 or acknowledged >= through:
         return True
-    remaining = max(0.0, deadline - time.monotonic())
-    forwarded = await await_forwarded(
+    forwarded, last_acked = await _await_forwarded_until(
         journal,
         subscriber_generation=subscriber_generation,
         through=through,
-        timeout_s=remaining,
+        deadline=deadline,
         poll_s=poll_s,
         on_progress=on_progress,
+        initial_acknowledged=acknowledged,
     )
     if not forwarded:
-        last_acked: int | str = acknowledged
-        with contextlib.suppress(Exception):
-            _, last_acked = await asyncio.to_thread(
-                journal.snapshot, subscriber_generation=subscriber_generation
-            )
         _logger.warning(
-            "ACP extension forward barrier timed out after %.2fs (through=%d, acknowledged=%s)",
+            "ACP extension forward barrier timed out after %.2fs (through=%d, acknowledged=%d)",
             effective_timeout,
             through,
             last_acked,

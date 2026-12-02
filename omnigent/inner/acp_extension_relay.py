@@ -370,31 +370,19 @@ def reset_router(router: AgentRequestRouter | None) -> None:
         router.reset_epoch()
 
 
-def err_code(executor: Any) -> str | None:
-    """Return the opted fatal delivery error code for *executor*, or ``None``."""
-    return delivery_error_code(executor._ext_policy, executor._report_failure)
-
-
-def fatal_err(executor: Any) -> ExecutorError | None:
-    """Return an opted fatal :class:`ExecutorError` if *executor* latched a failure."""
-    if executor._report_failure is not None and is_opted(executor._ext_policy):
+def opted_fatal_error(
+    policy: SessionExtensionPolicy | None,
+    report_failure: BaseException | None,
+) -> ExecutorError | None:
+    """Return an opted fatal :class:`ExecutorError` if *report_failure* is latched."""
+    if report_failure is not None and is_opted(policy):
         return report_failure_executor_error(
-            executor._ext_policy,
-            executor._report_failure,
+            policy,
+            report_failure,
             default_message="",
             default_retryable=False,
         )
     return None
-
-
-def turn_err(executor: Any, message: str, retryable: bool) -> ExecutorError:
-    """Return opted fatal delivery error or the default turn :class:`ExecutorError`."""
-    return report_failure_executor_error(
-        executor._ext_policy,
-        executor._report_failure,
-        default_message=message,
-        default_retryable=retryable,
-    )
 
 
 __all__ = [
@@ -406,14 +394,12 @@ __all__ = [
     "ExtensionRelay",
     "build_agent_request_router",
     "delivery_error_code",
-    "err_code",
-    "fatal_err",
     "get_relay_journal_bytes_total",
     "is_opted",
     "merge_extension_observation",
+    "opted_fatal_error",
     "record_relay_journal_bytes",
     "report_failure_executor_error",
     "reset_router",
     "store_key",
-    "turn_err",
 ]

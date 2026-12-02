@@ -6,6 +6,7 @@ import asyncio
 import json
 import shlex
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from omnigent.inner.acp_extension_relay import (
     get_relay_journal_bytes_total,
     store_key,
 )
-from omnigent.inner.acp_standard_subagents import REPORT_FEATURES
+from omnigent.inner.acp_standard_subagents import ACTION_FEATURES, REPORT_FEATURES
 from omnigent.inner.executor import ExecutorError, TurnComplete
 from omnigent.runtime.harnesses.session_reports import (
     SessionReportJournal,
@@ -253,7 +254,7 @@ async def test_identity_runtime_error_is_transient_not_fatal() -> None:
 # ── Scripted stdio ACP agent tests exercising real AcpExecutor + SessionReportJournal ──
 
 _SCRIPTED_RELAY_AGENT = r"""
-import json, sys
+import json, os, sys, time
 record_path, mode = sys.argv[1], sys.argv[2]
 turn = 0
 
@@ -286,7 +287,7 @@ while True:
         if mode != "non-opted":
             caps["_meta"]["com.example/demo"] = {"version": 1, "features": []}
         if mode == "std-subagents":
-            caps["_meta"]["subagents"] = {"version": 1}
+            caps["subagents"] = {}
         res = {"protocolVersion": 1, "agentCapabilities": caps}
         send({"jsonrpc": "2.0", "id": msg["id"], "result": res})
     elif method == "session/new":
@@ -294,6 +295,11 @@ while True:
             send_ext("ext-early", "_com.example/demo/run_state", 1, {"phase": "boot"})
             _early_reply = read_msg()
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "ext-s1"}})
+        if mode == "startup-race":
+            trigger = record_path + ".go"
+            while not os.path.exists(trigger):
+                time.sleep(0.005)
+            send_ext("ext-race", "_com.example/demo/run_state", 1, {"phase": "startup"})
     elif method == "session/prompt":
         turn += 1
         prompt_id = msg["id"]
@@ -346,9 +352,35 @@ while True:
                 _idle_reply = read_msg()
             else:
                 send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+        elif mode == "startup-race":
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
         elif mode == "std-subagents":
+            # Associate child-1, park a child permission gate, then send extension request.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ext-s1",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-1",
+                        "title": "worker",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": "child-perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "child-1",
+                    "toolCall": {"title": "shell", "rawInput": {"tool": "bash"}},
+                    "options": [{"optionId": "allow-once", "kind": "allow_once"}],
+                },
+            })
             send_ext("ext-1", "_com.example/demo/run_state", 1, {"phase": "sub"})
-            _r1 = read_msg()
+            _first = read_msg()
+            _second = read_msg()
             send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
 """
 
@@ -389,6 +421,8 @@ def _setup_executor(
         ),
         cwd=str(tmp_path),
     )
+    if standard_subagents:
+        ex.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
     if opted:
         ex.enable_session_extensions(
             requested=("com.example/demo@1",),
@@ -597,15 +631,108 @@ async def test_run_state_before_bind_gets_retryable(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_relay_works_with_standard_subagents_enabled(tmp_path: Path) -> None:
-    ex, _journal, record = _setup_executor(
-        tmp_path, "std-subagents", opted=True, standard_subagents=True
-    )
+async def test_startup_negotiation_append_serialized_with_immediate_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding ingress 1 (negotiation) open while an immediate relay arrives must not conflict."""
+    ex, journal, record = _setup_executor(tmp_path, "startup-race", opted=True)
+    real_append = journal.append
+    ingress1_started = threading.Event()
+    release_ingress1 = threading.Event()
+
+    def _gated_append(report: Any) -> Any:
+        if report.ingress_sequence == 1:
+            ingress1_started.set()
+            release_ingress1.wait(timeout=5.0)
+        return real_append(report)
+
+    monkeypatch.setattr(journal, "append", _gated_append)
+
+    async def _drive() -> list[Any]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    task = asyncio.create_task(_drive())
     try:
-        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+        # Wait until ingress 1 (extension_negotiation) is held in sink.append.
+        await asyncio.to_thread(ingress1_started.wait, 5.0)
+        assert ingress1_started.is_set()
+        # Trigger the agent to send ext-race while ingress 1 is in flight.
+        Path(f"{record}.go").write_text("go", encoding="utf-8")
+        # Give stdout reader time to dispatch ext-race against the append lock.
+        await asyncio.sleep(0.15)
+        release_ingress1.set()
+        events = await asyncio.wait_for(task, timeout=5.0)
     finally:
+        release_ingress1.set()
         await ex.close()
 
     assert any(isinstance(ev, TurnComplete) for ev in events)
-    ext_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-1")
-    assert ext_reply["result"] == {"persistedSeq": 1}
+    assert ex._report_failure is None
+    race_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-race")
+    assert race_reply["result"] == {"persistedSeq": 1}
+    records = journal.get_after(0, subscriber_generation="sub-1").records
+    assert [r.ingress_sequence for r in records] == [1, 2]
+    assert "extension_negotiation" in records[0].data["operation"]["observation"]
+    assert "extensions" in records[1].data["operation"]["observation"]
+
+
+@pytest.mark.asyncio
+async def test_relay_works_with_standard_subagents_enabled(tmp_path: Path) -> None:
+    """M10: extension request acks inline while negotiated subagents child gate is pending."""
+    ex, journal, record = _setup_executor(
+        tmp_path, "std-subagents", opted=True, standard_subagents=True
+    )
+    assert ex._standard_subagents_enabled is True
+    child_gate_entered = asyncio.Event()
+    release_child_gate = asyncio.Event()
+    child_bindings: list[Any] = []
+
+    async def _on_child_action(request: dict[str, Any], binding: Any) -> None:
+        child_bindings.append(binding)
+        child_gate_entered.set()
+        await release_child_gate.wait()
+        await ex._send(
+            {
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow-once"}},
+            }
+        )
+
+    ex._session_action_request_handler = _on_child_action  # type: ignore[assignment]
+
+    async def _drive() -> list[Any]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    task = asyncio.create_task(_drive())
+    try:
+        await asyncio.wait_for(child_gate_entered.wait(), timeout=5.0)
+        # Extension request must be acked inline while child-perm-1 is still parked.
+        for _ in range(100):
+            msgs = _wire_messages(record)
+            if any(m.get("id") == "ext-1" for m in msgs):
+                break
+            await asyncio.sleep(0.02)
+        before_release = _wire_messages(record)
+        assert any(
+            m.get("id") == "ext-1" and m.get("result") == {"persistedSeq": 1}
+            for m in before_release
+        )
+        assert not any(m.get("id") == "child-perm-1" for m in before_release)
+        release_child_gate.set()
+        events = await asyncio.wait_for(task, timeout=5.0)
+    finally:
+        release_child_gate.set()
+        await ex.close()
+
+    assert any(isinstance(ev, TurnComplete) for ev in events)
+    assert len(child_bindings) == 1
+    assert child_bindings[0].target_session_id == "child-1"
+    wire = _wire_messages(record)
+    assert any(m.get("id") == "child-perm-1" and "result" in m for m in wire)
+    records = journal.get_after(0, subscriber_generation="sub-1").records
+    assert any(r.kind == "association.patch" for r in records)
+    assert any(
+        r.kind == "observation.patch" and "extensions" in r.data["operation"]["observation"]
+        for r in records
+    )

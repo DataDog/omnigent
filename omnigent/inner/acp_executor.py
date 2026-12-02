@@ -587,6 +587,7 @@ class AcpExecutor(Executor):
         self._observation_enabled = False  # acp-ext: sink-decouple
         self._ext_policy: Any = None  # acp-ext: negotiation
         self._agent_request_router: Any = None  # acp-ext: reader-dispatch
+        self._report_append_lock = asyncio.Lock()  # acp-ext: relay
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
@@ -1368,6 +1369,19 @@ class AcpExecutor(Executor):
         *,
         action_origin: tuple[str, str | None, str, str] | None = None,
         latch_on_failure: bool = True,  # acp-ext: port
+    ) -> str:
+        async with self._report_append_lock:  # acp-ext: relay
+            return await self._append_standard_report_locked(
+                identity, kind, operation, action_origin, latch_on_failure
+            )
+
+    async def _append_standard_report_locked(
+        self,
+        identity: AcpSessionReportIdentity,
+        kind: str,
+        operation: _AcpJsonObject,
+        action_origin: tuple[str, str | None, str, str] | None,
+        latch_on_failure: bool,
     ) -> str:
         sink = self._session_report_sink
         if sink is None:
@@ -3794,7 +3808,9 @@ class AcpExecutor(Executor):
                     "ACP session reporting stopped after a durable delivery failure: "
                     f"{describe_exception(self._report_failure)}"
                 ),
-                code=_acp_relay.err_code(self),  # acp-ext: relay
+                code=_acp_relay.delivery_error_code(  # acp-ext: relay
+                    self._ext_policy, self._report_failure
+                ),
                 retryable=False,
             )
             return
@@ -4042,8 +4058,11 @@ class AcpExecutor(Executor):
                 logger.exception("ACP process response retrieval failed")
                 self._reset_session_state()
                 await _handle_abnormal_exit()
-                return _acp_relay.turn_err(  # acp-ext: relay
-                    self, f"ACP process error: {exc}", True
+                return _acp_relay.report_failure_executor_error(  # acp-ext: relay
+                    self._ext_policy,
+                    self._report_failure,
+                    default_message=f"ACP process error: {exc}",
+                    default_retryable=True,
                 )
             error_msg = response["error"].get("message", "Unknown ACP error")
             if "Session not found" in error_msg:
@@ -4101,7 +4120,10 @@ class AcpExecutor(Executor):
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
-                    if (err := _acp_relay.fatal_err(self)) is not None:  # acp-ext: relay
+                    err = _acp_relay.opted_fatal_error(  # acp-ext: relay
+                        self._ext_policy, self._report_failure
+                    )
+                    if err is not None:
                         await _handle_abnormal_exit()
                         yield err
                         return
@@ -4124,7 +4146,9 @@ class AcpExecutor(Executor):
                                 "ACP stdout reader failed: "
                                 f"{notification.get('message', 'unknown error')}"
                             ),
-                            code=_acp_relay.err_code(self),  # acp-ext: relay
+                            code=_acp_relay.delivery_error_code(  # acp-ext: relay
+                                self._ext_policy, self._report_failure
+                            ),
                             retryable=False,
                         )
                         return
