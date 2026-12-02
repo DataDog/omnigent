@@ -1969,3 +1969,93 @@ async def test_prompt_error_blocked_write_discards_prefetched_config_option_upda
     assert ex._active_model is None
     assert ex._config_option_ids == set()
     assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_getter_unwinds_on_prompt_error_timeout_still_aborts_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling while the pending getter unwinds still shuts down the stuck transport."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_during_getter_unwind",
+        prompt_steps=[
+            {"op": "permission", "id": 1004},
+            {"op": "wait_notification", "method": "test/send_prompt_error"},
+            {"op": "prompt_error", "code": -32000, "message": "prompt boom"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    child_cancelling = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+    getter_unwinding = asyncio.Event()
+    allow_getter_unwind = asyncio.Event()
+    orig_get = ex._queue.get
+
+    async def tracked_get() -> dict[str, Any]:
+        try:
+            return await orig_get()
+        except asyncio.CancelledError:
+            if lock_acquired.is_set() and not getter_unwinding.is_set():
+                getter_unwinding.set()
+                await allow_getter_unwind.wait()
+            raise
+
+    monkeypatch.setattr(ex._queue, "get", tracked_get)
+
+    async def block_until_lock_held(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            child_cancelling.set()
+            await lock_acquired.wait()
+            raise
+        return False
+
+    async def hold_write_lock() -> None:
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2.0)
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    ex._elicitation_handler = block_until_lock_held  # type: ignore[assignment]
+
+    async def trigger_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send({"jsonrpc": "2.0", "method": "test/send_prompt_error", "params": {}})
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    holder = asyncio.create_task(hold_write_lock())
+    trigger_task = asyncio.create_task(trigger_error())
+    consume_task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(getter_unwinding.wait(), timeout=2.0)
+        consume_task.cancel()
+        await asyncio.sleep(0)
+        allow_getter_unwind.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consume_task, timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        # Assert the shielded abort task shut down the transport before close().
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert bridge.reasons == ["agent_gone"]
+    finally:
+        child_cancelling.set()
+        lock_acquired.set()
+        allow_getter_unwind.set()
+        release_lock.set()
+        for task in (consume_task, holder, trigger_task):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await ex.close()

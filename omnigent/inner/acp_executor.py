@@ -3990,9 +3990,13 @@ class AcpExecutor(Executor):
 
         turn_finished_cleanly = False
         cleanup_task: asyncio.Task[None] | None = None
+        fallback_abort_task: asyncio.Task[None] | None = None
 
         async def _run_abnormal_exit() -> None:
             await _stop_waiters()
+            if fallback_abort_task is not None and not fallback_abort_task.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(fallback_abort_task)
             try:
                 await asyncio.wait_for(
                     self._answer_queued_agent_requests(),
@@ -4027,7 +4031,7 @@ class AcpExecutor(Executor):
         async def _send_bounded_cancelled_reply(
             req: _AcpJsonObject, *, on_written: Callable[[], None]
         ) -> None:
-            nonlocal getter
+            nonlocal getter, fallback_abort_task
             try:
                 await asyncio.wait_for(
                     self._send_cancelled_agent_reply(req, on_written=on_written),
@@ -4040,19 +4044,23 @@ class AcpExecutor(Executor):
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
                 on_written()
-                if getter is not None:
-                    if getter.done():
-                        if not getter.cancelled() and getter.exception() is None:
-                            self._requeue_front([getter.result()])
-                    else:
-                        getter.cancel()
-                        await asyncio.gather(getter, return_exceptions=True)
-                        if not getter.cancelled() and getter.exception() is None:
-                            self._requeue_front([getter.result()])
-                    getter = None
-                abort_task = asyncio.create_task(
-                    self._abort_stuck_transport(preserve_turn_events=True)
-                )
+                prev_getter = getter
+                getter = None
+
+                async def _retire_getter_and_abort() -> None:
+                    if prev_getter is not None:
+                        if prev_getter.done():
+                            if not prev_getter.cancelled() and prev_getter.exception() is None:
+                                self._requeue_front([prev_getter.result()])
+                        else:
+                            prev_getter.cancel()
+                            await asyncio.gather(prev_getter, return_exceptions=True)
+                            if not prev_getter.cancelled() and prev_getter.exception() is None:
+                                self._requeue_front([prev_getter.result()])
+                    await self._abort_stuck_transport(preserve_turn_events=True)
+
+                abort_task = asyncio.create_task(_retire_getter_and_abort())
+                fallback_abort_task = abort_task
                 self._abnormal_exit_tasks.add(abort_task)
                 abort_task.add_done_callback(_cleanup_done)
                 await asyncio.shield(abort_task)
