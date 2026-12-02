@@ -18,6 +18,7 @@ from omnigent.acp_extensions import (
 )
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_standard_subagents import REPORT_FEATURES
+from omnigent.runner import app as runner_app_module
 from omnigent.runner import create_runner_app
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PROTOCOL_VERSION,
@@ -32,6 +33,17 @@ from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runner_session_histories() -> Any:
+    """Prevent test sessions from leaking in module-level ``_session_histories_ref``."""
+    before = set(runner_app_module._session_histories_ref)
+    try:
+        yield
+    finally:
+        for sid in set(runner_app_module._session_histories_ref) - before:
+            runner_app_module._session_histories_ref.pop(sid, None)
 
 
 class _RelayInfoServerClient(NullServerClient):
@@ -592,11 +604,13 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
                 )
             return await super().get(url, **kwargs)
 
+    catchup_stream_done = asyncio.Event()
     harness = _ReportingHarnessClient(
         [
             'event: response.completed\ndata: {"type":"response.completed",'
             '"response":{"id":"resp-catchup","status":"completed"}}\n\n'
-        ]
+        ],
+        stream_finished=catchup_stream_done,
     )
     manager = _ReportCapableProcessManager(harness)
     runner_app = create_runner_app(
@@ -654,11 +668,9 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
         ]
         try:
             await runner_app.state.catch_up_scan()
-            for _ in range(300):
-                if harness.posted_bodies:
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(catchup_stream_done.wait(), timeout=5.0)
         finally:
+            await runner_http.delete(f"/v1/sessions/{conv.id}")
             _session_histories_ref.pop(conv.id, None)
 
     assert harness.posted_bodies, "catch_up_scan did not dispatch a harness turn"
