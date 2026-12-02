@@ -514,8 +514,7 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
-    set_desired_config_options = _acp_cfg.set_desired  # acp-ext: config-options
-    request_config_option = _acp_cfg.request_option  # acp-ext: config-options
+    set_desired_config_options, request_config_option = _acp_cfg.METHODS  # acp-ext: config-options
 
     def __init__(
         self,
@@ -3741,6 +3740,7 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else None
         )
+        await _acp_cfg.after_model_override(self, session_id, result)  # acp-ext: config-options
         if echoed_model is None:
             self._active_model = model
         elif available and echoed_model != model:
