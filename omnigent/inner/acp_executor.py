@@ -1506,7 +1506,8 @@ class AcpExecutor(Executor):
         update: _AcpJsonObject,
     ) -> tuple[str, tuple[str, str | None, str, str], str] | None:
         """Persist one identity and response anchor before a root call can be routed."""
-        if not self._session_reports_negotiated:
+        # acp-ext: sink-decouple
+        if not self._standard_subagents_enabled or not self._session_reports_negotiated:
             return None
         update_type = update.get("sessionUpdate")
         if update_type not in {_UPDATE_TOOL_CALL, _UPDATE_TOOL_CALL_UPDATE}:
@@ -1571,7 +1572,8 @@ class AcpExecutor(Executor):
             value["response_id"] = response_id
 
     def _root_tool_call_scope_metadata(self, call_id: str) -> _AcpJsonObject | None:
-        if not self._session_reports_negotiated:
+        # acp-ext: sink-decouple
+        if not self._standard_subagents_enabled or not self._session_reports_negotiated:
             return None
         scope = self._root_tool_call_scopes.get(call_id)
         if scope is None:
