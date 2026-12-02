@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import json
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, Literal
@@ -1172,3 +1173,230 @@ async def test_followup_request_arriving_during_drain_is_also_answered(
         and item.get("params", {}).get("update", {}).get("sessionUpdate") == "config_option_update"
         for item in remaining_items
     )
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_restart_does_not_leak_old_requests_or_config_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Drain timeout discards dead transport frames before a replacement process runs."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="drain_timeout_restart",
+        prompt_steps=[
+            {"op": "chunk", "text": "old-turn"},
+            {"op": "request", "id": 992, "method": "custom/stale_old_proc", "params": {}},
+            {
+                "op": "config_option_update",
+                "config_options": [{"id": "model", "currentValue": "stale-old-model"}],
+            },
+            {"op": "wait_replies", "ids": [992]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def hold_write_lock() -> None:
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    gen = ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")
+    assert isinstance(gen, AsyncGenerator)
+    holder: asyncio.Task[None] | None = None
+    try:
+        first = await gen.__anext__()
+        assert isinstance(first, TextChunk)
+        assert first.text == "old-turn"
+
+        # Wait until both the old request and old config_option_update are queued.
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while ex._queue.qsize() < 2 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        assert ex._queue.qsize() >= 2
+
+        holder = asyncio.create_task(hold_write_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=2.0)
+
+        aclose_task = asyncio.create_task(gen.aclose())
+        while not ex._abnormal_exit_tasks:
+            await asyncio.sleep(0)
+        aclose_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await aclose_task
+
+        await asyncio.wait_for(ex._await_abnormal_exit_tasks(), timeout=2.0)
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert ex._active_model is None
+        assert bridge.reasons == ["agent_gone"]
+
+        # Release the write lock, rewrite the script for the replacement process, and run turn 2.
+        release_lock.set()
+        await asyncio.wait_for(holder, timeout=2.0)
+        script_path = tmp_path / "scripted_spec_drain_timeout_restart.json"
+        script_path.write_text(
+            json.dumps(
+                {
+                    "session_id": "scripted-session-2",
+                    "prompt_steps": [
+                        {"op": "chunk", "text": "fresh-turn"},
+                        {"op": "done", "stop_reason": "end_turn"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        agent.log_path.write_text("", encoding="utf-8")
+
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")]
+        assert any(isinstance(ev, TextChunk) and ev.text == "fresh-turn" for ev in events)
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        responses = await agent.wait_for_barrier("after_replacement_turn_2")
+    finally:
+        release_lock.set()
+        if holder is not None and not holder.done():
+            await holder
+        await ex.close()
+
+    assert 992 not in responses
+    assert ex._active_model is None
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_in_flight_permission_with_blocked_write_lock_times_out_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling an in-flight permission while _write_lock is held obeys drain timeout."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_inflight_perm_blocked",
+        prompt_steps=[
+            {"op": "permission", "id": 993},
+            {"op": "wait_replies", "ids": [993]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def block_permission(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        await asyncio.Future()
+        return False
+
+    async def hold_write_lock() -> None:
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    ex._elicitation_handler = block_permission  # type: ignore[assignment]
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    holder: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        holder = asyncio.create_task(hold_write_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=2.0)
+
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consumer, timeout=2.0)
+
+        await asyncio.wait_for(ex._await_abnormal_exit_tasks(), timeout=2.0)
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert bridge.reasons == ["agent_gone"]
+    finally:
+        release_lock.set()
+        if holder is not None and not holder.done():
+            await holder
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_close_does_not_cancel_shared_abnormal_exit_cleanup_task(
+    tmp_path: Path,
+) -> None:
+    """Canceling close() while it joins abnormal-exit cleanup keeps the cleanup task alive."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_close_keeps_cleanup",
+        prompt_steps=[
+            {"op": "chunk", "text": "hi"},
+            {"op": "request", "id": 994, "method": "custom/survive_close", "params": {}},
+            {"op": "wait_replies", "ids": [994]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def hold_write_lock() -> None:
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+    assert isinstance(gen, AsyncGenerator)
+    holder: asyncio.Task[None] | None = None
+    try:
+        first = await gen.__anext__()
+        assert isinstance(first, TextChunk)
+        assert first.text == "hi"
+
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while ex._queue.qsize() < 1 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+
+        holder = asyncio.create_task(hold_write_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=2.0)
+
+        aclose_task = asyncio.create_task(gen.aclose())
+        while not ex._abnormal_exit_tasks:
+            await asyncio.sleep(0)
+        cleanup_task = next(iter(ex._abnormal_exit_tasks))
+        aclose_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await aclose_task
+
+        # Start close(), let it enter _await_abnormal_exit_tasks(), then cancel close().
+        close_task = asyncio.create_task(ex.close())
+        await asyncio.sleep(0)
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+        assert not cleanup_task.cancelled()
+
+        # Releasing the write lock lets the shielded cleanup task finish its reply and bridge.
+        release_lock.set()
+        await asyncio.wait_for(holder, timeout=2.0)
+        await asyncio.wait_for(ex._await_abnormal_exit_tasks(), timeout=2.0)
+        responses = await agent.wait_for_barrier("after_close_cancel_994")
+    finally:
+        release_lock.set()
+        if holder is not None and not holder.done():
+            await holder
+        await ex.close()
+
+    assert len(responses[994]) == 1
+    assert responses[994][0]["error"]["code"] == -32800
+    assert bridge.reasons == ["agent_gone"]
