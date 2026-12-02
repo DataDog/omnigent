@@ -514,6 +514,17 @@ class ConversationStore(ABC):
         """
         del artifact_store
 
+    def get_acp_session_settings(  # acp-ext: session-settings
+        self, conversation_id: str
+    ) -> dict[str, Any] | None:
+        del conversation_id
+        return None
+
+    def set_acp_session_settings(  # acp-ext: session-settings
+        self, conversation_id: str, settings: dict[str, Any]
+    ) -> None:
+        del conversation_id, settings
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
