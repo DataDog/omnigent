@@ -597,6 +597,14 @@ class DurableAskEvent(BaseModel):
     call_id: str
 
 
+class AcpConfigOptionEvent(BaseModel):  # acp-ext: config-options
+    """Downward ACP config option update event."""
+
+    type: Literal["acp_config_option"]
+    config_id: str
+    value: str
+
+
 # Discriminated union of every downward event the harness accepts on
 # ``POST /v1/sessions/{conversation_id}/events``. FastAPI / Pydantic
 # v2 dispatches by the ``type`` field at request-validation time;
@@ -608,7 +616,8 @@ InboundEventRequest = Annotated[
     | ToolResultEvent
     | ApprovalEvent
     | PolicyVerdictEvent
-    | DurableAskEvent,
+    | DurableAskEvent
+    | AcpConfigOptionEvent,  # acp-ext: config-options
     Field(discriminator="type"),
 ]
 
@@ -2294,6 +2303,8 @@ class HarnessApp:
             return await self._handle_policy_verdict_event(body)
         if isinstance(body, DurableAskEvent):
             return self._handle_durable_ask_event(body)
+        if isinstance(body, AcpConfigOptionEvent):  # acp-ext: config-options
+            return await self._handle_acp_config_option_event(body)
         # Pydantic's discriminated-union validator should reject
         # unknown variants before we reach this branch; if it ever
         # falls through, fail loud rather than silently no-op.
@@ -2301,6 +2312,12 @@ class HarnessApp:
             f"unsupported inbound event type {type(body).__name__!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+
+    async def _handle_acp_config_option_event(  # acp-ext: config-options
+        self, body: AcpConfigOptionEvent
+    ) -> Response:
+        del body
+        return Response(status_code=204)
 
     async def _handle_interrupt_event(self) -> Response:
         """
