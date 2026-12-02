@@ -782,6 +782,7 @@ class AcpExecutor(Executor):
         The StreamReader limit is raised to 16 MiB so a large ``session/new``
         response or tool-output line can't hit the default 64 KiB per-line cap.
         """
+        await self._await_abnormal_exit_tasks()
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
@@ -2609,9 +2610,6 @@ class AcpExecutor(Executor):
                         isinstance(update, dict)
                         and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
                     ):
-                        if not any(prev is item for prev in self._noted_config_option_updates):
-                            self._note_config_options(update.get("configOptions"))
-                            self._noted_config_option_updates.append(item)
                         preserved.append(item)
                 elif item.get("id") is not None and item.get("method"):
                     pending_replies.append(item)
@@ -2642,27 +2640,67 @@ class AcpExecutor(Executor):
             raise
         else:
             for item in preserved:
+                if not any(prev is item for prev in self._noted_config_option_updates):
+                    params = item.get("params")
+                    update = params.get("update") if isinstance(params, dict) else None
+                    if isinstance(update, dict):
+                        self._note_config_options(update.get("configOptions"))
+                        self._noted_config_option_updates.append(item)
                 self._queue.put_nowait(item)
 
-    async def _abort_stuck_transport(self) -> None:
-        """Close stdin and terminate the agent process when abnormal-exit drain times out."""
-        proc = self._proc
-        self._reset_session_state()
-        if proc is None:
-            return
-        if proc.stdin is not None:
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-        if proc.returncode is None:
-            with contextlib.suppress(Exception):
-                _proc.terminate_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
-            except Exception:  # noqa: BLE001
+    async def _await_abnormal_exit_tasks(self) -> None:
+        """Join abnormal-exit cleanup tasks via shield so caller cancel keeps them alive."""
+        while True:
+            pending = tuple(task for task in self._abnormal_exit_tasks if not task.done())
+            if not pending:
+                return
+            for task in pending:
                 with contextlib.suppress(Exception):
-                    _proc.kill_tree(proc)
-        if self._proc is proc:
-            self._proc = None
+                    await asyncio.shield(task)
+
+    async def _abort_stuck_transport(self) -> None:
+        """Retire readers, terminate the agent, and discard queued frames on drain timeout."""
+        proc = self._proc
+        reader_task = self._reader_task
+        stderr_task = self._stderr_task
+        self._reader_task = None
+        self._stderr_task = None
+        if reader_task is not None and not reader_task.done():
+            reader_task.cancel()
+            await asyncio.gather(reader_task, return_exceptions=True)
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+        if proc is not None:
+            if proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    _proc.terminate_tree(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001
+                    with contextlib.suppress(Exception):
+                        _proc.kill_tree(proc)
+            if self._proc is proc:
+                self._proc = None
+        pending_futs = list(self._pending.values())
+        self._pending.clear()
+        for fut in pending_futs:
+            if not fut.done():
+                fut.set_exception(
+                    EOFError("ACP transport closed after abnormal-exit drain timeout")
+                )
+        self._reset_session_state()
+        self._config_option_ids.clear()
+        self._model_config_option_id = None
+        self._active_model = None
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
     async def _on_turn_abnormal_exit(self) -> None:
         """Notify an attached elicitation bridge when a turn exits abnormally."""
@@ -3561,9 +3599,7 @@ class AcpExecutor(Executor):
         (agents often report their model right after ``session/new``) is noted
         rather than lost, so the model it names and its option id are current.
         """
-        pending_cleanups = tuple(self._abnormal_exit_tasks)
-        if pending_cleanups:
-            await asyncio.gather(*pending_cleanups, return_exceptions=True)
+        await self._await_abnormal_exit_tasks()
         while not self._queue.empty():
             try:
                 stale = self._queue.get_nowait()
@@ -3626,6 +3662,7 @@ class AcpExecutor(Executor):
         # let stale data accidentally reach the session/prompt path (#4917).
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
         try:
+            await self._await_abnormal_exit_tasks()
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             await self._ensure_initialized()
@@ -3946,16 +3983,13 @@ class AcpExecutor(Executor):
                             except (asyncio.CancelledError, GeneratorExit):
                                 if not respond_task.done():
                                     respond_task.cancel()
-                                    await asyncio.gather(respond_task, return_exceptions=True)
-                                if not reply_sent:
                                     try:
-                                        await self._send_cancelled_agent_reply(
-                                            notification, on_written=_mark_reply_sent
-                                        )
-                                    except (asyncio.CancelledError, GeneratorExit):
+                                        await asyncio.gather(respond_task, return_exceptions=True)
+                                    finally:
                                         if not reply_sent:
                                             self._requeue_front([notification])
-                                        raise
+                                elif not reply_sent:
+                                    self._requeue_front([notification])
                                 raise
 
                     # Inbound message = progress; reset the idle deadline.
@@ -4046,9 +4080,7 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
-        pending_cleanups = tuple(self._abnormal_exit_tasks)
-        if pending_cleanups:
-            await asyncio.gather(*pending_cleanups, return_exceptions=True)
+        await self._await_abnormal_exit_tasks()
         self._cancel_detached_request_tasks()
         detached = tuple(self._detached_request_tasks)
         if detached:
