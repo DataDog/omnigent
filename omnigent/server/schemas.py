@@ -4244,6 +4244,25 @@ class SessionBackgroundTasksEvent(_SSEEventBase):
     background_tasks: list[BackgroundTaskInfo] = Field(default_factory=list)
 
 
+class SessionAcpConfigOptionsEvent(_SSEEventBase):  # acp-ext: config-options
+    """Live ACP session config options update for ACP-observed sessions.
+
+    Category: **transient** (SSE-only, not client-postable).
+    """
+
+    type: Literal["session.acp_config_options"]
+    conversation_id: str
+    source: Literal["session_new", "set_config_option", "agent_update"]
+    config_options: list[dict[str, Any]]
+    results: (
+        dict[
+            str,
+            Literal["applied", "already_set", "unknown_option", "unknown_value", "rejected"],
+        ]
+        | None
+    ) = None
+
+
 class SessionAgentChangedEvent(_SSEEventBase):
     """
     The session's bound agent changed.
@@ -5692,6 +5711,7 @@ ServerStreamEvent = Annotated[
     | SessionSandboxStatusEvent
     | SessionMcpStartupEvent
     | SessionModelOptionsEvent
+    | SessionAcpConfigOptionsEvent  # acp-ext: config-options
     | SessionInputConsumedEvent
     | SessionInterruptedEvent
     | SessionCreatedEvent
