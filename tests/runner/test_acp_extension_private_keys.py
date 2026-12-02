@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -497,56 +498,176 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from omnigent.acp_extensions import (
-        apply_runner_acp_settings,
-        cache_runner_acp_settings,
-    )
-    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
-    from omnigent.runtime.harnesses.session_reports import SessionReportJournal
-    from omnigent.server.acp_session_settings import post_runner_session_init
+    """Drive real PATCH rebind -> runner /v1/sessions -> catch_up_scan and continuity guard."""
+    from unittest.mock import AsyncMock
 
+    import omnigent.server.routes.sessions as sessions_module
+    import omnigent.server.routes.sessions.routes_core as routes_core
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runner.app import _session_histories_ref
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, InnerExecutorError
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_store = SqlAlchemyAgentStore(db_uri)
     store = SqlAlchemyConversationStore(db_uri)
+    server_app = create_app(
+        agent_store=agent_store,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        comment_store=SqlAlchemyCommentStore(db_uri),
+    )
+    agent_id = generate_agent_id()
+    agent_store.create(agent_id, name="demo-rebind", bundle_location=f"{agent_id}/bundle.tar.gz")
     conv = store.create_conversation(
+        agent_id=agent_id,
+        runner_id="runner_old",
         acp_session_settings={
             "extensions": ["com.example/demo@1"],
             "config_desired": {"mode": "supervised"},
+        },
+    )
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo-rebind",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    class _CatchUpServerClient(_RelayInfoServerClient):
+        class _Resp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self.status_code = 200
+                self._payload = payload
+                self.text = json.dumps(payload)
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            if url.rstrip("/").endswith("/items"):
+                return self._Resp(
+                    {
+                        "data": [
+                            {
+                                "id": "item_prev",
+                                "type": "message",
+                                "data": {
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": "prev"}],
+                                },
+                            },
+                            {
+                                "id": "item_catchup",
+                                "type": "message",
+                                "data": {
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": "catch-up"}],
+                                },
+                            },
+                        ],
+                        "has_more": False,
+                    }
+                )
+            if url.rstrip("/").endswith(conv.id):
+                return self._Resp(
+                    {"agent_id": agent_id, "created_at": 0, "workspace": str(tmp_path)}
+                )
+            return await super().get(url, **kwargs)
+
+    harness = _ReportingHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-catchup","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    runner_app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_CatchUpServerClient(relay_version=1),
+    )
+
+    captured_rebind_init: list[dict[str, Any]] = []
+
+    async with _runner_client(runner_app) as runner_http:
+
+        class _RecordingForwardRunnerClient:
+            async def post(
+                self, path: str, *, json: dict[str, Any], timeout: float = 10.0
+            ) -> httpx.Response:
+                captured_rebind_init.append(dict(json))
+                return await runner_http.post(path, json=json, timeout=timeout)
+
+        monkeypatch.setattr(
+            sessions_module,
+            "_registered_runner_id",
+            lambda _router, runner_id, **_kwargs: runner_id,
+        )
+        monkeypatch.setattr(
+            routes_core,
+            "_get_runner_client",
+            AsyncMock(return_value=_RecordingForwardRunnerClient()),
+        )
+        monkeypatch.setattr(routes_core, "_ensure_runner_relay_ready", AsyncMock())
+        monkeypatch.setattr(
+            server_app.state.runner_session_initializer,
+            "prepare_report_connection_attempt",
+            AsyncMock(return_value="conn-1"),
+        )
+
+        # 1. Drive real PATCH /v1/sessions/{id} rebind route -> real runner POST /v1/sessions.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server_app), base_url="http://server"
+        ) as server_http:
+            rebind_resp = await server_http.patch(
+                f"/v1/sessions/{conv.id}",
+                json={"runner_id": "runner_rebound"},
+            )
+        assert rebind_resp.status_code == 200, rebind_resp.text
+        assert len(captured_rebind_init) == 1
+        assert captured_rebind_init[0]["_omnigent_acp_extensions"] == ["com.example/demo@1"]
+        assert captured_rebind_init[0]["_omnigent_acp_initial_config_options"] == {
+            "mode": "supervised"
         }
-    )
 
-    captured: list[dict[str, Any]] = []
+        # 2. Drive real app.state.catch_up_scan() after reconnect with a trailing user item.
+        _session_histories_ref[conv.id] = [
+            {"role": "user", "content": [{"type": "input_text", "text": "prev"}]}
+        ]
+        try:
+            await runner_app.state.catch_up_scan()
+            for _ in range(300):
+                if harness.posted_bodies:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            _session_histories_ref.pop(conv.id, None)
 
-    class _FakeInitClient:
-        async def post(self, path: str, *, json: dict[str, Any], timeout: float = 10.0) -> Any:
-            captured.append(dict(json))
-            return httpx.Response(201, json={"session_id": conv.id})
+    assert harness.posted_bodies, "catch_up_scan did not dispatch a harness turn"
+    sent = harness.posted_bodies[-1]
+    assert sent["_omnigent_acp_extensions"] == ["com.example/demo@1"]
+    assert sent["_omnigent_acp_initial_config_options"] == {"mode": "supervised"}
 
-    # Rebind POST /v1/sessions attaches persisted ACP settings onto the init payload.
-    init_payload: dict[str, Any] = {"session_id": conv.id, "agent_id": "agent-1"}
-    resp = await post_runner_session_init(
-        _FakeInitClient(), store, conv.id, "/v1/sessions", json=init_payload, timeout=10.0
-    )
-    assert resp.status_code == 201
-    assert captured[0]["_omnigent_acp_extensions"] == ["com.example/demo@1"]
-    assert captured[0]["_omnigent_acp_initial_config_options"] == {"mode": "supervised"}
-
-    # Runner caches settings from rebind init and re-attaches them to a reconnect catch-up turn.
-    cache: dict[str, dict[str, Any]] = {}
-    cache_runner_acp_settings(cache, conv.id, captured[0])
-    catch_up_body: dict[str, Any] = {
-        "agent_id": "agent-1",
-        "model": "agent-1",
-        "browser_renderer_available": False,
-    }
-    apply_runner_acp_settings(catch_up_body, cache, conv.id)
-    assert catch_up_body["_omnigent_acp_extensions"] == ["com.example/demo@1"]
-    assert catch_up_body["_omnigent_acp_initial_config_options"] == {"mode": "supervised"}
-
-    # Passing the recovered catch-up turn to ExecutorAdapter with an already-bound journal
-    # fails closed with acp_extension_session_lost instead of silently spawning a plain session.
-    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-    from omnigent.runtime.harnesses._executor_adapter import InnerExecutorError
-    from omnigent.runtime.harnesses._scaffold import TurnContext
-
+    # 3. Feed that exact catch-up harness payload into ExecutorAdapter with a bound journal:
+    # must fail closed with acp_extension_session_lost without ever calling session/new.
     journal = SessionReportJournal(
         conv.id,
         server_identity="srv-1",
@@ -556,11 +677,24 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
     journal.acquire_owner()
     journal.begin_native_epoch("ep-1")
     journal.bind_native_session(native_epoch="ep-1", native_session_id="native-1")
-    adapter = ExecutorAdapter(
-        lambda: AcpExecutor(
+    session_new_called = False
+
+    def _make_executor() -> AcpExecutor:
+        executor = AcpExecutor(
             AcpAgentConfig(command="demo acp", acp_extensions=("com.example/demo@1",)),
             cwd=str(tmp_path),
-        ),
+        )
+
+        async def _forbid_new_session(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal session_new_called
+            session_new_called = True
+            raise AssertionError("session/new must not be called")
+
+        executor._new_session_attempt = _forbid_new_session  # type: ignore[method-assign]
+        return executor
+
+    adapter = ExecutorAdapter(
+        _make_executor,
         harness_label="ACP",
         session_report_protocol="acp-session-reports",
         session_report_server_identity="srv-1",
@@ -572,10 +706,10 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
     req = MessageEvent(
         type="message",
         role="user",
-        content="catch-up message",
+        content="catch-up",
         model="demo",
-        _omnigent_acp_extensions=catch_up_body["_omnigent_acp_extensions"],
-        _omnigent_acp_initial_config_options=catch_up_body["_omnigent_acp_initial_config_options"],
+        _omnigent_acp_extensions=sent["_omnigent_acp_extensions"],
+        _omnigent_acp_initial_config_options=sent["_omnigent_acp_initial_config_options"],
         _omnigent_acp_report_features=[*REPORT_FEATURES, EXTENSION_RELAY_FEATURE],
     ).to_create_request()
     ctx = TurnContext(
@@ -587,3 +721,4 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
     with pytest.raises(InnerExecutorError) as exc_info:
         await adapter.run_turn(req, ctx)
     assert exc_info.value.code == "acp_extension_session_lost"
+    assert not session_new_called

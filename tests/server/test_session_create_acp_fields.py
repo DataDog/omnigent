@@ -613,3 +613,37 @@ async def test_invalid_harness_override_and_newline_config_key_return_400(
     )
     assert r_nl_ext.status_code == 400, r_nl_ext.text
     assert r_nl_ext.json()["error"]["code"] == "acp_extension_not_allowed"
+
+
+def test_split_db_duplicate_create_preserves_existing_acp_settings(tmp_path: Path) -> None:
+    """Split-DB duplicate create raises ConversationAlreadyExistsError and keeps settings."""
+    from omnigent.stores.conversation_store import ConversationAlreadyExistsError
+
+    meta_uri = f"sqlite:///{tmp_path / 'omnigent_meta.db'}"
+    conv_uri = f"sqlite:///{tmp_path / 'conversations.db'}"
+    store = SqlAlchemyConversationStore(meta_uri, conv_uri)
+    assert store._conv_engine is not store._engine
+
+    target_id = uuid.uuid4().hex
+    original_settings = {
+        "extensions": ["com.example/demo@1"],
+        "config_desired": {"mode": "supervised"},
+    }
+    created = store.create_conversation(
+        conversation_id=target_id,
+        acp_session_settings=original_settings,
+    )
+    assert created.id == target_id
+    assert store.get_acp_session_settings(target_id) == original_settings
+
+    with pytest.raises(ConversationAlreadyExistsError):
+        store.create_conversation(
+            conversation_id=target_id,
+            acp_session_settings={"extensions": ["com.example/demo@2"]},
+        )
+
+    # Original conversation and @1 ACP settings remain intact.
+    existing = store.get_conversation(target_id)
+    assert existing is not None
+    assert existing.id == target_id
+    assert store.get_acp_session_settings(target_id) == original_settings
