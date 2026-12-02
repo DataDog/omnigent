@@ -5390,6 +5390,20 @@
       "OutputTextDeltaEvent": {
         "description": "Incremental assistant-text token emitted during streaming.\n\nWire shape matches the existing raw-dict emit at\n`omnigent/runtime/workflow.py:1352-1356`.",
         "properties": {
+          "acp_meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Filtered ACP `_meta` keys attached on `message_id` switches in extension-opted sessions. Omitted when absent.",
+            "title": "Acp Meta"
+          },
           "delta": {
             "description": "The text fragment for this chunk, e.g. `\"Hello\"`.",
             "title": "Delta",
