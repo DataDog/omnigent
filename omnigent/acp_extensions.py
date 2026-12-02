@@ -7,6 +7,7 @@ runner forwarding, and executor negotiation. Imports nothing from ``server/`` or
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -182,6 +183,43 @@ def host_allows(
         return False
     allowed_set = set(allowed)
     return all(entry in allowed_set for entry in req)
+
+
+def encode_host_report_field(
+    report: dict[str, list[str]] | None, *, as_json: bool = False
+) -> dict[str, Any]:
+    """Return ``{"acp_extensions": ...}`` when *report* is not ``None``, else ``{}``."""
+    if report is None:
+        return {}
+    return {"acp_extensions": json.dumps(report) if as_json else report}
+
+
+def parse_host_report_lists(raw: object) -> dict[str, list[str]] | None:
+    """Tolerantly parse a host report as ``dict[str, list[str]]`` (or ``None``)."""
+    parsed = parse_host_report(raw)
+    return {harness: list(entries) for harness, entries in parsed.items()} if parsed else None
+
+
+def parse_host_report_json(raw: str | None) -> dict[str, list[str]] | None:
+    """Parse a JSON-encoded host ``acp_extensions`` column tolerantly."""
+    if raw is None:
+        return None
+    try:
+        return parse_host_report_lists(json.loads(raw))
+    except json.JSONDecodeError:
+        _logger.warning("Ignoring malformed hosts.acp_extensions JSON value")
+        return None
+
+
+def probe_host_acp_extensions() -> dict[str, list[str]] | None:
+    """Read local ``acp.agents`` config and return the host report (never raises)."""
+    from omnigent.onboarding.acp_auth import acp_agents
+
+    try:
+        return host_report(acp_agents())
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Host acp_extensions probe failed: %s", exc)
+        return None
 
 
 def relay_enabled_by_env() -> bool:
