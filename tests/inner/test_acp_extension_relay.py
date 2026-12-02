@@ -677,6 +677,63 @@ async def test_startup_negotiation_append_serialized_with_immediate_relay(
 
 
 @pytest.mark.asyncio
+async def test_canceled_startup_append_does_not_allow_relay_to_overtake_ingress_sequence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling run_turn while ingress 1 is in sink.append must not let relay overtake it."""
+    ex, journal, record = _setup_executor(tmp_path, "startup-race", opted=True)
+    real_append = journal.append
+    ingress1_started = threading.Event()
+    release_ingress1 = threading.Event()
+    observed_order: list[int] = []
+
+    def _gated_append(report: Any) -> Any:
+        observed_order.append(report.ingress_sequence)
+        if report.ingress_sequence == 1:
+            ingress1_started.set()
+            release_ingress1.wait(timeout=5.0)
+        return real_append(report)
+
+    monkeypatch.setattr(journal, "append", _gated_append)
+
+    async def _drive() -> list[Any]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    task = asyncio.create_task(_drive())
+    try:
+        await asyncio.to_thread(ingress1_started.wait, 5.0)
+        assert ingress1_started.is_set()
+        # Queue the immediate relay append against the thread lock while ingress 1 is held.
+        Path(f"{record}.go").write_text("go", encoding="utf-8")
+        await asyncio.sleep(0.1)
+        # Cancel run_turn BEFORE releasing ingress 1.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Relay must still be blocked behind ingress 1 while ingress 1 has not finished.
+        await asyncio.sleep(0.1)  # custom-lint: disable=sleep-then-assert -- hold window
+        assert observed_order == [1]
+        release_ingress1.set()
+        # Wait for the relay frame to commit as ingress 2 and ack inline.
+        for _ in range(100):
+            if any(m.get("id") == "ext-race" for m in _wire_messages(record)):
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        release_ingress1.set()
+        await ex.close()
+
+    assert ex._report_failure is None
+    assert observed_order == [1, 2]
+    race_reply = next(m for m in _wire_messages(record) if m.get("id") == "ext-race")
+    assert race_reply["result"] == {"persistedSeq": 1}
+    records = journal.get_after(0, subscriber_generation="sub-1").records
+    assert [r.ingress_sequence for r in records] == [1, 2]
+    assert "extension_negotiation" in records[0].data["operation"]["observation"]
+    assert "extensions" in records[1].data["operation"]["observation"]
+
+
+@pytest.mark.asyncio
 async def test_relay_works_with_standard_subagents_enabled(tmp_path: Path) -> None:
     """M10: extension request acks inline while negotiated subagents child gate is pending."""
     ex, journal, record = _setup_executor(
