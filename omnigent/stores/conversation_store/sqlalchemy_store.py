@@ -1228,8 +1228,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        if len(payload) > _acp_ext.max_blob_bytes(field_name):  # acp-ext: relay
-            raise ValueError("ACP report payload exceeds its established size limit")
+        _acp_ext.check_payload(field_name, value, len(payload))  # acp-ext: relay
         digest_bytes = hashlib.sha256(payload).digest()
         digest = digest_bytes.hex()
         key = self._acp_payload_key(
@@ -1260,7 +1259,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 budget[1] += len(envelope)
                 if budget[0] > _ACP_REPORT_BLOB_MAX_OBJECTS:
                     raise ValueError("ACP report blob object limit exceeded") from None
-                if budget[1] > _ACP_REPORT_BLOB_MAX_BYTES:
+                if budget[1] > _acp_ext.blob_budget(field_name, value):  # acp-ext: relay
                     raise ValueError("ACP report blob byte limit exceeded") from None
             artifact_store.put(key, envelope)
             stored = artifact_store.get(key)
