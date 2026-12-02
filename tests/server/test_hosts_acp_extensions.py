@@ -46,3 +46,13 @@ async def test_hosts_endpoints_omit_when_absent_and_expose_when_present(db_uri: 
         ext_detail = await client.get(f"/v1/hosts/{ext_id}")
         assert ext_detail.status_code == 200
         assert ext_detail.json()["acp_extensions"] == grants
+
+        # Withdrawing all grants via readiness empty dict removes acp_extensions from /v1/hosts.
+        store.update_harness_readiness(
+            ext_id,
+            configured_harnesses={"acp:demo": True},
+            acp_extensions={},
+        )
+        get_after = await client.get(f"/v1/hosts/{ext_id}")
+        assert get_after.status_code == 200
+        assert "acp_extensions" not in get_after.json()

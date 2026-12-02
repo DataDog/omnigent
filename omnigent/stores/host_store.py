@@ -25,7 +25,10 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from omnigent.acp_extensions import parse_host_report_json  # acp-ext: host-report
+from omnigent.acp_extensions import (
+    encode_host_readiness_db_values,
+    parse_host_report_json,
+)  # acp-ext: host-report
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
     SqlConversationMetadata,
@@ -390,9 +393,7 @@ class HostStore:
         harnesses_json = (
             json.dumps(configured_harnesses) if configured_harnesses is not None else None
         )
-        ext_json = (
-            json.dumps(acp_extensions) if acp_extensions is not None else None
-        )  # acp-ext: host-report
+        ext_json = json.dumps(acp_extensions) if acp_extensions else None  # acp-ext: host-report
 
         def write(session: Session) -> Host:
             generation = require_active_account(session, user_id)
@@ -745,9 +746,7 @@ class HostStore:
         """
         harnesses_json = json.dumps(configured_harnesses)
         updated_at = now_epoch()
-        ext_vals = (
-            {"acp_extensions": json.dumps(acp_extensions)} if acp_extensions is not None else {}
-        )  # acp-ext: host-report
+        ext_vals = encode_host_readiness_db_values(acp_extensions)  # acp-ext: host-report
 
         def write(session: Session) -> None:
             session.execute(

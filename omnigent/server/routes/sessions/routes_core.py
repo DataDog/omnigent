@@ -1502,6 +1502,7 @@ def register_core_routes(
                         suppress_recovery_turn=True,
                         acp_report_connection_attempt_id=report_attempt_id,
                     )
+                    await _acp_set.attach_init(init_body, conversation_store, resp.id)
                 except Exception:
                     # Must not fail the create, but the degradation loses the
                     # seeded override — surface it instead of silently
@@ -1759,9 +1760,7 @@ def register_core_routes(
             bundle_bytes,
             enforce_handler_allowlist=True,
         )
-        acp_settings = await _acp_set.validate_multipart_acp_settings(
-            parsed_metadata, spec, request
-        )  # acp-ext: session-settings
+        acp_settings = await _acp_set.validate_mp(parsed_metadata, spec, request)
 
         if parsed_metadata.mcp_registry_services:
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
@@ -1893,9 +1892,7 @@ def register_core_routes(
                     git_branch=git_branch,
                     created_by=user_id,
                     agent_store=agent_store,
-                    acp_session_settings=_acp_set.settings_to_dict(
-                        acp_settings
-                    ),  # acp-ext: session-settings
+                    acp_session_settings=acp_settings,  # acp-ext: session-settings
                 )
             if parsed_metadata.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
@@ -3817,7 +3814,10 @@ def register_core_routes(
                         report_attempt_id = await _prepare_report_connection_attempt(
                             request, conv, _runner_client
                         )
-                        runner_init_resp = await _runner_client.post(
+                        runner_init_resp = await _acp_set.post_init(  # acp-ext: session-settings
+                            _runner_client,
+                            conversation_store,
+                            session_id,
                             "/v1/sessions",
                             json=build_runner_session_init_payload(
                                 conv,

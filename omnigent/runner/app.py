@@ -5126,9 +5126,7 @@ def create_runner_app(
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
                 }
-                _acp.apply_runner_acp_settings(
-                    msg_body, _acp_cfg, session_id
-                )  # acp-ext: session-settings
+                _acp.apply_acp(msg_body, _acp_cfg, session_id)  # acp-ext: session-settings
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(msg_body, session_id),
                     name=f"turn-recover-{session_id}",
@@ -5169,9 +5167,7 @@ def create_runner_app(
                         }
                     ],
                 }
-                _acp.apply_runner_acp_settings(
-                    recovery_body, _acp_cfg, session_id
-                )  # acp-ext: session-settings
+                _acp.apply_acp(recovery_body, _acp_cfg, session_id)  # acp-ext: session-settings
                 if not is_native_harness(harness_name):
                     _session_histories.setdefault(session_id, []).append(
                         {"type": "message", "role": "user", "content": recovery_body["content"]}
@@ -7618,9 +7614,8 @@ def create_runner_app(
         for _field in (
             "_omnigent_action_origin_token",
             "caller_user_id",
-            "_omnigent_acp_extensions",  # acp-ext: session-settings
-            "_omnigent_acp_initial_config_options",
-        ):
+            *_acp.RUNNER_PRIVATE_KEYS,
+        ):  # acp-ext: session-settings
             _value = msg_body.get(_field)
             if _value is not None:
                 harness_body[_field] = _value
@@ -8942,10 +8937,10 @@ def create_runner_app(
                 event_body,
                 reporter,
                 action_subscriber,
-                report_support=_acp_server_report_support,
-                relay_support=_acp_server_relay_support,
-                action_origin_token=_action_origin_token,
-                action_generation=_action_generation,
+                _acp_server_report_support,
+                _acp_server_relay_support,
+                _action_origin_token,
+                _action_generation,
             )
             if _action_origin_token is not None:
                 event_body["_omnigent_action_origin_token"] = _action_origin_token
@@ -11219,6 +11214,7 @@ def create_runner_app(
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
                     }
+                    _acp.apply_acp(msg_body, _acp_cfg, session_id)  # acp-ext: session-settings
                     _turn_task = asyncio.create_task(
                         _run_turn_bg(msg_body, session_id),
                         name=f"turn-catchup-{session_id}",

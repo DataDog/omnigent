@@ -2853,7 +2853,9 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         configured_harnesses=configured_harnesses,
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
-        acp_extensions=parse_host_report_lists(msg.get("acp_extensions")),  # acp-ext: host-report
+        acp_extensions=parse_host_report_lists(
+            msg.get("acp_extensions"), allow_empty=True
+        ),  # acp-ext: host-report
     )
 
 

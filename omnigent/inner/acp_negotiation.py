@@ -184,7 +184,11 @@ async def journal_extension_negotiation(
     if policy is None or not policy.grants or negotiation is None:
         return
     if not port.report_identity_ready():
-        return
+        raise AcpExtensionError(
+            "acp_extension_delivery_failed",
+            "Cannot journal ACP extension negotiation without bound report identity.",
+            remediation="Start a new session.",
+        )
     try:
         await port.append_root_observation(
             {"extension_negotiation": negotiation}, latch_on_failure=True
