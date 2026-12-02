@@ -63,6 +63,7 @@ class ConfigOptionState:
     session_epoch: int = 0
     wire_seq: int = 0
     options_seq: int = 0
+    last_ordered_reply: tuple[int, int] | None = None
     live_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     def next_wire_seq(self) -> int:
@@ -92,6 +93,7 @@ class ConfigOptionState:
         self.session_epoch += 1
         self.options = None
         self.options_seq = 0
+        self.last_ordered_reply = None
         self.results.clear()
         for task in list(self.live_tasks):
             if not task.done():
@@ -144,36 +146,35 @@ def _session_matches(
     return state.session_epoch == epoch and port.root_session_id == session_id
 
 
-def _is_default_executor_send_set(port: Any, send_set: SendSetFn) -> bool:
-    """True when *send_set* and ``_rpc`` are unmodified ``AcpExecutor`` methods."""
+def _can_use_ordered_rpc(port: Any, send_set: SendSetFn) -> bool:
+    """True when *port* can dispatch ``session/set_config_option`` via ``_OrderedRpcFuture``."""
     from omnigent.inner.acp_executor import AcpExecutor
 
+    is_unmodified_send = (
+        getattr(send_set, "__self__", None) is port
+        and getattr(send_set, "__func__", None) is AcpExecutor._send_set_config_option
+    ) or bool(getattr(send_set, "_acp_cfg_ordered_wrapper", False))
     return (
         isinstance(port, AcpExecutor)
-        and getattr(send_set, "__self__", None) is port
-        and getattr(send_set, "__func__", None) is AcpExecutor._send_set_config_option
+        and is_unmodified_send
         and getattr(getattr(port, "_rpc", None), "__func__", None) is AcpExecutor._rpc
         and isinstance(getattr(port, "_pending", None), dict)
         and callable(getattr(port, "_send", None))
     )
 
 
-async def _send_set_with_wire_order(
+async def _dispatch_ordered_set_rpc(
     port: Any,
     state: ConfigOptionState,
     session_id: str,
     config_id: str,
     value: str,
-    send_set: SendSetFn,
     *,
     epoch: int,
     on_echo: OnEchoFn | None,
+    record_reply_for_result: bool = False,
 ) -> tuple[dict[str, Any], int | None]:
-    """Send ``session/set_config_option``, stamping exact stdout wire order when possible."""
-    if not _is_default_executor_send_set(port, send_set):
-        response = await send_set(session_id, config_id, value)
-        return response, None
-
+    """Send ``session/set_config_option`` using ``_OrderedRpcFuture`` for stdout wire order."""
     from omnigent.inner import acp_executor as acp_exec_mod
 
     reply_seq: list[int] = []
@@ -186,6 +187,8 @@ async def _send_set_with_wire_order(
         if not isinstance(msg, Mapping) or "error" in msg:
             return
         result = msg.get("result")
+        if record_reply_for_result and isinstance(result, Mapping):
+            state.last_ordered_reply = (id(result), seq)
         echoed = result.get("configOptions") if isinstance(result, Mapping) else None
         noted = state.note_at(echoed, seq)
         if noted is not None and on_echo is not None:
@@ -222,6 +225,69 @@ async def _send_set_with_wire_order(
         port._pending.pop(req_id, None)
         raise
     return response, (reply_seq[0] if reply_seq else None)
+
+
+def _install_ordered_send_set(executor: Any) -> None:
+    """Wrap ``_send_set_config_option`` on an observed executor to stamp reader-arrival order."""
+    from omnigent.inner.acp_executor import AcpExecutor
+
+    current = getattr(executor, "_send_set_config_option", None)
+    if not isinstance(executor, AcpExecutor) or current is None:
+        return
+    if getattr(current, "_acp_cfg_ordered_wrapper", False):
+        return
+    if (
+        getattr(current, "__self__", None) is not executor
+        or getattr(current, "__func__", None) is not AcpExecutor._send_set_config_option
+    ):
+        return
+
+    async def _ordered_send_set(session_id: str, config_id: str, value: str) -> dict[str, Any]:
+        if getattr(getattr(executor, "_rpc", None), "__func__", None) is not AcpExecutor._rpc:
+            return await AcpExecutor._send_set_config_option(
+                executor, session_id, config_id, value
+            )
+        state = state_of(executor)
+        response, _ = await _dispatch_ordered_set_rpc(
+            executor,
+            state,
+            session_id,
+            config_id,
+            value,
+            epoch=state.session_epoch,
+            on_echo=executor._note_config_options,
+            record_reply_for_result=True,
+        )
+        return response
+
+    _ordered_send_set._acp_cfg_ordered_wrapper = True  # type: ignore[attr-defined]
+    executor._send_set_config_option = _ordered_send_set
+
+
+async def _send_set_with_wire_order(
+    port: Any,
+    state: ConfigOptionState,
+    session_id: str,
+    config_id: str,
+    value: str,
+    send_set: SendSetFn,
+    *,
+    epoch: int,
+    on_echo: OnEchoFn | None,
+) -> tuple[dict[str, Any], int | None]:
+    """Send ``session/set_config_option``, stamping exact stdout wire order when possible."""
+    if not _can_use_ordered_rpc(port, send_set):
+        response = await send_set(session_id, config_id, value)
+        return response, None
+    return await _dispatch_ordered_set_rpc(
+        port,
+        state,
+        session_id,
+        config_id,
+        value,
+        epoch=epoch,
+        on_echo=on_echo,
+    )
 
 
 async def _run_set_rpc(
@@ -326,7 +392,10 @@ async def apply_desired(
             and port.report_identity_ready()
         ):
             async with state.journal_lock:
-                if _session_matches(port, state, session_id, epoch):
+                if (
+                    _session_matches(port, state, session_id, epoch)
+                    and port.report_identity_ready()
+                ):
                     await port.append_root_observation(
                         observation_patch(state.options, "set_config_option", state.results),
                         latch_on_failure=True,
@@ -366,7 +435,10 @@ async def apply_single_config_option(
         if journal and port.report_identity_ready():
             try:
                 async with state.journal_lock:
-                    if _session_matches(port, state, session_id, epoch):
+                    if (
+                        _session_matches(port, state, session_id, epoch)
+                        and port.report_identity_ready()
+                    ):
                         await port.append_root_observation(
                             observation_patch(state.options, "set_config_option", state.results),
                             latch_on_failure=True,
@@ -377,6 +449,24 @@ async def apply_single_config_option(
                     config_id,
                     exc,
                 )
+
+
+def _extract_root_config_update(
+    session_id: str | None, message: Mapping[str, Any]
+) -> list[Any] | None:
+    """Return ``configOptions`` list if *message* is a root ``config_option_update``."""
+    if session_id is None:
+        return None
+    params = message.get("params")
+    if not isinstance(params, Mapping) or params.get("sessionId") != session_id:
+        return None
+    update = params.get("update")
+    if not isinstance(update, Mapping):
+        return None
+    if update.get("sessionUpdate") != _UPDATE_CONFIG_OPTION:
+        return None
+    raw_options = update.get("configOptions")
+    return raw_options if isinstance(raw_options, list) else None
 
 
 async def handle_config_option_update(
@@ -394,19 +484,10 @@ async def handle_config_option_update(
     a valid ``configOptions`` list so the caller can avoid duplicate subagent
     journaling while still letting normal update translation run.
     """
-    if session_id is None:
+    raw_options = _extract_root_config_update(session_id, message)
+    if raw_options is None or session_id is None:
         return False
-    params = message.get("params")
-    if not isinstance(params, Mapping) or params.get("sessionId") != session_id:
-        return False
-    update = params.get("update")
-    if not isinstance(update, Mapping):
-        return False
-    if update.get("sessionUpdate") != _UPDATE_CONFIG_OPTION:
-        return False
-    raw_options = update.get("configOptions")
-    if not isinstance(raw_options, list):
-        return False
+    expected_epoch = state.session_epoch
     seq = state.next_wire_seq()
     noted = state.note_at(raw_options, seq)
     if noted is None:
@@ -415,10 +496,15 @@ async def handle_config_option_update(
         on_echo(noted)
     if journal and port.report_identity_ready():
         async with state.journal_lock:
-            await port.append_root_observation(
-                observation_patch(noted, "agent_update", None),
-                latch_on_failure=True,
-            )
+            if (
+                _session_matches(port, state, session_id, expected_epoch)
+                and port.report_identity_ready()
+                and seq >= state.options_seq
+            ):
+                await port.append_root_observation(
+                    observation_patch(noted, "agent_update", None),
+                    latch_on_failure=True,
+                )
     return True
 
 
@@ -464,60 +550,85 @@ def request_option(executor: Any, config_id: str, value: str) -> None:
     task.add_done_callback(tasks.discard)
 
 
-async def _drain_buffered_config_updates(
-    executor: Any,
-    state: ConfigOptionState,
-    session_id: str,
-    *,
-    observed: bool,
-) -> None:
-    """Consume startup ``config_option_update`` frames buffered before ``_session_id`` bound."""
+def _pop_buffered_config_updates(executor: Any, session_id: str) -> list[list[Any]]:
+    """Synchronously remove startup ``config_option_update`` frames from ``_queue``."""
     queue = getattr(executor, "_queue", None)
     if not isinstance(queue, asyncio.Queue) or queue.empty():
-        return
+        return []
     buffered: list[Any] = []
     while not queue.empty():
         try:
             buffered.append(queue.get_nowait())
         except asyncio.QueueEmpty:
             break
+    updates: list[list[Any]] = []
     kept: list[Any] = []
     for item in buffered:
         if (
             isinstance(item, Mapping)
             and item.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE
-            and await handle_config_option_update(
-                executor,
-                state,
-                session_id,
-                item,
-                on_echo=executor._note_config_options,
-                journal=observed,
-            )
+            and (raw_opts := _extract_root_config_update(session_id, item)) is not None
         ):
+            updates.append(raw_opts)
             continue
         kept.append(item)
     for item in kept:
         queue.put_nowait(item)
+    return updates
 
 
 async def after_session_new(executor: Any, result: object) -> None:
-    """Note ``session/new`` options, drain startup updates, journal, and apply desired values."""
+    """Note ``session/new`` options, drain startup updates (observed only), journal, and apply."""
     state = state_of(executor)
     observed = bool(getattr(executor, "_observation_enabled", False))
+    session_id = executor.root_session_id
+    epoch = state.session_epoch
     raw_options = result.get("configOptions") if isinstance(result, Mapping) else None
     # ``session/new`` precedes any ``config_option_update`` (seq >= 1), so seq=0
     # never overwrites an update that arrived while binding/journaling negotiation.
-    noted = state.note_at(raw_options, 0)
-    if observed and noted is not None and executor.report_identity_ready():
-        async with state.journal_lock:
-            await executor.append_root_observation(
-                observation_patch(noted, "session_new", None),
-                latch_on_failure=True,
-            )
-    session_id = executor.root_session_id
-    if session_id is not None:
-        await _drain_buffered_config_updates(executor, state, session_id, observed=observed)
+    noted_new = state.note_at(raw_options, 0)
+
+    buffered_noted: list[list[dict[str, Any]]] = []
+    if observed:
+        _install_ordered_send_set(executor)
+        if session_id is not None:
+            # Pop and sequence pre-binding startup updates BEFORE awaiting journal
+            # writes so any live update arriving during the await gets a higher seq.
+            had_live_update = state.options_seq > 0
+            for raw_buf in _pop_buffered_config_updates(executor, session_id):
+                if had_live_update:
+                    continue
+                seq = state.next_wire_seq()
+                noted_buf = state.note_at(raw_buf, seq)
+                if noted_buf is not None:
+                    executor._note_config_options(noted_buf)
+                    buffered_noted.append(noted_buf)
+
+        if (
+            session_id is not None
+            and (noted_new is not None or buffered_noted)
+            and executor.report_identity_ready()
+        ):
+            async with state.journal_lock:
+                if (
+                    noted_new is not None
+                    and _session_matches(executor, state, session_id, epoch)
+                    and executor.report_identity_ready()
+                ):
+                    await executor.append_root_observation(
+                        observation_patch(noted_new, "session_new", None),
+                        latch_on_failure=True,
+                    )
+                for noted_buf in buffered_noted:
+                    if (
+                        _session_matches(executor, state, session_id, epoch)
+                        and executor.report_identity_ready()
+                    ):
+                        await executor.append_root_observation(
+                            observation_patch(noted_buf, "agent_update", None),
+                            latch_on_failure=True,
+                        )
+
     if session_id is not None and state.desired:
         await apply_desired(
             executor,
@@ -533,17 +644,31 @@ async def after_model_override(executor: Any, session_id: str, result: object) -
     """Journal echoed ``configOptions`` from warm ``_apply_model_override`` when observed."""
     if not getattr(executor, "_observation_enabled", False):
         return
-    if executor.root_session_id != session_id:
+    state = state_of(executor)
+    epoch = state.session_epoch
+    if not _session_matches(executor, state, session_id, epoch):
         return
     echoed = result.get("configOptions") if isinstance(result, Mapping) else None
     if not isinstance(echoed, list):
         return
-    state = state_of(executor)
-    noted = state.note(echoed)
-    if noted is None or not executor.report_identity_ready():
+    reply_seq: int | None = None
+    if state.last_ordered_reply is not None and state.last_ordered_reply[0] == id(result):
+        reply_seq = state.last_ordered_reply[1]
+        state.last_ordered_reply = None
+    if reply_seq is not None:
+        # Reply was already stamped at reader arrival; keep any newer agent_update.
+        state.note_at(echoed, reply_seq)
+        if state.options is not None and state.options_seq > reply_seq:
+            executor._note_config_options(state.options)
+    else:
+        state.note(echoed)
+    if state.options is None or not executor.report_identity_ready():
         return
     async with state.journal_lock:
-        if executor.root_session_id == session_id:
+        if (
+            _session_matches(executor, state, session_id, epoch)
+            and executor.report_identity_ready()
+        ):
             await executor.append_root_observation(
                 observation_patch(state.options, "set_config_option", state.results or None),
                 latch_on_failure=True,
