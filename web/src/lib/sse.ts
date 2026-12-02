@@ -49,6 +49,7 @@ import type {
   SessionResource,
   SessionResourceCreatedEvent,
   SessionResourceDeletedEvent,
+  SessionAcpExtensionEvent,
   SessionSupersededEvent,
   SessionViewer,
   SessionTerminalActivityEvent,
@@ -897,6 +898,23 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       agentId: typeof data.agent_id === "string" ? data.agent_id : null,
       parentSessionId: typeof data.parent_session_id === "string" ? data.parent_session_id : null,
     } satisfies SessionCreatedEvent;
+  }
+  if (eventType === "session.acp_extension") {
+    const conversationId = data.conversation_id;
+    const key = data.key;
+    const seq = data.seq;
+    const value = data.value;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    if (typeof key !== "string" || !key) return null;
+    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return null;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+    return {
+      type: "session_acp_extension",
+      conversationId,
+      key,
+      seq,
+      value: value as Record<string, unknown>,
+    } satisfies SessionAcpExtensionEvent;
   }
   if (eventType === "session.superseded") {
     const conversationId = data.conversation_id;
