@@ -6523,7 +6523,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                         row_identity=target_identity,
                         field_name="observation",
                     )
+                    current_protocol_extensions = current_observation.get("protocol_extensions")
+                    incoming_protocol_extensions = observation.get("protocol_extensions")
                     current_observation.update(observation)
+                    if isinstance(current_protocol_extensions, dict) and isinstance(
+                        incoming_protocol_extensions, dict
+                    ):
+                        current_observation["protocol_extensions"] = {
+                            **current_protocol_extensions,
+                            **incoming_protocol_extensions,
+                        }
                     target_row.observation_json = self._store_acp_payload_value(
                         workspace_id=target_row.workspace_id,
                         root_conversation_id=root_conversation_id,
