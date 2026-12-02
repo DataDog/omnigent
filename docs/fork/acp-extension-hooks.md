@@ -23,7 +23,7 @@ that tags and diff budgets match this inventory after edits or rebases.
 | `omnigent/runtime/harnesses/_executor_adapter.py` | 70 | 8 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), `OutputTextDeltaEvent` identity passthrough (`message-identity`) |
 | `omnigent/runtime/harnesses/_scaffold.py` | 60 | 2 | `MessageEvent.to_create_request` private keys (`session-settings`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 12 | 1 | `SessionReportJournal.has_bound_epoch` (`continuity`) |
-| `omnigent/runtime/inflight_text.py` | 20 | 7 | Route ACP vs legacy index-less deltas and replay ordered identity segments (`message-identity`) |
+| `omnigent/runtime/inflight_text.py` | 28 | 7 | Route ACP vs legacy index-less deltas and replay ordered identity segments (`message-identity`) |
 | `omnigent/runtime/workflow.py` | 8 | 1 | `_resolve_acp_spawn_env` (`spawn-env`) |
 | `omnigent/server/app.py` | 10 | 3 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`) |
 | `omnigent/server/routes/_sessions/helpers.py` | 15 | 5 | Multipart metadata 400 mapping and atomic persistence forwarding (`session-settings`) |
