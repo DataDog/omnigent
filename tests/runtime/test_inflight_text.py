@@ -718,3 +718,76 @@ def test_native_discard_clears_previews() -> None:
     inflight_text.discard(cid)
 
     assert inflight_text.snapshot_for(cid) == []
+
+
+# ── Index-less ACP text deltas (message_id without index) ────────────
+
+
+def _acp_delta(
+    text: str,
+    *,
+    message_id: str | None = None,
+    acp_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ev: dict[str, Any] = {"type": "response.output_text.delta", "delta": text}
+    if message_id is not None:
+        ev["message_id"] = message_id
+    if acp_meta is not None:
+        ev["acp_meta"] = acp_meta
+    return ev
+
+
+def test_indexless_acp_switch_after_narration_flush_keeps_delta_and_acp_meta() -> None:
+    """Index-less ACP deltas never hit native prefix dedup or drop switch acp_meta."""
+    cid = "conv_acp_switch_after_flush"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    first_a = _acp_delta(
+        "Checking files.",
+        message_id="A",
+        acp_meta={"com.example/demo/speaker": "lead"},
+    )
+    assert inflight_text.record_publish(cid, first_a) == first_a
+
+    # Tool-boundary narration flush commits A and publishes output_item.done.
+    inflight_text.reset_text(cid)
+    inflight_text.record_publish(cid, _message_done("ci_1", text="Checking files."))
+
+    # Message B starts with a prefix of committed A and carries B's acp_meta.
+    b_meta = {"com.example/demo/speaker": "worker"}
+    first_b = _acp_delta("Checking ", message_id="B", acp_meta=b_meta)
+    second_b = _acp_delta("tests.", message_id="B")
+    assert inflight_text.record_publish(cid, first_b) == first_b
+    assert inflight_text.record_publish(cid, second_b) == second_b
+
+
+def test_indexless_acp_reconnect_mixed_id_and_idless_chunks_keeps_all_text() -> None:
+    """Mixed identified and id-less ACP chunks accumulate on the response buffer."""
+    cid = "conv_acp_mixed_id"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    inflight_text.record_publish(
+        cid, _acp_delta("Hello ", message_id="A", acp_meta={"com.example/demo/k": 1})
+    )
+    inflight_text.record_publish(cid, _acp_delta("and "))
+    inflight_text.record_publish(cid, _acp_delta("welcome", message_id="A"))
+
+    snap = inflight_text.snapshot_for(cid)
+    assert len(snap) == 2
+    assert snap[0]["type"] == "response.created"
+    assert snap[1] == _delta("Hello and welcome")
+
+
+def test_indexless_acp_reconnect_after_committed_ab_segment_does_not_replay_b() -> None:
+    """Flushing a multi-message A+B segment never leaves B stranded for replay."""
+    cid = "conv_acp_ab_commit"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    inflight_text.record_publish(
+        cid, _acp_delta("Hello ", message_id="A", acp_meta={"com.example/demo/speaker": "a"})
+    )
+    inflight_text.record_publish(
+        cid, _acp_delta("world.", message_id="B", acp_meta={"com.example/demo/speaker": "b"})
+    )
+
+    inflight_text.reset_text(cid)
+    inflight_text.record_publish(cid, _message_done("ci_1", text="Hello world."))
+
+    assert inflight_text.snapshot_for(cid) == []

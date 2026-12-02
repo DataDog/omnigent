@@ -25,10 +25,10 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/runtime/harnesses/_executor_adapter.py` | 100 | 9 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), opted `TurnComplete` forward barrier (`forward-barrier`), `OutputTextDeltaEvent` identity passthrough (`message-identity`) |
 | `omnigent/runtime/harnesses/_scaffold.py` | 80 | 2 | `MessageEvent.to_create_request` private keys (`session-settings`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 15 | 1 | `SessionReportJournal.has_bound_epoch` (`continuity`) |
-| `omnigent/runtime/inflight_text.py` | 35 | 3 | Preserve `acp_meta` on native in-flight snapshot replay (`message-identity`) |
+| `omnigent/runtime/inflight_text.py` | 35 | 1 | Keep index-less ACP deltas on response-scoped buffer (`message-identity`) |
 | `omnigent/runtime/workflow.py` | 10 | 1 | `_resolve_acp_spawn_env` (`spawn-env`) |
 | `omnigent/server/app.py` | 15 | 3 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`) |
-| `omnigent/server/routes/_sessions/helpers.py` | 15 | 7 | Multipart metadata 400 mapping and atomic persistence forwarding (`session-settings`), external delta `acp_meta` passthrough (`message-identity`) |
+| `omnigent/server/routes/_sessions/helpers.py` | 15 | 5 | Multipart metadata 400 mapping and atomic persistence forwarding (`session-settings`) |
 | `omnigent/server/routes/_sessions/orchestration.py` | 40 | 10 | Create validation/atomic persistence, runner private keys (`session-settings`), snapshot filter (`observation-projection`), index-less delta accumulation (`message-identity`) |
 | `omnigent/server/routes/builtin_agents.py` | 15 | 2 | `AgentObject.acp_extensions` (`agent-object`) |
 | `omnigent/server/routes/host_tunnel.py` | 15 | 3 | Persist/update host-reported `acp_extensions` (`host-report`) |
