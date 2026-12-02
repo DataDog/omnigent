@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import io
+import json
 import tarfile
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import yaml
+from fastapi import FastAPI
 
 from omnigent.db.utils import generate_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
@@ -23,6 +27,7 @@ from omnigent.server.acp_session_settings import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 
 
 def _make_acp_bundle(name: str, harness: str) -> bytes:
@@ -197,9 +202,8 @@ async def test_refusal_body_shape(
 
 def test_private_session_state_exclusion_and_observation_filter(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
-    conv = store.create_conversation()
     raw_settings = {"extensions": ["com.example/demo@1"], "config_desired": {"mode": "auto"}}
-    store.set_acp_session_settings(conv.id, raw_settings)
+    conv = store.create_conversation(acp_session_settings=raw_settings)
 
     # Public conversation read strips private settings key.
     loaded = store.get_conversation(conv.id)
@@ -237,3 +241,252 @@ def test_private_session_state_exclusion_and_observation_filter(db_uri: str) -> 
         "_omnigent_acp_extensions": ["com.example/demo@1"],
         "_omnigent_acp_initial_config_options": {"mode": "auto"},
     }
+
+
+@pytest.mark.asyncio
+async def test_wrong_shaped_acp_create_fields_return_400_and_unrelated_422(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    agent_id = generate_agent_id()
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    artifact_store.put(f"{agent_id}/bundle.zip", _make_acp_bundle("demo", "acp:demo"))
+    agent_store.create(agent_id, name="demo", bundle_location=f"{agent_id}/bundle.zip")
+
+    # Scalar acp_extensions -> 400 acp_extension_not_allowed (not 422).
+    r_ext = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_id, "acp_extensions": "com.example/demo@1"},
+    )
+    assert r_ext.status_code == 400, r_ext.text
+    assert r_ext.json()["error"]["code"] == "acp_extension_not_allowed"
+
+    # Numeric acp_config_options value -> 400 acp_config_options_invalid (not 422).
+    r_cfg = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_id, "acp_config_options": {"mode": 123}},
+    )
+    assert r_cfg.status_code == 400, r_cfg.text
+    assert r_cfg.json()["error"]["code"] == "acp_config_options_invalid"
+
+    # Multipart metadata with wrong-shaped ACP fields also returns contracted 400 codes.
+    bundle = _make_acp_bundle("demo", "acp:demo")
+    r_mp_ext = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"acp_extensions": "com.example/demo@1"})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert r_mp_ext.status_code == 400, r_mp_ext.text
+    assert r_mp_ext.json()["error"]["code"] == "acp_extension_not_allowed"
+
+    r_mp_cfg = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"acp_config_options": {"mode": 123}})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert r_mp_cfg.status_code == 400, r_mp_cfg.text
+    assert r_mp_cfg.json()["error"]["code"] == "acp_config_options_invalid"
+
+    # Unrelated malformed field keeps standard 422 validation shape.
+    r_422 = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_id, "title": 123},
+    )
+    assert r_422.status_code == 422, r_422.text
+    assert "detail" in r_422.json()
+
+
+@pytest.mark.asyncio
+async def test_selected_launch_host_http_accept_refuse_matrix(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_HOST_LAUNCH_TIMEOUT_S", "1")
+    agent_id = generate_agent_id()
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    artifact_store.put(f"{agent_id}/bundle.tar.gz", _make_acp_bundle("demo", "acp:demo"))
+    agent_store.create(agent_id, name="demo", bundle_location=f"{agent_id}/bundle.tar.gz")
+
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.routes._sessions import orchestration
+
+    class _StubHostWS:
+        async def send_text(self, _text: str) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            del code, reason
+
+    def _register_online_host(
+        host_id: str, name: str, acp_ext: dict[str, list[str]] | None
+    ) -> None:
+        host_store.upsert_on_connect(
+            host_id=host_id,
+            name=name,
+            user_id="local",
+            acp_extensions=acp_ext,
+        )
+        app.state.host_registry.register(
+            host_id,
+            _StubHostWS(),
+            HostHelloFrame(
+                version="9.9.9-test",
+                frame_protocol_version=1,
+                name=name,
+                acp_extensions=acp_ext,
+            ),
+            "local",
+        )
+
+    host_store = HostStore(db_uri)
+    app.state.host_store = host_store
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    ws = str(tmp_path / "workspace")
+    monkeypatch.setattr(orchestration, "_validate_session_workspace", AsyncMock(return_value=ws))
+
+    # 1. Host allows the requested grant -> 201 and settings persisted atomically.
+    h_allow = uuid.uuid4().hex
+    _register_online_host(h_allow, "allow-host", {"acp:demo": ["com.example/demo@1"]})
+    r_ok = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "host_id": h_allow,
+            "workspace": ws,
+            "acp_extensions": ["com.example/demo@1"],
+            "acp_config_options": {"mode": "supervised"},
+        },
+    )
+    assert r_ok.status_code == 201, r_ok.text
+    created_id = r_ok.json()["id"]
+    assert conv_store.get_acp_session_settings(created_id) == {
+        "extensions": ["com.example/demo@1"],
+        "config_desired": {"mode": "supervised"},
+    }
+
+    # 2. Host reports nothing (None) -> 400 acp_extension_not_allowed with restart hint.
+    h_none = uuid.uuid4().hex
+    _register_online_host(h_none, "no-grants", None)
+    r_none = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "host_id": h_none,
+            "workspace": ws,
+            "acp_extensions": ["com.example/demo@1"],
+        },
+    )
+    assert r_none.status_code == 400, r_none.text
+    assert r_none.json()["error"]["code"] == "acp_extension_not_allowed"
+    assert "restart" in r_none.json()["error"]["message"].lower()
+
+    # 3. Host reports wrong major version -> 400 acp_extension_not_allowed.
+    h_major = uuid.uuid4().hex
+    _register_online_host(h_major, "wrong-major", {"acp:demo": ["com.example/demo@2"]})
+    r_major = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "host_id": h_major,
+            "workspace": ws,
+            "acp_extensions": ["com.example/demo@1"],
+        },
+    )
+    assert r_major.status_code == 400, r_major.text
+    assert r_major.json()["error"]["code"] == "acp_extension_not_allowed"
+
+    # 4. Host reports wrong harness slug -> 400 acp_extension_not_allowed.
+    h_harness = uuid.uuid4().hex
+    _register_online_host(h_harness, "wrong-harness", {"acp:other": ["com.example/demo@1"]})
+    r_harness = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "host_id": h_harness,
+            "workspace": ws,
+            "acp_extensions": ["com.example/demo@1"],
+        },
+    )
+    assert r_harness.status_code == 400, r_harness.text
+    assert r_harness.json()["error"]["code"] == "acp_extension_not_allowed"
+
+    # 5. Managed sandbox session -> 400 acp_extension_not_allowed even when host grants it.
+    r_managed = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "host_type": "managed",
+            "workspace": "https://example.com/org/repo",
+            "acp_extensions": ["com.example/demo@1"],
+        },
+    )
+    assert r_managed.status_code == 400, r_managed.text
+    assert r_managed.json()["error"]["code"] == "acp_extension_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_atomic_acp_settings_persistence_json_and_multipart(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "acp": {
+                    "agents": [
+                        {
+                            "name": "Demo",
+                            "command": "demo acp",
+                            "acp_extensions": ["com.example/demo@1"],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    # Multipart session create with acp_config_options persists settings in the same transaction.
+    bundle = _make_acp_bundle("demo-mp", "acp:demo")
+    r_mp = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"acp_config_options": {"mode": "auto"}})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert r_mp.status_code == 201, r_mp.text
+    mp_id = r_mp.json()["session_id"]
+    assert conv_store.get_acp_session_settings(mp_id) == {
+        "extensions": [],
+        "config_desired": {"mode": "auto"},
+    }
+
+    # Store-level atomicity: if the metadata transaction fails during create_conversation,
+    # no conversation row is left committed without its ACP settings.
+    import omnigent.stores.conversation_store.sqlalchemy_store as sqla_mod
+
+    def _fail_host_lock(*_args: object, **_kwargs: object) -> None:
+        raise OmnigentError("simulated metadata failure", code=ErrorCode.INTERNAL_ERROR)
+
+    monkeypatch.setattr(sqla_mod, "lock_host_for_binding", _fail_host_lock)
+    before_ids = {c.id for c in conv_store.list_conversations(limit=100).data}
+    with pytest.raises(OmnigentError, match="simulated metadata failure"):
+        conv_store.create_conversation(
+            host_id="0" * 32,
+            workspace=str(tmp_path / "ws"),
+            acp_session_settings={"extensions": ["com.example/demo@1"], "config_desired": {}},
+        )
+    after_ids = {c.id for c in conv_store.list_conversations(limit=100).data}
+    assert after_ids == before_ids

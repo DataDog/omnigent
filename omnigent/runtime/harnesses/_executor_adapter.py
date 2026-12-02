@@ -518,7 +518,9 @@ class ExecutorAdapter(HarnessApp):
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
         # acp-ext: continuity
-        if request._acp_extensions and self._executor is None:
+        if request._acp_extensions and (
+            self._executor is None or getattr(self._executor, "_session_id", None) is None
+        ):
             journal = self._session_report_journal
             if self._opted_epoch_seen or (
                 journal is not None and await asyncio.to_thread(journal.has_bound_epoch)

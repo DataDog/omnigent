@@ -12925,7 +12925,13 @@ async def _create_session_from_existing_agent(
     from omnigent.server.acp_session_settings import validate_session_create_acp_settings
 
     acp_settings = await validate_session_create_acp_settings(
-        body, selected_harness, host_store=getattr(request.app.state, "host_store", None)
+        body,
+        selected_harness,
+        host_store=getattr(request.app.state, "host_store", None),
+        agent=agent,
+        selection_spec=selection_spec,
+        harness_override=harness_override,
+        agent_cache=agent_cache,
     )
 
     # Git worktree options (optional). Two modes on body.git:
@@ -13151,6 +13157,9 @@ async def _create_session_from_existing_agent(
                 cost_control_mode_override=cost_control_mode_override,
                 subagent_routing_override=subagent_routing_override,
                 harness_override=harness_override,
+                acp_session_settings=acp_settings.to_dict()
+                if acp_settings is not None
+                else None,  # acp-ext: session-settings
                 **snapshot_kwargs,
             )
             if body.sibling_source_id is not None:
@@ -13165,10 +13174,6 @@ async def _create_session_from_existing_agent(
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
-            if acp_settings is not None:  # acp-ext: session-settings
-                await asyncio.to_thread(
-                    conversation_store.set_acp_session_settings, conv.id, acp_settings.to_dict()
-                )
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
     except NameAlreadyExistsError as exc:
         if (
@@ -13479,6 +13484,7 @@ def _create_session_from_bundle(
     git_branch: str | None = None,
     created_by: str | None = None,
     agent_store: AgentStore | None = None,
+    acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -13578,6 +13584,7 @@ def _create_session_from_bundle(
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
                 git_branch=git_branch,
+                acp_session_settings=acp_session_settings,  # acp-ext: session-settings
             )
 
     agent_id = generate_agent_id()
@@ -13603,6 +13610,7 @@ def _create_session_from_bundle(
         inference_model=inference_model,
         git_branch=git_branch,
         created_by=created_by,
+        acp_session_settings=acp_session_settings,  # acp-ext: session-settings
     )
 
 

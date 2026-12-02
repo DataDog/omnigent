@@ -235,18 +235,60 @@ def validate_create(
     return AcpSessionSettings(extensions=parsed_extensions, config_desired=validated_config)
 
 
+def _resolve_raw_acp_harness(
+    selected_harness: str | None,
+    *,
+    agent: Any = None,
+    selection_spec: Any = None,
+    harness_override: str | None = None,
+    agent_cache: Any = None,
+) -> str | None:
+    """Return the un-canonicalized ``acp:<slug>`` harness when applicable."""
+    if isinstance(selected_harness, str) and selected_harness.startswith("acp:"):
+        return selected_harness
+    if isinstance(harness_override, str) and harness_override.startswith("acp:"):
+        return harness_override
+    if selection_spec is not None:
+        raw = getattr(getattr(selection_spec, "executor", None), "harness_kind", None)
+        if isinstance(raw, str) and raw.startswith("acp:"):
+            return raw
+    if agent is not None and agent_cache is not None:
+        try:
+            loaded = agent_cache.load(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            )
+            raw = getattr(getattr(loaded.spec, "executor", None), "harness_kind", None)
+            if isinstance(raw, str) and raw.startswith("acp:"):
+                return raw
+        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+            pass
+    return selected_harness
+
+
 async def validate_session_create_acp_settings(
     body: Any,
     selected_harness: str | None,
     *,
     host_store: HostStore | None,
     is_multipart: bool = False,
+    agent: Any = None,
+    selection_spec: Any = None,
+    harness_override: str | None = None,
+    agent_cache: Any = None,
 ) -> AcpSessionSettings | None:
     """Resolve the launch host (when ``host_id`` is set) and run :func:`validate_create`."""
     acp_extensions = getattr(body, "acp_extensions", None)
     acp_config_options = getattr(body, "acp_config_options", None)
     if acp_extensions is None and acp_config_options is None:
         return None
+    resolved_harness = await asyncio.to_thread(
+        _resolve_raw_acp_harness,
+        selected_harness,
+        agent=agent,
+        selection_spec=selection_spec,
+        harness_override=harness_override,
+        agent_cache=agent_cache,
+    )
     host_id = getattr(body, "host_id", None)
     launch_host: Host | None = None
     if host_id is not None and host_store is not None:
@@ -254,7 +296,7 @@ async def validate_session_create_acp_settings(
     return validate_create(
         acp_extensions=acp_extensions,
         acp_config_options=acp_config_options,
-        agent_harness=selected_harness,
+        agent_harness=resolved_harness,
         launch_host=launch_host,
         host_id=host_id,
         host_type=getattr(body, "host_type", "external"),
@@ -339,16 +381,36 @@ async def validate_multipart_acp_settings(
     )
 
 
-async def persist_acp_session_settings(
-    conversation_store: ConversationStore,
-    conversation_id: str,
-    settings: AcpSessionSettings | None,
-) -> None:
-    """Persist validated ACP session settings when present."""
-    if settings is not None:
-        await asyncio.to_thread(
-            conversation_store.set_acp_session_settings, conversation_id, settings.to_dict()
-        )
+def raise_if_acp_field_validation_error(exc: Exception) -> None:
+    """Map Pydantic errors on ACP create fields to contracted 400 error codes."""
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return
+    errors = errors_fn(include_context=False)
+    if not isinstance(errors, list):
+        return
+    for err in errors:
+        if not isinstance(err, Mapping):
+            continue
+        loc = err.get("loc") or ()
+        if not loc:
+            continue
+        field = loc[0]
+        if field == "acp_extensions":
+            raise OmnigentError(
+                f"Invalid acp_extensions: {err.get('msg', 'invalid value')}",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            ) from exc
+        if field == "acp_config_options":
+            raise OmnigentError(
+                f"Invalid acp_config_options: {err.get('msg', 'invalid value')}",
+                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+            ) from exc
+
+
+def settings_to_dict(settings: AcpSessionSettings | None) -> dict[str, Any] | None:
+    """Return the persisted dict form of *settings*, or ``None``."""
+    return settings.to_dict() if settings is not None else None
 
 
 async def enrich_acp_observation(

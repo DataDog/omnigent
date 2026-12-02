@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,8 @@ from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_negotiation import AcpExtensionError, configure_adapter_acp_extensions
 from omnigent.inner.acp_standard_subagents import ACTION_FEATURES, REPORT_FEATURES
-from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, InnerExecutorError
+from omnigent.runtime.harnesses._scaffold import MessageEvent, TurnContext
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
 
 
@@ -151,7 +153,11 @@ def test_configure_adapter_paths_primary_secondary_and_errors(tmp_path: Path) ->
     assert no_relay.value.code == "acp_extension_relay_unavailable"
 
 
-def test_continuity_guard_blocks_second_executor_after_bound_epoch(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_created_executor", [False, True])
+async def test_continuity_guard_blocks_second_turn_through_adapter(
+    tmp_path: Path, pre_created_executor: bool
+) -> None:
     journal = SessionReportJournal(
         "conv_cont",
         server_identity="srv-1",
@@ -162,11 +168,18 @@ def test_continuity_guard_blocks_second_executor_after_bound_epoch(tmp_path: Pat
     journal.begin_native_epoch("ep-1")
     journal.bind_native_session("ep-1", "native-1")
 
-    adapter = ExecutorAdapter(
-        lambda: AcpExecutor(
+    factory_calls = 0
+
+    def _factory() -> AcpExecutor:
+        nonlocal factory_calls
+        factory_calls += 1
+        return AcpExecutor(
             AcpAgentConfig(command="demo acp", acp_extensions=("com.example/demo@1",)),
             cwd=str(tmp_path),
-        ),
+        )
+
+    adapter = ExecutorAdapter(
+        _factory,
         harness_label="ACP",
         session_report_protocol="acp-session-reports",
         session_report_server_identity="srv-1",
@@ -174,7 +187,28 @@ def test_continuity_guard_blocks_second_executor_after_bound_epoch(tmp_path: Pat
         session_report_root=tmp_path / "journal_cont",
     )
     adapter._session_report_journal = journal
-    adapter._opted_epoch_seen = True
-    # Continuity check detects bound epoch in journal and refuses silent respawn.
-    assert journal.has_bound_epoch() is True
-    assert adapter._opted_epoch_seen is True
+    adapter._session_report_conversation_id = "conv_cont"
+    if pre_created_executor:
+        # Simulates a restarted runner where on_startup constructed an unbound executor.
+        adapter._executor = _factory()
+        factory_calls = 0
+
+    req = MessageEvent(
+        type="message",
+        role="user",
+        content="turn 2",
+        model="demo",
+        _omnigent_acp_extensions=["com.example/demo@1"],
+    ).to_create_request()
+    ctx = TurnContext(
+        response_id="resp_2",
+        session_id="conv_cont",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+
+    with pytest.raises(InnerExecutorError) as exc_info:
+        await adapter.run_turn(req, ctx)
+
+    assert exc_info.value.code == "acp_extension_session_lost"
+    assert factory_calls == 0

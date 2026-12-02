@@ -226,3 +226,84 @@ def probe_host_acp_extensions() -> dict[str, list[str]] | None:
 def relay_enabled_by_env() -> bool:
     """Return whether the ``OMNIGENT_ACP_EXTENSION_RELAY`` kill switch allows relay."""
     return os.environ.get(RELAY_KILL_SWITCH_ENV, "1").strip() != "0"
+
+
+def filter_runner_report_features(
+    features: Sequence[str], *, server_relay_supported: bool
+) -> list[str]:
+    """Strip ``acp-extension-relay-v1`` unless server relay support and env allow it."""
+    out = list(features)
+    if not (server_relay_supported and relay_enabled_by_env()):
+        return [feat for feat in out if feat != EXTENSION_RELAY_FEATURE]
+    return out
+
+
+def cache_runner_acp_settings(
+    cache: dict[str, dict[str, Any]], session_id: str, body: Mapping[str, Any]
+) -> None:
+    """Remember server-supplied private ACP session keys for recovery turns."""
+    saved: dict[str, Any] = {}
+    for key in ("_omnigent_acp_extensions", "_omnigent_acp_initial_config_options"):
+        if key in body:
+            saved[key] = body[key]
+    if saved:
+        cache[session_id] = saved
+
+
+ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
+
+
+def decode_acp_settings(raw_session_state: str | None) -> dict[str, Any] | None:
+    """Extract private ACP session settings dict from a raw ``session_state`` JSON string."""
+    if not raw_session_state:
+        return None
+    try:
+        parsed = json.loads(raw_session_state)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    return dict(raw) if isinstance(raw, dict) else None
+
+
+def encode_acp_state(settings: Mapping[str, Any] | None) -> str | None:
+    """Serialize initial private ACP session settings for ``session_state``."""
+    if settings is None:
+        return None
+    return json.dumps({ACP_SESSION_SETTINGS_STATE_KEY: dict(settings)})
+
+
+def merge_acp_session_state(
+    new_state: Mapping[str, Any], old_state: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Merge public session_state updates while preserving private ACP settings."""
+    merged = {k: v for k, v in new_state.items() if k != ACP_SESSION_SETTINGS_STATE_KEY}
+    if ACP_SESSION_SETTINGS_STATE_KEY in old_state:
+        merged[ACP_SESSION_SETTINGS_STATE_KEY] = old_state[ACP_SESSION_SETTINGS_STATE_KEY]
+    return merged
+
+
+def sanitize_runner_acp_event(
+    headers: Mapping[str, str],
+    cache: dict[str, dict[str, Any]],
+    session_id: str,
+    body: dict[str, Any],
+) -> None:
+    """Strip untrusted private ACP keys from an event, or cache trusted server ones."""
+    if headers.get(ACP_SESSION_SETTINGS_HEADER) != "1":
+        body.pop("_omnigent_acp_extensions", None)
+        body.pop("_omnigent_acp_initial_config_options", None)
+    else:
+        cache_runner_acp_settings(cache, session_id, body)
+
+
+def apply_runner_acp_settings(
+    target_body: dict[str, Any], cache: Mapping[str, dict[str, Any]], session_id: str
+) -> None:
+    """Re-attach cached private ACP session keys onto a runner recovery turn body."""
+    saved = cache.get(session_id)
+    if not saved:
+        return
+    for key, value in saved.items():
+        target_body.setdefault(key, value)

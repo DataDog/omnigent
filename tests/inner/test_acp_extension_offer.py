@@ -182,3 +182,44 @@ async def test_opted_session_preserves_session_on_prompt_rpc_error(tmp_path: Pat
     errors = [ev for ev in events if isinstance(ev, ExecutorError)]
     assert len(errors) == 1
     assert "temporary refusal" in errors[0].message
+
+
+@pytest.mark.asyncio
+async def test_fatal_negotiation_journal_failure_yields_delivery_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cmd, _record = _agent_cmd(tmp_path, "ack")
+    journal = SessionReportJournal(
+        "conv_delivery_fail",
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / "journal_df",
+    )
+    journal.acquire_owner()
+
+    def _boom(_report: dict[str, object]) -> object:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(journal, "append", _boom)
+    ex = AcpExecutor(
+        AcpAgentConfig(command=cmd, acp_extensions=("com.example/demo@1",)),
+        cwd=str(tmp_path),
+    )
+    ex.enable_session_extensions(
+        requested=("com.example/demo@1",),
+        observed=True,
+        report_features=(*REPORT_FEATURES, EXTENSION_RELAY_FEATURE),
+    )
+    ex.set_session_report_sink(journal)
+    ex.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1")
+
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hello"}], [], "")]
+    finally:
+        await ex.close()
+
+    errors = [ev for ev in events if isinstance(ev, ExecutorError)]
+    assert len(errors) == 1
+    assert errors[0].code == "acp_extension_delivery_failed"
+    assert errors[0].retryable is False

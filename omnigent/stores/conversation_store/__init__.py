@@ -520,11 +520,6 @@ class ConversationStore(ABC):
         del conversation_id
         return None
 
-    def set_acp_session_settings(  # acp-ext: session-settings
-        self, conversation_id: str, settings: dict[str, Any]
-    ) -> None:
-        del conversation_id, settings
-
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
@@ -610,6 +605,7 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -2394,6 +2390,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.
