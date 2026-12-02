@@ -518,3 +518,15 @@ def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
     if getattr(self, "acp", None) is None:
         data.pop("acp", None)
     return data
+
+
+def parse_external_delta_acp_meta(raw: object) -> dict[str, Any] | None:
+    """Validate optional ``acp_meta`` on ``external_output_text_delta``."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise OmnigentError(
+            "external_output_text_delta data.acp_meta must be an object",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return raw
