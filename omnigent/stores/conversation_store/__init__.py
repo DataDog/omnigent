@@ -520,6 +520,13 @@ class ConversationStore(ABC):
         del conversation_id
         return None
 
+    def merge_acp_config_desired(  # acp-ext: config-options
+        self, conversation_id: str, config_id: str, value: str
+    ) -> dict[str, Any] | None:
+        from omnigent.acp_extensions import save_acp_config_desired
+
+        return save_acp_config_desired(self, conversation_id, config_id, value)
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002

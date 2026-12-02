@@ -15,24 +15,25 @@ that tags and diff budgets match this inventory after edits or rebases.
 | `omnigent/errors.py` | 20 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 20 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 160 | 21 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`) |
+| `omnigent/inner/acp_executor.py` | 160 | 27 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), config options (`config-options`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
-| `omnigent/runner/app.py` | 50 | 13 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery (`session-settings`) |
-| `omnigent/runtime/harnesses/_executor_adapter.py` | 70 | 6 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`) |
-| `omnigent/runtime/harnesses/_scaffold.py` | 60 | 2 | `MessageEvent.to_create_request` private keys (`session-settings`) |
+| `omnigent/runner/app.py` | 50 | 14 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery (`session-settings`), live config option forward (`config-options`) |
+| `omnigent/runtime/harnesses/_executor_adapter.py` | 70 | 8 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), config options (`config-options`) |
+| `omnigent/runtime/harnesses/_scaffold.py` | 60 | 6 | `MessageEvent.to_create_request` private keys (`session-settings`), `AcpConfigOptionEvent` dispatch (`config-options`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 12 | 1 | `SessionReportJournal.has_bound_epoch` (`continuity`) |
 | `omnigent/runtime/workflow.py` | 8 | 1 | `_resolve_acp_spawn_env` (`spawn-env`) |
-| `omnigent/server/app.py` | 10 | 3 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`) |
+| `omnigent/server/app.py` | 10 | 4 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`), ACP config options router mount (`config-options`) |
 | `omnigent/server/routes/_sessions/helpers.py` | 15 | 5 | Multipart metadata 400 mapping and atomic persistence forwarding (`session-settings`) |
 | `omnigent/server/routes/_sessions/orchestration.py` | 30 | 9 | Create validation/atomic persistence, runner private keys (`session-settings`), snapshot filter (`observation-projection`) |
 | `omnigent/server/routes/builtin_agents.py` | 15 | 2 | `AgentObject.acp_extensions` (`agent-object`) |
 | `omnigent/server/routes/host_tunnel.py` | 15 | 3 | Persist/update host-reported `acp_extensions` (`host-report`) |
 | `omnigent/server/routes/hosts.py` | 10 | 2 | Expose `acp_extensions` on `/v1/hosts` when present (`host-report`) |
 | `omnigent/server/routes/sessions/routes_core.py` | 10 | 4 | JSON/multipart create 400 validation mapping and atomic persistence (`session-settings`) |
+| `omnigent/server/routes/sessions/routes_events.py` | 15 | 1 | Root `observation.patch` live `session.acp_config_options` SSE publish (`config-options`) |
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
-| `omnigent/server/schemas.py` | 90 | 8 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`) |
-| `omnigent/stores/conversation_store/__init__.py` | 15 | 3 | `get_acp_session_settings` and atomic create `acp_session_settings` base hooks (`session-settings`) |
+| `omnigent/server/schemas.py` | 90 | 10 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `SessionAcpConfigOptionsEvent` (`config-options`) |
+| `omnigent/stores/conversation_store/__init__.py` | 15 | 4 | `get_acp_session_settings`, `merge_acp_config_desired`, and atomic create `acp_session_settings` base hooks (`session-settings`, `config-options`) |
 | `omnigent/stores/conversation_store/sqlalchemy_store.py` | 30 | 12 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |
 
@@ -41,5 +42,8 @@ that tags and diff budgets match this inventory after edits or rebases.
 - `omnigent/acp_extensions.py`
 - `omnigent/inner/acp_port.py`
 - `omnigent/inner/acp_negotiation.py`
+- `omnigent/inner/acp_config_options.py`
+- `omnigent/server/acp_config_option_events.py`
 - `omnigent/server/acp_session_settings.py`
+- `omnigent/server/routes/sessions/routes_acp.py`
 - `omnigent/db/migrations/versions/c2d4e6f8a0b2_add_acp_extensions_to_hosts.py`
