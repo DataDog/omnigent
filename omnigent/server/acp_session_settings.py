@@ -408,6 +408,28 @@ def raise_if_acp_field_validation_error(exc: Exception) -> None:
             ) from exc
 
 
+async def validate_existing_agent_acp_settings(
+    body: Any,
+    selected_harness: str | None,
+    request: Any,
+    agent: Any,
+    selection_spec: Any,
+    harness_override: str | None,
+    agent_cache: Any,
+) -> dict[str, Any] | None:
+    """Validate ACP create fields for an existing-agent session and return the stored dict."""
+    settings = await validate_session_create_acp_settings(
+        body,
+        selected_harness,
+        host_store=getattr(request.app.state, "host_store", None),
+        agent=agent,
+        selection_spec=selection_spec,
+        harness_override=harness_override,
+        agent_cache=agent_cache,
+    )
+    return settings_to_dict(settings)
+
+
 def settings_to_dict(settings: AcpSessionSettings | None) -> dict[str, Any] | None:
     """Return the persisted dict form of *settings*, or ``None``."""
     return settings.to_dict() if settings is not None else None

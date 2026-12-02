@@ -1602,9 +1602,9 @@ def create_runner_app(
     app.state.sign_in_holds = _sign_in_holds
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
-    import omnigent.acp_extensions as acp_ext  # acp-ext: session-settings
+    import omnigent.acp_extensions as _acp  # acp-ext: session-settings
 
-    _session_acp_settings: dict[str, dict[str, Any]] = {}
+    _acp_cfg: dict[str, dict[str, Any]] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -1764,14 +1764,9 @@ def create_runner_app(
             and info.get("background_work_reporting") is True
             and info.get("acp_session_reporting_version") == 3
         )
-        # acp-ext: relay-probe
-        _relay_ver = info.get("acp_extension_relay_version") if isinstance(info, dict) else 0
-        _acp_server_relay_support = bool(
-            _acp_server_report_support
-            and isinstance(_relay_ver, int)
-            and not isinstance(_relay_ver, bool)
-            and _relay_ver >= 1
-        )
+        _acp_server_relay_support = _acp.parse_relay_support(
+            _acp_server_report_support, info
+        )  # acp-ext: relay-probe
         return _acp_server_report_support
 
     def _has_active_work(*, include_pane_activity: bool = True) -> bool:
@@ -4451,9 +4446,7 @@ def create_runner_app(
         # memoizing writes at the end of init.
         spec_cache_generation = _session_cache_generation(session_id)
 
-        acp_ext.cache_runner_acp_settings(
-            _session_acp_settings, session_id, body
-        )  # acp-ext: session-settings
+        _acp.cache_runner_acp_settings(_acp_cfg, session_id, body)  # acp-ext: session-settings
         try:
             init_context = await _load_session_init_context(
                 body,
@@ -5133,8 +5126,8 @@ def create_runner_app(
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
                 }
-                acp_ext.apply_runner_acp_settings(
-                    msg_body, _session_acp_settings, session_id
+                _acp.apply_runner_acp_settings(
+                    msg_body, _acp_cfg, session_id
                 )  # acp-ext: session-settings
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(msg_body, session_id),
@@ -5176,8 +5169,8 @@ def create_runner_app(
                         }
                     ],
                 }
-                acp_ext.apply_runner_acp_settings(
-                    recovery_body, _session_acp_settings, session_id
+                _acp.apply_runner_acp_settings(
+                    recovery_body, _acp_cfg, session_id
                 )  # acp-ext: session-settings
                 if not is_native_harness(harness_name):
                     _session_histories.setdefault(session_id, []).append(
@@ -5546,7 +5539,7 @@ def create_runner_app(
         if _binding := _session_comment_relays.pop(session_id, None):
             _binding.relay.close()
         _session_histories.pop(session_id, None)
-        _session_acp_settings.pop(session_id, None)  # acp-ext: session-settings
+        _acp_cfg.pop(session_id, None)  # acp-ext: session-settings
         _last_server_item_id.pop(session_id, None)
         _session_event_queues.pop(session_id, None)
         _session_inboxes.pop(session_id, None)
@@ -8945,18 +8938,15 @@ def create_runner_app(
             event_body.pop("_omnigent_acp_action_features", None)
             reporter = _acp_session_report_subscribers.get(conv_id)
             action_subscriber = _acp_session_action_subscribers.get(conv_id)
-            if _acp_server_report_support is True and reporter is not None and reporter.is_ready:
-                event_body["_omnigent_acp_report_features"] = (
-                    acp_ext.filter_runner_report_features(  # acp-ext: relay-probe
-                        reporter.features, server_relay_supported=_acp_server_relay_support is True
-                    )
-                )
-                if (
-                    _action_origin_token is not None
-                    and action_subscriber is not None
-                    and action_subscriber.generation == _action_generation
-                ):
-                    event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
+            _acp.attach_runner_acp_report_features(  # acp-ext: relay-probe
+                event_body,
+                reporter,
+                action_subscriber,
+                report_support=_acp_server_report_support,
+                relay_support=_acp_server_relay_support,
+                action_origin_token=_action_origin_token,
+                action_generation=_action_generation,
+            )
             if _action_origin_token is not None:
                 event_body["_omnigent_action_origin_token"] = _action_origin_token
                 event_body["_omnigent_action_context_generation"] = _action_generation
@@ -9689,8 +9679,8 @@ def create_runner_app(
             # Only the authenticated server transport can authorize direct shell
             # execution; legacy or caller-supplied body fields confer no authority.
             body.pop("authorized_native_shell_command", None)
-            acp_ext.sanitize_runner_acp_event(
-                request.headers, _session_acp_settings, conversation_id, body
+            _acp.sanitize_runner_acp_event(
+                request.headers, _acp_cfg, conversation_id, body
             )  # acp-ext: session-settings
             if request.headers.get(CODEX_SHELL_AUTHORIZED_HEADER) == "1":
                 authorized_command = shell_command_from_input(body.get("content"))
