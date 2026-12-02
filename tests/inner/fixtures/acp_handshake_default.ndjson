@@ -1,0 +1,3 @@
+{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientInfo": {"name": "omnigent", "version": "1.0"}, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}}
+{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "<TMP>", "mcpServers": []}}
+{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "spike-s1", "prompt": [{"type": "text", "text": "go"}], "_meta": {"ai.omnigent/inputItemId": null}}}
