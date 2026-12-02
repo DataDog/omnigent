@@ -737,6 +737,37 @@ def _acp_delta(
     return ev
 
 
+def test_indexless_acp_reconnect_preserves_message_id_and_acp_meta() -> None:
+    """Mid-turn reconnect preserves ACP message_id and switch acp_meta across continuations."""
+    cid = "conv_acp_reconnect_identity"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    a_meta = {"com.example/demo/actor": {"v": 1, "role": "lead"}}
+    inflight_text.record_publish(cid, _acp_delta("Hello ", message_id="A", acp_meta=a_meta))
+
+    snap1 = inflight_text.snapshot_for(cid)
+    assert len(snap1) == 2
+    assert snap1[0]["type"] == "response.created"
+    assert snap1[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Hello ",
+        "message_id": "A",
+        "acp_meta": a_meta,
+    }
+    # Mutating replayed metadata must not poison stored state.
+    snap1[1]["acp_meta"]["com.example/demo/actor"]["role"] = "mutated"
+
+    # Continuing live chunk without acp_meta coalesces and retains A's switch meta.
+    live_cont = _acp_delta("there", message_id="A")
+    assert inflight_text.record_publish(cid, live_cont) == live_cont
+    snap2 = inflight_text.snapshot_for(cid)
+    assert snap2[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Hello there",
+        "message_id": "A",
+        "acp_meta": {"com.example/demo/actor": {"v": 1, "role": "lead"}},
+    }
+
+
 def test_indexless_acp_switch_after_narration_flush_keeps_delta_and_acp_meta() -> None:
     """Index-less ACP deltas never hit native prefix dedup or drop switch acp_meta."""
     cid = "conv_acp_switch_after_flush"
@@ -749,8 +780,8 @@ def test_indexless_acp_switch_after_narration_flush_keeps_delta_and_acp_meta() -
     assert inflight_text.record_publish(cid, first_a) == first_a
 
     # Tool-boundary narration flush commits A and publishes output_item.done.
-    inflight_text.reset_text(cid)
     inflight_text.record_publish(cid, _message_done("ci_1", text="Checking files."))
+    assert inflight_text.snapshot_for(cid) == []
 
     # Message B starts with a prefix of committed A and carries B's acp_meta.
     b_meta = {"com.example/demo/speaker": "worker"}
@@ -758,10 +789,18 @@ def test_indexless_acp_switch_after_narration_flush_keeps_delta_and_acp_meta() -
     second_b = _acp_delta("tests.", message_id="B")
     assert inflight_text.record_publish(cid, first_b) == first_b
     assert inflight_text.record_publish(cid, second_b) == second_b
+    snap = inflight_text.snapshot_for(cid)
+    assert len(snap) == 2 and snap[0]["type"] == "response.created"
+    assert snap[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Checking tests.",
+        "message_id": "B",
+        "acp_meta": b_meta,
+    }
 
 
 def test_indexless_acp_reconnect_mixed_id_and_idless_chunks_keeps_all_text() -> None:
-    """Mixed identified and id-less ACP chunks accumulate on the response buffer."""
+    """Mixed identified and id-less ACP chunks replay in order without dropping text."""
     cid = "conv_acp_mixed_id"
     inflight_text.record_publish(cid, _created("resp_1"))
     inflight_text.record_publish(
@@ -771,13 +810,22 @@ def test_indexless_acp_reconnect_mixed_id_and_idless_chunks_keeps_all_text() -> 
     inflight_text.record_publish(cid, _acp_delta("welcome", message_id="A"))
 
     snap = inflight_text.snapshot_for(cid)
-    assert len(snap) == 2
+    assert len(snap) == 4
     assert snap[0]["type"] == "response.created"
-    assert snap[1] == _delta("Hello and welcome")
+    assert snap[1:] == [
+        {
+            "type": "response.output_text.delta",
+            "delta": "Hello ",
+            "message_id": "A",
+            "acp_meta": {"com.example/demo/k": 1},
+        },
+        {"type": "response.output_text.delta", "delta": "and "},
+        {"type": "response.output_text.delta", "delta": "welcome", "message_id": "A"},
+    ]
 
 
 def test_indexless_acp_reconnect_after_committed_ab_segment_does_not_replay_b() -> None:
-    """Flushing a multi-message A+B segment never leaves B stranded for replay."""
+    """Committing a multi-message A+B segment via output_item.done clears all segments."""
     cid = "conv_acp_ab_commit"
     inflight_text.record_publish(cid, _created("resp_1"))
     inflight_text.record_publish(
@@ -787,7 +835,34 @@ def test_indexless_acp_reconnect_after_committed_ab_segment_does_not_replay_b() 
         cid, _acp_delta("world.", message_id="B", acp_meta={"com.example/demo/speaker": "b"})
     )
 
-    inflight_text.reset_text(cid)
     inflight_text.record_publish(cid, _message_done("ci_1", text="Hello world."))
 
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_legacy_external_delta_without_index_survives_idle_before_commit() -> None:
+    """Legacy external deltas with message_id and no index keep native idle-surviving replay."""
+    cid = "conv_legacy_external"
+    legacy = {
+        "type": "response.output_text.delta",
+        "delta": "preview",
+        "message_id": "legacy-1",
+    }
+    expected_snap = [
+        {
+            "type": "response.output_text.delta",
+            "delta": "preview",
+            "message_id": "legacy-1",
+            "index": -1,
+        }
+    ]
+    assert inflight_text.record_publish(cid, legacy) == legacy
+    assert inflight_text.snapshot_for(cid) == expected_snap
+
+    # Before commit, session.status: idle preserves legacy native preview.
+    inflight_text.record_publish(cid, _status("idle"))
+    assert inflight_text.snapshot_for(cid) == expected_snap
+
+    # Authoritative commit clears the legacy preview.
+    inflight_text.record_publish(cid, _message_done("ci_legacy", text="preview"))
     assert inflight_text.snapshot_for(cid) == []
