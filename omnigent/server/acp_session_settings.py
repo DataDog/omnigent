@@ -286,12 +286,17 @@ async def attach_runner_body_acp_settings(
     runner_body: dict[str, Any],
     conversation_store: ConversationStore,
     session_id: str,
-) -> None:
-    """Strip client-supplied private ACP keys and attach persisted session settings."""
+) -> dict[str, str] | None:
+    """Strip client-supplied private ACP keys, attach persisted settings, return header if set."""
+    from omnigent.acp_extensions import ACP_SESSION_SETTINGS_HEADER
+
     strip_private_acp_keys(runner_body)
     raw = await asyncio.to_thread(conversation_store.get_acp_session_settings, session_id)
-    settings = AcpSessionSettings.from_dict(raw)
-    runner_body.update(runner_body_private_keys(settings))
+    private_keys = runner_body_private_keys(AcpSessionSettings.from_dict(raw))
+    if not private_keys:
+        return None
+    runner_body.update(private_keys)
+    return {ACP_SESSION_SETTINGS_HEADER: "1"}
 
 
 def filter_observation_extensions(

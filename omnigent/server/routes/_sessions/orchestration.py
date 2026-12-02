@@ -8394,7 +8394,9 @@ async def _forward_event_to_runner(
     # acp-ext: session-settings
     from omnigent.server.acp_session_settings import attach_runner_body_acp_settings
 
-    await attach_runner_body_acp_settings(runner_body, conversation_store, session_id)
+    _acp_forward_headers = await attach_runner_body_acp_settings(
+        runner_body, conversation_store, session_id
+    )
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
@@ -8413,10 +8415,14 @@ async def _forward_event_to_runner(
             )
 
     try:
+        _forward_kwargs: dict[str, Any] = (
+            {"headers": _acp_forward_headers} if _acp_forward_headers else {}
+        )  # acp-ext: session-settings
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json=runner_body,
             timeout=_RUNNER_FORWARD_TIMEOUT,
+            **_forward_kwargs,
         )
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
