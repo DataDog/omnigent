@@ -866,3 +866,62 @@ def test_legacy_external_delta_without_index_survives_idle_before_commit() -> No
     # Authoritative commit clears the legacy preview.
     inflight_text.record_publish(cid, _message_done("ci_legacy", text="preview"))
     assert inflight_text.snapshot_for(cid) == []
+
+
+def test_indexless_acp_retains_attribution_across_reset_text_for_same_id() -> None:
+    """Same-ID continuation after tool-boundary reset_text retains actor acp_meta on replay."""
+    cid = "conv_acp_reset_retain_attr"
+    actor_meta = {"com.example/demo/actor": {"v": 1, "role": "lead"}}
+    inflight_text.record_publish(cid, _created("resp_1"))
+    inflight_text.record_publish(
+        cid, _acp_delta("Checking files.", message_id="A", acp_meta=actor_meta)
+    )
+
+    # Tool-boundary narration commit clears buffered text.
+    inflight_text.reset_text(cid)
+    inflight_text.record_publish(cid, _message_done("ci_1", text="Checking files."))
+    assert inflight_text.snapshot_for(cid) == []
+
+    # Same-ID continuation without acp_meta leaves live fanout unchanged but
+    # seeds replay with retained actor acp_meta.
+    cont = _acp_delta("Tests are next.", message_id="A")
+    assert inflight_text.record_publish(cid, cont) == cont
+    snap = inflight_text.snapshot_for(cid)
+    assert len(snap) == 2 and snap[0]["type"] == "response.created"
+    assert snap[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Tests are next.",
+        "message_id": "A",
+        "acp_meta": actor_meta,
+    }
+
+
+def test_legacy_external_delta_after_idless_external_delta_survives_idle() -> None:
+    """An earlier ID-less external delta must not hijack a following legacy message_id preview."""
+    from omnigent.server.routes._sessions.helpers import _publish_external_output_text_delta
+    from omnigent.server.schemas import SessionEventInput
+
+    cid = "conv_legacy_after_idless"
+    _publish_external_output_text_delta(
+        cid,
+        SessionEventInput(type="external_output_text_delta", data={"delta": "preamble "}),
+    )
+    _publish_external_output_text_delta(
+        cid,
+        SessionEventInput(
+            type="external_output_text_delta",
+            data={"delta": "preview", "message_id": "legacy-1"},
+        ),
+    )
+    expected = [
+        {
+            "type": "response.output_text.delta",
+            "delta": "preview",
+            "message_id": "legacy-1",
+            "index": -1,
+        }
+    ]
+    assert inflight_text.snapshot_for(cid) == expected
+
+    inflight_text.record_publish(cid, _status("idle"))
+    assert inflight_text.snapshot_for(cid) == expected
