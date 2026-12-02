@@ -1631,3 +1631,224 @@ async def test_reader_error_while_permission_pending_preserves_non_retryable_cla
     assert len(responses[998]) == 1
     assert responses[998][0]["result"] == {"outcome": {"outcome": "cancelled"}}
     assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_blocked_write_preserves_buffered_chunks_and_isolates_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timed-out prompt-error fallback yields buffered chunks without leaking to restart."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="prompt_error_blocked_chunks",
+        prompt_steps=[
+            {"op": "permission", "id": 999},
+            {"op": "wait_notification", "method": "test/send_chunks_and_prompt_error"},
+            {"op": "chunk", "text": "partial one"},
+            {"op": "chunk", "text": "partial two"},
+            {
+                "op": "config_option_update",
+                "config_options": [{"id": "model", "currentValue": "dead-transport-model"}],
+            },
+            {"op": "request", "id": 1000, "method": "custom/dead_queued_req", "params": {}},
+            {"op": "prompt_error", "code": -32000, "message": "prompt boom"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    child_cancelling = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def block_until_lock_held(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            child_cancelling.set()
+            await lock_acquired.wait()
+            raise
+        return False
+
+    async def hold_write_lock() -> None:
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2.0)
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    ex._elicitation_handler = block_until_lock_held  # type: ignore[assignment]
+
+    async def trigger_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send(
+            {"jsonrpc": "2.0", "method": "test/send_chunks_and_prompt_error", "params": {}}
+        )
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")]
+
+    holder = asyncio.create_task(hold_write_lock())
+    trigger_task = asyncio.create_task(trigger_error())
+    try:
+        events = await asyncio.wait_for(consume(), timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        # Assert timeout retired the transport before releasing the lock or calling close().
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert ex._active_model is None
+        assert bridge.reasons == ["agent_gone"]
+
+        # Release lock and run a fresh replacement turn to prove no old frames leak.
+        release_lock.set()
+        await asyncio.wait_for(holder, timeout=2.0)
+        script_path = tmp_path / "scripted_spec_prompt_error_blocked_chunks.json"
+        script_path.write_text(
+            json.dumps(
+                {
+                    "session_id": "scripted-session-2",
+                    "prompt_steps": [
+                        {"op": "chunk", "text": "replacement ok"},
+                        {"op": "done", "stop_reason": "end_turn"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        agent.log_path.write_text("", encoding="utf-8")
+        turn2_events = [
+            ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")
+        ]
+        responses = await agent.wait_for_barrier("after_replacement_turn_999")
+    finally:
+        child_cancelling.set()
+        lock_acquired.set()
+        release_lock.set()
+        for task in (holder, trigger_task):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await ex.close()
+
+    texts = [ev.text for ev in events if isinstance(ev, TextChunk)]
+    assert texts == ["partial one", "partial two"]
+    errors = [ev for ev in events if isinstance(ev, ExecutorError)]
+    assert len(errors) == 1
+    assert "prompt boom" in errors[0].message
+    assert any(isinstance(ev, TextChunk) and ev.text == "replacement ok" for ev in turn2_events)
+    assert any(isinstance(ev, TurnComplete) for ev in turn2_events)
+    assert 999 not in responses
+    assert 1000 not in responses
+    assert ex._active_model is None
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_reader_error_blocked_write_preserves_buffered_chunks_and_non_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timed-out reader-error fallback yields buffered chunks and retryable=False."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="reader_error_blocked_chunks",
+        prompt_steps=[
+            {"op": "permission", "id": 1001},
+            {"op": "wait_notification", "method": "test/send_chunks_and_reader_error"},
+            {"op": "chunk", "text": "partial one"},
+            {"op": "chunk", "text": "partial two"},
+            {"op": "chunk", "text": "trigger-reader-crash"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    seen_reader_error = asyncio.Event()
+    child_cancelling = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+    orig_put = ex._queue.put
+
+    async def track_put(item: dict[str, Any]) -> None:
+        await orig_put(item)
+        if isinstance(item, dict) and item.get("type") == "error":
+            seen_reader_error.set()
+
+    monkeypatch.setattr(ex._queue, "put", track_put)
+    orig_start = ex._start_process
+
+    async def wrapped_start() -> None:
+        await orig_start()
+        assert ex._proc is not None and ex._proc.stdout is not None
+        orig_readline = ex._proc.stdout.readline
+
+        async def failing_readline() -> bytes:
+            line = await orig_readline()
+            if b"trigger-reader-crash" in line:
+                raise RuntimeError("simulated stdout reader crash")
+            return line
+
+        monkeypatch.setattr(ex._proc.stdout, "readline", failing_readline)
+
+    monkeypatch.setattr(ex, "_start_process", wrapped_start)
+
+    async def block_until_lock_held(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            child_cancelling.set()
+            await asyncio.wait_for(
+                asyncio.gather(seen_reader_error.wait(), lock_acquired.wait()), timeout=2.0
+            )
+            raise
+        return False
+
+    async def hold_write_lock() -> None:
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2.0)
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    ex._elicitation_handler = block_until_lock_held  # type: ignore[assignment]
+
+    async def trigger_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send(
+            {"jsonrpc": "2.0", "method": "test/send_chunks_and_reader_error", "params": {}}
+        )
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    holder = asyncio.create_task(hold_write_lock())
+    trigger_task = asyncio.create_task(trigger_error())
+    try:
+        events = await asyncio.wait_for(consume(), timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert bridge.reasons == ["agent_gone"]
+    finally:
+        seen_reader_error.set()
+        child_cancelling.set()
+        lock_acquired.set()
+        release_lock.set()
+        for task in (holder, trigger_task):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await ex.close()
+
+    texts = [ev.text for ev in events if isinstance(ev, TextChunk)]
+    assert texts == ["partial one", "partial two"]
+    errors = [ev for ev in events if isinstance(ev, ExecutorError)]
+    assert len(errors) == 1
+    assert "ACP stdout reader failed" in errors[0].message
+    assert "simulated stdout reader crash" in errors[0].message
+    assert errors[0].retryable is False
