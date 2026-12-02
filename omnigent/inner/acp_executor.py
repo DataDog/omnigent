@@ -53,6 +53,7 @@ import math
 import os
 import secrets
 import shlex
+import threading  # acp-ext: relay
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -576,7 +577,7 @@ class AcpExecutor(Executor):
         self._observation_enabled = False  # acp-ext: sink-decouple
         self._ext_policy: Any = None  # acp-ext: negotiation
         self._agent_request_router: Any = None  # acp-ext: reader-dispatch
-        self._report_append_lock = asyncio.Lock()  # acp-ext: relay
+        self._report_append_lock = threading.Lock()  # acp-ext: relay
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
@@ -1351,12 +1352,17 @@ class AcpExecutor(Executor):
         action_origin: tuple[str, str | None, str, str] | None = None,
         latch_on_failure: bool = True,  # acp-ext: port
     ) -> str:
-        async with self._report_append_lock:  # acp-ext: relay
-            return await self._append_standard_report_locked(
-                identity, kind, operation, action_origin, latch_on_failure
-            )
+        def _locked() -> str:  # acp-ext: relay
+            with self._report_append_lock:
+                return self._append_standard_report_sync(
+                    identity, kind, operation, action_origin, latch_on_failure
+                )
 
-    async def _append_standard_report_locked(
+        if latch_on_failure:
+            return await self._call_report_sink(_locked)
+        return await asyncio.to_thread(_locked)
+
+    def _append_standard_report_sync(
         self,
         identity: AcpSessionReportIdentity,
         kind: str,
@@ -1402,12 +1408,12 @@ class AcpExecutor(Executor):
             data=data,
         )
         if latch_on_failure:  # acp-ext: port
-            await self._call_report_sink(sink.append, report)
+            sink.append(report)
         else:
             from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
 
             try:
-                await asyncio.to_thread(sink.append, report)
+                sink.append(report)
             except SessionReportJournalBusy:
                 if self._next_ingress_sequence == ingress_sequence + 1:
                     self._next_ingress_sequence = ingress_sequence

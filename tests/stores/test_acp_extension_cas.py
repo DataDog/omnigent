@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from omnigent.inner.acp_extension_relay import merge_extension_observation
+from omnigent.acp_extensions import NamespaceGrant
+from omnigent.inner.acp_extension_relay import ExtensionRelay, merge_extension_observation
 from omnigent.inner.acp_standard_subagents import acp_standard_report_source_id
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -179,10 +180,12 @@ def test_permuted_frames_converge() -> None:
 def test_five_470kib_slots_persist_and_legacy_observation_cap_preserved(
     tmp_path: Path,
 ) -> None:
-    """5+ distinct 470 KiB extension slots persist; legacy non-extension 512 KiB cap stays."""
+    """Opted root persists 5x470 KiB slots; legacy non-extension 512 KiB cap stays."""
     store = _make_store(tmp_path)
     root = store.create_conversation(
-        agent_id="ag_0123456789abcdef0123456789abcdef", runner_id="runner-1"
+        agent_id="ag_0123456789abcdef0123456789abcdef",
+        runner_id="runner-1",
+        acp_session_settings={"extensions": ["com.example/demo@1"]},
     )
     delivery = _admit_root(store, root.id)
 
@@ -230,3 +233,140 @@ def test_five_470kib_slots_persist_and_legacy_observation_cap_preserved(
         assert obs["extensions"][key]["seq"] == idx
         assert obs["extensions"][key]["value"]["n"] == idx
         assert len(obs["extensions"][key]["value"]["body"]) == 470 * 1024
+
+
+def test_non_opted_root_rejects_two_300kib_extension_slots_under_legacy_cap(
+    tmp_path: Path,
+) -> None:
+    """Non-opted sessions never get widened observation limits even with extensions present."""
+    store = _make_store(tmp_path)
+    root = store.create_conversation(
+        agent_id="ag_0123456789abcdef0123456789abcdef", runner_id="runner-1"
+    )
+    delivery = _admit_root(store, root.id)
+    chunk = "x" * (300 * 1024)
+    _apply_obs(
+        store,
+        root.id,
+        delivery,
+        1,
+        {"extensions": {"com.example/demo/artifact#a": {"seq": 1, "value": {"body": chunk}}}},
+    )
+    with pytest.raises(ValueError, match="established size limit"):
+        _apply_obs(
+            store,
+            root.id,
+            delivery,
+            2,
+            {"extensions": {"com.example/demo/artifact#b": {"seq": 2, "value": {"body": chunk}}}},
+        )
+
+
+def test_65_nested_method_keys_under_one_opted_grant_rejected(tmp_path: Path) -> None:
+    """Nested method paths under one opted grant share the 64-key per-grant ceiling."""
+    store = _make_store(tmp_path)
+    root = store.create_conversation(
+        agent_id="ag_0123456789abcdef0123456789abcdef",
+        runner_id="runner-1",
+        acp_session_settings={"extensions": ["com.example/demo@1"]},
+    )
+    delivery = _admit_root(store, root.id)
+    keys_64 = {
+        f"com.example/demo/sub{idx % 5}/nested/k{idx}": {"seq": 1, "value": {"i": idx}}
+        for idx in range(64)
+    }
+    res = _apply_obs(store, root.id, delivery, 1, {"extensions": keys_64})
+    assert len(res["extensions_applied"]) == 64
+    with pytest.raises(ValueError, match="established size limit"):
+        _apply_obs(
+            store,
+            root.id,
+            delivery,
+            2,
+            {"extensions": {"com.example/demo/deep/extra/k65": {"seq": 1, "value": {"i": 65}}}},
+        )
+
+
+@pytest.mark.asyncio
+async def test_multi_grant_two_by_35_slots_accepted_by_relay_and_store(
+    tmp_path: Path,
+) -> None:
+    """2 opted grants x 35 x 470 KiB slots (~33.7 MiB) are accepted by both relay and store."""
+
+    class _CapturePort:
+        root_session_id: str | None = "s-multi"
+
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self.appended: list[dict[str, Any]] = []
+
+        def report_identity_ready(self) -> bool:
+            return True
+
+        async def send_raw(self, message: dict[str, Any]) -> None:
+            self.sent.append(message)
+
+        async def reply_error(
+            self, req_id: Any, code: int, message: str, data: dict[str, Any] | None = None
+        ) -> None:
+            self.sent.append(
+                {"id": req_id, "error": {"code": code, "message": message, "data": data}}
+            )
+
+        async def append_root_observation(
+            self, observation: dict[str, Any], *, latch_on_failure: bool
+        ) -> None:
+            assert latch_on_failure is False
+            self.appended.append(observation)
+
+        def fail_report_delivery(self, exc: BaseException) -> None:
+            raise AssertionError(f"unexpected fatal failure: {exc}")
+
+        def note_agent_activity(self) -> None:
+            return None
+
+    port = _CapturePort()
+    relay = ExtensionRelay(
+        port,
+        (
+            NamespaceGrant(namespace="com.example/alpha", majors=(1,)),
+            NamespaceGrant(namespace="com.example/beta", majors=(1,)),
+        ),
+    )
+    body = "z" * (470 * 1024)
+    alpha_ext: dict[str, Any] = {}
+    beta_ext: dict[str, Any] = {}
+    for idx in range(35):
+        for ns, bucket in (("com.example/alpha", alpha_ext), ("com.example/beta", beta_ext)):
+            msg = {
+                "jsonrpc": "2.0",
+                "id": f"{ns}-{idx}",
+                "method": f"_{ns}/artifact",
+                "params": {
+                    "sessionId": "s-multi",
+                    "seq": 1,
+                    "slot": f"s{idx}",
+                    "state": {"body": body, "idx": idx},
+                },
+            }
+            assert relay.claims(msg) is True
+            await relay.handle(msg)
+            bucket[f"{ns}/artifact#s{idx}"] = {"seq": 1, "value": {"body": body, "idx": idx}}
+
+    assert len(port.appended) == 70
+    assert all(msg.get("result") == {"persistedSeq": 1} for msg in port.sent)
+
+    store = _make_store(tmp_path)
+    root = store.create_conversation(
+        agent_id="ag_0123456789abcdef0123456789abcdef",
+        runner_id="runner-1",
+        acp_session_settings={"extensions": ["com.example/alpha@1", "com.example/beta@1"]},
+    )
+    delivery = _admit_root(store, root.id)
+    res1 = _apply_obs(store, root.id, delivery, 1, {"extensions": alpha_ext})
+    res2 = _apply_obs(store, root.id, delivery, 2, {"extensions": beta_ext})
+    assert len(res1["extensions_applied"]) == 35
+    assert len(res2["extensions_applied"]) == 35
+    obs = store.get_acp_session_observation(root.id)
+    assert obs is not None
+    assert len(obs["extensions"]) == 70
