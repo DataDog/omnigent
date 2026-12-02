@@ -232,6 +232,7 @@ _FAMILY_READ_BATCH_SIZE = 10
 
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _SESSION_ACTION_ORIGINS_KEY = "_omnigent_private_session_action_origins_v1"
+_ACP_SESSION_SETTINGS_KEY = "_omnigent_acp_session_settings_v1"  # acp-ext: session-settings
 _SESSION_ACTION_ORIGINS_MAX_COUNT = 128
 _SESSION_ACTION_ORIGIN_MAX_BYTES = 8_192
 _SESSION_ACTION_ORIGINS_MAX_BYTES = 8_192
@@ -287,6 +288,7 @@ def _decode_session_state(
     # The private records must never escape through public Conversation fields.
     # They are decoded strictly only by their dedicated storage operations.
     state.pop(_SESSION_ACTION_ORIGINS_KEY, None)
+    state.pop(_ACP_SESSION_SETTINGS_KEY, None)  # acp-ext: session-settings
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
@@ -2158,10 +2160,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q = q.with_for_update()
             meta = session.scalars(q).first()
             if meta is not None:
-                _, todos, origins = _decode_session_state_private(meta.session_state)
-                meta.session_state = _encode_session_state(state, todos, origins)
+                old_state, todos, origins = _decode_session_state_private(meta.session_state)
+                merged = {k: v for k, v in state.items() if k != _ACP_SESSION_SETTINGS_KEY}
+                if _ACP_SESSION_SETTINGS_KEY in old_state:  # acp-ext: session-settings
+                    merged[_ACP_SESSION_SETTINGS_KEY] = old_state[_ACP_SESSION_SETTINGS_KEY]
+                meta.session_state = _encode_session_state(merged, todos, origins)
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
+
+    # acp-ext: session-settings
+    def get_acp_session_settings(self, conversation_id: str) -> dict[str, Any] | None:
+        with self._session("get_acp_session_settings") as session:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            state = _decode_session_state_private(meta.session_state)[0] if meta else {}
+            raw = state.get(_ACP_SESSION_SETTINGS_KEY)
+            return dict(raw) if isinstance(raw, dict) else None
+
+    def set_acp_session_settings(self, conversation_id: str, settings: dict[str, Any]) -> None:
+        def write(session: Session) -> None:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            if meta is None:
+                raise ConversationNotFoundError(conversation_id)
+            state, todos, origins = _decode_session_state_private(meta.session_state)
+            state[_ACP_SESSION_SETTINGS_KEY] = dict(settings)
+            meta.session_state = _encode_session_state(state, todos, origins)
+
+        run_write_transaction(self._session_immediate, "set_acp_session_settings", write)
 
     def register_session_action_origin(
         self,
@@ -5726,6 +5750,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "mode",
                     "plan",
                     "transport",
+                    # acp-ext: observation-projection
+                    *("extensions", "extension_negotiation", "config_option_results"),
                 )
                 if field_name in observation
             },

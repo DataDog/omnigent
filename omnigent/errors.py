@@ -262,6 +262,12 @@ class ErrorCode:
     STALE_CURSOR = "stale_cursor"
     PROVIDER_IDENTITY_NOT_SUPPORTED = "provider_identity_not_supported"
     REAUTHENTICATION_REQUIRED = "reauthentication_required"
+    # acp-ext: error-codes
+    ACP_EXTENSION_NOT_ALLOWED = "acp_extension_not_allowed"
+    ACP_CONFIG_OPTIONS_INVALID = "acp_config_options_invalid"
+    ACP_SESSION_NOT_OBSERVED = "acp_session_not_observed"
+    ACP_CONFIG_OPTION_UNKNOWN = "acp_config_option_unknown"
+    ELICITATION_ALREADY_RESOLVED = "elicitation_already_resolved"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -465,6 +471,19 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorPhase.UNKNOWN,
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
 }
+
+# acp-ext: error-codes
+for _acp_code, _acp_status in (
+    (ErrorCode.ACP_EXTENSION_NOT_ALLOWED, 400),
+    (ErrorCode.ACP_CONFIG_OPTIONS_INVALID, 400),
+    (ErrorCode.ACP_SESSION_NOT_OBSERVED, 400),
+    (ErrorCode.ACP_CONFIG_OPTION_UNKNOWN, 422),
+    (ErrorCode.ELICITATION_ALREADY_RESOLVED, 409),
+):
+    _CODE_TO_HTTP_STATUS[_acp_code] = _acp_status
+    _CODE_TO_CATEGORY[_acp_code] = ErrorCategory.USER
+    _CODE_TO_IMPACT[_acp_code] = ErrorImpact.BENIGN
+    _CODE_TO_PHASE[_acp_code] = ErrorPhase.REQUEST
 
 
 def phase_for_code(code: str) -> ErrorPhase:

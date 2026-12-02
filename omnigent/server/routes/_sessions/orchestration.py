@@ -8391,6 +8391,10 @@ async def _forward_event_to_runner(
     _effective_harness = _routed_harness or conv.harness_override
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
+    # acp-ext: session-settings
+    from omnigent.server.acp_session_settings import attach_runner_body_acp_settings
+
+    await attach_runner_body_acp_settings(runner_body, conversation_store, session_id)
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
@@ -12911,6 +12915,12 @@ async def _create_session_from_existing_agent(
         labels=body.labels,
         host_registry=getattr(request.app.state, "host_registry", None),
     )
+    # acp-ext: session-settings
+    from omnigent.server.acp_session_settings import validate_session_create_acp_settings
+
+    acp_settings = await validate_session_create_acp_settings(
+        body, selected_harness, host_store=getattr(request.app.state, "host_store", None)
+    )
 
     # Git worktree options (optional). Two modes on body.git:
     #  - create (default): make a worktree; it becomes the stored
@@ -13149,6 +13159,10 @@ async def _create_session_from_existing_agent(
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
+            if acp_settings is not None:  # acp-ext: session-settings
+                await asyncio.to_thread(
+                    conversation_store.set_acp_session_settings, conv.id, acp_settings.to_dict()
+                )
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
     except NameAlreadyExistsError as exc:
         if (
@@ -14965,6 +14979,10 @@ async def _get_session_snapshot(
         conv_store.get_acp_session_observation,
         conv.id,
     )
+    # acp-ext: observation-projection
+    from omnigent.server.acp_session_settings import enrich_acp_observation
+
+    acp_observation_data = await enrich_acp_observation(acp_observation_data, conv_store, conv.id)
     acp_session_observation = (
         AcpSessionObservation.model_validate(acp_observation_data)
         if acp_observation_data is not None

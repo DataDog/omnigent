@@ -456,6 +456,9 @@ class AgentObject(BaseModel):
     skills: list[SkillSummary] = Field(default_factory=list)
     terminals: list[str] = Field(default_factory=list)
     builtin: bool = False
+    acp_extensions: list[str] | None = Field(  # acp-ext: agent-object
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class AgentDetailObject(AgentObject):
@@ -1825,6 +1828,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
+    acp_extensions: list[str] | None = None  # acp-ext: session-settings
+    acp_config_options: dict[str, str] | None = None  # acp-ext: session-settings
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2067,6 +2072,8 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     parent_session_id: str | None = None
     host_type: Literal["external", "managed"] = "external"
     sandbox_provider: str | None = None
+    acp_extensions: list[str] | None = None  # acp-ext: session-settings
+    acp_config_options: dict[str, str] | None = None  # acp-ext: session-settings
 
     model_config = ConfigDict(extra="forbid")
 
@@ -2347,13 +2354,29 @@ class AcpSessionObservation(BaseModel):
     mode: Any | None = None
     plan: Any | None = None
     transport: Any | None = None
+    # acp-ext: observation-schema
+    extensions: Any | None = None
+    extension_negotiation: Any | None = None
+    config_option_desired: dict[str, str] | None = None
+    config_option_results: dict[str, str] | None = None
     transport_unconfirmed: Literal[True] = True
 
     @model_serializer(mode="wrap")
     def _omit_unobserved_snapshots(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Preserve sparse snapshots while retaining explicit JSON nulls."""
         data = handler(self)
-        for name in ("session_info", "usage", "config_options", "mode", "plan", "transport"):
+        for name in (
+            "session_info",
+            "usage",
+            "config_options",
+            "mode",
+            "plan",
+            "transport",
+            "extensions",  # acp-ext: observation-schema
+            "extension_negotiation",
+            "config_option_desired",
+            "config_option_results",
+        ):
             if name not in self.model_fields_set:
                 data.pop(name, None)
         return data

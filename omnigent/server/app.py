@@ -33,6 +33,7 @@ from starlette.routing import Match, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
+from omnigent.acp_extensions import RELAY_API_VERSION, relay_enabled_by_env  # acp-ext: info
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -352,6 +353,7 @@ class ServerInfoResponse(BaseModel):
     background_work_reporting: bool = False
     # Durable ACP sub-agent reports and source-admission controls supported by the runner.
     acp_session_reporting_version: int = 0
+    acp_extension_relay_version: int = 0  # acp-ext: info
     # A claude-sdk ``clear`` continues in a new session; older servers only clear native
     # sessions, so clients treat absent as unsupported.
     session_claude_sdk_clear: bool = False
@@ -3799,6 +3801,9 @@ def create_app(
                 "acp_session_reporting_version": (
                     3 if conversation_store.acp_session_reporting_ready else 0
                 ),
+                "acp_extension_relay_version": RELAY_API_VERSION  # acp-ext: info
+                if conversation_store.acp_session_reporting_ready and relay_enabled_by_env()
+                else 0,
                 "session_claude_sdk_clear": True,
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,

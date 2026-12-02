@@ -1,0 +1,344 @@
+"""Server-side validation, persistence, and projection for ACP session settings.
+
+Validates ``acp_extensions`` and ``acp_config_options`` on ``POST /v1/sessions``,
+persists them under a private ``session_state`` key invisible to policy
+callables, translates them into private runner-body keys, and filters
+``acp_session_observation.extensions`` against the session's opted namespaces.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from omnigent.acp_extensions import (
+    host_allows,
+    host_report,
+    namespace_of_key,
+    parse_acp_extensions,
+    relay_enabled_by_env,
+    to_grants,
+)
+from omnigent.errors import ErrorCode, OmnigentError
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.host_store import Host, HostStore
+
+# Reserved private key inside ``conversations.session_state`` JSON. Stripped
+# before public Conversation reads so policy callables never observe it.
+ACP_SESSION_SETTINGS_KEY = "_omnigent_acp_session_settings_v1"
+
+# Private runner-body keys stripped from client input and populated by the server.
+RUNNER_ACP_EXTENSIONS_KEY = "_omnigent_acp_extensions"
+RUNNER_ACP_INITIAL_CONFIG_OPTIONS_KEY = "_omnigent_acp_initial_config_options"
+_PRIVATE_ACP_KEY_PREFIX = "_omnigent_acp_"
+
+CONFIG_OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MAX_CONFIG_OPTIONS = 16
+MAX_CONFIG_VALUE_LEN = 256
+RESERVED_CONFIG_OPTION_KEYS = frozenset({"model"})
+
+
+@dataclass(frozen=True)
+class AcpSessionSettings:
+    """Validated per-session ACP extension opt-in and desired config options."""
+
+    extensions: tuple[str, ...] = ()
+    config_desired: dict[str, str] | None = None
+
+    @property
+    def is_opted(self) -> bool:
+        """Return whether this session opted into at least one ACP extension."""
+        return bool(self.extensions)
+
+    @property
+    def is_observed(self) -> bool:
+        """Return whether this session is ACP-observed (extensions or config options)."""
+        return bool(self.extensions) or self.config_desired is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to the private ``session_state`` storage format."""
+        out: dict[str, Any] = {"extensions": list(self.extensions)}
+        if self.config_desired is not None:
+            out["config_desired"] = dict(self.config_desired)
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: object) -> AcpSessionSettings | None:
+        """Deserialize from private storage; returns ``None`` if absent or invalid."""
+        if not isinstance(raw, Mapping):
+            return None
+        raw_ext = raw.get("extensions")
+        try:
+            extensions = parse_acp_extensions(raw_ext) if raw_ext is not None else ()
+        except ValueError:
+            extensions = ()
+        raw_cfg = raw.get("config_desired")
+        config_desired: dict[str, str] | None = None
+        if isinstance(raw_cfg, Mapping) and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_cfg.items()
+        ):
+            config_desired = {str(k): str(v) for k, v in raw_cfg.items()}
+        if not extensions and config_desired is None:
+            return None
+        return cls(extensions=extensions, config_desired=config_desired)
+
+
+def agent_object_acp_extensions(
+    harness: str | None, *, is_builtin: bool = True
+) -> list[str] | None:
+    """Return local-dev ``AgentObject.acp_extensions`` for seeded ``acp:<slug>`` agents."""
+    if not is_builtin or not isinstance(harness, str) or not harness.startswith("acp:"):
+        return None
+    slug = harness[4:]
+    if not slug:
+        return None
+    from omnigent.onboarding.acp_auth import resolve_acp_agent
+
+    try:
+        entry = resolve_acp_agent(slug)
+    except Exception:  # noqa: BLE001
+        return None
+    if entry is None or not entry.acp_extensions:
+        return None
+    return list(entry.acp_extensions)
+
+
+def _validate_config_options(raw: object) -> dict[str, str]:
+    """Validate ``acp_config_options`` bounds, key grammar, value length, and ``model`` lock."""
+    if not isinstance(raw, Mapping):
+        raise OmnigentError(
+            "acp_config_options must be an object mapping option keys to string values",
+            code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+        )
+    if len(raw) > MAX_CONFIG_OPTIONS:
+        raise OmnigentError(
+            f"acp_config_options exceeds maximum of {MAX_CONFIG_OPTIONS} entries",
+            code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+        )
+    validated: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not CONFIG_OPTION_KEY_RE.match(key):
+            raise OmnigentError(
+                f"Invalid acp_config_options key: {key!r}",
+                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+            )
+        if key in RESERVED_CONFIG_OPTION_KEYS:
+            raise OmnigentError(
+                f"acp_config_options key {key!r} is reserved; use model_override instead",
+                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+            )
+        if not isinstance(value, str) or not (1 <= len(value) <= MAX_CONFIG_VALUE_LEN):
+            raise OmnigentError(
+                f"acp_config_options[{key!r}] must be 1..{MAX_CONFIG_VALUE_LEN} chars",
+                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+            )
+        validated[key] = value
+    return validated
+
+
+def _local_config_report_for_harness(harness: str) -> dict[str, list[str]] | None:
+    """Fallback host report built from server-local config for caller-managed local dev."""
+    if not harness.startswith("acp:"):
+        return None
+    slug = harness[4:]
+    if not slug:
+        return None
+    from omnigent.onboarding.acp_auth import resolve_acp_agent
+
+    try:
+        entry = resolve_acp_agent(slug)
+    except Exception:  # noqa: BLE001
+        return None
+    if entry is None:
+        return None
+    return host_report([entry])
+
+
+def validate_create(
+    *,
+    acp_extensions: list[str] | None,
+    acp_config_options: dict[str, str] | None,
+    agent_harness: str | None,
+    launch_host: Host | None,
+    host_id: str | None = None,
+    host_type: str = "external",
+    parent_session_id: str | None = None,
+    is_multipart: bool = False,
+) -> AcpSessionSettings | None:
+    """Validate create-time ``acp_extensions`` and ``acp_config_options``."""
+    if acp_extensions is None and acp_config_options is None:
+        return None
+
+    parsed_extensions: tuple[str, ...] = ()
+    if acp_extensions is not None:
+        try:
+            parsed_extensions = parse_acp_extensions(acp_extensions)
+        except ValueError as exc:
+            raise OmnigentError(
+                f"Invalid acp_extensions: {exc}",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            ) from exc
+
+    if parsed_extensions:
+        if not relay_enabled_by_env():
+            raise OmnigentError(
+                "ACP extension relay is disabled on this server",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            )
+        if is_multipart:
+            raise OmnigentError(
+                "acp_extensions is accepted on JSON session creates only",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            )
+        if parent_session_id is not None:
+            raise OmnigentError(
+                "acp_extensions is not allowed on child sessions",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            )
+        if host_type == "managed":
+            raise OmnigentError(
+                "acp_extensions is not supported on managed-sandbox sessions",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            )
+        if not isinstance(agent_harness, str) or not agent_harness.startswith("acp:"):
+            raise OmnigentError(
+                "acp_extensions requires an ACP agent harness",
+                code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+            )
+        if host_id is not None:
+            report = launch_host.acp_extensions if launch_host is not None else None
+            if not host_allows(report, agent_harness, parsed_extensions):
+                raise OmnigentError(
+                    "Requested acp_extensions are not granted on the selected host "
+                    "(restart `omnigent host` after registering the agent)",
+                    code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+                )
+        else:
+            fallback_report = _local_config_report_for_harness(agent_harness)
+            if not host_allows(fallback_report, agent_harness, parsed_extensions):
+                raise OmnigentError(
+                    "Requested acp_extensions are not granted for this ACP agent",
+                    code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
+                )
+
+    validated_config: dict[str, str] | None = None
+    if acp_config_options is not None:
+        validated_config = _validate_config_options(acp_config_options)
+
+    if not parsed_extensions and validated_config is None:
+        return None
+    return AcpSessionSettings(extensions=parsed_extensions, config_desired=validated_config)
+
+
+async def validate_session_create_acp_settings(
+    body: Any,
+    selected_harness: str | None,
+    *,
+    host_store: HostStore | None,
+    is_multipart: bool = False,
+) -> AcpSessionSettings | None:
+    """Resolve the launch host (when ``host_id`` is set) and run :func:`validate_create`."""
+    acp_extensions = getattr(body, "acp_extensions", None)
+    acp_config_options = getattr(body, "acp_config_options", None)
+    if acp_extensions is None and acp_config_options is None:
+        return None
+    host_id = getattr(body, "host_id", None)
+    launch_host: Host | None = None
+    if host_id is not None and host_store is not None:
+        launch_host = await asyncio.to_thread(host_store.get_host, host_id)
+    return validate_create(
+        acp_extensions=acp_extensions,
+        acp_config_options=acp_config_options,
+        agent_harness=selected_harness,
+        launch_host=launch_host,
+        host_id=host_id,
+        host_type=getattr(body, "host_type", "external"),
+        parent_session_id=getattr(body, "parent_session_id", None),
+        is_multipart=is_multipart,
+    )
+
+
+def strip_private_acp_keys(body: dict[str, Any]) -> None:
+    """Remove any client-supplied ``_omnigent_acp_*`` keys before server injection."""
+    for key in [k for k in body if isinstance(k, str) and k.startswith(_PRIVATE_ACP_KEY_PREFIX)]:
+        body.pop(key, None)
+
+
+def runner_body_private_keys(settings: AcpSessionSettings | None) -> dict[str, Any]:
+    """Return private runner-body keys for an ACP-observed/opted session."""
+    if settings is None or not settings.is_observed:
+        return {}
+    keys: dict[str, Any] = {}
+    if settings.extensions:
+        keys[RUNNER_ACP_EXTENSIONS_KEY] = list(settings.extensions)
+    keys[RUNNER_ACP_INITIAL_CONFIG_OPTIONS_KEY] = (
+        dict(settings.config_desired) if settings.config_desired is not None else {}
+    )
+    return keys
+
+
+async def attach_runner_body_acp_settings(
+    runner_body: dict[str, Any],
+    conversation_store: ConversationStore,
+    session_id: str,
+) -> None:
+    """Strip client-supplied private ACP keys and attach persisted session settings."""
+    strip_private_acp_keys(runner_body)
+    raw = await asyncio.to_thread(conversation_store.get_acp_session_settings, session_id)
+    settings = AcpSessionSettings.from_dict(raw)
+    runner_body.update(runner_body_private_keys(settings))
+
+
+def filter_observation_extensions(
+    observation: dict[str, Any] | None,
+    settings: AcpSessionSettings | None,
+) -> dict[str, Any] | None:
+    """Filter ``observation["extensions"]`` to opted namespaces and merge desired config."""
+    if observation is None:
+        return None
+    out = dict(observation)
+    if "extensions" in out:
+        raw_ext = out["extensions"]
+        opted_namespaces = (
+            tuple(g.namespace for g in to_grants(settings.extensions)) if settings else ()
+        )
+        if not opted_namespaces or not isinstance(raw_ext, Mapping):
+            out.pop("extensions", None)
+        else:
+            out["extensions"] = {
+                k: v
+                for k, v in raw_ext.items()
+                if isinstance(k, str) and namespace_of_key(k, opted_namespaces) is not None
+            }
+    if settings is not None and settings.config_desired is not None:
+        out["config_option_desired"] = dict(settings.config_desired)
+    return out
+
+
+async def persist_acp_session_settings(
+    conversation_store: ConversationStore,
+    conversation_id: str,
+    settings: AcpSessionSettings | None,
+) -> None:
+    """Persist validated ACP session settings when present."""
+    if settings is not None:
+        await asyncio.to_thread(
+            conversation_store.set_acp_session_settings, conversation_id, settings.to_dict()
+        )
+
+
+async def enrich_acp_observation(
+    observation: dict[str, Any] | None,
+    conversation_store: ConversationStore,
+    conversation_id: str,
+) -> dict[str, Any] | None:
+    """Load persisted ACP session settings and apply observation filtering/enrichment."""
+    if observation is None:
+        return None
+    raw = await asyncio.to_thread(conversation_store.get_acp_session_settings, conversation_id)
+    return filter_observation_extensions(observation, AcpSessionSettings.from_dict(raw))
