@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from pydantic import TypeAdapter
 
+from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
 from omnigent.errors import OmnigentError
 from omnigent.inner.acp_config_options import (
     ConfigOptionState,
@@ -95,7 +96,10 @@ for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
     if method == "initialize":
-        res = {"protocolVersion": 1, "agentCapabilities": {}}
+        caps = {}
+        if mode == "negotiation-race":
+            caps = {"_meta": {"example.com/test": {"version": 1, "features": []}}}
+        res = {"protocolVersion": 1, "agentCapabilities": caps}
         send({"jsonrpc": "2.0", "id": msg["id"], "result": res})
     elif method == "session/new":
         session_counter += 1
@@ -117,6 +121,47 @@ for line in sys.stdin:
             })
             sys.stdout.write(line1 + "\n" + line2 + "\n")
             sys.stdout.flush()
+        elif mode == "negotiation-race":
+            # Send session/new(initial) + pre-binding config_option_update(earlier) together,
+            # then emit config_option_update(latest) shortly after so it arrives while the
+            # I2 negotiation journal append is awaiting.
+            state["interaction_mode"] = "initial"
+            state["model"] = "demo-v1"
+            initial_opts = options_list()
+            state["interaction_mode"] = "earlier"
+            earlier_opts = options_list()
+            line1 = json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"sessionId": sid, "configOptions": initial_opts},
+            })
+            line2 = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": earlier_opts,
+                    },
+                },
+            })
+            sys.stdout.write(line1 + "\n" + line2 + "\n")
+            sys.stdout.flush()
+            time.sleep(0.05)
+            state["interaction_mode"] = "latest"
+            state["model"] = "demo-v2"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": options_list(),
+                    },
+                },
+            })
         elif mode == "startup-model-shift":
             initial_opts = options_list()
             state["model"] = "demo-v2"
@@ -967,6 +1012,7 @@ async def test_config_option_update_rechecks_epoch_and_root_inside_journal_lock(
         },
     }
 
+    st.startup_ready = True
     # 1. Hold journal_lock across _reset_session_state + new root bind -> old update dropped.
     await st.journal_lock.acquire()
     try:
@@ -974,12 +1020,71 @@ async def test_config_option_update_rechecks_epoch_and_root_inside_journal_lock(
         await asyncio.sleep(0)
         ex._reset_session_state()
         ex._session_id = "cfg-s2"
+        st.startup_ready = True
     finally:
         st.journal_lock.release()
     assert await pending is True
     assert appended == []
 
-    # 2. Hold journal_lock while report_identity_ready flips False -> update dropped.
+    # 2. Hold journal_lock across same-root session_epoch bump -> old update dropped.
+    msg_s2_epoch = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cfg-s2",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "interaction_mode", "currentValue": "old-epoch"}],
+            },
+        },
+    }
+    await st.journal_lock.acquire()
+    try:
+        pending_epoch = asyncio.create_task(on_update(ex, msg_s2_epoch))
+        await asyncio.sleep(0)
+        st.session_epoch += 1
+    finally:
+        st.journal_lock.release()
+    assert await pending_epoch is True
+    assert appended == []
+
+    # 3. Hold journal_lock while a newer update supersedes an earlier waiter -> earlier dropped.
+    msg_v1 = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cfg-s2",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "interaction_mode", "currentValue": "superseded"}],
+            },
+        },
+    }
+    msg_v2 = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cfg-s2",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "interaction_mode", "currentValue": "winner"}],
+            },
+        },
+    }
+    await st.journal_lock.acquire()
+    try:
+        waiter_old = asyncio.create_task(on_update(ex, msg_v1))
+        await asyncio.sleep(0)
+        waiter_new = asyncio.create_task(on_update(ex, msg_v2))
+        await asyncio.sleep(0)
+    finally:
+        st.journal_lock.release()
+    assert await waiter_old is True
+    assert await waiter_new is True
+    assert [p["config_options"][0]["currentValue"] for p in appended] == ["winner"]
+    appended.clear()
+
+    # 4. Hold journal_lock while report_identity_ready flips False -> update dropped.
     msg_s2 = {
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -1019,3 +1124,101 @@ async def test_non_observed_startup_notification_preserves_default_model_restora
     wire = [json.loads(line) for line in record.read_text().splitlines()]
     set_calls = [m["params"] for m in wire if m["method"] == "session/set_config_option"]
     assert any(c["configId"] == "model" and c["value"] == "demo-v1" for c in set_calls)
+
+
+@pytest.mark.asyncio
+async def test_negotiation_await_preserves_session_new_earlier_and_latest_order_and_model(
+    tmp_path: Path,
+) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "negotiation-race")
+    journal = _make_journal(tmp_path, "conv_neg_race")
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=cmd,
+            standard_subagents=False,
+            acp_extensions=("example.com/test@1",),
+        ),
+        cwd=str(tmp_path),
+    )
+    ex.enable_session_extensions(
+        requested=["example.com/test@1"],
+        observed=True,
+        report_features=[EXTENSION_RELAY_FEATURE],
+    )
+    ex.set_session_report_sink(journal)
+    ex.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1")
+
+    # Slow down the I2 negotiation observation append so the fake agent's
+    # third notification ("latest", model="demo-v2") arrives during that await.
+    orig_append = ex.append_root_observation
+    saw_negotiation_append = False
+
+    async def _slow_negotiation_append(
+        patch: dict[str, Any], *, latch_on_failure: bool = True
+    ) -> None:
+        nonlocal saw_negotiation_append
+        if "extension_negotiation" in patch:
+            saw_negotiation_append = True
+            await asyncio.sleep(0.2)
+        await orig_append(patch, latch_on_failure=latch_on_failure)
+
+    ex.append_root_observation = _slow_negotiation_append  # type: ignore[method-assign]
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        opts = state_of(ex).options
+        assert opts is not None
+        by_id = {o["id"]: o["currentValue"] for o in opts}
+        assert by_id["interaction_mode"] == "latest"
+        assert saw_negotiation_append is True
+        assert by_id["model"] == "demo-v2"
+        assert ex._active_model == "demo-v2"
+    finally:
+        await ex.close()
+
+    cfg_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+        and "config_options_source" in r.data["operation"]["observation"]
+    ]
+    seq_summary = [
+        (
+            p["config_options_source"],
+            {o["id"]: o["currentValue"] for o in p["config_options"]}["interaction_mode"],
+        )
+        for p in cfg_patches
+    ]
+    assert seq_summary == [
+        ("session_new", "initial"),
+        ("agent_update", "earlier"),
+        ("agent_update", "latest"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ordered_rpc_cleans_pending_when_canceled_during_send(tmp_path: Path) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "normal", label="send_cancel")
+    journal = _make_journal(tmp_path, "conv_send_cancel")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    try:
+        _ = [ev async for ev in ex.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        send_entered = asyncio.Event()
+        send_release = asyncio.Event()
+
+        async def _paused_send(message: dict[str, Any]) -> None:
+            send_entered.set()
+            await send_release.wait()
+
+        ex._send = _paused_send  # type: ignore[method-assign]
+        ex.request_config_option("interaction_mode", "supervised")
+        await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+        assert len(ex._pending) == 1
+        tracked = list(state_of(ex).live_tasks)
+        assert len(tracked) == 1
+        ex._reset_session_state()
+        await asyncio.gather(*tracked, return_exceptions=True)
+        assert tracked[0].cancelled()
+        assert ex._pending == {}
+    finally:
+        await ex.close()
