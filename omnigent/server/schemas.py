@@ -4742,6 +4742,8 @@ class OutputTextDeltaEvent(_SSEEventBase):
     :param index: 0-based chunk order within the message, e.g. ``3``.
         Used to suppress repeated chunks; ``None`` for in-process streaming.
     :param final: Optional provider completion marker for the message.
+    :param acp_meta: Filtered ACP ``_meta`` keys attached on ``message_id`` switches
+        in extension-opted sessions. Omitted when absent.
     """
 
     type: Literal["response.output_text.delta"]
@@ -4749,6 +4751,9 @@ class OutputTextDeltaEvent(_SSEEventBase):
     message_id: str | None = None
     index: int | None = None
     final: bool | None = None
+    acp_meta: dict[str, Any] | None = Field(  # acp-ext: message-identity
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ToolOutputDeltaEvent(_SSEEventBase):

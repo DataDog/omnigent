@@ -10374,7 +10374,8 @@ async def _relay_runner_stream_once(
                     # so buffering them here would double-persist. Guard on
                     # non-empty str (like inflight_text.record_publish) so a
                     # malformed delta can't break the later "".join(text_acc).
-                    if evt_type == "response.output_text.delta" and not event.get("message_id"):
+                    # acp-ext: message-identity
+                    if evt_type == "response.output_text.delta" and event.get("index") is None:
                         _delta = event.get("delta")
                         if isinstance(_delta, str) and _delta:
                             text_acc.append(_delta)

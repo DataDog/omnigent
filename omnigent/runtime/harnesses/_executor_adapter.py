@@ -1690,6 +1690,8 @@ class ExecutorAdapter(HarnessApp):
                 OutputTextDeltaEvent(
                     type="response.output_text.delta",
                     delta=event.text,
+                    message_id=event.message_id,  # acp-ext: message-identity
+                    acp_meta=event.meta,  # acp-ext: message-identity
                 )
             )
         elif isinstance(event, ReasoningChunk):
