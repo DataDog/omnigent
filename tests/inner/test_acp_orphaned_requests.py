@@ -742,3 +742,221 @@ async def test_generator_close_answers_queued_requests(tmp_path: Path) -> None:
     assert len(responses[962]) == 1
     assert responses[962][0]["error"]["code"] == -32800
     assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_prompt_error_fallback_write_does_not_duplicate_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling right after prompt-error fallback stdin.write() sends only one reply."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_after_fallback",
+        prompt_steps=[
+            {"op": "permission", "id": 751},
+            {"op": "wait_notification", "method": "test/send_prompt_error"},
+            {"op": "prompt_error", "code": -32000, "message": "prompt boom"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    orig_send = ex._send
+    permission_started = asyncio.Event()
+    consumer: asyncio.Task[None] | None = None
+    cancelled_once = False
+
+    async def block_permission(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        await asyncio.Future()
+        return False
+
+    ex._elicitation_handler = block_permission  # type: ignore[assignment]
+
+    async def cancel_after_fallback_write(msg: dict[str, Any]) -> None:
+        nonlocal cancelled_once
+        await orig_send(msg)
+        if not cancelled_once and msg.get("id") == 751 and "method" not in msg:
+            cancelled_once = True
+            assert consumer is not None
+            consumer.cancel()
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(ex, "_send", cancel_after_fallback_write)
+
+    async def trigger_prompt_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await orig_send({"jsonrpc": "2.0", "method": "test/send_prompt_error", "params": {}})
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    trigger_task = asyncio.create_task(trigger_prompt_error())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        responses = await agent.wait_for_barrier("after_fallback_cancel_751")
+    finally:
+        if not trigger_task.done():
+            trigger_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await trigger_task
+        await ex.close()
+
+    assert len(responses[751]) == 1
+    assert responses[751][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_aclose_cancelled_mid_drain_answers_queued_request_and_notifies_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling aclose() mid-drain still answers queued requests and notifies bridge."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="aclose_cancel_mid_drain",
+        prompt_steps=[
+            {"op": "chunk", "text": "first"},
+            {"op": "request", "id": 971, "method": "custom/queued_for_aclose", "params": {}},
+            {
+                "op": "config_option_update",
+                "config_options": [{"id": "model", "currentValue": "aclose-cancel-model"}],
+            },
+            {"op": "wait_replies", "ids": [971]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    orig_send = ex._send
+    aclose_task: asyncio.Task[None] | None = None
+    cancelled_once = False
+
+    async def cancel_first_reply(msg: dict[str, Any]) -> None:
+        nonlocal cancelled_once
+        if not cancelled_once and msg.get("id") == 971 and "method" not in msg:
+            cancelled_once = True
+            assert aclose_task is not None
+            aclose_task.cancel()
+            await asyncio.sleep(0)
+            return
+        await orig_send(msg)
+
+    monkeypatch.setattr(ex, "_send", cancel_first_reply)
+
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+    assert isinstance(gen, AsyncGenerator)
+    try:
+        first = await gen.__anext__()
+        assert isinstance(first, TextChunk)
+        assert first.text == "first"
+
+        # Wait until the queued request and config update have landed in _queue.
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while ex._queue.qsize() < 1 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+
+        aclose_task = asyncio.create_task(gen.aclose())
+        with pytest.raises(asyncio.CancelledError):
+            await aclose_task
+        responses = await agent.wait_for_barrier("after_aclose_cancel_971")
+    finally:
+        await ex.close()
+
+    assert len(responses[971]) == 1
+    assert responses[971][0]["error"]["code"] == -32800
+    assert ex._active_model == "aclose-cancel-model"
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_followup_request_arriving_during_drain_is_also_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request arriving while draining an earlier reply is also answered."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="followup_during_drain",
+        prompt_steps=[
+            {"op": "chunk", "text": "start"},
+            {"op": "request", "id": 981, "method": "custom/first_in_drain", "params": {}},
+            {
+                "op": "config_option_update",
+                "config_options": [{"id": "model", "currentValue": "drain-model-1"}],
+            },
+            {"op": "wait_replies", "ids": [981, 982]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    orig_send = ex._send
+    injected_followup = False
+
+    async def enqueue_followup_during_first_reply(msg: dict[str, Any]) -> None:
+        nonlocal injected_followup
+        if not injected_followup and msg.get("id") == 981 and "method" not in msg:
+            injected_followup = True
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 982,
+                    "method": "custom/arrived_during_drain",
+                    "params": {"sessionId": "scripted-session-1"},
+                }
+            )
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "scripted-session-1",
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": [{"id": "model", "currentValue": "drain-model-2"}],
+                        },
+                    },
+                }
+            )
+        await orig_send(msg)
+
+    monkeypatch.setattr(ex, "_send", enqueue_followup_during_first_reply)
+
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+    assert isinstance(gen, AsyncGenerator)
+    try:
+        first = await gen.__anext__()
+        assert isinstance(first, TextChunk)
+        assert first.text == "start"
+
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while ex._queue.qsize() < 1 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+
+        await gen.aclose()
+        responses = await agent.wait_for_barrier("after_followup_drain_982")
+
+        remaining_items: list[dict[str, Any]] = []
+        while not ex._queue.empty():
+            remaining_items.append(ex._queue.get_nowait())
+    finally:
+        await ex.close()
+
+    assert len(responses[981]) == 1
+    assert responses[981][0]["error"]["code"] == -32800
+    assert len(responses[982]) == 1
+    assert responses[982][0]["error"]["code"] == -32800
+    assert ex._active_model == "drain-model-2"
+    assert bridge.reasons == ["agent_gone"]
+    assert remaining_items
+    assert all(
+        item.get("method") == "session/update"
+        and item.get("params", {}).get("update", {}).get("sessionUpdate") == "config_option_update"
+        for item in remaining_items
+    )
