@@ -15,7 +15,7 @@ that tags and diff budgets match this inventory after edits or rebases.
 | `omnigent/errors.py` | 20 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 20 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 160 | 21 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`) |
+| `omnigent/inner/acp_executor.py` | 160 | 23 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
 | `omnigent/runner/app.py` | 50 | 13 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery (`session-settings`) |
