@@ -1197,6 +1197,81 @@ async def test_negotiation_await_preserves_session_new_earlier_and_latest_order_
 
 
 @pytest.mark.asyncio
+async def test_live_request_during_negotiation_await_deferred_until_after_session_new(
+    tmp_path: Path,
+) -> None:
+    cmd, record = _agent_cmd(tmp_path, "negotiation-race", label="neg_live_req")
+    journal = _make_journal(tmp_path, "conv_neg_live_req")
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=cmd,
+            standard_subagents=False,
+            acp_extensions=("example.com/test@1",),
+        ),
+        cwd=str(tmp_path),
+    )
+    ex.enable_session_extensions(
+        requested=["example.com/test@1"],
+        observed=True,
+        report_features=[EXTENSION_RELAY_FEATURE],
+    )
+    ex.set_session_report_sink(journal)
+    ex.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1")
+
+    orig_append = ex.append_root_observation
+    queued_during_negotiation = False
+
+    async def _slow_negotiation_append(
+        patch: dict[str, Any], *, latch_on_failure: bool = True
+    ) -> None:
+        nonlocal queued_during_negotiation
+        if "extension_negotiation" in patch:
+            # Queue a live change while session_id is already bound but startup_ready is False.
+            assert ex.root_session_id is not None
+            assert state_of(ex).startup_ready is False
+            ex.request_config_option("interaction_mode", "supervised")
+            assert state_of(ex).live_tasks == set()
+            queued_during_negotiation = True
+            await asyncio.sleep(0.2)
+        await orig_append(patch, latch_on_failure=latch_on_failure)
+
+    ex.append_root_observation = _slow_negotiation_append  # type: ignore[method-assign]
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        assert queued_during_negotiation is True
+    finally:
+        await ex.close()
+
+    wire = [json.loads(line) for line in record.read_text().splitlines()]
+    set_calls = [m["params"] for m in wire if m["method"] == "session/set_config_option"]
+    assert set_calls == [
+        {"sessionId": "cfg-s1", "configId": "interaction_mode", "value": "supervised"}
+    ]
+
+    cfg_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+        and "config_options_source" in r.data["operation"]["observation"]
+    ]
+    seq_summary = [
+        (
+            p["config_options_source"],
+            {o["id"]: o["currentValue"] for o in p["config_options"]}["interaction_mode"],
+        )
+        for p in cfg_patches
+    ]
+    assert seq_summary == [
+        ("session_new", "initial"),
+        ("agent_update", "earlier"),
+        ("agent_update", "latest"),
+        ("set_config_option", "supervised"),
+    ]
+    assert cfg_patches[-1]["config_option_results"] == {"interaction_mode": "applied"}
+
+
+@pytest.mark.asyncio
 async def test_ordered_rpc_cleans_pending_when_canceled_during_send(tmp_path: Path) -> None:
     cmd, _ = _agent_cmd(tmp_path, "normal", label="send_cancel")
     journal = _make_journal(tmp_path, "conv_send_cancel")
