@@ -139,8 +139,8 @@ class _InFlightTurn:
 
     response_id: str | None = None
     response: dict[str, Any] | None = None
-    parts: list[_acp_tid.InFlightTextSegment] = field(
-        default_factory=list
+    parts: _acp_tid.InFlightTextBuffer = field(
+        default_factory=_acp_tid.InFlightTextBuffer
     )  # acp-ext: message-identity
 
 
@@ -366,8 +366,11 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
             return event
         message_id = event.get("message_id")
         with _lock:  # acp-ext: message-identity
+            turn = _inflight.get(conversation_id)
             use_native = _acp_tid.is_native_message_delta(
-                event, has_inflight_turn=conversation_id in _inflight
+                event,
+                has_active_response=turn is not None and turn.response_id is not None,
+                has_acp_identity=turn is not None and turn.parts.has_acp_identity,
             )
         if use_native and isinstance(message_id, str):
             index = event.get("index")
@@ -433,9 +436,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                 # replays it without a response.created envelope.
                 entry = _InFlightTurn()
                 _inflight[conversation_id] = entry
-            _acp_tid.append_inflight_segment(
-                entry.parts, event, delta
-            )  # acp-ext: message-identity
+            entry.parts.append(event, delta)  # acp-ext: message-identity
         return event
 
     if event_type == "response.output_item.done":
@@ -447,7 +448,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                     if (
                         turn := _inflight.get(conversation_id)
                     ) is not None:  # acp-ext: message-identity
-                        _acp_tid.clear_matching_inflight_segments(turn.parts, text)
+                        turn.parts.clear_if_matches(text)
                     messages = _native_inflight.get(conversation_id, {})
                     exact_id = next(
                         (
@@ -581,7 +582,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         entry = _inflight.get(conversation_id)
         if entry is None:
             return []
-        delta_events = _acp_tid.replay_inflight_segments(entry.parts)  # acp-ext: message-identity
+        delta_events = entry.parts.replay_events()  # acp-ext: message-identity
         if not delta_events:
             # Only replay once there is actual text to recover. This
             # scopes the fix to the bug (lost in-flight text) and keeps
