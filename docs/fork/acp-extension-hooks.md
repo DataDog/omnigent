@@ -34,7 +34,7 @@ that tags and diff budgets match this inventory after edits or rebases.
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
 | `omnigent/server/schemas.py` | 90 | 10 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `SessionAcpExtensionEvent` (`sse-event`) |
 | `omnigent/stores/conversation_store/__init__.py` | 15 | 3 | `get_acp_session_settings` and atomic create `acp_session_settings` base hooks (`session-settings`) |
-| `omnigent/stores/conversation_store/sqlalchemy_store.py` | 40 | 15 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
+| `omnigent/stores/conversation_store/sqlalchemy_store.py` | 42 | 17 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |
 
 ## New Modules (No Line Budget)
