@@ -6621,7 +6621,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 receipt.applied = True
             return _acp_ext.report_res(association, item, ext)  # acp-ext: relay
 
-        with _acp_payload_write_attempt():
+        with (
+            _acp_payload_write_attempt(),
+            _acp_ext.opted_scope(
+                self.get_acp_session_settings(root_conversation_id)
+                if conversation_id == root_conversation_id
+                else None
+            ),  # acp-ext: relay
+        ):
             return run_write_transaction(
                 self._conv_session_immediate,
                 "apply_acp_session_report",
