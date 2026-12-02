@@ -3959,6 +3959,33 @@ class AcpExecutor(Executor):
             result_msg = fut.result()
             return isinstance(result_msg, dict) and "error" in result_msg
 
+        async def _finish_failed_prompt() -> ExecutorError:
+            try:
+                response = fut.result()
+            except Exception as exc:
+                logger.exception("ACP process response retrieval failed")
+                self._reset_session_state()
+                await _handle_abnormal_exit()
+                return ExecutorError(message=f"ACP process error: {exc}", retryable=True)
+            error_msg = response["error"].get("message", "Unknown ACP error")
+            if "Session not found" in error_msg:
+                self._reset_session_state()
+            elif self._active_prompt_request_id == req_id:
+                self._active_prompt_request_id = None
+                self._active_prompt_response_received = False
+            await _handle_abnormal_exit()
+            from omnigent.inner.acp_negotiation import (  # acp-ext: continuity
+                should_preserve_opted_session,
+            )
+
+            return ExecutorError(
+                message=error_msg,
+                retryable=True,
+                preserve_session=should_preserve_opted_session(
+                    self._ext_policy, error_msg, self._proc, self._reader_task
+                ),
+            )
+
         try:
             await self._send(
                 {
@@ -3985,34 +4012,10 @@ class AcpExecutor(Executor):
                 # Complete only once the future is resolved AND the queue is drained,
                 # so trailing chunks aren't truncated.
                 if fut.done() and not getter.done() and self._queue.empty():
-                    try:
-                        response = fut.result()
-                    except Exception as exc:
-                        logger.exception("ACP process response retrieval failed")
-                        self._reset_session_state()
-                        await _handle_abnormal_exit()
-                        yield ExecutorError(message=f"ACP process error: {exc}", retryable=True)
+                    if _prompt_failed():
+                        yield await _finish_failed_prompt()
                         return
-                    if "error" in response:
-                        error_msg = response["error"].get("message", "Unknown ACP error")
-                        if "Session not found" in error_msg:
-                            self._reset_session_state()
-                        elif self._active_prompt_request_id == req_id:
-                            self._active_prompt_request_id = None
-                            self._active_prompt_response_received = False
-                        await _handle_abnormal_exit()
-                        from omnigent.inner.acp_negotiation import (  # acp-ext: continuity
-                            should_preserve_opted_session,
-                        )
-
-                        yield ExecutorError(
-                            message=error_msg,
-                            retryable=True,
-                            preserve_session=should_preserve_opted_session(
-                                self._ext_policy, error_msg, self._proc, self._reader_task
-                            ),
-                        )
-                        return
+                    response = fut.result()
                     result = response.get("result", {}) if isinstance(response, dict) else {}
                     usage = (
                         self._usage_with_active_model(result) if isinstance(result, dict) else None
@@ -4058,15 +4061,10 @@ class AcpExecutor(Executor):
                             nonlocal reply_sent
                             reply_sent = True
 
+                        prompt_failed_mid_request = False
                         if _prompt_failed():
-                            try:
-                                await self._send_cancelled_agent_reply(
-                                    notification, on_written=_mark_reply_sent
-                                )
-                            except (asyncio.CancelledError, GeneratorExit):
-                                if not reply_sent:
-                                    self._requeue_front([notification])
-                                raise
+                            self._requeue_front([notification])
+                            prompt_failed_mid_request = True
                         else:
                             respond_task: asyncio.Task[None] = asyncio.create_task(
                                 self._respond_to_agent_request(
@@ -4085,9 +4083,9 @@ class AcpExecutor(Executor):
                                         respond_task.cancel()
                                         await asyncio.gather(respond_task, return_exceptions=True)
                                         if not reply_sent:
-                                            await self._send_cancelled_agent_reply(
-                                                notification, on_written=_mark_reply_sent
-                                            )
+                                            self._requeue_front([notification])
+                                            reply_sent = True
+                                        prompt_failed_mid_request = True
                                     else:
                                         await respond_task
                                 else:
@@ -4115,6 +4113,9 @@ class AcpExecutor(Executor):
                                 elif not reply_sent:
                                     self._requeue_front([notification])
                                 raise
+                        if prompt_failed_mid_request:
+                            yield await _finish_failed_prompt()
+                            return
 
                     # Inbound message = progress; reset the idle deadline.
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
