@@ -1473,6 +1473,10 @@ async def test_prompt_error_with_blocked_write_lock_times_out_and_closes_transpo
     try:
         events = await asyncio.wait_for(consume(), timeout=2.0)
         await asyncio.wait_for(trigger_task, timeout=2.0)
+        # Assert timeout tore down the transport while _write_lock is held and before close().
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert bridge.reasons == ["agent_gone"]
     finally:
         child_cancelling.set()
         lock_acquired.set()
@@ -1485,6 +1489,145 @@ async def test_prompt_error_with_blocked_write_lock_times_out_and_closes_transpo
         await ex.close()
 
     assert any(isinstance(ev, ExecutorError) and "prompt boom" in ev.message for ev in events)
-    assert ex._proc is None
-    assert ex._queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_while_permission_pending_preserves_buffered_text_chunk(
+    tmp_path: Path,
+) -> None:
+    """Buffered text chunks are yielded before prompt error when a permission is pending."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="prompt_error_buffered_chunk",
+        prompt_steps=[
+            {"op": "permission", "id": 997},
+            {"op": "wait_notification", "method": "test/send_chunk_and_prompt_error"},
+            {"op": "chunk", "text": "buffered before error"},
+            {"op": "prompt_error", "code": -32000, "message": "prompt boom"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+
+    async def block_permission(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        await asyncio.Future()
+        return False
+
+    ex._elicitation_handler = block_permission  # type: ignore[assignment]
+
+    async def trigger_chunk_and_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send(
+            {"jsonrpc": "2.0", "method": "test/send_chunk_and_prompt_error", "params": {}}
+        )
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    trigger_task = asyncio.create_task(trigger_chunk_and_error())
+    try:
+        events = await asyncio.wait_for(consume(), timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        responses = await agent.wait_for_barrier("after_buffered_chunk_997")
+    finally:
+        if not trigger_task.done():
+            trigger_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await trigger_task
+        await ex.close()
+
+    text_indices = [
+        idx
+        for idx, ev in enumerate(events)
+        if isinstance(ev, TextChunk) and ev.text == "buffered before error"
+    ]
+    error_indices = [
+        idx
+        for idx, ev in enumerate(events)
+        if isinstance(ev, ExecutorError) and "prompt boom" in ev.message
+    ]
+    assert text_indices
+    assert error_indices
+    assert text_indices[0] < error_indices[0]
+    assert len(responses[997]) == 1
+    assert responses[997][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_reader_error_while_permission_pending_preserves_non_retryable_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stdout reader failure during a pending permission yields retryable=False."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="reader_error_pending_perm",
+        prompt_steps=[
+            {"op": "permission", "id": 998},
+            {"op": "wait_notification", "method": "test/trigger_reader_error"},
+            {"op": "chunk", "text": "trigger-readline"},
+            {"op": "wait_replies", "ids": [998]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    fail_next_readline = False
+    orig_start = ex._start_process
+
+    async def wrapped_start() -> None:
+        await orig_start()
+        assert ex._proc is not None and ex._proc.stdout is not None
+        orig_readline = ex._proc.stdout.readline
+
+        async def failing_readline() -> bytes:
+            line = await orig_readline()
+            if fail_next_readline:
+                raise RuntimeError("simulated stdout reader crash")
+            return line
+
+        monkeypatch.setattr(ex._proc.stdout, "readline", failing_readline)
+
+    monkeypatch.setattr(ex, "_start_process", wrapped_start)
+
+    async def block_permission(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        await asyncio.Future()
+        return False
+
+    ex._elicitation_handler = block_permission  # type: ignore[assignment]
+
+    async def trigger_reader_failure() -> None:
+        nonlocal fail_next_readline
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        fail_next_readline = True
+        await ex._send({"jsonrpc": "2.0", "method": "test/trigger_reader_error", "params": {}})
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    trigger_task = asyncio.create_task(trigger_reader_failure())
+    try:
+        events = await asyncio.wait_for(consume(), timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        responses = await agent.wait_for_barrier("after_reader_error_998")
+    finally:
+        if not trigger_task.done():
+            trigger_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await trigger_task
+        await ex.close()
+
+    errors = [ev for ev in events if isinstance(ev, ExecutorError)]
+    assert len(errors) == 1
+    assert "ACP stdout reader failed" in errors[0].message
+    assert "simulated stdout reader crash" in errors[0].message
+    assert errors[0].retryable is False
+    assert len(responses[998]) == 1
+    assert responses[998][0]["result"] == {"outcome": {"outcome": "cancelled"}}
     assert bridge.reasons == ["agent_gone"]

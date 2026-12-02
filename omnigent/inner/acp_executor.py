@@ -4009,6 +4009,26 @@ class AcpExecutor(Executor):
                 cleanup_task.add_done_callback(_cleanup_done)
             await asyncio.shield(cleanup_task)
 
+        async def _send_bounded_cancelled_reply(
+            req: _AcpJsonObject, *, on_written: Callable[[], None]
+        ) -> None:
+            try:
+                await asyncio.wait_for(
+                    self._send_cancelled_agent_reply(req, on_written=on_written),
+                    timeout=_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "acp[%s] prompt-error fallback reply timed out after %.2fs; closing transport",
+                    self._config.name,
+                    _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+                on_written()
+                abort_task = asyncio.create_task(self._abort_stuck_transport())
+                self._abnormal_exit_tasks.add(abort_task)
+                abort_task.add_done_callback(_cleanup_done)
+                await asyncio.shield(abort_task)
+
         def _prompt_failed() -> bool:
             if not fut.done() or fut.cancelled():
                 return False
@@ -4133,10 +4153,15 @@ class AcpExecutor(Executor):
                             nonlocal reply_sent
                             reply_sent = True
 
-                        prompt_failed_mid_request = False
                         if _prompt_failed():
-                            self._requeue_front([notification])
-                            prompt_failed_mid_request = True
+                            try:
+                                await _send_bounded_cancelled_reply(
+                                    notification, on_written=_mark_reply_sent
+                                )
+                            except (asyncio.CancelledError, GeneratorExit):
+                                if not reply_sent:
+                                    self._requeue_front([notification])
+                                raise
                         else:
                             respond_task: asyncio.Task[None] = asyncio.create_task(
                                 self._respond_to_agent_request(
@@ -4155,9 +4180,9 @@ class AcpExecutor(Executor):
                                         respond_task.cancel()
                                         await asyncio.gather(respond_task, return_exceptions=True)
                                         if not reply_sent:
-                                            self._requeue_front([notification])
-                                            reply_sent = True
-                                        prompt_failed_mid_request = True
+                                            await _send_bounded_cancelled_reply(
+                                                notification, on_written=_mark_reply_sent
+                                            )
                                     else:
                                         await respond_task
                                 else:
@@ -4185,9 +4210,6 @@ class AcpExecutor(Executor):
                                 elif not reply_sent:
                                     self._requeue_front([notification])
                                 raise
-                        if prompt_failed_mid_request:
-                            yield await _finish_failed_prompt()
-                            return
 
                     # Inbound message = progress; reset the idle deadline.
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
