@@ -3576,9 +3576,8 @@ class AcpExecutor(Executor):
             if not activity_waiter.done():
                 activity_waiter.cancel()
                 pending_cancels.append(activity_waiter)
-            for task in pending_cancels:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            if pending_cancels:
+                await asyncio.gather(*pending_cancels, return_exceptions=True)
 
         try:
             while True:

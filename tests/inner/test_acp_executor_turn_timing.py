@@ -390,3 +390,37 @@ async def test_timeout_followed_by_delayed_eof_has_no_unretrieved_future_excepti
         await ex.close()
 
     assert loop_errors == []
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_during_terminal_cleanup_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling the consumer during terminal waiter cleanup must propagate CancelledError."""
+    ex = _make_executor(tmp_path, "delayed_done")
+    events = []
+    consumer_task: asyncio.Task[None] | None = None
+
+    orig_usage = ex._usage_with_active_model
+
+    def _cancel_at_terminal_cleanup(result: dict[str, Any]) -> Any:
+        assert consumer_task is not None
+        consumer_task.cancel()
+        return orig_usage(result)
+
+    monkeypatch.setattr(ex, "_usage_with_active_model", _cancel_at_terminal_cleanup)
+
+    async def _consume() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+
+    try:
+        consumer_task = asyncio.create_task(_consume())
+        with pytest.raises(asyncio.CancelledError):
+            await consumer_task
+    finally:
+        await ex.close()
+
+    assert consumer_task is not None
+    assert consumer_task.cancelled()
+    assert not any(isinstance(ev, TurnComplete) for ev in events)
