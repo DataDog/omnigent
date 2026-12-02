@@ -3633,6 +3633,19 @@ class AcpExecutor(Executor):
         self._active_model = current
         return current
 
+    async def _send_set_config_option(
+        self, session_id: str, config_id: str, value: str
+    ) -> _AcpJsonObject:
+        """Send an ACP ``session/set_config_option`` RPC and return the raw response."""
+        return await self._rpc(
+            _AGENT_METHOD_SET_CONFIG_OPTION,
+            {
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": value,
+            },
+        )
+
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
@@ -3689,13 +3702,10 @@ class AcpExecutor(Executor):
             )
             return
 
-        response = await self._rpc(
-            _AGENT_METHOD_SET_CONFIG_OPTION,
-            {
-                "sessionId": session_id,
-                "configId": self._model_config_option_id or _CONFIG_OPTION_MODEL,
-                "value": model,
-            },
+        response = await self._send_set_config_option(
+            session_id,
+            self._model_config_option_id or _CONFIG_OPTION_MODEL,
+            model,
         )
         if "error" in response:
             if available:
