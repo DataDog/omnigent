@@ -995,6 +995,17 @@ export interface SessionPresenceEvent {
  * the rotation instead renders the persisted notice message appended to
  * the old conversation.
  */
+/**
+ * `session.acp_extension` — a winning ACP extension state update for an opted namespace.
+ */
+export interface SessionAcpExtensionEvent {
+  type: "session_acp_extension";
+  conversationId: string;
+  key: string;
+  seq: number;
+  value: Record<string, unknown>;
+}
+
 export interface SessionSupersededEvent {
   type: "session_superseded";
   /** The superseded (old) conversation id this event rides the stream of. */
@@ -1096,6 +1107,7 @@ export type StreamEvent =
   | SessionInterruptedEvent
   | SessionCreatedEvent
   | SessionSupersededEvent
+  | SessionAcpExtensionEvent
   | SessionResourceCreatedEvent
   | SessionResourceDeletedEvent
   | SessionChildSessionUpdatedEvent

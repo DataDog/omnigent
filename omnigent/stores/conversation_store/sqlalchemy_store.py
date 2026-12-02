@@ -6393,6 +6393,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             item: ConversationItem | None = None
             association: dict[str, Any] | None = None
+            extensions_applied: list[str] = []  # acp-ext: relay
             if kind == "association.patch":
                 session_id = operation.get("session_id")
                 parent_id = operation.get("parent_session_id")
@@ -6536,7 +6537,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         row_identity=target_identity,
                         field_name="observation",
                     )
-                    current_observation.update(observation)
+                    extensions_applied = _acp_ext.apply_observation_patch(  # acp-ext: relay
+                        current_observation, observation
+                    )
                     target_row.observation_json = self._store_acp_payload_value(
                         workspace_id=target_row.workspace_id,
                         root_conversation_id=root_conversation_id,
@@ -6610,7 +6613,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             else:
                 receipt.applied = True
-            return {"duplicate": False, "association": association, "item": item}
+            return _acp_ext.acp_report_result(
+                association, item, extensions_applied
+            )  # acp-ext: relay
 
         with _acp_payload_write_attempt():
             return run_write_transaction(

@@ -9458,6 +9458,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         });
       }
       return;
+    case "session_acp_extension":
+      return;
     case "session_superseded":
       // The conversation we're viewing was rotated away (e.g. Claude
       // `/clear`): follow it to the new one. Guard on the active
