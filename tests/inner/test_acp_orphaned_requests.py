@@ -1198,6 +1198,23 @@ async def test_drain_timeout_restart_does_not_leak_old_requests_or_config_update
     ex = agent.executor
     bridge = _RecordingBridge()
     ex._elicitation_bridge = bridge
+    seen_old_request = asyncio.Event()
+    seen_old_config = asyncio.Event()
+    orig_put = ex._queue.put
+
+    async def track_put(item: dict[str, Any]) -> None:
+        await orig_put(item)
+        if item.get("id") == 992:
+            seen_old_request.set()
+        elif (
+            item.get("method") == "session/update"
+            and isinstance(item.get("params"), dict)
+            and isinstance(item["params"].get("update"), dict)
+            and item["params"]["update"].get("sessionUpdate") == "config_option_update"
+        ):
+            seen_old_config.set()
+
+    monkeypatch.setattr(ex._queue, "put", track_put)
     lock_acquired = asyncio.Event()
     release_lock = asyncio.Event()
 
@@ -1214,11 +1231,10 @@ async def test_drain_timeout_restart_does_not_leak_old_requests_or_config_update
         assert isinstance(first, TextChunk)
         assert first.text == "old-turn"
 
-        # Wait until both the old request and old config_option_update are queued.
-        deadline = asyncio.get_running_loop().time() + 2.0
-        while ex._queue.qsize() < 2 and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.01)
-        assert ex._queue.qsize() >= 2
+        # Wait until the reader has queued both the old request and old config update.
+        await asyncio.wait_for(
+            asyncio.gather(seen_old_request.wait(), seen_old_config.wait()), timeout=2.0
+        )
 
         holder = asyncio.create_task(hold_write_lock())
         await asyncio.wait_for(lock_acquired.wait(), timeout=2.0)
@@ -1399,4 +1415,76 @@ async def test_cancelling_close_does_not_cancel_shared_abnormal_exit_cleanup_tas
 
     assert len(responses[994]) == 1
     assert responses[994][0]["error"]["code"] == -32800
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_with_blocked_write_lock_times_out_and_closes_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prompt error during a pending permission obeys drain timeout when _write_lock is held."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="prompt_error_blocked_write",
+        prompt_steps=[
+            {"op": "permission", "id": 996},
+            {"op": "wait_notification", "method": "test/send_prompt_error_blocked"},
+            {"op": "prompt_error", "code": -32000, "message": "prompt boom"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    child_cancelling = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def block_until_lock_held(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            child_cancelling.set()
+            await lock_acquired.wait()
+            raise
+        return False
+
+    async def hold_write_lock() -> None:
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2.0)
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    ex._elicitation_handler = block_until_lock_held  # type: ignore[assignment]
+
+    async def trigger_prompt_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send(
+            {"jsonrpc": "2.0", "method": "test/send_prompt_error_blocked", "params": {}}
+        )
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], "")]
+
+    holder = asyncio.create_task(hold_write_lock())
+    trigger_task = asyncio.create_task(trigger_prompt_error())
+    try:
+        events = await asyncio.wait_for(consume(), timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+    finally:
+        child_cancelling.set()
+        lock_acquired.set()
+        release_lock.set()
+        for task in (holder, trigger_task):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await ex.close()
+
+    assert any(isinstance(ev, ExecutorError) and "prompt boom" in ev.message for ev in events)
+    assert ex._proc is None
+    assert ex._queue.empty()
     assert bridge.reasons == ["agent_gone"]
