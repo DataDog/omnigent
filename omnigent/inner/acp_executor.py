@@ -589,6 +589,7 @@ class AcpExecutor(Executor):
         self._ext_policy: Any = None  # acp-ext: negotiation
         self._agent_request_router: Any = None  # acp-ext: reader-dispatch
         self._report_append_lock = threading.Lock()  # acp-ext: relay
+        self._extension_negotiation_committed: bool = False  # acp-ext: relay
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
@@ -1437,6 +1438,12 @@ class AcpExecutor(Executor):
                 if self._next_ingress_sequence == ingress_sequence + 1:
                     self._next_ingress_sequence = ingress_sequence
                 raise
+        if (  # acp-ext: relay
+            kind == "observation.patch"
+            and isinstance(operation.get("observation"), dict)
+            and "extension_negotiation" in operation["observation"]
+        ):
+            self._extension_negotiation_committed = True
         self._report_event_count += 1
         return source_id
 
@@ -2236,6 +2243,14 @@ class AcpExecutor(Executor):
             and has_ctx
         )
 
+    def extension_relay_ready(self) -> bool:  # acp-ext: relay
+        if not self.report_identity_ready():
+            return False
+        return (
+            not (self._ext_policy and self._ext_policy.grants)
+            or self._extension_negotiation_committed
+        )
+
     async def send_raw(self, msg: dict[str, Any]) -> None:
         await self._send(msg)
 
@@ -2526,6 +2541,7 @@ class AcpExecutor(Executor):
         # acp-ext: negotiation
         from omnigent.inner.acp_negotiation import journal_extension_negotiation
 
+        self._extension_negotiation_committed = False
         _acp_relay.reset_router(self._agent_request_router)
         await journal_extension_negotiation(self, self._ext_policy, self._extension_negotiation)
         if self._standard_subagents_enabled:
@@ -3419,6 +3435,7 @@ class AcpExecutor(Executor):
         self._standard_associations.clear()
         self._session_translation_contexts.clear()
         self._root_tool_call_scopes.clear()
+        self._extension_negotiation_committed = False  # acp-ext: relay
         _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
         self._initial_model = None
         self._system_prompt_sent = False

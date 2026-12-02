@@ -334,10 +334,8 @@ async def test_multi_grant_two_by_35_slots_accepted_by_relay_and_store(
         ),
     )
     body = "z" * (470 * 1024)
-    alpha_ext: dict[str, Any] = {}
-    beta_ext: dict[str, Any] = {}
     for idx in range(35):
-        for ns, bucket in (("com.example/alpha", alpha_ext), ("com.example/beta", beta_ext)):
+        for ns in ("com.example/alpha", "com.example/beta"):
             msg = {
                 "jsonrpc": "2.0",
                 "id": f"{ns}-{idx}",
@@ -351,7 +349,6 @@ async def test_multi_grant_two_by_35_slots_accepted_by_relay_and_store(
             }
             assert relay.claims(msg) is True
             await relay.handle(msg)
-            bucket[f"{ns}/artifact#s{idx}"] = {"seq": 1, "value": {"body": body, "idx": idx}}
 
     assert len(port.appended) == 70
     assert all(msg.get("result") == {"persistedSeq": 1} for msg in port.sent)
@@ -363,10 +360,9 @@ async def test_multi_grant_two_by_35_slots_accepted_by_relay_and_store(
         acp_session_settings={"extensions": ["com.example/alpha@1", "com.example/beta@1"]},
     )
     delivery = _admit_root(store, root.id)
-    res1 = _apply_obs(store, root.id, delivery, 1, {"extensions": alpha_ext})
-    res2 = _apply_obs(store, root.id, delivery, 2, {"extensions": beta_ext})
-    assert len(res1["extensions_applied"]) == 35
-    assert len(res2["extensions_applied"]) == 35
+    for seq_idx, patch in enumerate(port.appended, start=1):
+        res = _apply_obs(store, root.id, delivery, seq_idx, patch)
+        assert len(res["extensions_applied"]) == 1
     obs = store.get_acp_session_observation(root.id)
     assert obs is not None
     assert len(obs["extensions"]) == 70
