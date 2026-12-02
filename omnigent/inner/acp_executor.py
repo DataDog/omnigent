@@ -3969,6 +3969,7 @@ class AcpExecutor(Executor):
         async def _send_bounded_cancelled_reply(
             req: _AcpJsonObject, *, on_written: Callable[[], None]
         ) -> None:
+            nonlocal getter
             try:
                 await asyncio.wait_for(
                     self._send_cancelled_agent_reply(req, on_written=on_written),
@@ -3981,12 +3982,23 @@ class AcpExecutor(Executor):
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
                 on_written()
+                if getter is not None:
+                    if getter.done():
+                        if not getter.cancelled() and getter.exception() is None:
+                            self._requeue_front([getter.result()])
+                    else:
+                        getter.cancel()
+                        await asyncio.gather(getter, return_exceptions=True)
+                        if not getter.cancelled() and getter.exception() is None:
+                            self._requeue_front([getter.result()])
+                    getter = None
                 abort_task = asyncio.create_task(
                     self._abort_stuck_transport(preserve_turn_events=True)
                 )
                 self._abnormal_exit_tasks.add(abort_task)
                 abort_task.add_done_callback(_cleanup_done)
                 await asyncio.shield(abort_task)
+                getter = asyncio.ensure_future(self._queue.get())
 
         def _prompt_failed() -> bool:
             if not fut.done() or fut.cancelled():
