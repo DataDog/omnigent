@@ -34,6 +34,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.acp_extensions import parse_acp_extensions  # acp-ext: config
 from omnigent.onboarding.provider_config import load_config
 
 # The dedicated top-level config block and the list field inside it.
@@ -76,6 +77,9 @@ class AcpAgentEntry:
     omnigent_mcp: bool = True
     inject_system_prompt: bool = True
     env_passthrough: tuple[str, ...] = ()
+    # acp-ext: config
+    acp_extensions: tuple[str, ...] = ()
+    standard_subagents: bool = True
 
 
 def slugify(name: str) -> str:
@@ -168,6 +172,11 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
         inject_system_prompt = raw.get("inject_system_prompt", True)
         if not isinstance(inject_system_prompt, bool):
             raise ValueError("acp agent inject_system_prompt must be a boolean")
+        # acp-ext: config-parse
+        standard_subagents = raw.get("standard_subagents", True)
+        if not isinstance(standard_subagents, bool):
+            raise ValueError("acp agent standard_subagents must be a boolean")
+        acp_extensions = parse_acp_extensions(raw.get("acp_extensions"))
         entries.append(
             AcpAgentEntry(
                 slug=slug,
@@ -179,6 +188,8 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
                 omnigent_mcp=omnigent_mcp,
                 inject_system_prompt=inject_system_prompt,
                 env_passthrough=parse_env_passthrough(raw.get("env_passthrough")),
+                acp_extensions=acp_extensions,
+                standard_subagents=standard_subagents,
             )
         )
     return entries
@@ -243,6 +254,11 @@ def acp_agents_settings(entries: list[AcpAgentEntry]) -> dict[str, object]:
             item["inject_system_prompt"] = False
         if e.env_passthrough:
             item["env_passthrough"] = list(e.env_passthrough)
+        # acp-ext: config-write-back
+        if e.acp_extensions:
+            item["acp_extensions"] = list(e.acp_extensions)
+        if not e.standard_subagents:
+            item["standard_subagents"] = False
         agents.append(item)
     return {ACP_CONFIG_KEY: {_AGENTS_FIELD: agents}}
 

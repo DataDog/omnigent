@@ -317,6 +317,9 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    # acp-ext: config
+    acp_extensions: tuple[str, ...] = ()
+    standard_subagents: bool = True
 
 
 class _AcpModelSwitchError(RuntimeError):
