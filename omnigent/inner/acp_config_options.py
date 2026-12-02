@@ -64,6 +64,9 @@ class ConfigOptionState:
     wire_seq: int = 0
     options_seq: int = 0
     last_ordered_reply: tuple[int, int] | None = None
+    startup_ready: bool = False
+    pending_startup_updates: list[list[dict[str, Any]]] = field(default_factory=list)
+    staged_startup_ids: set[int] = field(default_factory=set)
     live_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     def next_wire_seq(self) -> int:
@@ -94,6 +97,9 @@ class ConfigOptionState:
         self.options = None
         self.options_seq = 0
         self.last_ordered_reply = None
+        self.startup_ready = False
+        self.pending_startup_updates.clear()
+        self.staged_startup_ids.clear()
         self.results.clear()
         for task in list(self.live_tasks):
             if not task.done():
@@ -201,29 +207,27 @@ async def _dispatch_ordered_set_rpc(
     port._pending[req_id] = fut
     timeout = float(acp_exec_mod._INIT_TIMEOUT_SECONDS)
 
-    await port._send(
-        {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": _AGENT_METHOD_SET_CONFIG_OPTION,
-            "params": {
-                "sessionId": session_id,
-                "configId": config_id,
-                "value": value,
-            },
-        }
-    )
     try:
+        await port._send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": _AGENT_METHOD_SET_CONFIG_OPTION,
+                "params": {
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                },
+            }
+        )
         response = await asyncio.wait_for(fut, timeout=timeout)
     except TimeoutError as exc:
-        port._pending.pop(req_id, None)
         raise TimeoutError(
             f"ACP agent {port._config.name!r} did not answer {_AGENT_METHOD_SET_CONFIG_OPTION} "
             f"within {timeout:g}s (command: {port._config.command!r})"
         ) from exc
-    except asyncio.CancelledError:
+    finally:
         port._pending.pop(req_id, None)
-        raise
     return response, (reply_seq[0] if reply_seq else None)
 
 
@@ -487,6 +491,14 @@ async def handle_config_option_update(
     raw_options = _extract_root_config_update(session_id, message)
     if raw_options is None or session_id is None:
         return False
+    if not state.startup_ready:
+        # Stage live updates arriving while ``_ensure_session`` is still awaiting
+        # negotiation journaling so ``after_session_new`` journals in causal order:
+        # session_new -> pre-binding buffered updates -> staged live updates.
+        copied = [dict(opt) if isinstance(opt, dict) else opt for opt in raw_options]
+        state.pending_startup_updates.append(copied)
+        state.staged_startup_ids.add(id(message))
+        return True
     expected_epoch = state.session_epoch
     seq = state.next_wire_seq()
     noted = state.note_at(raw_options, seq)
@@ -550,8 +562,10 @@ def request_option(executor: Any, config_id: str, value: str) -> None:
     task.add_done_callback(tasks.discard)
 
 
-def _pop_buffered_config_updates(executor: Any, session_id: str) -> list[list[Any]]:
-    """Synchronously remove startup ``config_option_update`` frames from ``_queue``."""
+def _pop_buffered_config_updates(
+    executor: Any, session_id: str, staged_ids: set[int]
+) -> list[list[Any]]:
+    """Synchronously remove pre-binding startup ``config_option_update`` frames."""
     queue = getattr(executor, "_queue", None)
     if not isinstance(queue, asyncio.Queue) or queue.empty():
         return []
@@ -569,7 +583,8 @@ def _pop_buffered_config_updates(executor: Any, session_id: str) -> list[list[An
             and item.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE
             and (raw_opts := _extract_root_config_update(session_id, item)) is not None
         ):
-            updates.append(raw_opts)
+            if id(item) not in staged_ids:
+                updates.append(raw_opts)
             continue
         kept.append(item)
     for item in kept:
@@ -584,29 +599,30 @@ async def after_session_new(executor: Any, result: object) -> None:
     session_id = executor.root_session_id
     epoch = state.session_epoch
     raw_options = result.get("configOptions") if isinstance(result, Mapping) else None
-    # ``session/new`` precedes any ``config_option_update`` (seq >= 1), so seq=0
-    # never overwrites an update that arrived while binding/journaling negotiation.
     noted_new = state.note_at(raw_options, 0)
 
-    buffered_noted: list[list[dict[str, Any]]] = []
+    startup_noted: list[list[dict[str, Any]]] = []
     if observed:
         _install_ordered_send_set(executor)
+        staged_ids = set(state.staged_startup_ids)
+        staged_updates = list(state.pending_startup_updates)
+        state.pending_startup_updates.clear()
+        state.staged_startup_ids.clear()
+        state.startup_ready = True
         if session_id is not None:
-            # Pop and sequence pre-binding startup updates BEFORE awaiting journal
-            # writes so any live update arriving during the await gets a higher seq.
-            had_live_update = state.options_seq > 0
-            for raw_buf in _pop_buffered_config_updates(executor, session_id):
-                if had_live_update:
-                    continue
+            # Collect pre-binding buffered updates followed by live updates staged
+            # during negotiation journaling before awaiting journal writes.
+            pre_binding = _pop_buffered_config_updates(executor, session_id, staged_ids)
+            for raw_upd in (*pre_binding, *staged_updates):
                 seq = state.next_wire_seq()
-                noted_buf = state.note_at(raw_buf, seq)
-                if noted_buf is not None:
-                    executor._note_config_options(noted_buf)
-                    buffered_noted.append(noted_buf)
+                noted_upd = state.note_at(raw_upd, seq)
+                if noted_upd is not None:
+                    executor._note_config_options(noted_upd)
+                    startup_noted.append(noted_upd)
 
         if (
             session_id is not None
-            and (noted_new is not None or buffered_noted)
+            and (noted_new is not None or startup_noted)
             and executor.report_identity_ready()
         ):
             async with state.journal_lock:
@@ -619,15 +635,17 @@ async def after_session_new(executor: Any, result: object) -> None:
                         observation_patch(noted_new, "session_new", None),
                         latch_on_failure=True,
                     )
-                for noted_buf in buffered_noted:
+                for noted_upd in startup_noted:
                     if (
                         _session_matches(executor, state, session_id, epoch)
                         and executor.report_identity_ready()
                     ):
                         await executor.append_root_observation(
-                            observation_patch(noted_buf, "agent_update", None),
+                            observation_patch(noted_upd, "agent_update", None),
                             latch_on_failure=True,
                         )
+    else:
+        state.startup_ready = True
 
     if session_id is not None and state.desired:
         await apply_desired(
