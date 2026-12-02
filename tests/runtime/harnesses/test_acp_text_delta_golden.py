@@ -14,7 +14,6 @@ import httpx
 import pytest
 
 from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
-from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_negotiation import configure_adapter_acp_extensions
 from omnigent.inner.executor import TextChunk, TurnComplete
@@ -377,10 +376,10 @@ async def test_server_republish_paths_preserve_acp_meta_and_persist(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """External delta, inflight_text, server SSE validation, and runner relay preserve acp_meta."""
+    """Server SSE, inflight_text, and runner relay keep acp_meta; external drops it."""
     inflight_text.reset_for_tests()
     try:
-        # 1. External delta helper preserves acp_meta and validates type.
+        # 1. External client-POSTable delta route never forwards client-supplied acp_meta.
         published: list[tuple[str, dict[str, Any]]] = []
         monkeypatch.setattr(
             session_stream,
@@ -394,7 +393,7 @@ async def test_server_republish_paths_preserve_acp_meta_and_persist(
                 data={
                     "delta": "hi",
                     "message_id": "m1",
-                    "acp_meta": {"com.example/demo/k": "v"},
+                    "acp_meta": {"com.example/demo/k": "spoofed"},
                 },
             ),
         )
@@ -405,21 +404,12 @@ async def test_server_republish_paths_preserve_acp_meta_and_persist(
                     "type": "response.output_text.delta",
                     "delta": "hi",
                     "message_id": "m1",
-                    "acp_meta": {"com.example/demo/k": "v"},
                 },
             )
         ]
-        with pytest.raises(OmnigentError) as bad_meta:
-            _publish_external_output_text_delta(
-                "conv_ext",
-                SessionEventInput(
-                    type="external_output_text_delta",
-                    data={"delta": "hi", "acp_meta": "not-a-dict"},
-                ),
-            )
-        assert bad_meta.value.code == ErrorCode.INVALID_INPUT
 
-        # 2. inflight_text live return and reconnect snapshot preserve acp_meta.
+        # 2. inflight_text keeps index-less ACP deltas on response buffer
+        # while preserving live acp_meta.
         monkeypatch.undo()
         delta_1 = {
             "type": "response.output_text.delta",
@@ -435,10 +425,7 @@ async def test_server_republish_paths_preserve_acp_meta_and_persist(
         assert inflight_text.record_publish("conv_inflight", delta_1) == delta_1
         assert inflight_text.record_publish("conv_inflight", delta_2) == delta_2
         snap = inflight_text.snapshot_for("conv_inflight")
-        assert len(snap) == 1
-        assert snap[0]["delta"] == "Hello world"
-        assert snap[0]["message_id"] == "m1"
-        assert snap[0]["acp_meta"] == {"com.example/demo/actor": {"role": "lead"}}
+        assert snap == [{"type": "response.output_text.delta", "delta": "Hello world"}]
 
         # 3. Server SSE validator preserves acp_meta on opted frames.
         validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(delta_1)
