@@ -4262,6 +4262,13 @@ class SessionAcpConfigOptionsEvent(_SSEEventBase):  # acp-ext: config-options
         | None
     ) = None
 
+    @model_serializer(mode="wrap")
+    def _omit_absent_results(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("results") is None:
+            data.pop("results", None)
+        return data
+
 
 class SessionAgentChangedEvent(_SSEEventBase):
     """
