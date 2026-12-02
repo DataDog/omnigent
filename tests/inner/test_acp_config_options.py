@@ -15,8 +15,10 @@ from pydantic import TypeAdapter
 from omnigent.errors import OmnigentError
 from omnigent.inner.acp_config_options import (
     ConfigOptionState,
+    after_session_new,
     apply_single_config_option,
     observation_patch,
+    on_update,
     state_of,
 )
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
@@ -115,6 +117,28 @@ for line in sys.stdin:
             })
             sys.stdout.write(line1 + "\n" + line2 + "\n")
             sys.stdout.flush()
+        elif mode == "startup-model-shift":
+            initial_opts = options_list()
+            state["model"] = "demo-v2"
+            shifted_opts = options_list()
+            line1 = json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"sessionId": sid, "configOptions": initial_opts},
+            })
+            line2 = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": shifted_opts,
+                    },
+                },
+            })
+            sys.stdout.write(line1 + "\n" + line2 + "\n")
+            sys.stdout.flush()
         else:
             send({
                 "jsonrpc": "2.0",
@@ -128,6 +152,29 @@ for line in sys.stdin:
         if cid == "reject_me":
             err = {"code": -32000, "message": "refused"}
             send({"jsonrpc": "2.0", "id": msg["id"], "error": err})
+            continue
+        if mode == "warm-model-then-effective" and cid == "model":
+            state[cid] = val
+            state["interaction_mode"] = "earlier"
+            earlier_opts = options_list()
+            state["interaction_mode"] = "effective"
+            effective_opts = options_list()
+            line1 = json.dumps(
+                {"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": earlier_opts}}
+            )
+            line2 = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": params["sessionId"],
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": effective_opts,
+                    },
+                },
+            })
+            sys.stdout.write(line1 + "\n" + line2 + "\n")
+            sys.stdout.flush()
             continue
         if mode == "reply-then-effective" and cid == "interaction_mode":
             state[cid] = val
@@ -782,3 +829,193 @@ async def test_warm_model_override_echo_journaled_only_when_observed(tmp_path: P
         assert ex_plain._active_model == "demo-v2"
     finally:
         await ex_plain.close()
+
+
+@pytest.mark.asyncio
+async def test_warm_model_override_wire_order_preserves_back_to_back_agent_update(
+    tmp_path: Path,
+) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "warm-model-then-effective")
+    journal = _make_journal(tmp_path, "conv_warm_model_wire")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    try:
+        _ = [ev async for ev in ex.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        events = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "t2"}], [], "", ExecutorConfig(model="demo-v2")
+            )
+        ]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        opts = state_of(ex).options
+        assert opts is not None
+        by_id = {o["id"]: o["currentValue"] for o in opts}
+        assert by_id["model"] == "demo-v2"
+        assert by_id["interaction_mode"] == "effective"
+    finally:
+        await ex.close()
+
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    assert obs_patches
+    last_by_id = {o["id"]: o["currentValue"] for o in obs_patches[-1]["config_options"]}
+    assert last_by_id["interaction_mode"] == "effective"
+    set_patches = [p for p in obs_patches if p.get("config_options_source") == "set_config_option"]
+    assert len(set_patches) == 1
+    set_by_id = {o["id"]: o["currentValue"] for o in set_patches[0]["config_options"]}
+    assert set_by_id["interaction_mode"] == "effective"
+
+
+@pytest.mark.asyncio
+async def test_startup_buffered_update_ordered_before_live_update_during_session_new_journal(
+    tmp_path: Path,
+) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "normal", label="startup_order")
+    journal = _make_journal(tmp_path, "conv_startup_order")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex._session_id = "cfg-s1"
+    ex._native_epoch = "epoch-1"
+    ex._native_context_generation = "ctx-1"
+    initial_opts = [{"id": "interaction_mode", "currentValue": "initial"}]
+    earlier_opts = [{"id": "interaction_mode", "currentValue": "earlier"}]
+    latest_opts = [{"id": "interaction_mode", "currentValue": "latest"}]
+    # Buffer a pre-binding config_option_update in _queue.
+    ex._queue.put_nowait(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "cfg-s1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": earlier_opts,
+                },
+            },
+        }
+    )
+    live_msg = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cfg-s1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": latest_opts,
+            },
+        },
+    }
+    recorded: list[tuple[str, str]] = []
+    live_tasks: list[asyncio.Task[bool]] = []
+
+    async def _fake_append(patch: dict[str, Any], *, latch_on_failure: bool = True) -> None:
+        val = patch["config_options"][0]["currentValue"]
+        src = patch["config_options_source"]
+        if src == "session_new":
+            # Fire live update while session_new journal append is awaiting.
+            live_task = asyncio.create_task(on_update(ex, live_msg))
+            live_tasks.append(live_task)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        recorded.append((src, val))
+
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+
+    await after_session_new(ex, {"sessionId": "cfg-s1", "configOptions": initial_opts})
+    assert live_tasks
+    await asyncio.gather(*live_tasks)
+
+    assert recorded == [
+        ("session_new", "initial"),
+        ("agent_update", "earlier"),
+        ("agent_update", "latest"),
+    ]
+    opts = state_of(ex).options
+    assert opts is not None
+    assert opts[0]["currentValue"] == "latest"
+
+
+@pytest.mark.asyncio
+async def test_config_option_update_rechecks_epoch_and_root_inside_journal_lock(
+    tmp_path: Path,
+) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "normal", label="lock_fence")
+    journal = _make_journal(tmp_path, "conv_lock_fence")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex._session_id = "cfg-s1"
+    appended: list[dict[str, Any]] = []
+    ready = True
+
+    async def _capture_append(patch: dict[str, Any], *, latch_on_failure: bool = True) -> None:
+        appended.append(patch)
+
+    ex.append_root_observation = _capture_append  # type: ignore[method-assign]
+    ex.report_identity_ready = lambda: ready  # type: ignore[method-assign]
+    st = state_of(ex)
+    msg_s1 = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cfg-s1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "interaction_mode", "currentValue": "stale"}],
+            },
+        },
+    }
+
+    # 1. Hold journal_lock across _reset_session_state + new root bind -> old update dropped.
+    await st.journal_lock.acquire()
+    try:
+        pending = asyncio.create_task(on_update(ex, msg_s1))
+        await asyncio.sleep(0)
+        ex._reset_session_state()
+        ex._session_id = "cfg-s2"
+    finally:
+        st.journal_lock.release()
+    assert await pending is True
+    assert appended == []
+
+    # 2. Hold journal_lock while report_identity_ready flips False -> update dropped.
+    msg_s2 = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cfg-s2",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "interaction_mode", "currentValue": "unready"}],
+            },
+        },
+    }
+    await st.journal_lock.acquire()
+    try:
+        pending2 = asyncio.create_task(on_update(ex, msg_s2))
+        await asyncio.sleep(0)
+        ready = False
+    finally:
+        st.journal_lock.release()
+    assert await pending2 is True
+    assert appended == []
+
+
+@pytest.mark.asyncio
+async def test_non_observed_startup_notification_preserves_default_model_restoration(
+    tmp_path: Path,
+) -> None:
+    cmd, record = _agent_cmd(tmp_path, "startup-model-shift")
+    ex = AcpExecutor(AcpAgentConfig(command=cmd, name="cfg-nonobs", default_model=""))
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        assert ex._initial_model == "demo-v1"
+        assert ex._active_model == "demo-v1"
+    finally:
+        await ex.close()
+
+    wire = [json.loads(line) for line in record.read_text().splitlines()]
+    set_calls = [m["params"] for m in wire if m["method"] == "session/set_config_option"]
+    assert any(c["configId"] == "model" and c["value"] == "demo-v1" for c in set_calls)
