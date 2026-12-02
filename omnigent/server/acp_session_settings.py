@@ -371,11 +371,15 @@ def filter_observation_extensions(
         if not opted_namespaces or not isinstance(raw_ext, Mapping):
             out.pop("extensions", None)
         else:
-            out["extensions"] = {
+            filtered = {
                 k: v
                 for k, v in raw_ext.items()
                 if isinstance(k, str) and namespace_of_key(k, opted_namespaces) is not None
             }
+            if filtered:
+                out["extensions"] = filtered
+            else:
+                out.pop("extensions", None)
     if settings is not None and settings.config_desired is not None:
         out["config_option_desired"] = dict(settings.config_desired)
     return out
