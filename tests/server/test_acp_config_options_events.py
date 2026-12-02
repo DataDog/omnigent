@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -278,7 +278,7 @@ async def test_stream_live_events_omits_results_on_session_new_and_agent_update(
                         if len(frames) == 3:
                             return
         finally:
-            await gen.aclose()
+            await cast(Any, gen).aclose()
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
