@@ -1,0 +1,495 @@
+"""Regression tests ensuring orphaned ACP agent requests always get a terminal reply."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
+from omnigent.inner import acp_executor as acp_executor_module
+from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete
+from tests.acp_fakes.scripted_agent import make_scripted_acp_agent
+
+
+class _RecordingBridge:
+    """Minimal stand-in for the abnormal-exit bridge seam."""
+
+    def __init__(self) -> None:
+        self.reasons: list[str] = []
+
+    async def cancel_all(self, *, reason: Literal["agent_gone"]) -> None:
+        self.reasons.append(reason)
+
+
+@pytest.mark.asyncio
+async def test_permission_pending_when_consumer_cancels_gets_cancelled_outcome(
+    tmp_path: Path,
+) -> None:
+    """Canceling mid-permission sends ACP cancelled outcome and cancels queued requests."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_perm",
+        prompt_steps=[
+            {"op": "chunk", "text": "before "},
+            {"op": "permission", "id": 601},
+            {"op": "request", "id": 602, "method": "custom/pending_behind_perm", "params": {}},
+            {"op": "wait_replies", "ids": [601, 602]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+
+    permission_started = asyncio.Event()
+    permission_cancelled = asyncio.Event()
+
+    async def block_permission(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            permission_cancelled.set()
+            raise
+
+    ex._elicitation_handler = block_permission  # type: ignore[assignment]
+
+    events: list[Any] = []
+
+    async def consume() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+
+        responses = await agent.wait_for_response_ids({601, 602})
+    finally:
+        await ex.close()
+
+    assert permission_cancelled.is_set()
+    assert len(responses[601]) == 1
+    assert responses[601][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert len(responses[602]) == 1
+    assert responses[602][0]["error"]["code"] == -32800
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_non_permission_request_pending_when_consumer_cancels_gets_32800(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling run_turn while a non-permission request is in-flight replies with -32800."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_fs",
+        fs_delegation=True,
+        prompt_steps=[
+            {
+                "op": "request",
+                "id": 701,
+                "method": "fs/read_text_file",
+                "params": {"path": "note.txt"},
+            },
+            {"op": "wait_replies", "ids": [701]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    read_started = asyncio.Event()
+
+    async def slow_fs_read(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        read_started.set()
+        await asyncio.Future()
+        return {"content": ""}
+
+    monkeypatch.setattr(ex, "_handle_fs_read", slow_fs_read)
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(read_started.wait(), timeout=2.0)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+
+        responses = await agent.wait_for_response_ids({701})
+    finally:
+        await ex.close()
+
+    assert len(responses[701]) == 1
+    assert responses[701][0]["error"]["code"] == -32800
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_reply_written_does_not_duplicate_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling once reply writing starts must not send a duplicate cancelled reply."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_after_send",
+        prompt_steps=[
+            {"op": "permission", "id": 711},
+            {"op": "wait_replies", "ids": [711]},
+            {"op": "done"},
+        ],
+    )
+    ex = agent.executor
+    orig_send = ex._send
+    consumer: asyncio.Task[None] | None = None
+
+    async def cancel_during_reply_send(msg: dict[str, Any]) -> None:
+        await orig_send(msg)
+        if msg.get("id") == 711 and "method" not in msg:
+            assert consumer is not None
+            consumer.cancel()
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(ex, "_send", cancel_during_reply_send)
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        responses = await agent.wait_for_response_ids({711})
+    finally:
+        await ex.close()
+
+    # Exactly one reply (the normal allow selection) — no duplicate cancelled outcome.
+    assert len(responses[711]) == 1
+    assert responses[711][0]["result"]["outcome"]["outcome"] == "selected"
+
+
+@pytest.mark.asyncio
+async def test_timeout_answers_queued_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timeout answers queued requests, keeps config_option_update, and calls the bridge."""
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 0.08)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="timeout_queued",
+        # Never answer session/prompt so the turn hits the idle timeout.
+        prompt_steps=[],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+
+    # Simulate the reader enqueuing a burst right as timeout teardown cancels the queue getter.
+    orig_get = ex._queue.get
+    injected = False
+
+    async def get_with_teardown_burst() -> dict[str, Any]:
+        nonlocal injected
+        try:
+            return await orig_get()
+        except asyncio.CancelledError:
+            if not injected:
+                injected = True
+                ex._queue.put_nowait(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 801,
+                        "method": "custom/pending_at_timeout",
+                        "params": {"sessionId": "scripted-session-1"},
+                    }
+                )
+                ex._queue.put_nowait(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 802,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "scripted-session-1",
+                            "options": [{"optionId": "ok", "kind": "allow_once"}],
+                        },
+                    }
+                )
+                ex._queue.put_nowait(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "scripted-session-1",
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "configOptions": [
+                                    {"id": "model", "currentValue": "timeout-model"}
+                                ],
+                            },
+                        },
+                    }
+                )
+            raise
+
+    monkeypatch.setattr(ex._queue, "get", get_with_teardown_burst)
+
+    events: list[Any] = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+        responses = await agent.wait_for_response_ids({801, 802})
+    finally:
+        await ex.close()
+
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "Timeout" in events[0].message
+    assert len(responses[801]) == 1
+    assert responses[801][0]["error"]["code"] == -32800
+    assert len(responses[802]) == 1
+    assert responses[802][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert ex._active_model == "timeout-model"
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_and_reader_error_answer_queued_requests(
+    tmp_path: Path,
+) -> None:
+    """Prompt and stdout reader errors answer queued requests and notify the bridge."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="prompt_error_queued",
+        prompt_steps=[
+            {"op": "permission", "id": 851},
+            {"op": "request", "id": 852, "method": "custom/after_perm", "params": {}},
+            {"op": "prompt_error", "code": -32000, "message": "turn failed"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+
+    async def never_answer(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        await asyncio.Future()
+        return False
+
+    ex._elicitation_handler = never_answer  # type: ignore[assignment]
+
+    events: list[Any] = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+        responses = await agent.wait_for_response_ids({851, 852})
+    finally:
+        await ex.close()
+
+    assert isinstance(events[-1], ExecutorError)
+    assert events[-1].message == "turn failed"
+    assert len(responses[851]) == 1
+    assert responses[851][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert len(responses[852]) == 1
+    assert responses[852][0]["error"]["code"] == -32800
+    assert bridge.reasons == ["agent_gone"]
+
+    # Reader error path: queued requests behind the error marker get -32800; config survives.
+    reader_agent = make_scripted_acp_agent(
+        tmp_path,
+        name="reader_error_queued",
+        prompt_steps=[],
+    )
+    rex = reader_agent.executor
+    rbridge = _RecordingBridge()
+    rex._elicitation_bridge = rbridge
+
+    orig_send = rex._send
+
+    async def inject_reader_error_on_prompt(msg: dict[str, Any]) -> None:
+        await orig_send(msg)
+        if msg.get("method") == "session/prompt":
+            rex._queue.put_nowait({"type": "error", "message": "boom"})
+            rex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 861,
+                    "method": "custom/behind_reader_error",
+                    "params": {"sessionId": "scripted-session-1"},
+                }
+            )
+            rex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "scripted-session-1",
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": [{"id": "model", "currentValue": "reader-model"}],
+                        },
+                    },
+                }
+            )
+
+    rex._send = inject_reader_error_on_prompt  # type: ignore[method-assign]
+
+    reader_events: list[Any] = []
+    try:
+        async for ev in rex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            reader_events.append(ev)
+        reader_responses = await reader_agent.wait_for_response_ids({861})
+    finally:
+        await rex.close()
+
+    assert len(reader_events) == 1
+    assert isinstance(reader_events[0], ExecutorError)
+    assert "boom" in reader_events[0].message
+    assert len(reader_responses[861]) == 1
+    assert reader_responses[861][0]["error"]["code"] == -32800
+    assert rex._active_model == "reader-model"
+    assert rbridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+async def test_eof_leaves_no_waiters(tmp_path: Path) -> None:
+    """EOF mid-permission cancels waiters, clears pending futures, and notifies the bridge."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="eof_mid_perm",
+        prompt_steps=[
+            {"op": "chunk", "text": "partial"},
+            {"op": "permission", "id": 901},
+            {"op": "request", "id": 902, "method": "custom/queued_before_eof", "params": {}},
+            {"op": "sleep", "seconds": 0.05},
+            {"op": "exit", "code": 0},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+
+    permission_started = asyncio.Event()
+    permission_cancelled = asyncio.Event()
+
+    async def block_until_eof(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            permission_cancelled.set()
+            raise
+
+    ex._elicitation_handler = block_until_eof  # type: ignore[assignment]
+
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+    events: list[Any] = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+        reader_task = ex._reader_task
+        if reader_task is not None:
+            await asyncio.wait_for(reader_task, timeout=2.0)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+        await ex.close()
+
+    assert permission_started.is_set()
+    assert permission_cancelled.is_set()
+    assert any(isinstance(ev, TextChunk) and ev.text == "partial" for ev in events)
+    assert isinstance(events[-1], ExecutorError)
+    assert "ACP process error" in events[-1].message
+    assert ex._pending == {}
+    assert ex._turn_activity_event is None
+    assert ex._queue.empty()
+    assert bridge.reasons == ["agent_gone"]
+    assert loop_errors == []
+
+
+@pytest.mark.asyncio
+async def test_normal_turn_wire_unchanged_and_skips_abnormal_exit_seam(
+    tmp_path: Path,
+) -> None:
+    """Normal completion sends the single permission reply and skips abnormal-exit seam."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="normal_path",
+        prompt_steps=[
+            {"op": "chunk", "text": "hello "},
+            {"op": "permission", "id": 951},
+            {"op": "wait_replies", "ids": [951]},
+            {"op": "chunk", "text": "world"},
+            {"op": "done"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+
+    events: list[Any] = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+        responses = await agent.wait_for_response_ids({951})
+    finally:
+        await ex.close()
+
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "hello world"
+    assert len(responses[951]) == 1
+    assert responses[951][0]["result"] == {"outcome": {"outcome": "selected", "optionId": "ok"}}
+    assert bridge.reasons == []
+
+
+@pytest.mark.asyncio
+async def test_generator_close_answers_queued_requests(tmp_path: Path) -> None:
+    """Closing the run_turn async generator early (GeneratorExit) answers queued requests."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="aclose_queued",
+        prompt_steps=[
+            {"op": "chunk", "text": "first"},
+            {"op": "permission", "id": 961},
+            {"op": "request", "id": 962, "method": "custom/behind_chunk", "params": {}},
+            {"op": "wait_replies", "ids": [961, 962]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+    assert isinstance(gen, AsyncGenerator)
+    try:
+        first = await gen.__anext__()
+        assert isinstance(first, TextChunk)
+        assert first.text == "first"
+
+        # Wait for the agent's two queued requests to arrive in the reader before closing.
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while ex._queue.qsize() < 1 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+
+        await gen.aclose()
+        responses = await agent.wait_for_response_ids({961, 962})
+    finally:
+        await ex.close()
+
+    assert len(responses[961]) == 1
+    assert responses[961][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert len(responses[962]) == 1
+    assert responses[962][0]["error"]["code"] == -32800
+    assert bridge.reasons == ["agent_gone"]
