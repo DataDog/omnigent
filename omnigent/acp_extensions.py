@@ -7,11 +7,13 @@ runner forwarding, and executor negotiation. Imports nothing from ``server/`` or
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -419,7 +421,52 @@ DEFAULT_ACP_PAYLOAD_MAX_BYTES = 512 * 1024
 DEFAULT_ACP_BLOB_WRITE_MAX_BYTES = 2 * 1024 * 1024
 MAX_EXTENSION_ENTRY_BYTES = 512 * 1024
 MAX_EXTENSION_KEYS_PER_NAMESPACE = 64
-MAX_EXTENSION_OBSERVATION_BYTES = 32 * 1024 * 1024
+MAX_EXTENSION_OBSERVATION_READ_BYTES = (
+    DEFAULT_ACP_PAYLOAD_MAX_BYTES
+    + MAX_ENTRIES * MAX_EXTENSION_KEYS_PER_NAMESPACE * MAX_EXTENSION_ENTRY_BYTES
+)
+
+_ACP_OPTED_NAMESPACES: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "_acp_opted_namespaces", default=()
+)
+
+
+def opted_namespaces_from_settings(settings: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Extract unique opted namespace prefixes from persisted ACP session settings."""
+    if not isinstance(settings, Mapping):
+        return ()
+    raw_ext = settings.get("extensions")
+    if not raw_ext:
+        return ()
+    try:
+        grants = to_grants(parse_acp_extensions(raw_ext))
+    except ValueError:
+        return ()
+    return tuple(grant.namespace for grant in grants)
+
+
+@contextmanager
+def opted_namespaces_scope(settings: Mapping[str, Any] | None) -> Iterator[tuple[str, ...]]:
+    """Bind persisted opted namespaces for the current store write transaction."""
+    namespaces = opted_namespaces_from_settings(settings)
+    token = _ACP_OPTED_NAMESPACES.set(namespaces)
+    try:
+        yield namespaces
+    finally:
+        _ACP_OPTED_NAMESPACES.reset(token)
+
+
+def extension_observation_max_bytes(
+    opted_namespaces: Sequence[str],
+    default_max: int = DEFAULT_ACP_PAYLOAD_MAX_BYTES,
+) -> int:
+    """Return the aggregate observation byte budget scaled by opted grant count."""
+    if not opted_namespaces:
+        return default_max
+    return (
+        default_max
+        + len(opted_namespaces) * MAX_EXTENSION_KEYS_PER_NAMESPACE * MAX_EXTENSION_ENTRY_BYTES
+    )
 
 
 def _has_extension_entries(field_name: str, value: object) -> bool:
@@ -436,33 +483,47 @@ def validate_acp_payload_size(
     value: object,
     payload_len: int,
     default_max: int = DEFAULT_ACP_PAYLOAD_MAX_BYTES,
+    opted_namespaces: Sequence[str] | None = None,
 ) -> None:
-    """Enforce legacy 512 KiB cap for non-extension payloads and per-key caps for extensions."""
-    if not _has_extension_entries(field_name, value):
+    """Enforce legacy 512 KiB cap unless opted grants permit per-namespace extension slots."""
+    namespaces = (
+        _ACP_OPTED_NAMESPACES.get() if opted_namespaces is None else tuple(opted_namespaces)
+    )
+    if not namespaces or not _has_extension_entries(field_name, value):
         if payload_len > default_max:
             raise ValueError("ACP report payload exceeds its established size limit")
         return
     assert isinstance(value, Mapping)
-    non_ext = {k: v for k, v in value.items() if k != "extensions"}
+    non_ext: dict[str, Any] = {k: v for k, v in value.items() if k != "extensions"}
+    unopted_ext: dict[str, Any] = {}
+    extensions = value["extensions"]
+    ns_counts: dict[str, int] = {}
+    for key, entry in extensions.items():
+        ns = namespace_of_key(key, namespaces) if isinstance(key, str) else None
+        if ns is None:
+            if isinstance(key, str):
+                unopted_ext[key] = entry
+            continue
+        ns_counts[ns] = ns_counts.get(ns, 0) + 1
+        if ns_counts[ns] > MAX_EXTENSION_KEYS_PER_NAMESPACE:
+            raise ValueError("ACP report payload exceeds its established size limit")
+        entry_bytes = json.dumps(
+            {key: entry},
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(entry_bytes) > MAX_EXTENSION_ENTRY_BYTES:
+            raise ValueError("ACP report payload exceeds its established size limit")
+    if unopted_ext:
+        non_ext["extensions"] = unopted_ext
     non_ext_bytes = json.dumps(
         non_ext, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     if len(non_ext_bytes) > default_max:
         raise ValueError("ACP report payload exceeds its established size limit")
-    extensions = value["extensions"]
-    ns_counts: dict[str, int] = {}
-    for key, entry in extensions.items():
-        if isinstance(key, str):
-            ns = key.rsplit("/", 1)[0] if "/" in key else key
-            ns_counts[ns] = ns_counts.get(ns, 0) + 1
-            if ns_counts[ns] > MAX_EXTENSION_KEYS_PER_NAMESPACE:
-                raise ValueError("ACP report payload exceeds its established size limit")
-        entry_bytes = json.dumps(
-            entry, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        if len(entry_bytes) > MAX_EXTENSION_ENTRY_BYTES:
-            raise ValueError("ACP report payload exceeds its established size limit")
-    if payload_len > MAX_EXTENSION_OBSERVATION_BYTES:
+    if payload_len > extension_observation_max_bytes(namespaces, default_max):
         raise ValueError("ACP report payload exceeds its established size limit")
 
 
@@ -470,10 +531,14 @@ def acp_blob_write_budget(
     field_name: str,
     value: object,
     default_max: int = DEFAULT_ACP_BLOB_WRITE_MAX_BYTES,
+    opted_namespaces: Sequence[str] | None = None,
 ) -> int:
-    """Return per-attempt blob write byte budget (widened only for extension observations)."""
-    if _has_extension_entries(field_name, value):
-        return max(default_max, MAX_EXTENSION_OBSERVATION_BYTES + 1024)
+    """Return per-attempt blob write byte budget (widened only for opted extension writes)."""
+    namespaces = (
+        _ACP_OPTED_NAMESPACES.get() if opted_namespaces is None else tuple(opted_namespaces)
+    )
+    if namespaces and _has_extension_entries(field_name, value):
+        return max(default_max, extension_observation_max_bytes(namespaces) + 1024)
     return default_max
 
 
@@ -482,7 +547,7 @@ def acp_payload_max_bytes(
 ) -> int:
     """Return max canonical payload bytes allowed in an ACP report artifact reference."""
     if field_name == "observation":
-        return max(default_max, MAX_EXTENSION_OBSERVATION_BYTES)
+        return max(default_max, MAX_EXTENSION_OBSERVATION_READ_BYTES)
     return default_max
 
 
@@ -559,5 +624,6 @@ merge_state = merge_acp_session_state
 check_payload = validate_acp_payload_size
 blob_budget = acp_blob_write_budget
 max_blob_bytes = acp_payload_max_bytes
+opted_scope = opted_namespaces_scope
 patch_obs = apply_observation_patch
 report_res = acp_report_result
