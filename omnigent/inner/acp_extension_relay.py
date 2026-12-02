@@ -1,0 +1,419 @@
+"""Generic ACP extension-request relay and reader-side agent-request router.
+
+Allowlisted ``_<ns>/*`` JSON-RPC requests from an ACP agent are validated,
+checked against an in-memory per-key monotonic ``seq`` watermark, durably
+appended to the session-report journal, and acknowledged inline from the
+stdout reader with ``{"persistedSeq": n}``.
+
+Pure store-side CAS helper :func:`merge_extension_observation` is re-exported
+from :mod:`omnigent.acp_extensions`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+from omnigent.acp_extensions import (
+    MAX_EXTENSION_SEQ,
+    NamespaceGrant,
+    merge_extension_observation,
+    namespace_of_key,
+)
+from omnigent.inner.acp_port import AcpClientPort
+from omnigent.inner.executor import ExecutorError, describe_exception
+
+if TYPE_CHECKING:
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+_logger = logging.getLogger(__name__)
+
+MAX_PARAMS_BYTES = 480 * 1024
+MAX_KEYS_PER_NAMESPACE = 64
+MAX_SEQ = MAX_EXTENSION_SEQ
+SLOT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+
+_OTEL_METER_NAME = "omnigent.acp_extension_relay"
+_relay_journal_bytes_total = 0
+_otel_journal_bytes_counter: Any = None
+
+
+def _get_otel_journal_bytes_counter() -> Any:
+    """Lazily obtain the OTel counter for ``acp_relay_journal_bytes``."""
+    global _otel_journal_bytes_counter
+    if _otel_journal_bytes_counter is not None:
+        return _otel_journal_bytes_counter
+    try:
+        from opentelemetry import metrics as otel_metrics
+
+        meter = otel_metrics.get_meter(_OTEL_METER_NAME)
+        _otel_journal_bytes_counter = meter.create_counter(
+            name="acp_relay_journal_bytes",
+            unit="By",
+            description="Canonical JSON bytes durably appended by the ACP extension relay",
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    return _otel_journal_bytes_counter
+
+
+def record_relay_journal_bytes(nbytes: int, *, namespace: str = "") -> None:
+    """Record canonical payload bytes durably journaled by the extension relay."""
+    global _relay_journal_bytes_total
+    if nbytes <= 0:
+        return
+    _relay_journal_bytes_total += nbytes
+    try:
+        from omnigent.runtime.telemetry import telemetry_enabled
+
+        if not telemetry_enabled():
+            return
+        counter = _get_otel_journal_bytes_counter()
+        if counter is not None:
+            attrs = {"namespace": namespace} if namespace else None
+            counter.add(nbytes, attrs)
+    except Exception:  # noqa: BLE001
+        return
+
+
+def get_relay_journal_bytes_total() -> int:
+    """Return process-local cumulative bytes recorded for ``acp_relay_journal_bytes``."""
+    return _relay_journal_bytes_total
+
+
+def store_key(method: str, slot: str | None) -> str:
+    """Derive the durable observation extension key from an ACP method and optional slot."""
+    base = method[1:] if method.startswith("_") else method
+    return f"{base}#{slot}" if slot is not None else base
+
+
+class ExtensionRelay:
+    """Reader-side handler for allowlisted ``_<ns>/*`` ACP extension requests."""
+
+    def __init__(self, port: AcpClientPort, grants: tuple[NamespaceGrant, ...]) -> None:
+        self._port = port
+        self._grants = grants
+        self._namespaces: tuple[str, ...] = tuple(grant.namespace for grant in grants)
+        self._max_seq: dict[str, int] = {}
+        self._keys_by_namespace: dict[str, set[str]] = {}
+
+    def _matched_namespace(self, method: object) -> str | None:
+        if not isinstance(method, str) or not method.startswith("_"):
+            return None
+        stripped = method[1:]
+        namespace = namespace_of_key(stripped, self._namespaces)
+        if namespace is None:
+            return None
+        if not stripped.startswith(namespace + "/") or len(stripped) <= len(namespace) + 1:
+            return None
+        return namespace
+
+    def claims(self, msg: Mapping[str, Any]) -> bool:
+        """Return True iff *msg* is a JSON-RPC request for a granted ``_<ns>/*`` method."""
+        if msg.get("id") is None:
+            return False
+        return self._matched_namespace(msg.get("method")) is not None
+
+    def reset_epoch(self) -> None:
+        """Clear per-epoch seq watermarks and namespace key sets."""
+        self._max_seq.clear()
+        self._keys_by_namespace.clear()
+
+    async def handle(self, msg: Mapping[str, Any]) -> None:
+        """Validate, CAS-check, durably append, and reply inline to one extension request."""
+        req_id = msg.get("id")
+        method = msg.get("method")
+        namespace = self._matched_namespace(method)
+        if namespace is None or not isinstance(method, str):
+            await self._port.reply_error(req_id, -32601, f"Method not found: {method!r}")
+            return
+
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                "Extension request params must be an object",
+                {"reason": "bad_envelope"},
+            )
+            return
+
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                "Extension request sessionId must be a non-empty string",
+                {"reason": "bad_session"},
+            )
+            return
+        if self._port.root_session_id is not None and session_id != self._port.root_session_id:
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                "Extension request sessionId does not match the root ACP session",
+                {"reason": "bad_session"},
+            )
+            return
+
+        seq = params.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or not (1 <= seq <= MAX_SEQ):
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                "Extension request seq must be an integer in [1, 2^53 - 1]",
+                {"reason": "bad_envelope"},
+            )
+            return
+
+        state = params.get("state")
+        if not isinstance(state, dict):
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                "Extension request state must be an object",
+                {"reason": "bad_envelope"},
+            )
+            return
+
+        slot: str | None = None
+        if "slot" in params:
+            raw_slot = params["slot"]
+            if not isinstance(raw_slot, str) or not SLOT_RE.fullmatch(raw_slot):
+                await self._port.reply_error(
+                    req_id,
+                    -32602,
+                    "Extension request slot must match ^[A-Za-z0-9._-]{1,64}$",
+                    {"reason": "bad_envelope"},
+                )
+                return
+            slot = raw_slot
+
+        try:
+            encoded = json.dumps(
+                params,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                "Extension request params are not valid JSON",
+                {"reason": "bad_envelope"},
+            )
+            return
+
+        if len(encoded) > MAX_PARAMS_BYTES:
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                f"Extension request params exceed {MAX_PARAMS_BYTES} bytes",
+                {"reason": "too_large"},
+            )
+            return
+
+        key = store_key(method, slot)
+        ns_keys = self._keys_by_namespace.get(namespace)
+        if (
+            key not in self._max_seq
+            and ns_keys is not None
+            and len(ns_keys) >= MAX_KEYS_PER_NAMESPACE
+        ):
+            await self._port.reply_error(
+                req_id,
+                -32602,
+                f"Extension namespace {namespace!r} reached max {MAX_KEYS_PER_NAMESPACE} keys",
+                {"reason": "too_many_keys"},
+            )
+            return
+
+        # Pre-bind or missing context generation: transient retryable error, never fatal.
+        if not self._port.report_identity_ready():
+            await self._port.reply_error(
+                req_id,
+                -32603,
+                "ACP session report identity is not ready",
+                {"reason": "journal_failed", "retryable": True},
+            )
+            return
+
+        current_max = self._max_seq.get(key)
+        if current_max is not None and seq <= current_max:
+            await self._port.send_raw(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"persistedSeq": current_max}}
+            )
+            self._port.note_agent_activity()
+            return
+
+        from omnigent.runtime.harnesses.session_reports import (
+            SessionReportJournalBusy,
+            SessionReportJournalError,
+        )
+
+        try:
+            await self._port.append_root_observation(
+                {"extensions": {key: {"seq": seq, "value": state}}},
+                latch_on_failure=False,
+            )
+        except SessionReportJournalBusy:
+            await self._port.reply_error(
+                req_id,
+                -32603,
+                "ACP session report journal is busy",
+                {"reason": "journal_failed", "retryable": True},
+            )
+            return
+        except SessionReportJournalError as exc:
+            self._port.fail_report_delivery(exc)
+            return
+        except RuntimeError as exc:
+            _logger.warning("ACP extension relay transient identity/channel error: %s", exc)
+            await self._port.reply_error(
+                req_id,
+                -32603,
+                "ACP session report channel is not ready",
+                {"reason": "journal_failed", "retryable": True},
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._port.fail_report_delivery(exc)
+            return
+
+        self._max_seq[key] = seq
+        self._keys_by_namespace.setdefault(namespace, set()).add(key)
+        record_relay_journal_bytes(len(encoded), namespace=namespace)
+        await self._port.send_raw(
+            {"jsonrpc": "2.0", "id": req_id, "result": {"persistedSeq": seq}}
+        )
+        self._port.note_agent_activity()
+
+
+class AgentRequestRouter:
+    """Reader-side dispatcher composing :class:`ExtensionRelay` and a reserved elicitation slot."""
+
+    def __init__(
+        self,
+        *,
+        relay: ExtensionRelay | None = None,
+        elicitation_bridge: Any | None = None,
+    ) -> None:
+        self.relay = relay
+        self.elicitation_bridge = elicitation_bridge
+
+    async def dispatch(self, msg: dict[str, Any]) -> bool:
+        """Dispatch an inbound agent request or notification; return True if claimed."""
+        if self.relay is not None and self.relay.claims(msg):
+            await self.relay.handle(msg)
+            return True
+        if self.elicitation_bridge is not None and self.elicitation_bridge.claims(msg):
+            await self.elicitation_bridge.handle(msg)
+            return True
+        return False
+
+    def reset_epoch(self) -> None:
+        """Reset per-epoch state across installed handlers."""
+        if self.relay is not None:
+            self.relay.reset_epoch()
+
+
+def build_agent_request_router(
+    port: AcpClientPort,
+    policy: SessionExtensionPolicy | None,
+) -> AgentRequestRouter | None:
+    """Build the reader-side router for opted sessions, or ``None`` for non-opted sessions."""
+    if policy is None or not policy.grants:
+        return None
+    return AgentRequestRouter(relay=ExtensionRelay(port, policy.grants), elicitation_bridge=None)
+
+
+def is_opted(policy: SessionExtensionPolicy | None) -> bool:
+    """Return True when *policy* grants at least one ACP extension namespace."""
+    return policy is not None and bool(policy.grants)
+
+
+def delivery_error_code(
+    policy: SessionExtensionPolicy | None,
+    report_failure: BaseException | None = None,
+) -> str | None:
+    """Return ``acp_extension_delivery_failed`` when an opted session latched a failure."""
+    if is_opted(policy) and report_failure is not None:
+        return "acp_extension_delivery_failed"
+    return None
+
+
+def report_failure_executor_error(
+    policy: SessionExtensionPolicy | None,
+    report_failure: BaseException | None,
+    *,
+    default_message: str,
+    default_retryable: bool,
+) -> ExecutorError:
+    """Return ``acp_extension_delivery_failed`` for opted failures, else default error."""
+    if report_failure is not None and is_opted(policy):
+        return ExecutorError(
+            message=f"ACP extension durable delivery failed: {describe_exception(report_failure)}",
+            code="acp_extension_delivery_failed",
+            retryable=False,
+        )
+    return ExecutorError(message=default_message, retryable=default_retryable)
+
+
+def reset_router(router: AgentRequestRouter | None) -> None:
+    """Reset *router* epoch state when present."""
+    if router is not None:
+        router.reset_epoch()
+
+
+def err_code(executor: Any) -> str | None:
+    """Return the opted fatal delivery error code for *executor*, or ``None``."""
+    return delivery_error_code(executor._ext_policy, executor._report_failure)
+
+
+def fatal_err(executor: Any) -> ExecutorError | None:
+    """Return an opted fatal :class:`ExecutorError` if *executor* latched a failure."""
+    if executor._report_failure is not None and is_opted(executor._ext_policy):
+        return report_failure_executor_error(
+            executor._ext_policy,
+            executor._report_failure,
+            default_message="",
+            default_retryable=False,
+        )
+    return None
+
+
+def turn_err(executor: Any, message: str, retryable: bool) -> ExecutorError:
+    """Return opted fatal delivery error or the default turn :class:`ExecutorError`."""
+    return report_failure_executor_error(
+        executor._ext_policy,
+        executor._report_failure,
+        default_message=message,
+        default_retryable=retryable,
+    )
+
+
+__all__ = [
+    "MAX_KEYS_PER_NAMESPACE",
+    "MAX_PARAMS_BYTES",
+    "MAX_SEQ",
+    "SLOT_RE",
+    "AgentRequestRouter",
+    "ExtensionRelay",
+    "build_agent_request_router",
+    "delivery_error_code",
+    "err_code",
+    "fatal_err",
+    "get_relay_journal_bytes_total",
+    "is_opted",
+    "merge_extension_observation",
+    "record_relay_journal_bytes",
+    "report_failure_executor_error",
+    "reset_router",
+    "store_key",
+    "turn_err",
+]
