@@ -425,7 +425,14 @@ async def test_server_republish_paths_preserve_acp_meta_and_persist(
         assert inflight_text.record_publish("conv_inflight", delta_1) == delta_1
         assert inflight_text.record_publish("conv_inflight", delta_2) == delta_2
         snap = inflight_text.snapshot_for("conv_inflight")
-        assert snap == [{"type": "response.output_text.delta", "delta": "Hello world"}]
+        assert snap == [
+            {
+                "type": "response.output_text.delta",
+                "delta": "Hello world",
+                "message_id": "m1",
+                "acp_meta": {"com.example/demo/actor": {"role": "lead"}},
+            }
+        ]
 
         # 3. Server SSE validator preserves acp_meta on opted frames.
         validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(delta_1)
