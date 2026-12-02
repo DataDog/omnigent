@@ -7,6 +7,7 @@ import type {
   ElicitationResolved,
   MessageDone,
   ReasoningDone,
+  SessionAcpExtensionEvent,
   SessionStatusEvent,
   SessionSupersededEvent,
   TextDelta,
@@ -310,6 +311,36 @@ describe("parseEvent — session.superseded", () => {
 
   it("returns null when the carrier conversation id is missing", () => {
     expect(parseEvent("session.superseded", { target_conversation_id: "conv_new" })).toBeNull();
+  });
+});
+
+describe("parseEvent — session.acp_extension", () => {
+  it("parses valid payloads preserving explicit nulls", () => {
+    const ev = parseEvent("session.acp_extension", {
+      conversation_id: "conv_root",
+      key: "com.example/demo/run_state",
+      seq: 7,
+      value: { phase: "plan", note: null },
+    });
+    expect(ev).toEqual({
+      type: "session_acp_extension",
+      conversationId: "conv_root",
+      key: "com.example/demo/run_state",
+      seq: 7,
+      value: { phase: "plan", note: null },
+    } satisfies SessionAcpExtensionEvent);
+  });
+
+  it("returns null on malformed payloads", () => {
+    expect(
+      parseEvent("session.acp_extension", { conversation_id: "c", key: "k", seq: 0, value: {} }),
+    ).toBeNull();
+    expect(
+      parseEvent("session.acp_extension", { conversation_id: "c", key: "k", seq: 1, value: [] }),
+    ).toBeNull();
+    expect(
+      parseEvent("session.acp_extension", { conversation_id: "c", seq: 1, value: {} }),
+    ).toBeNull();
   });
 });
 
