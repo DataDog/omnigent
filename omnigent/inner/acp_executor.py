@@ -572,6 +572,7 @@ class AcpExecutor(Executor):
         self._native_epoch: str | None = None
         self._session_report_sink: SessionReportSink | None = None
         self._standard_subagents_enabled = False
+        self._observation_enabled = False  # acp-ext: sink-decouple
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._standard_associations: dict[str, _StandardSessionAssociation] = {}
@@ -642,6 +643,10 @@ class AcpExecutor(Executor):
         # Tool names the agent can use to reach the Omnigent MCP bridge, snapshotted
         # from what session/new advertised. Empty means nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
+
+    @property  # acp-ext: sink-decouple
+    def _session_reports_enabled(self) -> bool:
+        return self._standard_subagents_enabled or self._observation_enabled
 
     def supports_session_reports(self) -> bool:
         """Whether this executor implements the trusted report-sink contract."""
@@ -728,7 +733,7 @@ class AcpExecutor(Executor):
 
     def set_session_report_sink(self, sink: SessionReportSink) -> None:
         """Attach the trusted runtime journal before ACP session setup begins."""
-        if not self._standard_subagents_enabled:
+        if not self._session_reports_enabled:  # acp-ext: sink-decouple
             raise RuntimeError(
                 "standard ACP reports require negotiated report v3 and action v2 channels"
             )
@@ -748,7 +753,7 @@ class AcpExecutor(Executor):
 
     def session_report_status(self) -> SessionReportStatus | None:
         """Expose producer health without hiding reports already saved."""
-        if not self._standard_subagents_enabled:
+        if not self._session_reports_enabled:  # acp-ext: sink-decouple
             return None
         if self._report_failure is not None:
             return SessionReportStatus(
@@ -1259,7 +1264,7 @@ class AcpExecutor(Executor):
         root_session_id = self._session_id
         sink = self._session_report_sink
         if (
-            not self._standard_subagents_enabled
+            not self._session_reports_enabled  # acp-ext: sink-decouple
             or not self._session_reports_negotiated
             or native_epoch is None
             or root_session_id is None
@@ -2174,7 +2179,9 @@ class AcpExecutor(Executor):
         """Perform the ``initialize`` handshake if not already done."""
         if self._initialized:
             return
-        if self._standard_subagents_enabled and self._session_report_sink is None:
+        if (
+            self._session_reports_enabled and self._session_report_sink is None
+        ):  # acp-ext: sink-decouple
             raise RuntimeError("standard ACP reporting requires the trusted private v3 channels")
         client_capabilities: _AcpJsonObject = {
             "fs": {
@@ -2217,7 +2224,7 @@ class AcpExecutor(Executor):
         # already authenticated via env/disk). ``_ensure_session`` reacts
         # only when ``session/new`` actually demands authentication.
         self._auth_advertisement = result if isinstance(result, dict) else {}
-        self._session_reports_negotiated = self._standard_subagents_enabled
+        self._session_reports_negotiated = self._session_reports_enabled  # acp-ext: sink-decouple
         self._initialized = True
 
     async def _authenticate(self, method_id: str) -> None:

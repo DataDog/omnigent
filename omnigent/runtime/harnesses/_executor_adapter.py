@@ -535,6 +535,9 @@ class ExecutorAdapter(HarnessApp):
             self._session_report_journal is not None
             and report_features_proven
             and action_features_proven
+            and getattr(
+                getattr(executor, "_config", None), "standard_subagents", True
+            )  # acp-ext: sink-decouple
             # A session that started parent-only (e.g. a kickoff turn without an
             # action origin) never advertised subagents, so it stays parent-only.
             and not getattr(executor, "_initialized", False)
