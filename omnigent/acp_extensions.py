@@ -228,6 +228,41 @@ def relay_enabled_by_env() -> bool:
     return os.environ.get(RELAY_KILL_SWITCH_ENV, "1").strip() != "0"
 
 
+def parse_relay_support(report_support: bool | None, info: object) -> bool:
+    """Return whether ``/v1/info`` advertises ACP extension relay support."""
+    relay_ver = info.get("acp_extension_relay_version") if isinstance(info, dict) else 0
+    return bool(
+        report_support
+        and isinstance(relay_ver, int)
+        and not isinstance(relay_ver, bool)
+        and relay_ver >= 1
+    )
+
+
+def attach_runner_acp_report_features(
+    event_body: dict[str, Any],
+    reporter: Any,
+    action_subscriber: Any,
+    *,
+    report_support: bool | None,
+    relay_support: bool | None,
+    action_origin_token: str | None,
+    action_generation: str | None,
+) -> None:
+    """Attach proven ACP report/action features to an outgoing harness event."""
+    if report_support is not True or reporter is None or not reporter.is_ready:
+        return
+    event_body["_omnigent_acp_report_features"] = filter_runner_report_features(
+        reporter.features, server_relay_supported=relay_support is True
+    )
+    if (
+        action_origin_token is not None
+        and action_subscriber is not None
+        and action_subscriber.generation == action_generation
+    ):
+        event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
+
+
 def filter_runner_report_features(
     features: Sequence[str], *, server_relay_supported: bool
 ) -> list[str]:

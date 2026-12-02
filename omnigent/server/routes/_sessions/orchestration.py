@@ -12921,17 +12921,12 @@ async def _create_session_from_existing_agent(
         labels=body.labels,
         host_registry=getattr(request.app.state, "host_registry", None),
     )
-    # acp-ext: session-settings
-    from omnigent.server.acp_session_settings import validate_session_create_acp_settings
+    from omnigent.server.acp_session_settings import (  # acp-ext: session-settings
+        validate_existing_agent_acp_settings,
+    )
 
-    acp_settings = await validate_session_create_acp_settings(
-        body,
-        selected_harness,
-        host_store=getattr(request.app.state, "host_store", None),
-        agent=agent,
-        selection_spec=selection_spec,
-        harness_override=harness_override,
-        agent_cache=agent_cache,
+    acp_settings = await validate_existing_agent_acp_settings(
+        body, selected_harness, request, agent, selection_spec, harness_override, agent_cache
     )
 
     # Git worktree options (optional). Two modes on body.git:
@@ -13157,9 +13152,7 @@ async def _create_session_from_existing_agent(
                 cost_control_mode_override=cost_control_mode_override,
                 subagent_routing_override=subagent_routing_override,
                 harness_override=harness_override,
-                acp_session_settings=acp_settings.to_dict()
-                if acp_settings is not None
-                else None,  # acp-ext: session-settings
+                acp_session_settings=acp_settings,  # acp-ext: session-settings
                 **snapshot_kwargs,
             )
             if body.sibling_source_id is not None:
