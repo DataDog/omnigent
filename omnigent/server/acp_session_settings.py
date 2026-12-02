@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.acp_extensions import (
+    advertised_option_values,
+    find_config_option,
     host_allows,
     host_report,
     namespace_of_key,
@@ -108,6 +110,47 @@ def agent_object_acp_extensions(
     return list(entry.acp_extensions)
 
 
+def validate_config_option_entry(config_id: object, value: object) -> tuple[str, str]:
+    """Validate one ACP config option key/value pair (including reserved ``model``)."""
+    if not isinstance(config_id, str) or not CONFIG_OPTION_KEY_RE.fullmatch(config_id):
+        raise OmnigentError(
+            f"Invalid acp_config_options key: {config_id!r}",
+            code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+        )
+    if config_id in RESERVED_CONFIG_OPTION_KEYS:
+        raise OmnigentError(
+            f"acp_config_options key {config_id!r} is reserved; use model_override instead",
+            code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+        )
+    if not isinstance(value, str) or not (1 <= len(value) <= MAX_CONFIG_VALUE_LEN):
+        raise OmnigentError(
+            f"acp_config_options[{config_id!r}] must be 1..{MAX_CONFIG_VALUE_LEN} chars",
+            code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
+        )
+    return config_id, value
+
+
+def validate_config_option_known(observation: object, config_id: str, value: str) -> None:
+    """Reject unknown option id or value with 422 once ``config_options`` is observed."""
+    if not isinstance(observation, Mapping):
+        return
+    raw_options = observation.get("config_options")
+    if not isinstance(raw_options, list):
+        return
+    option = find_config_option(raw_options, config_id)
+    if option is None:
+        raise OmnigentError(
+            f"Unknown ACP config option: {config_id!r}",
+            code=ErrorCode.ACP_CONFIG_OPTION_UNKNOWN,
+        )
+    allowed = advertised_option_values(option)
+    if allowed is not None and value not in allowed:
+        raise OmnigentError(
+            f"Unknown value {value!r} for ACP config option {config_id!r}",
+            code=ErrorCode.ACP_CONFIG_OPTION_UNKNOWN,
+        )
+
+
 def _validate_config_options(raw: object) -> dict[str, str]:
     """Validate ``acp_config_options`` bounds, key grammar, value length, and ``model`` lock."""
     if not isinstance(raw, Mapping):
@@ -122,22 +165,8 @@ def _validate_config_options(raw: object) -> dict[str, str]:
         )
     validated: dict[str, str] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or not CONFIG_OPTION_KEY_RE.fullmatch(key):
-            raise OmnigentError(
-                f"Invalid acp_config_options key: {key!r}",
-                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
-            )
-        if key in RESERVED_CONFIG_OPTION_KEYS:
-            raise OmnigentError(
-                f"acp_config_options key {key!r} is reserved; use model_override instead",
-                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
-            )
-        if not isinstance(value, str) or not (1 <= len(value) <= MAX_CONFIG_VALUE_LEN):
-            raise OmnigentError(
-                f"acp_config_options[{key!r}] must be 1..{MAX_CONFIG_VALUE_LEN} chars",
-                code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
-            )
-        validated[key] = value
+        valid_key, valid_value = validate_config_option_entry(key, value)
+        validated[valid_key] = valid_value
     return validated
 
 

@@ -64,6 +64,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
+from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
@@ -512,6 +513,9 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
 
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
+
+    set_desired_config_options = _acp_cfg.set_desired  # acp-ext: config-options
+    request_config_option = _acp_cfg.request_option  # acp-ext: config-options
 
     def __init__(
         self,
@@ -1246,6 +1250,8 @@ class AcpExecutor(Executor):
             )
             return True
 
+        if self._observation_enabled and await _acp_cfg.on_update(self, message):
+            return False  # acp-ext: config-options
         if not self._standard_subagents_enabled:
             return False
         self._require_standard_report_channel()
@@ -2558,6 +2564,7 @@ class AcpExecutor(Executor):
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
+        await _acp_cfg.after_session_new(self, result)  # acp-ext: config-options
         self._initial_model = self._active_model
         return self._session_id
 
@@ -3443,6 +3450,7 @@ class AcpExecutor(Executor):
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
         self._noted_config_option_updates.clear()
+        _acp_cfg.reset(self)  # acp-ext: config-options
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
