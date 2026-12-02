@@ -249,6 +249,8 @@ class SessionReportJournal(SessionReportSink):
 
     def has_bound_epoch(self) -> bool:  # acp-ext: continuity
         """Return whether any native epoch in this journal bound a native session id."""
+        if not self.path.exists():
+            return False
         with self._locked() as state:
             return any(
                 binding.native_session_id is not None for binding in state.native_epochs.values()

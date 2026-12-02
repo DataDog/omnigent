@@ -210,7 +210,7 @@ def validate_create(
                 "acp_extensions requires an ACP agent harness",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
             )
-        if host_id is not None:
+        if host_id is not None or launch_host is not None:
             report = launch_host.acp_extensions if launch_host is not None else None
             if not host_allows(report, agent_harness, parsed_extensions):
                 raise OmnigentError(
