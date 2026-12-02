@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from omnigent.acp_extensions import (
     EXTENSION_RELAY_FEATURE,
     RELAY_META_KEY,
+    NamespaceGrant,
     filter_meta,
     parse_acp_extensions,
 )
+from omnigent.inner.acp_extension_relay import ExtensionRelay, merge_extension_observation
 from omnigent.inner.acp_negotiation import (
     build_session_extension_policy,
     check_ack,
     initialize_capability_additions,
 )
+from omnigent.server.acp_session_settings import AcpSessionSettings, filter_observation_extensions
 
 _VITRINE_ENTRY = "com.datadog.vitrine/session@1"
 _VITRINE_NS = "com.datadog.vitrine/session"
@@ -50,3 +57,117 @@ def test_vitrine_namespace_golden_offer_ack_and_boundary_filter() -> None:
         [_VITRINE_NS],
     )
     assert filtered == {f"{_VITRINE_NS}/state": {"k": 1}}
+
+
+_VITRINE_ROOT_ENTRY = "com.datadog.vitrine/root@1"
+_VITRINE_ROOT_NS = "com.datadog.vitrine/root"
+
+
+class _GoldenPort:
+    def __init__(self) -> None:
+        self.appends: list[dict[str, Any]] = []
+        self.sent: list[dict[str, Any]] = []
+        self.errors: list[tuple[Any, int, str, dict[str, Any] | None]] = []
+
+    @property
+    def root_session_id(self) -> str | None:
+        return "vitrine-root-s1"
+
+    def report_identity_ready(self) -> bool:
+        return True
+
+    async def send_raw(self, payload: dict[str, Any]) -> None:
+        self.sent.append(payload)
+
+    async def reply_error(
+        self, req_id: Any, code: int, message: str, data: dict[str, Any] | None = None
+    ) -> None:
+        self.errors.append((req_id, code, message, data))
+
+    async def append_root_observation(
+        self, observation: dict[str, Any], *, latch_on_failure: bool = True
+    ) -> None:
+        assert latch_on_failure is False
+        self.appends.append(observation)
+
+    def note_agent_activity(self) -> None:
+        return None
+
+    def fail_report_delivery(self, exc: BaseException) -> None:
+        raise AssertionError(f"unexpected fatal error: {exc}")
+
+    def form_elicitation_handler(self) -> Any:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_vitrine_root_namespace_golden_relay_cas_and_lookalike_rejection() -> None:
+    """Round-trip com.datadog.vitrine/root@1 state/artifact and reject lookalike keys."""
+    assert parse_acp_extensions([_VITRINE_ROOT_ENTRY]) == (_VITRINE_ROOT_ENTRY,)
+    port = _GoldenPort()
+    relay = ExtensionRelay(port, (NamespaceGrant(namespace=_VITRINE_ROOT_NS, majors=(1,)),))
+
+    # Lookalike namespaces MUST NOT be claimed.
+    for bad_method in (
+        "_com.datadog.vitrine/rootkit/run_state",
+        "_com.datadog.vitrine/prompt/run_state",
+        "_com.datadog.other/x/run_state",
+    ):
+        assert not relay.claims({"jsonrpc": "2.0", "id": 99, "method": bad_method, "params": {}})
+
+    run_state_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": f"_{_VITRINE_ROOT_NS}/run_state",
+        "params": {
+            "sessionId": "vitrine-root-s1",
+            "seq": 10,
+            "state": {"phase": "plan", "blockedReason": None},
+        },
+    }
+    artifact_req = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": f"_{_VITRINE_ROOT_NS}/artifact",
+        "params": {
+            "sessionId": "vitrine-root-s1",
+            "seq": 1,
+            "slot": "plan",
+            "state": {"markdown": "# Plan", "error": None},
+        },
+    }
+    assert relay.claims(run_state_req)
+    assert relay.claims(artifact_req)
+    await relay.handle(run_state_req)
+    await relay.handle(artifact_req)
+    assert port.sent == [
+        {"jsonrpc": "2.0", "id": 1, "result": {"persistedSeq": 10}},
+        {"jsonrpc": "2.0", "id": 2, "result": {"persistedSeq": 1}},
+    ]
+
+    # Merge through store CAS, add lookalike keys, then filter for snapshot.
+    obs: dict[str, Any] = {}
+    for appended in port.appends:
+        merge_extension_observation(obs, appended["extensions"])
+    merge_extension_observation(
+        obs,
+        {
+            "com.datadog.vitrine/rootkit/run_state": {"seq": 1, "value": {"spoof": True}},
+            "com.datadog.vitrine/prompt/run_state": {"seq": 1, "value": {"spoof": True}},
+            "com.datadog.other/x/run_state": {"seq": 1, "value": {"spoof": True}},
+        },
+    )
+    projected = filter_observation_extensions(
+        obs, AcpSessionSettings(extensions=(_VITRINE_ROOT_ENTRY,))
+    )
+    assert projected is not None
+    assert projected["extensions"] == {
+        f"{_VITRINE_ROOT_NS}/run_state": {
+            "seq": 10,
+            "value": {"phase": "plan", "blockedReason": None},
+        },
+        f"{_VITRINE_ROOT_NS}/artifact#plan": {
+            "seq": 1,
+            "value": {"markdown": "# Plan", "error": None},
+        },
+    }
