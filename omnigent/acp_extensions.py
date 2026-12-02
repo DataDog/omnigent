@@ -414,6 +414,75 @@ def apply_runner_acp_settings(
         target_body.setdefault(key, value)
 
 
+MAX_EXTENSION_SEQ = (1 << 53) - 1
+
+
+def merge_extension_observation(current: dict[str, Any], incoming: object) -> list[str]:
+    """Merge incoming ``observation.extensions`` with per-key monotonic ``seq`` CAS.
+
+    Stores ``{"seq": seq, "value": value}`` verbatim (preserving explicit ``None``
+    values inside ``value`` and omitting any ``epoch`` field). Returns the list of
+    keys whose incoming ``seq`` strictly exceeded the stored ``seq``.
+    """
+    if not isinstance(incoming, Mapping):
+        return []
+    raw_existing = current.get("extensions")
+    merged: dict[str, Any] = dict(raw_existing) if isinstance(raw_existing, Mapping) else {}
+    applied: list[str] = []
+    for key, entry in incoming.items():
+        if not isinstance(key, str) or not key or not isinstance(entry, Mapping):
+            continue
+        seq = entry.get("seq")
+        if (
+            isinstance(seq, bool)
+            or not isinstance(seq, int)
+            or not (1 <= seq <= MAX_EXTENSION_SEQ)
+        ):
+            continue
+        value = entry.get("value")
+        if not isinstance(value, dict):
+            continue
+        existing = merged.get(key)
+        existing_seq = existing.get("seq") if isinstance(existing, Mapping) else None
+        if (
+            isinstance(existing_seq, int)
+            and not isinstance(existing_seq, bool)
+            and seq <= existing_seq
+        ):
+            continue
+        merged[key] = {"seq": seq, "value": value}
+        applied.append(key)
+    if applied:
+        current["extensions"] = merged
+    return applied
+
+
+def apply_observation_patch(
+    current_observation: dict[str, Any], observation: Mapping[str, Any]
+) -> list[str]:
+    """Apply an ACP ``observation.patch`` without mutating *observation*."""
+    if "extensions" not in observation:
+        current_observation.update(observation)
+        return []
+    applied = merge_extension_observation(current_observation, observation["extensions"])
+    for key, value in observation.items():
+        if key != "extensions":
+            current_observation[key] = value
+    return applied
+
+
+def acp_report_result(
+    association: dict[str, Any] | None,
+    item: Any,
+    extensions_applied: list[str],
+) -> dict[str, Any]:
+    """Build ``apply_acp_session_report`` result, omitting empty ``extensions_applied``."""
+    result: dict[str, Any] = {"duplicate": False, "association": association, "item": item}
+    if extensions_applied:
+        result["extensions_applied"] = extensions_applied
+    return result
+
+
 OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
 apply_acp = apply_runner_acp_settings
 create_tx = AtomicCreateTx
