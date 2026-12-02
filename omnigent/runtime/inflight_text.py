@@ -187,6 +187,7 @@ class _NativeMessage:
     forwarded: bool = False
     final_seen: bool = False
     claimed: bool = False
+    acp_meta: dict[str, Any] | None = None  # acp-ext: message-identity
 
 
 # Per-conversation, insertion-ordered mapping of message_id to streamed text.
@@ -381,6 +382,8 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                     message.last_index = index
                 if delta:
                     message.text += delta
+                if isinstance(event.get("acp_meta"), dict):  # acp-ext: message-identity
+                    message.acp_meta = copy.deepcopy(event["acp_meta"])
                 if final:
                     message.final_seen = True
                 if not delta:
@@ -560,6 +563,11 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                         "delta": text,
                         "message_id": message_id,
                         "index": message.last_index,
+                        **(
+                            {"acp_meta": copy.deepcopy(message.acp_meta)}
+                            if message.acp_meta is not None
+                            else {}
+                        ),  # acp-ext: message-identity
                     }
                 )
             if native_events:
