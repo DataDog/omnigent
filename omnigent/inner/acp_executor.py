@@ -563,6 +563,7 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id: int | None = None
         self._active_prompt_response_received = False
         self._cancel_grace_deadline: float | None = None
+        self._turn_activity_event: asyncio.Event | None = None
 
         self._session_id: str | None = None
         self._native_epoch: str | None = None
@@ -642,6 +643,12 @@ class AcpExecutor(Executor):
     def supports_session_reports(self) -> bool:
         """Whether this executor implements the trusted report-sink contract."""
         return True
+
+    def note_agent_activity(self) -> None:
+        """Signal reader-side agent activity to wake an active turn and reset its idle deadline."""
+        event = self._turn_activity_event
+        if event is not None:
+            event.set()
 
     def enable_standard_subagents(
         self, report_features: Sequence[str], action_features: Sequence[str]
@@ -3530,72 +3537,116 @@ class AcpExecutor(Executor):
 
         deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
         accumulated_text: list[str] = []
+        activity_event = asyncio.Event()
+        self._turn_activity_event = activity_event
+        getter: asyncio.Future[_AcpJsonObject] = asyncio.ensure_future(self._queue.get())
+        activity_waiter: asyncio.Task[bool] = asyncio.create_task(activity_event.wait())
 
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
-                return
-
-            # Complete only once the future is resolved AND the queue is drained,
-            # so trailing chunks aren't truncated.
-            if fut.done() and self._queue.empty():
-                try:
-                    response = fut.result()
-                except Exception as exc:
-                    logger.exception("ACP process response retrieval failed")
-                    self._reset_session_state()
-                    yield ExecutorError(message=f"ACP process error: {exc}", retryable=True)
-                    return
-                if "error" in response:
-                    error_msg = response["error"].get("message", "Unknown ACP error")
-                    if "Session not found" in error_msg:
+        try:
+            while True:
+                # Complete only once the future is resolved AND the queue is drained,
+                # so trailing chunks aren't truncated.
+                if fut.done() and not getter.done() and self._queue.empty():
+                    try:
+                        response = fut.result()
+                    except Exception as exc:
+                        logger.exception("ACP process response retrieval failed")
                         self._reset_session_state()
-                    elif self._active_prompt_request_id == req_id:
+                        yield ExecutorError(message=f"ACP process error: {exc}", retryable=True)
+                        return
+                    if "error" in response:
+                        error_msg = response["error"].get("message", "Unknown ACP error")
+                        if "Session not found" in error_msg:
+                            self._reset_session_state()
+                        elif self._active_prompt_request_id == req_id:
+                            self._active_prompt_request_id = None
+                            self._active_prompt_response_received = False
+                        yield ExecutorError(message=error_msg, retryable=True)
+                        return
+                    result = response.get("result", {}) if isinstance(response, dict) else {}
+                    usage = (
+                        self._usage_with_active_model(result) if isinstance(result, dict) else None
+                    )
+                    if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
-                    yield ExecutorError(message=error_msg, retryable=True)
+                    yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
-                result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
-                if self._active_prompt_request_id == req_id:
-                    self._active_prompt_request_id = None
-                    self._active_prompt_response_received = False
-                yield TurnComplete(response="".join(accumulated_text), usage=usage)
-                return
 
-            try:
-                notification = await asyncio.wait_for(
-                    self._queue.get(), timeout=min(remaining, 2.0)
+                if getter.done():
+                    notification = getter.result()
+                    getter = asyncio.ensure_future(self._queue.get())
+
+                    method = notification.get("method", "")
+                    params = notification.get("params", {})
+
+                    if notification.get("type") == "error":
+                        yield ExecutorError(
+                            message=(
+                                "ACP stdout reader failed: "
+                                f"{notification.get('message', 'unknown error')}"
+                            ),
+                            retryable=False,
+                        )
+                        return
+
+                    if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                        update = params.get("update", {})
+                        for event in self._handle_session_update(update):
+                            if isinstance(event, TextChunk):
+                                accumulated_text.append(event.text)
+                            yield event
+                    elif notification.get("id") is not None and notification.get("method"):
+                        # Server-initiated request (session/request_permission / fs/*):
+                        # routes through policy + elicitation. Blocks while the human decides.
+                        await self._respond_to_agent_request(notification)
+
+                    # Inbound message = progress; reset the idle deadline.
+                    deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                    continue
+
+                if not self._queue.empty():
+                    await asyncio.wait({getter}, return_when=asyncio.FIRST_COMPLETED)
+                    continue
+
+                if activity_event.is_set():
+                    activity_event.clear()
+                    if activity_waiter.done():
+                        activity_waiter = asyncio.create_task(activity_event.wait())
+                    deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                    continue
+
+                if activity_waiter.done():
+                    activity_waiter = asyncio.create_task(activity_event.wait())
+                    deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                    continue
+
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
+                    return
+
+                await asyncio.wait(
+                    {fut, getter, activity_waiter},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-            except TimeoutError:
-                continue
-
-            method = notification.get("method", "")
-            params = notification.get("params", {})
-
-            if notification.get("type") == "error":
-                yield ExecutorError(
-                    message=(
-                        f"ACP stdout reader failed: {notification.get('message', 'unknown error')}"
-                    ),
-                    retryable=False,
-                )
-                return
-
-            if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
-                update = params.get("update", {})
-                for event in self._handle_session_update(update):
-                    if isinstance(event, TextChunk):
-                        accumulated_text.append(event.text)
-                    yield event
-            elif notification.get("id") is not None and notification.get("method"):
-                # Server-initiated request (session/request_permission / fs/*):
-                # routes through policy + elicitation. Blocks while the human decides.
-                await self._respond_to_agent_request(notification)
-
-            # Inbound message = progress; reset the idle deadline.
-            deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+        finally:
+            if self._turn_activity_event is activity_event:
+                self._turn_activity_event = None
+            if getter.done():
+                if not getter.cancelled() and getter.exception() is None:
+                    self._queue.put_nowait(getter.result())
+            else:
+                getter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await getter
+            if not activity_waiter.done():
+                activity_waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await activity_waiter
+            if fut.done() and not fut.cancelled():
+                fut.exception()
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
