@@ -327,6 +327,17 @@ def runner_body_private_keys(settings: AcpSessionSettings | None) -> dict[str, A
     return keys
 
 
+async def _load_acp_session_settings(
+    conversation_store: Any,
+    session_id: str,
+) -> dict[str, Any] | None:
+    getter = getattr(conversation_store, "get_acp_session_settings", None)
+    if not callable(getter):
+        return None
+    raw = await asyncio.to_thread(getter, session_id)
+    return raw if isinstance(raw, dict) else None
+
+
 async def attach_runner_body_acp_settings(
     runner_body: dict[str, Any],
     conversation_store: ConversationStore,
@@ -336,7 +347,7 @@ async def attach_runner_body_acp_settings(
     from omnigent.acp_extensions import ACP_SESSION_SETTINGS_HEADER
 
     strip_private_acp_keys(runner_body)
-    raw = await asyncio.to_thread(conversation_store.get_acp_session_settings, session_id)
+    raw = await _load_acp_session_settings(conversation_store, session_id)
     private_keys = runner_body_private_keys(AcpSessionSettings.from_dict(raw))
     if not private_keys:
         return None
@@ -480,5 +491,5 @@ async def enrich_acp_observation(
     """Load persisted ACP session settings and apply observation filtering/enrichment."""
     if observation is None:
         return None
-    raw = await asyncio.to_thread(conversation_store.get_acp_session_settings, conversation_id)
+    raw = await _load_acp_session_settings(conversation_store, conversation_id)
     return filter_observation_extensions(observation, AcpSessionSettings.from_dict(raw))
