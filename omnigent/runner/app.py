@@ -10261,6 +10261,10 @@ def create_runner_app(
                 )
             return Response(status_code=204)
 
+        if body_type == "acp_config_option":  # acp-ext: config-options
+            return await _acp.fwd_cfg(
+                process_manager, conversation_id, body, _acp_cfg, _forward_harness_response
+            )
         if body_type == "model_change":
             harness = _session_harness_name(conversation_id)
             if harness in (
