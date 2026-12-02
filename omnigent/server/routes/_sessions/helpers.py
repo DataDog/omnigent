@@ -3388,16 +3388,12 @@ def _publish_external_output_text_delta(session_id: str, body: SessionEventInput
             "external_output_text_delta data.final must be a boolean",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.server import acp_session_settings as _acp_set  # acp-ext: message-identity
-
-    acp_meta = _acp_set.parse_external_delta_acp_meta(body.data.get("acp_meta"))
     event = OutputTextDeltaEvent(
         type="response.output_text.delta",
         delta=delta,
         message_id=message_id,
         index=index,
         final=final,
-        acp_meta=acp_meta,  # acp-ext: message-identity
     )
     session_stream.publish(session_id, event.model_dump(exclude_none=True))
 
