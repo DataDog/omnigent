@@ -1759,15 +1759,10 @@ def register_core_routes(
         )
         from omnigent.server.acp_session_settings import (  # acp-ext: session-settings
             persist_acp_session_settings,
-            validate_session_create_acp_settings,
+            validate_multipart_acp_settings,
         )
 
-        acp_settings = await validate_session_create_acp_settings(
-            parsed_metadata,
-            spec.executor.harness_kind,
-            host_store=getattr(request.app.state, "host_store", None),
-            is_multipart=True,
-        )
+        acp_settings = await validate_multipart_acp_settings(parsed_metadata, spec, request)
 
         if parsed_metadata.mcp_registry_services:
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
@@ -1909,9 +1904,8 @@ def register_core_routes(
                     result.session_id,
                     user_id=user_id,
                 )
-            await persist_acp_session_settings(
-                conversation_store, result.session_id, acp_settings
-            )  # acp-ext: session-settings
+            # acp-ext: session-settings
+            await persist_acp_session_settings(conversation_store, result.session_id, acp_settings)
             await record_profile(request, result.session_id, sandbox_profile, conversation_store)
         except Exception:
             if (

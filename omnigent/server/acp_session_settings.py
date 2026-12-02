@@ -325,6 +325,20 @@ def filter_observation_extensions(
     return out
 
 
+async def validate_multipart_acp_settings(
+    metadata: Any,
+    spec: Any,
+    request: Any,
+) -> AcpSessionSettings | None:
+    """Validate multipart session-create ACP settings."""
+    return await validate_session_create_acp_settings(
+        metadata,
+        spec.executor.harness_kind,
+        host_store=getattr(request.app.state, "host_store", None),
+        is_multipart=True,
+    )
+
+
 async def persist_acp_session_settings(
     conversation_store: ConversationStore,
     conversation_id: str,
