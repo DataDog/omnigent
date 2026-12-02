@@ -30,6 +30,10 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
+from omnigent.acp_extensions import (  # acp-ext: host-report
+    encode_host_report_field,
+    parse_host_report_lists,
+)
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_accounts import HarnessAccounts, normalize_harness_accounts
 from omnigent.harness_availability import (
@@ -334,6 +338,7 @@ class HostHelloFrame:
     installation_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    acp_extensions: dict[str, list[str]] | None = None  # acp-ext: host-report
 
 
 @dataclass
@@ -367,6 +372,7 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    acp_extensions: dict[str, list[str]] | None = None  # acp-ext: host-report
 
 
 @dataclass
@@ -1701,6 +1707,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
                 "connection_id": frame.connection_id,
+                **encode_host_report_field(frame.acp_extensions),  # acp-ext: host-report
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -1719,6 +1726,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                **encode_host_report_field(frame.acp_extensions),  # acp-ext: host-report
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -2825,6 +2833,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_nullable_str(msg, "connection_id"),
+        acp_extensions=parse_host_report_lists(msg.get("acp_extensions")),  # acp-ext: host-report
     )
 
 
@@ -2844,6 +2853,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         configured_harnesses=configured_harnesses,
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        acp_extensions=parse_host_report_lists(msg.get("acp_extensions")),  # acp-ext: host-report
     )
 
 

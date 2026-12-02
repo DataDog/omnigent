@@ -25,6 +25,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from omnigent.acp_extensions import parse_host_report_json  # acp-ext: host-report
 from omnigent.db.account_authority import require_active_account, session_account_owner_query
 from omnigent.db.db_models import (
     SqlConversationMetadata,
@@ -113,6 +114,7 @@ class Host:
     sandbox_provider: str | None = None
     sandbox_id: str | None = None
     configured_harnesses: dict[str, HarnessAvailability] | None = None
+    acp_extensions: dict[str, list[str]] | None = None  # acp-ext: host-report
     terminating_sandbox_id: str | None = None
     deleted_at: int | None = None
     account_generation: str | None = None
@@ -192,6 +194,7 @@ def _row_to_host(row: SqlHost) -> Host:
         deleted_at=row.deleted_at,
         account_generation=row.account_generation,
         configured_harnesses=_parse_configured_harnesses(row.configured_harnesses),
+        acp_extensions=parse_host_report_json(row.acp_extensions),  # acp-ext: host-report
     )
 
 
@@ -337,6 +340,7 @@ class HostStore:
         *,
         allow_host_id_reown: bool = False,
         configured_harnesses: dict[str, HarnessAvailability] | None = None,
+        acp_extensions: dict[str, list[str]] | None = None,  # acp-ext: host-report
         managed_token: str | None = None,
     ) -> Host:
         """
@@ -386,6 +390,9 @@ class HostStore:
         harnesses_json = (
             json.dumps(configured_harnesses) if configured_harnesses is not None else None
         )
+        ext_json = (
+            json.dumps(acp_extensions) if acp_extensions is not None else None
+        )  # acp-ext: host-report
 
         def write(session: Session) -> Host:
             generation = require_active_account(session, user_id)
@@ -409,6 +416,7 @@ class HostStore:
                             status=encode_host_status("online"),
                             updated_at=now,
                             configured_harnesses=harnesses_json,
+                            acp_extensions=ext_json,  # acp-ext: host-report
                         )
                     ),
                 )
@@ -441,6 +449,7 @@ class HostStore:
                 row.status = encode_host_status("online")
                 row.updated_at = now
                 row.configured_harnesses = harnesses_json
+                row.acp_extensions = ext_json  # acp-ext: host-report
                 return _row_to_host(row)
 
             # host_id is new — check whether (workspace_id, user_id, name)
@@ -457,6 +466,7 @@ class HostStore:
                     generation=generation,
                     now=now,
                     configured_harnesses_json=harnesses_json,
+                    acp_extensions_json=ext_json,  # acp-ext: host-report
                 )
                 if reowned is not None:
                     return reowned
@@ -480,6 +490,7 @@ class HostStore:
                     host_id,
                     now,
                     harnesses_json,
+                    ext_json,  # acp-ext: host-report
                 )
                 return _row_to_host(row)
 
@@ -493,6 +504,7 @@ class HostStore:
                 created_at=now,
                 updated_at=now,
                 configured_harnesses=harnesses_json,
+                acp_extensions=ext_json,  # acp-ext: host-report
             )
             session.add(row)
             return _row_to_host(row)
@@ -513,6 +525,7 @@ class HostStore:
         new_host_id: str,
         now: int,
         harnesses_json: str | None,
+        acp_extensions_json: str | None = None,  # acp-ext: host-report
     ) -> SqlHost:
         """Replace a host row's host_id while repointing its conversations.
 
@@ -590,6 +603,7 @@ class HostStore:
             sandbox_id=sandbox_id,
             terminating_sandbox_id=terminating_sandbox_id,
             configured_harnesses=harnesses_json,
+            acp_extensions=acp_extensions_json,  # acp-ext: host-report
         )
         session.add(new_row)
         session.flush()
@@ -617,6 +631,7 @@ class HostStore:
         generation: str | None,
         now: int,
         configured_harnesses_json: str | None = None,
+        acp_extensions_json: str | None = None,  # acp-ext: host-report
     ) -> Host | None:
         """Re-own an existing host_id row under a new ``(user_id, name)``.
 
@@ -668,6 +683,7 @@ class HostStore:
                 status=encode_host_status("online"),
                 updated_at=now,
                 configured_harnesses=configured_harnesses_json,
+                acp_extensions=acp_extensions_json,  # acp-ext: host-report
             )
         )
         return Host(
@@ -681,6 +697,7 @@ class HostStore:
             sandbox_provider=existing.sandbox_provider,
             sandbox_id=existing.sandbox_id,
             configured_harnesses=_parse_configured_harnesses(configured_harnesses_json),
+            acp_extensions=parse_host_report_json(acp_extensions_json),  # acp-ext: host-report
         )
 
     def set_offline(self, host_id: str, *, cancelled: Callable[[], bool] | None = None) -> None:
@@ -718,6 +735,8 @@ class HostStore:
         self,
         host_id: str,
         configured_harnesses: dict[str, HarnessAvailability],
+        *,
+        acp_extensions: dict[str, list[str]] | None = None,  # acp-ext: host-report
     ) -> None:
         """Replace a connected host's live per-harness readiness map.
 
@@ -726,6 +745,9 @@ class HostStore:
         """
         harnesses_json = json.dumps(configured_harnesses)
         updated_at = now_epoch()
+        ext_vals = (
+            {"acp_extensions": json.dumps(acp_extensions)} if acp_extensions is not None else {}
+        )  # acp-ext: host-report
 
         def write(session: Session) -> None:
             session.execute(
@@ -738,6 +760,7 @@ class HostStore:
                 .values(
                     configured_harnesses=harnesses_json,
                     updated_at=updated_at,
+                    **ext_vals,  # acp-ext: host-report
                 )
             )
 

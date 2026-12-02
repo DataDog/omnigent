@@ -430,6 +430,7 @@ def create_host_tunnel_router(
                 user_id=tunnel_owner,
                 allow_host_id_reown=allow_host_id_reown,
                 configured_harnesses=frame.configured_harnesses,
+                acp_extensions=frame.acp_extensions,  # acp-ext: host-report
                 managed_token=managed_token,
             )
             host_persisted = True
@@ -898,8 +899,11 @@ async def _receive_loop(
                 host_store.update_harness_readiness,
                 host_id,
                 frame.configured_harnesses,
+                acp_extensions=frame.acp_extensions,  # acp-ext: host-report
             )
             conn.hello.configured_harnesses = dict(frame.configured_harnesses)
+            if frame.acp_extensions is not None:  # acp-ext: host-report
+                conn.hello.acp_extensions = {k: list(v) for k, v in frame.acp_extensions.items()}
             if frame.harness_accounts is not None:
                 conn.hello.harness_accounts = dict(frame.harness_accounts)
             conn.hello.gateway_inference = (
