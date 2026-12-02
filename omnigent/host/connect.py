@@ -1409,6 +1409,7 @@ class HostProcess:
         # connection handshake. Reconnects reuse this snapshot while the live
         # refresh task keeps it current.
         self._configured_harnesses: dict[str, HarnessAvailability] | None = None
+        self._acp_extensions: dict[str, list[str]] | None = None  # acp-ext: host-report
         # Capabilities the connected server advertised on its upgrade response.
         self._server_capabilities: frozenset[str] = frozenset()
         self._harness_accounts: HarnessAccounts | None = None
@@ -4811,6 +4812,11 @@ class HostProcess:
             ],
         )
 
+    def _probe_acp_extensions(self) -> dict[str, list[str]] | None:  # acp-ext: host-report
+        from omnigent.acp_extensions import probe_host_acp_extensions
+
+        return probe_host_acp_extensions()
+
     async def _probe_configured_harnesses(
         self,
         *,
@@ -4938,6 +4944,7 @@ class HostProcess:
             )
         if self._capability_generation == generation:
             self._replace_capabilities(configured, gateway)
+            self._acp_extensions = self._probe_acp_extensions()  # acp-ext: host-report
         self._capabilities_initialized = True
 
     def _replace_capabilities(
@@ -5739,6 +5746,7 @@ class HostProcess:
             installation_id=_tel_install_id,
             capabilities=list(HOST_CAPABILITIES),
             connection_id=connection_id,
+            acp_extensions=self._acp_extensions,  # acp-ext: host-report
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -5806,6 +5814,7 @@ class HostProcess:
         """Refresh advisory capabilities without endangering the tunnel."""
         published_configured = self._configured_harnesses
         published_gateway = self._gateway_inference
+        published_acp_ext = self._acp_extensions  # acp-ext: host-report
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
@@ -5831,14 +5840,17 @@ class HostProcess:
                 next_full = now + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
                 new_configured = latest if latest is not None else configured
                 new_gateway = latest_gateway if latest_gateway is not None else gateway
+                if self._capability_generation == generation:  # acp-ext: host-report
+                    self._acp_extensions = self._probe_acp_extensions()
                 if self._capability_generation == generation and (
                     new_configured != configured or new_gateway != gateway
                 ):
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            ext_changed = self._acp_extensions != published_acp_ext  # acp-ext: host-report
             if configured is not None and (
-                configured != published_configured or gateway != published_gateway
+                configured != published_configured or gateway != published_gateway or ext_changed
             ):
                 await self._send_text(
                     ws,
@@ -5847,11 +5859,15 @@ class HostProcess:
                             configured_harnesses=configured,
                             harness_accounts=self._harness_accounts,
                             gateway_inference=gateway,
+                            acp_extensions={}
+                            if self._acp_extensions is None and published_acp_ext is not None
+                            else self._acp_extensions,  # acp-ext: host-report
                         )
                     ),
                 )
                 published_configured = configured
                 published_gateway = gateway
+                published_acp_ext = self._acp_extensions  # acp-ext: host-report
 
     def _raise_connection_error(self, frame: HostConnectionErrorFrame) -> None:
         """Raise the lifecycle exception requested by a server error frame."""

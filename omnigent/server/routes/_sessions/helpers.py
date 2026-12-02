@@ -10472,6 +10472,11 @@ def _parse_session_create_metadata(metadata: str) -> SessionCreateMetadata:
             update={"reasoning_effort": reasoning_effort, "model_override": model_override}
         )
     except (ValidationError, ValueError) as exc:
+        from omnigent.server.acp_session_settings import (
+            raise_if_acp_field_validation_error,
+        )  # acp-ext: session-settings
+
+        raise_if_acp_field_validation_error(exc)
         raise OmnigentError(
             f"invalid session metadata: {exc}",
             code=ErrorCode.INVALID_INPUT,
@@ -11379,6 +11384,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -11426,6 +11432,7 @@ def _persist_stored_session_bundle(
             project_id=metadata.project_id,
             host_id=metadata.host_id,
             created_by=created_by,
+            acp_session_settings=acp_session_settings,  # acp-ext: session-settings
             **inference_kwargs,
         )
     except ConversationNotFoundError as exc:
@@ -11479,6 +11486,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -11508,6 +11516,7 @@ def _persist_session_for_uploaded_agent(
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,
             model_override=inference_model,
+            acp_session_settings=acp_session_settings,  # acp-ext: session-settings
         )
     except IntegrityError as exc:
         raise OmnigentError(

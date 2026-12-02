@@ -35,6 +35,9 @@ from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.acp_session_settings import (  # acp-ext: agent-object
+    agent_object_acp_extensions,
+)
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
 from omnigent.server.bundles import content_bundle_location, validate_agent_bundle
@@ -150,6 +153,11 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
         # by a same-named ``omnigent run`` upload, but lets a newer
         # upload supersede the latter.
         builtin=agent.session_id is None and agent.id == builtin_agent_id(agent.name),
+        # acp-ext: agent-object
+        acp_extensions=agent_object_acp_extensions(
+            harness,
+            is_builtin=agent.session_id is None and agent.id == builtin_agent_id(agent.name),
+        ),
     )
 
 

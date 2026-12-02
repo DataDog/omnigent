@@ -1602,6 +1602,9 @@ def create_runner_app(
     app.state.sign_in_holds = _sign_in_holds
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
+    import omnigent.acp_extensions as _acp  # acp-ext: session-settings
+
+    _acp_cfg: dict[str, dict[str, Any]] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -1714,6 +1717,7 @@ def create_runner_app(
     _acp_report_connection_admissions: dict[str, str] = {}
     _acp_session_report_init_locks: dict[str, asyncio.Lock] = {}
     _acp_server_report_support: bool | None = None
+    _acp_server_relay_support: bool | None = None  # acp-ext: relay-probe
     _acp_session_action_subscribers: dict[str, AcpSessionActionSubscriber] = {}
     _acp_session_action_init_locks: dict[str, asyncio.Lock] = {}
     _acp_session_action_contexts: dict[str, dict[str, SessionActionMcpContext]] = {}
@@ -1740,7 +1744,7 @@ def create_runner_app(
 
     async def _server_supports_acp_session_reporting() -> bool:
         """Probe optional v3 report support once, defaulting to parent-only."""
-        nonlocal _acp_server_report_support
+        nonlocal _acp_server_report_support, _acp_server_relay_support  # acp-ext: relay-probe
         if _acp_server_report_support is not None:
             return _acp_server_report_support
         try:
@@ -1753,12 +1757,16 @@ def create_runner_app(
                 exc_info=True,
             )
             _acp_server_report_support = False
+            _acp_server_relay_support = False  # acp-ext: relay-probe
             return False
         _acp_server_report_support = bool(
             isinstance(info, dict)
             and info.get("background_work_reporting") is True
             and info.get("acp_session_reporting_version") == 3
         )
+        _acp_server_relay_support = _acp.parse_relay_support(
+            _acp_server_report_support, info
+        )  # acp-ext: relay-probe
         return _acp_server_report_support
 
     def _has_active_work(*, include_pane_activity: bool = True) -> bool:
@@ -4438,6 +4446,7 @@ def create_runner_app(
         # memoizing writes at the end of init.
         spec_cache_generation = _session_cache_generation(session_id)
 
+        _acp.cache_runner_acp_settings(_acp_cfg, session_id, body)  # acp-ext: session-settings
         try:
             init_context = await _load_session_init_context(
                 body,
@@ -5111,12 +5120,13 @@ def create_runner_app(
                 recovery_turn = "history_resume"
                 _begin_turn_slot(session_id)
                 _publish_turn_status(session_id, "running")
-                msg_body = {
+                msg_body: _JsonObject = {
                     "agent_id": agent_id,
                     "model": body.get("model", agent_id),
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
                 }
+                _acp.apply_acp(msg_body, _acp_cfg, session_id)  # acp-ext: session-settings
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(msg_body, session_id),
                     name=f"turn-recover-{session_id}",
@@ -5157,6 +5167,7 @@ def create_runner_app(
                         }
                     ],
                 }
+                _acp.apply_acp(recovery_body, _acp_cfg, session_id)  # acp-ext: session-settings
                 if not is_native_harness(harness_name):
                     _session_histories.setdefault(session_id, []).append(
                         {"type": "message", "role": "user", "content": recovery_body["content"]}
@@ -5524,6 +5535,7 @@ def create_runner_app(
         if _binding := _session_comment_relays.pop(session_id, None):
             _binding.relay.close()
         _session_histories.pop(session_id, None)
+        _acp_cfg.pop(session_id, None)  # acp-ext: session-settings
         _last_server_item_id.pop(session_id, None)
         _session_event_queues.pop(session_id, None)
         _session_inboxes.pop(session_id, None)
@@ -7599,7 +7611,11 @@ def create_runner_app(
         # origin handle and authenticated actor when narrowing the runner event
         # into the harness request; `_stream_message_to_harness` binds the handle
         # to this harness generation before it sends the prompt.
-        for _field in ("_omnigent_action_origin_token", "caller_user_id"):
+        for _field in (
+            "_omnigent_action_origin_token",
+            "caller_user_id",
+            *_acp.RUNNER_PRIVATE_KEYS,
+        ):  # acp-ext: session-settings
             _value = msg_body.get(_field)
             if _value is not None:
                 harness_body[_field] = _value
@@ -8917,16 +8933,15 @@ def create_runner_app(
             event_body.pop("_omnigent_acp_action_features", None)
             reporter = _acp_session_report_subscribers.get(conv_id)
             action_subscriber = _acp_session_action_subscribers.get(conv_id)
-            if (
-                _acp_server_report_support is True
-                and _action_origin_token is not None
-                and reporter is not None
-                and reporter.is_ready
-                and action_subscriber is not None
-                and action_subscriber.generation == _action_generation
-            ):
-                event_body["_omnigent_acp_report_features"] = list(reporter.features)
-                event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
+            _acp.attach_runner_acp_report_features(  # acp-ext: relay-probe
+                event_body,
+                reporter,
+                action_subscriber,
+                _acp_server_report_support,
+                _acp_server_relay_support,
+                _action_origin_token,
+                _action_generation,
+            )
             if _action_origin_token is not None:
                 event_body["_omnigent_action_origin_token"] = _action_origin_token
                 event_body["_omnigent_action_context_generation"] = _action_generation
@@ -9659,6 +9674,9 @@ def create_runner_app(
             # Only the authenticated server transport can authorize direct shell
             # execution; legacy or caller-supplied body fields confer no authority.
             body.pop("authorized_native_shell_command", None)
+            _acp.sanitize_runner_acp_event(
+                request.headers, _acp_cfg, conversation_id, body
+            )  # acp-ext: session-settings
             if request.headers.get(CODEX_SHELL_AUTHORIZED_HEADER) == "1":
                 authorized_command = shell_command_from_input(body.get("content"))
                 if authorized_command is not None:
@@ -11196,6 +11214,7 @@ def create_runner_app(
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
                     }
+                    _acp.apply_acp(msg_body, _acp_cfg, session_id)  # acp-ext: session-settings
                     _turn_task = asyncio.create_task(
                         _run_turn_bg(msg_body, session_id),
                         name=f"turn-catchup-{session_id}",

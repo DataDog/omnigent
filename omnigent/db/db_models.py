@@ -1792,6 +1792,7 @@ class SqlHost(OmnigentBase):
     deleted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Opaque; never SQL-filtered — stored compressed (CompressedText).
     configured_harnesses: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    acp_extensions: Mapped[str | None] = mapped_column(Text, nullable=True)  # acp-ext: host-report
 
     __table_args__ = (
         CheckConstraint(

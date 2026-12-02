@@ -1581,6 +1581,30 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
 
 ---
 
+### ACP Extension Error & Turn Failure Codes
+
+#### HTTP API error codes
+
+| Code | HTTP status | Meaning |
+|---|---|---|
+| `acp_extension_not_allowed` | 400 | `acp_extensions` malformed, disallowed on child/multipart/managed sessions, disabled by `OMNIGENT_ACP_EXTENSION_RELAY=0`, or not granted by the launch host / ACP agent config |
+| `acp_config_options_invalid` | 400 | `acp_config_options` exceeds bounds (>16 entries, invalid key/value), or attempts to set reserved key `model` |
+| `acp_session_not_observed` | 400 | Config-option change requested on a session that is not ACP-observed |
+| `acp_config_option_unknown` | 422 | Requested config option id or value is not advertised by the ACP agent |
+| `elicitation_already_resolved` | 409 | ACP form elicitation was already resolved or withdrawn |
+
+#### Turn failure codes (`response.failed`)
+
+| Code | Source | Meaning |
+|---|---|---|
+| `acp_extension_not_permitted` | executor | Session requested a namespace not permitted by the executing host's ACP agent config |
+| `acp_extension_relay_unavailable` | executor / runner | Server or runner does not advertise `acp-extension-relay-v1` (or kill switch is off) |
+| `acp_extension_not_acknowledged` | executor | ACP agent's `initialize` response lacked a valid version ack for a granted namespace; no `session/new` was sent |
+| `acp_extension_session_lost` | executor / adapter | Opted ACP session ended after binding an epoch; starting a fresh native epoch is refused |
+| `acp_extension_delivery_failed` | executor / runner | Durable extension state delivery failed after the journal latched a fatal error |
+
+---
+
 ## Not Yet
 
 - `PUT /api/agents/{id}` — update agent (new bundle)

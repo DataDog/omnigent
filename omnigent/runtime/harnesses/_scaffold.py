@@ -337,6 +337,8 @@ class MessageEvent(BaseModel):
         action_context_fingerprint = payload.pop("_omnigent_action_context_fingerprint", None)
         report_features = payload.pop("_omnigent_acp_report_features", None)
         action_features = payload.pop("_omnigent_acp_action_features", None)
+        acp_extensions = payload.pop("_omnigent_acp_extensions", None)  # acp-ext: session-settings
+        acp_initial_config = payload.pop("_omnigent_acp_initial_config_options", None)
         payload.pop("type", None)
         payload.pop("role", None)
         payload["input"] = payload.pop("content")
@@ -355,6 +357,13 @@ class MessageEvent(BaseModel):
             isinstance(feature, str) for feature in action_features
         ):
             request._standard_acp_action_features = tuple(action_features)
+        # acp-ext: session-settings
+        if isinstance(acp_extensions, list) and all(isinstance(e, str) for e in acp_extensions):
+            request._acp_extensions = tuple(acp_extensions)
+        if isinstance(acp_initial_config, dict) and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in acp_initial_config.items()
+        ):
+            request._acp_initial_config_options = dict(acp_initial_config)
         return request
 
 
