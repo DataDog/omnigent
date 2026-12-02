@@ -1852,3 +1852,120 @@ async def test_reader_error_blocked_write_preserves_buffered_chunks_and_non_retr
     assert "ACP stdout reader failed" in errors[0].message
     assert "simulated stdout reader crash" in errors[0].message
     assert errors[0].retryable is False
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_blocked_write_discards_prefetched_config_option_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prefetched config_option_update held by getter is discarded on fallback timeout."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="prompt_error_prefetched_config",
+        prompt_steps=[
+            {"op": "permission", "id": 1002},
+            {"op": "wait_notification", "method": "test/send_config_first_and_prompt_error"},
+            {
+                "op": "config_option_update",
+                "config_options": [{"id": "model", "currentValue": "stale-prefetched"}],
+            },
+            {"op": "chunk", "text": "partial after stale config"},
+            {"op": "request", "id": 1003, "method": "custom/stale_after_config", "params": {}},
+            {"op": "prompt_error", "code": -32000, "message": "prompt boom"},
+        ],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    permission_started = asyncio.Event()
+    child_cancelling = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def block_until_lock_held(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        permission_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            child_cancelling.set()
+            await lock_acquired.wait()
+            raise
+        return False
+
+    async def hold_write_lock() -> None:
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2.0)
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    ex._elicitation_handler = block_until_lock_held  # type: ignore[assignment]
+
+    async def trigger_error() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send(
+            {
+                "jsonrpc": "2.0",
+                "method": "test/send_config_first_and_prompt_error",
+                "params": {},
+            }
+        )
+
+    async def consume() -> list[object]:
+        return [ev async for ev in ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")]
+
+    holder = asyncio.create_task(hold_write_lock())
+    trigger_task = asyncio.create_task(trigger_error())
+    try:
+        events = await asyncio.wait_for(consume(), timeout=2.0)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
+        # Assert timeout retired the transport and dropped stale-prefetched before close().
+        assert ex._proc is None
+        assert ex._queue.empty()
+        assert ex._active_model is None
+        assert ex._config_option_ids == set()
+        assert bridge.reasons == ["agent_gone"]
+
+        release_lock.set()
+        await asyncio.wait_for(holder, timeout=2.0)
+        script_path = tmp_path / "scripted_spec_prompt_error_prefetched_config.json"
+        script_path.write_text(
+            json.dumps(
+                {
+                    "session_id": "scripted-session-2",
+                    "prompt_steps": [
+                        {"op": "chunk", "text": "replacement ok"},
+                        {"op": "done", "stop_reason": "end_turn"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        agent.log_path.write_text("", encoding="utf-8")
+        turn2_events = [
+            ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")
+        ]
+        responses = await agent.wait_for_barrier("after_prefetched_config_replacement_1002")
+    finally:
+        child_cancelling.set()
+        lock_acquired.set()
+        release_lock.set()
+        for task in (holder, trigger_task):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await ex.close()
+
+    texts = [ev.text for ev in events if isinstance(ev, TextChunk)]
+    assert texts == ["partial after stale config"]
+    errors = [ev for ev in events if isinstance(ev, ExecutorError)]
+    assert len(errors) == 1
+    assert "prompt boom" in errors[0].message
+    assert any(isinstance(ev, TextChunk) and ev.text == "replacement ok" for ev in turn2_events)
+    assert any(isinstance(ev, TurnComplete) for ev in turn2_events)
+    assert 1002 not in responses
+    assert 1003 not in responses
+    assert ex._active_model is None
+    assert ex._config_option_ids == set()
+    assert bridge.reasons == ["agent_gone"]
