@@ -416,15 +416,73 @@ def apply_runner_acp_settings(
 
 MAX_EXTENSION_SEQ = (1 << 53) - 1
 DEFAULT_ACP_PAYLOAD_MAX_BYTES = 512 * 1024
-OBSERVATION_PAYLOAD_MAX_BYTES = 2 * 1024 * 1024 - 1024
+DEFAULT_ACP_BLOB_WRITE_MAX_BYTES = 2 * 1024 * 1024
+MAX_EXTENSION_ENTRY_BYTES = 512 * 1024
+MAX_EXTENSION_KEYS_PER_NAMESPACE = 64
+MAX_EXTENSION_OBSERVATION_BYTES = 32 * 1024 * 1024
+
+
+def _has_extension_entries(field_name: str, value: object) -> bool:
+    return (
+        field_name == "observation"
+        and isinstance(value, Mapping)
+        and isinstance(value.get("extensions"), Mapping)
+        and bool(value["extensions"])
+    )
+
+
+def validate_acp_payload_size(
+    field_name: str,
+    value: object,
+    payload_len: int,
+    default_max: int = DEFAULT_ACP_PAYLOAD_MAX_BYTES,
+) -> None:
+    """Enforce legacy 512 KiB cap for non-extension payloads and per-key caps for extensions."""
+    if not _has_extension_entries(field_name, value):
+        if payload_len > default_max:
+            raise ValueError("ACP report payload exceeds its established size limit")
+        return
+    assert isinstance(value, Mapping)
+    non_ext = {k: v for k, v in value.items() if k != "extensions"}
+    non_ext_bytes = json.dumps(
+        non_ext, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    if len(non_ext_bytes) > default_max:
+        raise ValueError("ACP report payload exceeds its established size limit")
+    extensions = value["extensions"]
+    ns_counts: dict[str, int] = {}
+    for key, entry in extensions.items():
+        if isinstance(key, str):
+            ns = key.rsplit("/", 1)[0] if "/" in key else key
+            ns_counts[ns] = ns_counts.get(ns, 0) + 1
+            if ns_counts[ns] > MAX_EXTENSION_KEYS_PER_NAMESPACE:
+                raise ValueError("ACP report payload exceeds its established size limit")
+        entry_bytes = json.dumps(
+            entry, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        if len(entry_bytes) > MAX_EXTENSION_ENTRY_BYTES:
+            raise ValueError("ACP report payload exceeds its established size limit")
+    if payload_len > MAX_EXTENSION_OBSERVATION_BYTES:
+        raise ValueError("ACP report payload exceeds its established size limit")
+
+
+def acp_blob_write_budget(
+    field_name: str,
+    value: object,
+    default_max: int = DEFAULT_ACP_BLOB_WRITE_MAX_BYTES,
+) -> int:
+    """Return per-attempt blob write byte budget (widened only for extension observations)."""
+    if _has_extension_entries(field_name, value):
+        return max(default_max, MAX_EXTENSION_OBSERVATION_BYTES + 1024)
+    return default_max
 
 
 def acp_payload_max_bytes(
     field_name: str, default_max: int = DEFAULT_ACP_PAYLOAD_MAX_BYTES
 ) -> int:
-    """Return max canonical payload bytes for an ACP report blob field."""
+    """Return max canonical payload bytes allowed in an ACP report artifact reference."""
     if field_name == "observation":
-        return max(default_max, OBSERVATION_PAYLOAD_MAX_BYTES)
+        return max(default_max, MAX_EXTENSION_OBSERVATION_BYTES)
     return default_max
 
 
@@ -498,6 +556,8 @@ OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
 apply_acp = apply_runner_acp_settings
 create_tx = AtomicCreateTx
 merge_state = merge_acp_session_state
+check_payload = validate_acp_payload_size
+blob_budget = acp_blob_write_budget
 max_blob_bytes = acp_payload_max_bytes
 patch_obs = apply_observation_patch
 report_res = acp_report_result

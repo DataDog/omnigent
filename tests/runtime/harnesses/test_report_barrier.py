@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +25,8 @@ from omnigent.runtime.harnesses.session_reports import (
     SessionReportJournalBusy,
     SessionReportJournalCorrupt,
 )
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
 def _make_journal(tmp_path: Path, conv_id: str, *, bind: bool = False) -> SessionReportJournal:
@@ -110,7 +116,32 @@ def _make_req(opted: bool) -> Any:
 
 @pytest.mark.asyncio
 async def test_turn_complete_after_journal_forwarded(tmp_path: Path) -> None:
-    conv_id = "conv_barrier_ok"
+    """response.completed arrives only after real store apply + journal ack."""
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'barrier.db'}",
+        artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+    )
+    root = store.create_conversation(
+        agent_id="ag_0123456789abcdef0123456789abcdef", runner_id="runner-1"
+    )
+    conv_id = root.id
+    conn_id = hashlib.sha256(f"conn:{conv_id}".encode()).hexdigest()[:32]
+    attempt_id = store.prepare_acp_report_connection_attempt(
+        conv_id, "runner-1", "owner@example.test", conn_id
+    )
+    store.admit_acp_report_connection(
+        attempt_id,
+        SimpleNamespace(
+            runner_id="runner-1",
+            owner="owner@example.test",
+            server_connection_id=conn_id,
+            superseded=False,
+        ),
+    )
+    journal_id = hashlib.sha256(f"j:{conv_id}".encode()).hexdigest()[:32]
+    store.admit_acp_report_owner(conv_id, attempt_id, 1, journal_id)
+    store.activate_acp_report_epoch(conv_id, attempt_id, 1, journal_id, "epoch-1", 1)
+
     journal = _make_journal(tmp_path, conv_id)
     adapter = ExecutorAdapter(
         lambda: _StubTurnExecutor(journal, conv_id),
@@ -124,45 +155,70 @@ async def test_turn_complete_after_journal_forwarded(tmp_path: Path) -> None:
     adapter._session_report_conversation_id = conv_id
 
     events_timeline: list[tuple[str, float]] = []
-    progress_calls = 0
+    real_apply = store.apply_acp_session_report
+
+    def _spy_apply(**kwargs: Any) -> dict[str, Any]:
+        res = real_apply(**kwargs)
+        events_timeline.append(("store_applied", time.monotonic()))
+        return res
 
     async def _delayed_forwarder() -> None:
         while journal.snapshot(subscriber_generation="sub-1")[0] < 1:
             await asyncio.sleep(0.01)
-        await asyncio.sleep(0.30)
-        journal.get_after(0, subscriber_generation="sub-1")
-        events_timeline.append(("store_applied", time.monotonic()))
+        await asyncio.sleep(0.25)
+        batch = journal.get_after(0, subscriber_generation="sub-1")
+        for rec in batch.records:
+            operation = rec.data["operation"]
+            payload_hash = hashlib.sha256(
+                json.dumps(
+                    {"sequence": rec.sequence, "operation": operation}, sort_keys=True
+                ).encode()
+            ).hexdigest()
+            _spy_apply(
+                root_conversation_id=conv_id,
+                connection_admission_id=attempt_id,
+                runtime_incarnation=1,
+                journal_id=journal_id,
+                journal_sequence=rec.sequence,
+                epoch_ordinal=1,
+                native_epoch=rec.native_epoch,
+                ingress_sequence=rec.ingress_sequence,
+                source_id=rec.source_id,
+                payload_hash=payload_hash,
+                context_generation=rec.data["context_generation"],
+                root_native_session_id=rec.data["root_native_session_id"],
+                target_session_id=rec.data["target_session_id"],
+                parent_session_id=rec.data["parent_session_id"],
+                conversation_id=conv_id,
+                kind=rec.kind,
+                operation=operation,
+            )
         journal.ack(1, subscriber_generation="sub-1")
+        events_timeline.append(("journal_acked", time.monotonic()))
 
     ctx = _make_ctx(conv_id, "resp-1")
-
-    def _note_progress() -> None:
-        nonlocal progress_calls
-        progress_calls += 1
-
-    ctx._reset_idle_watchdog = _note_progress
-    orig_translate = adapter._translate_event
-
-    def _spy_translate(event: ExecutorEvent, turn_ctx: TurnContext) -> None:
-        if isinstance(event, TurnComplete):
-            events_timeline.append(("turn_complete_translated", time.monotonic()))
-        orig_translate(event, turn_ctx)
-
-    adapter._translate_event = _spy_translate  # type: ignore[method-assign]
     req = _make_req(opted=True)
+    obs_at_completed: dict[str, Any] | None = None
 
     fwd = asyncio.create_task(_delayed_forwarder())
     try:
-        await adapter.run_turn(req, ctx)
+        async for raw_chunk in adapter._stream_turn(req, ctx, model="demo"):
+            text = raw_chunk.decode("utf-8")
+            if "event: response.completed" in text:
+                events_timeline.append(("response_completed", time.monotonic()))
+                obs_at_completed = store.get_acp_session_observation(conv_id)
     finally:
         if not fwd.done():
             fwd.cancel()
         await asyncio.gather(fwd, return_exceptions=True)
 
     names = [name for name, _ in events_timeline]
-    assert names == ["store_applied", "turn_complete_translated"]
-    assert events_timeline[1][1] - events_timeline[0][1] < 2.0
-    assert progress_calls > 0
+    assert names == ["store_applied", "journal_acked", "response_completed"]
+    assert events_timeline[2][1] - events_timeline[0][1] < 2.0
+    assert obs_at_completed is not None
+    assert obs_at_completed["extensions"] == {
+        "com.example/demo/run_state": {"seq": 1, "value": {"ok": True}}
+    }
 
 
 @pytest.mark.asyncio
@@ -279,3 +335,80 @@ async def test_await_forwarded_retries_busy_and_propagates_corruption(
         await report_barrier.await_forwarded(
             journal, subscriber_generation="sub-1", through=1, timeout_s=1.0, poll_s=0.01
         )
+
+
+@pytest.mark.asyncio
+async def test_barrier_respects_deadline_with_slow_and_busy_snapshot_no_post_deadline_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Slow/busy snapshot must stay bounded by timeout_s and never call snapshot post-deadline."""
+    journal = _make_journal(tmp_path, "conv_slow_snap", bind=True)
+    unblock = threading.Event()
+    calls = 0
+
+    def _blocking_snapshot(*_args: Any, **_kwargs: Any) -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        unblock.wait(timeout=2.0)
+        return (1, 0)
+
+    monkeypatch.setattr(journal, "snapshot", _blocking_snapshot)
+    before = report_barrier.get_forward_timeouts_count()
+    start = time.monotonic()
+    try:
+        ok = await report_barrier.wait_turn_complete_barrier(
+            journal,
+            subscriber_generation="sub-1",
+            opted=True,
+            timeout_s=0.15,
+            poll_s=0.01,
+        )
+        elapsed = time.monotonic() - start
+    finally:
+        unblock.set()
+
+    assert ok is False
+    assert elapsed < 0.6
+    assert calls == 1
+    assert report_barrier.get_forward_timeouts_count() == before + 1
+
+    # Case 2: initial snapshot succeeds (through=3, acked=1), poll hits Busy then slow snapshot.
+    # Must log last observed watermark (acknowledged=1) with zero post-deadline snapshot calls.
+    unblock2 = threading.Event()
+    phase = 0
+    post_deadline_calls = 0
+    deadline_hit_at: list[float] = []
+
+    def _busy_then_slow(*_args: Any, **_kwargs: Any) -> tuple[int, int]:
+        nonlocal phase, post_deadline_calls
+        phase += 1
+        if deadline_hit_at and time.monotonic() > deadline_hit_at[0]:
+            post_deadline_calls += 1
+        if phase == 1:
+            return (3, 1)
+        if phase == 2:
+            raise SessionReportJournalBusy("locked")
+        unblock2.wait(timeout=2.0)
+        return (3, 1)
+
+    monkeypatch.setattr(journal, "snapshot", _busy_then_slow)
+    start2 = time.monotonic()
+    deadline_hit_at.append(start2 + 0.18)
+    try:
+        with caplog.at_level(logging.WARNING, logger=report_barrier.__name__):
+            ok2 = await report_barrier.wait_turn_complete_barrier(
+                journal,
+                subscriber_generation="sub-1",
+                opted=True,
+                timeout_s=0.18,
+                poll_s=0.01,
+            )
+        elapsed2 = time.monotonic() - start2
+    finally:
+        unblock2.set()
+
+    assert ok2 is False
+    assert elapsed2 < 0.6
+    assert post_deadline_calls == 0
+    assert phase == 3
+    assert any("through=3, acknowledged=1" in rec.message for rec in caplog.records)
