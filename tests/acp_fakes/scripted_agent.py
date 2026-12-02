@@ -1,0 +1,323 @@
+"""Scripted stdio ACP fake agent that logs every client message to JSONL.
+
+Tests pass a JSON-serializable turn script; the subprocess executes each step on
+``session/prompt`` and appends every line it reads from stdin to a JSONL file so
+tests can assert exact wire responses and ordering without mocking transport I/O.
+
+Supported step dicts inside ``prompt_steps`` (or per-turn list in ``turns``):
+- ``{"op": "chunk", "text": "..."}`` — send ``agent_message_chunk``
+- ``{"op": "config_option_update", "config_options": [...]}`` — send ``config_option_update``
+- ``{"op": "request", "id": 101, "method": "...", "params": {...}}`` — send agent request
+- ``{"op": "permission", "id": 601, "title": "shell", "options": [...]}`` — send permission ask
+- ``{"op": "wait_replies", "ids": [601]}`` — wait until client replies arrive for those ids
+- ``{"op": "wait_notification", "method": "..."}`` — wait for a client notification
+- ``{"op": "done", "stop_reason": "end_turn"}`` — answer ``session/prompt`` with a result
+- ``{"op": "prompt_error", "code": -32000, "message": "..."}`` — answer prompt with an error
+- ``{"op": "sleep", "seconds": 0.1}`` — pause before the next step
+- ``{"op": "exit", "code": 0}`` — exit immediately (triggers stdout EOF)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shlex
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+_SCRIPTED_AGENT_PROGRAM = r"""
+import json
+import sys
+import time
+
+SCRIPT_PATH = sys.argv[1]
+LOG_PATH = sys.argv[2]
+START = time.monotonic()
+
+with open(SCRIPT_PATH, encoding="utf-8") as fh:
+    SPEC = json.load(fh)
+
+SESSION_ID = SPEC.get("session_id", "scripted-session-1")
+TURNS = SPEC.get("turns") or [SPEC.get("prompt_steps", [])]
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def log_raw(raw):
+    with open(LOG_PATH, "a", encoding="utf-8") as log_fh:
+        log_fh.write(json.dumps({"t": round(time.monotonic() - START, 4), "raw": raw}) + "\n")
+        log_fh.flush()
+
+
+def run_step(step, prompt_id, sid):
+    op = step["op"]
+    if op == "chunk":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": step["text"]},
+                    },
+                },
+            }
+        )
+    elif op == "config_option_update":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": step["config_options"],
+                    },
+                },
+            }
+        )
+    elif op == "request":
+        params = dict(step.get("params") or {})
+        params.setdefault("sessionId", sid)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": step["id"],
+                "method": step["method"],
+                "params": params,
+            }
+        )
+    elif op == "permission":
+        options = step.get("options") or [
+            {"optionId": "ok", "kind": "allow_once"},
+            {"optionId": "no", "kind": "reject_once"},
+        ]
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": step["id"],
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "title": step.get("title", "shell"),
+                        "kind": step.get("kind", "execute"),
+                        "rawInput": step.get("raw_input", {"command": "echo ok"}),
+                    },
+                    "options": options,
+                },
+            }
+        )
+    elif op == "done":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": {"stopReason": step.get("stop_reason", "end_turn")},
+            }
+        )
+    elif op == "prompt_error":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "error": {
+                    "code": step.get("code", -32000),
+                    "message": step.get("message", "prompt failed"),
+                },
+            }
+        )
+    elif op == "sleep":
+        time.sleep(float(step["seconds"]))
+    elif op == "exit":
+        sys.exit(int(step.get("code", 0)))
+
+
+turn_index = 0
+active_prompt_id = None
+active_sid = SESSION_ID
+remaining_steps = []
+waiting_reply_ids = set()
+received_reply_ids = set()
+waiting_notification = None
+received_notifications = set()
+
+
+def drain_steps():
+    global remaining_steps, waiting_reply_ids, waiting_notification
+    while remaining_steps:
+        step = remaining_steps[0]
+        if step["op"] == "wait_replies":
+            needed = set(step["ids"]) - received_reply_ids
+            if needed:
+                waiting_reply_ids = needed
+                return
+            remaining_steps.pop(0)
+            continue
+        if step["op"] == "wait_notification":
+            target = step["method"]
+            if target not in received_notifications:
+                waiting_notification = target
+                return
+            remaining_steps.pop(0)
+            continue
+        remaining_steps.pop(0)
+        run_step(step, active_prompt_id, active_sid)
+
+
+for raw_line in sys.stdin:
+    raw = raw_line.rstrip("\n")
+    if not raw.strip():
+        continue
+    log_raw(raw)
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+
+    if method == "initialize":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"promptCapabilities": {"image": False}},
+                },
+            }
+        )
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": SESSION_ID}})
+    elif method == "session/prompt":
+        active_prompt_id = mid
+        active_sid = msg["params"]["sessionId"]
+        idx = min(turn_index, len(TURNS) - 1)
+        turn_index += 1
+        remaining_steps = list(TURNS[idx])
+        waiting_reply_ids = set()
+        waiting_notification = None
+        drain_steps()
+    elif mid is not None and method is None:
+        received_reply_ids.add(mid)
+        waiting_reply_ids.discard(mid)
+        if not waiting_reply_ids and waiting_notification is None:
+            drain_steps()
+    elif mid is None and method is not None:
+        received_notifications.add(method)
+        if waiting_notification == method:
+            waiting_notification = None
+            drain_steps()
+"""
+
+
+@dataclass(frozen=True)
+class ScriptedAcpAgent:
+    """Handle to a scripted fake ACP agent and its wire-capture log."""
+
+    executor: AcpExecutor
+    log_path: Path
+
+    def received(self) -> list[dict[str, Any]]:
+        """Return every JSON-RPC frame the agent received from the client, in order."""
+        if not self.log_path.exists():
+            return []
+        messages: list[dict[str, Any]] = []
+        for line in self.log_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            frame = json.loads(record["raw"])
+            frame["_t"] = record["t"]
+            messages.append(frame)
+        return messages
+
+    def responses_by_id(self) -> dict[Any, list[dict[str, Any]]]:
+        """Group client->agent JSON-RPC responses by request id (preserves duplicates)."""
+        grouped: dict[Any, list[dict[str, Any]]] = {}
+        for msg in self.received():
+            if "method" not in msg and msg.get("id") is not None:
+                grouped.setdefault(msg["id"], []).append(msg)
+        return grouped
+
+    async def wait_for_response_ids(
+        self, expected_ids: set[Any], *, timeout: float = 2.0
+    ) -> dict[Any, list[dict[str, Any]]]:
+        """Poll the agent's log until every id in *expected_ids* has been received."""
+        deadline = time.monotonic() + timeout
+        while True:
+            by_id = self.responses_by_id()
+            if expected_ids.issubset(by_id):
+                return by_id
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"Timed out waiting for replies to {sorted(expected_ids)}; "
+                    f"received {sorted(by_id)}"
+                )
+            await asyncio.sleep(0.01)
+
+    async def wait_for_barrier(
+        self, tag: str = "barrier", *, timeout: float = 2.0
+    ) -> dict[Any, list[dict[str, Any]]]:
+        """Send a FIFO sentinel notification and wait until the agent logs it."""
+        await self.executor._send(
+            {"jsonrpc": "2.0", "method": "test/barrier", "params": {"tag": tag}}
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            received = self.received()
+            if any(
+                msg.get("method") == "test/barrier"
+                and isinstance(msg.get("params"), dict)
+                and msg["params"].get("tag") == tag
+                for msg in received
+            ):
+                return self.responses_by_id()
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Timed out waiting for barrier {tag!r}")
+            await asyncio.sleep(0.01)
+
+
+def make_scripted_acp_agent(
+    tmp_path: Path,
+    *,
+    name: str = "ScriptedTest",
+    prompt_steps: list[dict[str, Any]] | None = None,
+    turns: list[list[dict[str, Any]]] | None = None,
+    session_id: str = "scripted-session-1",
+    fs_delegation: bool = False,
+) -> ScriptedAcpAgent:
+    """Create an :class:`AcpExecutor` backed by a hermetic scripted fake agent."""
+    agent_path = tmp_path / f"scripted_agent_{name}.py"
+    script_path = tmp_path / f"scripted_spec_{name}.json"
+    log_path = tmp_path / f"scripted_recv_{name}.jsonl"
+
+    agent_path.write_text(_SCRIPTED_AGENT_PROGRAM, encoding="utf-8")
+    spec: dict[str, Any] = {"session_id": session_id}
+    if turns is not None:
+        spec["turns"] = turns
+    else:
+        spec["prompt_steps"] = prompt_steps or []
+    script_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    cmd = shlex.join([sys.executable, str(agent_path), str(script_path), str(log_path)])
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command=cmd,
+            name=name,
+            omnigent_mcp=False,
+        ),
+        cwd=str(tmp_path),
+    )
+    if fs_delegation:
+        executor._fs_delegation = True
+    return ScriptedAcpAgent(executor=executor, log_path=log_path)
