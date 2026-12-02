@@ -1714,6 +1714,7 @@ def create_runner_app(
     _acp_report_connection_admissions: dict[str, str] = {}
     _acp_session_report_init_locks: dict[str, asyncio.Lock] = {}
     _acp_server_report_support: bool | None = None
+    _acp_server_relay_support: bool | None = None  # acp-ext: relay-probe
     _acp_session_action_subscribers: dict[str, AcpSessionActionSubscriber] = {}
     _acp_session_action_init_locks: dict[str, asyncio.Lock] = {}
     _acp_session_action_contexts: dict[str, dict[str, SessionActionMcpContext]] = {}
@@ -1740,7 +1741,7 @@ def create_runner_app(
 
     async def _server_supports_acp_session_reporting() -> bool:
         """Probe optional v3 report support once, defaulting to parent-only."""
-        nonlocal _acp_server_report_support
+        nonlocal _acp_server_report_support, _acp_server_relay_support  # acp-ext: relay-probe
         if _acp_server_report_support is not None:
             return _acp_server_report_support
         try:
@@ -1753,11 +1754,20 @@ def create_runner_app(
                 exc_info=True,
             )
             _acp_server_report_support = False
+            _acp_server_relay_support = False  # acp-ext: relay-probe
             return False
         _acp_server_report_support = bool(
             isinstance(info, dict)
             and info.get("background_work_reporting") is True
             and info.get("acp_session_reporting_version") == 3
+        )
+        # acp-ext: relay-probe
+        _relay_ver = info.get("acp_extension_relay_version") if isinstance(info, dict) else 0
+        _acp_server_relay_support = bool(
+            _acp_server_report_support
+            and isinstance(_relay_ver, int)
+            and not isinstance(_relay_ver, bool)
+            and _relay_ver >= 1
         )
         return _acp_server_report_support
 
@@ -8925,7 +8935,17 @@ def create_runner_app(
                 and action_subscriber is not None
                 and action_subscriber.generation == _action_generation
             ):
-                event_body["_omnigent_acp_report_features"] = list(reporter.features)
+                from omnigent.acp_extensions import (  # acp-ext: relay-probe
+                    EXTENSION_RELAY_FEATURE,
+                    relay_enabled_by_env,
+                )
+
+                _report_features = list(reporter.features)
+                if not (_acp_server_relay_support is True and relay_enabled_by_env()):
+                    _report_features = [
+                        f for f in _report_features if f != EXTENSION_RELAY_FEATURE
+                    ]
+                event_body["_omnigent_acp_report_features"] = _report_features
                 event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
             if _action_origin_token is not None:
                 event_body["_omnigent_action_origin_token"] = _action_origin_token
@@ -9659,6 +9679,12 @@ def create_runner_app(
             # Only the authenticated server transport can authorize direct shell
             # execution; legacy or caller-supplied body fields confer no authority.
             body.pop("authorized_native_shell_command", None)
+            # acp-ext: session-settings
+            from omnigent.acp_extensions import ACP_SESSION_SETTINGS_HEADER
+
+            if request.headers.get(ACP_SESSION_SETTINGS_HEADER) != "1":
+                body.pop("_omnigent_acp_extensions", None)
+                body.pop("_omnigent_acp_initial_config_options", None)
             if request.headers.get(CODEX_SHELL_AUTHORIZED_HEADER) == "1":
                 authorized_command = shell_command_from_input(body.get("content"))
                 if authorized_command is not None:

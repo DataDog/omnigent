@@ -1294,6 +1294,9 @@ class CreateResponseRequest(BaseModel):
     _session_action_context_generation: str | None = PrivateAttr(default=None)
     _standard_acp_report_features: tuple[str, ...] | None = PrivateAttr(default=None)
     _standard_acp_action_features: tuple[str, ...] | None = PrivateAttr(default=None)
+    # acp-ext: session-settings
+    _acp_extensions: tuple[str, ...] | None = PrivateAttr(default=None)
+    _acp_initial_config_options: dict[str, str] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _require_model_for_new_conversations(self) -> CreateResponseRequest:

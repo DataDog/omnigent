@@ -26,6 +26,7 @@ RELAY_API_VERSION = 1
 RELAY_META_KEY = "ai.omnigent/extensionRelay"
 EXTENSION_RELAY_FEATURE = "acp-extension-relay-v1"
 RELAY_KILL_SWITCH_ENV = "OMNIGENT_ACP_EXTENSION_RELAY"
+ACP_SESSION_SETTINGS_HEADER = "X-Omnigent-Acp-Session-Settings"
 
 
 @dataclass(frozen=True)
