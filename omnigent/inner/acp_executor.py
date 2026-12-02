@@ -153,6 +153,7 @@ class _TurnAbnormalExitBridge(Protocol):
 # cases exactly this code. Any other code surfaces raw.
 _ACP_RESOURCE_NOT_FOUND_CODE = -32002
 _ACP_REQUEST_CANCELLED_CODE = -32800
+_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS = 2.0
 _SEND_ON_WRITTEN: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
     "_acp_send_on_written", default=None
 )
@@ -598,6 +599,8 @@ class AcpExecutor(Executor):
         self._report_failure_shutdown_task: asyncio.Task[None] | None = None
         self._session_action_failure_task: asyncio.Task[None] | None = None
         self._detached_request_tasks: set[asyncio.Task[None]] = set()
+        self._abnormal_exit_tasks: set[asyncio.Task[None]] = set()
+        self._noted_config_option_updates: list[_AcpJsonObject] = []
         self._next_child_request_invocation_id = 0
         # Installed by ExecutorAdapter after report v3 and action v2 capability
         # negotiation. Child requests carry a validated immutable origin binding.
@@ -2606,7 +2609,9 @@ class AcpExecutor(Executor):
                         isinstance(update, dict)
                         and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
                     ):
-                        self._note_config_options(update.get("configOptions"))
+                        if not any(prev is item for prev in self._noted_config_option_updates):
+                            self._note_config_options(update.get("configOptions"))
+                            self._noted_config_option_updates.append(item)
                         preserved.append(item)
                 elif item.get("id") is not None and item.get("method"):
                     pending_replies.append(item)
@@ -2638,6 +2643,26 @@ class AcpExecutor(Executor):
         else:
             for item in preserved:
                 self._queue.put_nowait(item)
+
+    async def _abort_stuck_transport(self) -> None:
+        """Close stdin and terminate the agent process when abnormal-exit drain times out."""
+        proc = self._proc
+        self._reset_session_state()
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+        if proc.returncode is None:
+            with contextlib.suppress(Exception):
+                _proc.terminate_tree(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
+            except Exception:  # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    _proc.kill_tree(proc)
+        if self._proc is proc:
+            self._proc = None
 
     async def _on_turn_abnormal_exit(self) -> None:
         """Notify an attached elicitation bridge when a turn exits abnormally."""
@@ -3202,6 +3227,7 @@ class AcpExecutor(Executor):
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
+        self._noted_config_option_updates.clear()
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
@@ -3535,6 +3561,9 @@ class AcpExecutor(Executor):
         (agents often report their model right after ``session/new``) is noted
         rather than lost, so the model it names and its option id are current.
         """
+        pending_cleanups = tuple(self._abnormal_exit_tasks)
+        if pending_cleanups:
+            await asyncio.gather(*pending_cleanups, return_exceptions=True)
         while not self._queue.empty():
             try:
                 stale = self._queue.get_nowait()
@@ -3549,7 +3578,15 @@ class AcpExecutor(Executor):
                     isinstance(update, dict)
                     and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
                 ):
-                    self._note_config_options(update.get("configOptions"))
+                    already_noted = any(
+                        prev is stale for prev in self._noted_config_option_updates
+                    )
+                    if already_noted:
+                        self._noted_config_option_updates = [
+                            prev for prev in self._noted_config_option_updates if prev is not stale
+                        ]
+                    else:
+                        self._note_config_options(update.get("configOptions"))
             elif stale.get("id") is not None and stale.get("method"):
                 await self._respond_to_agent_request(stale)
 
@@ -3728,38 +3765,40 @@ class AcpExecutor(Executor):
             waiters_stopped = True
 
         turn_finished_cleanly = False
-        abnormal_exit_handled = False
-        bridge_notified = False
+        cleanup_task: asyncio.Task[None] | None = None
+
+        async def _run_abnormal_exit() -> None:
+            await _stop_waiters()
+            try:
+                await asyncio.wait_for(
+                    self._answer_queued_agent_requests(),
+                    timeout=_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "acp[%s] abnormal-exit request drain timed out after %.2fs; closing transport",
+                    self._config.name,
+                    _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+                await self._abort_stuck_transport()
+            await self._on_turn_abnormal_exit()
+
+        def _cleanup_done(task: asyncio.Task[None]) -> None:
+            self._abnormal_exit_tasks.discard(task)
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug(
+                        "acp[%s] abnormal-exit cleanup failed: %s", self._config.name, exc
+                    )
 
         async def _handle_abnormal_exit() -> None:
-            nonlocal abnormal_exit_handled, bridge_notified
-            if abnormal_exit_handled:
-                return
-            await _stop_waiters()
-            await self._answer_queued_agent_requests()
-            if not bridge_notified:
-                await self._on_turn_abnormal_exit()
-                bridge_notified = True
-            abnormal_exit_handled = True
-
-        async def _finish_abnormal_exit_in_finally() -> None:
-            nonlocal bridge_notified
-            pending_cancel: asyncio.CancelledError | None = None
-            retries = 0
-            while not abnormal_exit_handled:
-                try:
-                    await _handle_abnormal_exit()
-                except asyncio.CancelledError as exc:
-                    pending_cancel = exc
-                    retries += 1
-                    if retries >= 8:
-                        if not bridge_notified:
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await self._on_turn_abnormal_exit()
-                                bridge_notified = True
-                        break
-            if pending_cancel is not None:
-                raise pending_cancel
+            nonlocal cleanup_task
+            if cleanup_task is None:
+                cleanup_task = asyncio.create_task(_run_abnormal_exit())
+                self._abnormal_exit_tasks.add(cleanup_task)
+                cleanup_task.add_done_callback(_cleanup_done)
+            await asyncio.shield(cleanup_task)
 
         def _prompt_failed() -> bool:
             if not fut.done() or fut.cancelled():
@@ -3883,10 +3922,7 @@ class AcpExecutor(Executor):
                                 if not respond_task.done():
                                     if _prompt_failed():
                                         respond_task.cancel()
-                                        with contextlib.suppress(
-                                            asyncio.CancelledError, Exception
-                                        ):
-                                            await respond_task
+                                        await asyncio.gather(respond_task, return_exceptions=True)
                                         if not reply_sent:
                                             await self._send_cancelled_agent_reply(
                                                 notification, on_written=_mark_reply_sent
@@ -3910,8 +3946,7 @@ class AcpExecutor(Executor):
                             except (asyncio.CancelledError, GeneratorExit):
                                 if not respond_task.done():
                                     respond_task.cancel()
-                                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                                        await respond_task
+                                    await asyncio.gather(respond_task, return_exceptions=True)
                                 if not reply_sent:
                                     try:
                                         await self._send_cancelled_agent_reply(
@@ -3955,10 +3990,10 @@ class AcpExecutor(Executor):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
         finally:
-            if turn_finished_cleanly or abnormal_exit_handled:
+            if turn_finished_cleanly or (cleanup_task is not None and cleanup_task.done()):
                 await _stop_waiters()
             else:
-                await _finish_abnormal_exit_in_finally()
+                await _handle_abnormal_exit()
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
@@ -4011,6 +4046,9 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
+        pending_cleanups = tuple(self._abnormal_exit_tasks)
+        if pending_cleanups:
+            await asyncio.gather(*pending_cleanups, return_exceptions=True)
         self._cancel_detached_request_tasks()
         detached = tuple(self._detached_request_tasks)
         if detached:
