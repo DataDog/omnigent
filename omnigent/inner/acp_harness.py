@@ -51,6 +51,8 @@ Env vars read at startup:
   fully own their own system prompt — prepending Omnigent's text can cause the agent's
   internal Claude model to emit XML tool-call fragments when no MCP relay is backing the
   described tools (see ``omnigent_mcp``). Defaults to ``"1"`` (inject).
+- ``HARNESS_ACP_EXTENSIONS``: comma-separated ``namespace@major`` ACP extension grants.
+- ``HARNESS_ACP_STANDARD_SUBAGENTS``: ``"0"`` to disable advertising ``subagents``.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ import os
 
 from fastapi import FastAPI
 
+from omnigent.acp_extensions import parse_acp_extensions  # acp-ext: harness-env
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
@@ -81,6 +84,8 @@ _ENV_SESSION_ID_MODE = "HARNESS_ACP_SESSION_ID_MODE"
 _ENV_SEND_MODEL = "HARNESS_ACP_SEND_MODEL"
 _ENV_OMNIGENT_MCP = "HARNESS_ACP_OMNIGENT_MCP"
 _ENV_INJECT_SYSTEM_PROMPT = "HARNESS_ACP_INJECT_SYSTEM_PROMPT"
+_ENV_ACP_EXTENSIONS = "HARNESS_ACP_EXTENSIONS"  # acp-ext: harness-env
+_ENV_STANDARD_SUBAGENTS = "HARNESS_ACP_STANDARD_SUBAGENTS"
 _ENV_CWD = "HARNESS_ACP_CWD"
 _ENV_OS_ENV = "HARNESS_ACP_OS_ENV"
 _ENV_ENV_PASSTHROUGH = "HARNESS_ACP_ENV_PASSTHROUGH"
@@ -213,6 +218,13 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
         env_unset=_csv_names(_ENV_ENV_UNSET),
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
+        # acp-ext: harness-env
+        acp_extensions=parse_acp_extensions(
+            [p.strip() for p in raw_ext.split(",")]
+            if (raw_ext := os.environ.get(_ENV_ACP_EXTENSIONS, "").strip())
+            else None
+        ),
+        standard_subagents=_env_enabled(_ENV_STANDARD_SUBAGENTS, default=True),
     )
     return AcpExecutor(
         config=config,
