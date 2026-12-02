@@ -318,22 +318,20 @@ ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
 class AtomicCreateTx:
     """Coordinate atomic conversation + metadata/ACP-settings creation.
 
-    When *acp_session_settings* is set:
-    - Single-DB (*same_engine* is True): runs both inserts inside one write
-      transaction so no reader can observe the conversation row before its
-      ACP settings commit.
-    - Split-DB (*same_engine* is False): commits metadata (and ACP settings)
-      before inserting the conversation row, cleaning up metadata if the
-      conversation insert fails.
-    When *acp_session_settings* is None, delegates unchanged to both transactions.
+    - Single-DB (*same_engine* is True) with *acp_session_settings*: runs both
+      inserts inside one write transaction so no reader can observe the
+      conversation row before its ACP settings commit.
+    - Split-DB (*same_engine* is False) or no *acp_session_settings*: inserts
+      the conversation row first so duplicate IDs fail immediately with
+      ``ConversationAlreadyExistsError`` without overwriting or deleting an
+      existing session's metadata or conversation row; only a conversation row
+      inserted by this attempt can be discarded on a subsequent metadata error.
     """
 
     def __init__(self, store: Any, acp_session_settings: Any) -> None:
-        self._defer = acp_session_settings is not None
         self._same_engine = store._conv_engine is store._engine
+        self._defer = acp_session_settings is not None and self._same_engine
         self._row: Any = None
-        self._conv_maker: Any = None
-        self._conv_op: str = ""
         self._conv_fn: Any = None
 
     def conv(self, maker: Any, op: str, fn: Any) -> Any:
@@ -342,8 +340,6 @@ class AtomicCreateTx:
         if not self._defer:
             self._row = run_write_transaction(maker, op, fn)
             return self._row
-        self._conv_maker = maker
-        self._conv_op = op
         self._conv_fn = fn
         return None
 
@@ -353,74 +349,7 @@ class AtomicCreateTx:
         if not self._defer:
             return self._row, run_write_transaction(maker, op, fn)
         conv_fn = self._conv_fn
-        if self._same_engine:
-            return run_write_transaction(
-                maker, f"{op}_atomic", lambda sess: (conv_fn(sess), fn(sess))
-            )
-
-        class _ExistingMetaConflict(Exception):
-            pass
-
-        def _guarded_meta(sess: Any) -> Any:
-            from sqlalchemy import event as sa_event
-
-            from omnigent.db.db_models import SqlConversationMetadata
-
-            def _before_flush(s: Any, _flush_context: Any, _instances: Any) -> None:
-                if any(isinstance(obj, SqlConversationMetadata) for obj in s.deleted):
-                    raise _ExistingMetaConflict()
-
-            sa_event.listen(sess, "before_flush", _before_flush)
-            try:
-                return fn(sess)
-            finally:
-                sa_event.remove(sess, "before_flush", _before_flush)
-
-        try:
-            meta = run_write_transaction(maker, op, _guarded_meta)
-        except _ExistingMetaConflict:
-            # An existing metadata row was present; insert the conversation first so a
-            # duplicate create fails cleanly without overwriting or deleting existing state.
-            created_row = run_write_transaction(self._conv_maker, self._conv_op, conv_fn)
-            meta = run_write_transaction(maker, op, fn)
-            return created_row, meta
-        try:
-            created_row = run_write_transaction(self._conv_maker, self._conv_op, conv_fn)
-        except Exception:
-            self._cleanup_split_meta(run_write_transaction, maker, meta)
-            raise
-        return created_row, meta
-
-    @staticmethod
-    def _cleanup_split_meta(run_tx: Any, maker: Any, meta: Any) -> None:
-        from sqlalchemy import delete
-
-        from omnigent.db.db_models import SqlAgent, SqlConversationMetadata, current_workspace_id
-
-        meta_row = meta[0] if isinstance(meta, tuple) else meta
-        agent_row = meta[1] if isinstance(meta, tuple) and len(meta) > 1 else None
-        conv_id = getattr(meta_row, "id", None)
-        agent_id = getattr(agent_row, "id", None)
-        if not isinstance(conv_id, str):
-            return
-
-        def _cleanup(sess: Any) -> None:
-            ws = current_workspace_id()
-            sess.execute(
-                delete(SqlConversationMetadata).where(
-                    SqlConversationMetadata.workspace_id == ws,
-                    SqlConversationMetadata.id == conv_id,
-                )
-            )
-            if isinstance(agent_id, str):
-                sess.execute(
-                    delete(SqlAgent).where(
-                        SqlAgent.workspace_id == ws,
-                        SqlAgent.id == agent_id,
-                    )
-                )
-
-        run_tx(maker, "cleanup_orphan_acp_metadata", _cleanup)
+        return run_write_transaction(maker, f"{op}_atomic", lambda sess: (conv_fn(sess), fn(sess)))
 
 
 def decode_acp_settings(raw_session_state: str | None) -> dict[str, Any] | None:
