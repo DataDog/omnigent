@@ -1228,7 +1228,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        if len(payload) > _ACP_REPORT_PAYLOAD_MAX_BYTES:
+        if len(payload) > _acp_ext.acp_payload_max_bytes(
+            field_name, _ACP_REPORT_PAYLOAD_MAX_BYTES
+        ):  # acp-ext: relay
             raise ValueError("ACP report payload exceeds its established size limit")
         digest_bytes = hashlib.sha256(payload).digest()
         digest = digest_bytes.hex()
@@ -1321,7 +1323,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             or not isinstance(value.get("key"), str)
             or isinstance(value.get("length"), bool)
             or not isinstance(value.get("length"), int)
-            or not 0 <= value["length"] <= _ACP_REPORT_PAYLOAD_MAX_BYTES
+            or not 0
+            <= value["length"]
+            <= _acp_ext.acp_payload_max_bytes(
+                field_name, _ACP_REPORT_PAYLOAD_MAX_BYTES
+            )  # acp-ext: relay
             or not isinstance(value.get("sha256"), str)
             or len(value["sha256"]) != 64
             or any(char not in "0123456789abcdef" for char in value["sha256"])

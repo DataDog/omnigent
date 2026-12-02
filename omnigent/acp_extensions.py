@@ -415,6 +415,14 @@ def apply_runner_acp_settings(
 
 
 MAX_EXTENSION_SEQ = (1 << 53) - 1
+OBSERVATION_PAYLOAD_MAX_BYTES = 2 * 1024 * 1024 - 1024
+
+
+def acp_payload_max_bytes(field_name: str, default_max: int) -> int:
+    """Return max canonical payload bytes for an ACP report blob field."""
+    if field_name == "observation":
+        return max(default_max, OBSERVATION_PAYLOAD_MAX_BYTES)
+    return default_max
 
 
 def merge_extension_observation(current: dict[str, Any], incoming: object) -> list[str]:
