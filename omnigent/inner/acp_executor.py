@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -59,7 +60,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
@@ -144,10 +145,20 @@ _ElicitationChoiceHandler: TypeAlias = Callable[
 ]
 _ToolExecutor: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_AcpJsonObject]]
 
+
+class _TurnAbnormalExitBridge(Protocol):
+    async def cancel_all(self, *, reason: Literal["agent_gone"]) -> None: ...
+
+
 # ACP error code an agent maps to a filesystem "not found" (ENOENT) when a
 # delegated ``fs/read_text_file`` misses — the reference ACP client lib special-
 # cases exactly this code. Any other code surfaces raw.
 _ACP_RESOURCE_NOT_FOUND_CODE = -32002
+_ACP_REQUEST_CANCELLED_CODE = -32800
+_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS = 2.0
+_SEND_ON_WRITTEN: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
+    "_acp_send_on_written", default=None
+)
 
 # ACP protocol constants (JSON-RPC 2.0 method names).
 _AGENT_METHOD_INITIALIZE = "initialize"
@@ -601,6 +612,8 @@ class AcpExecutor(Executor):
         self._report_failure_shutdown_task: asyncio.Task[None] | None = None
         self._session_action_failure_task: asyncio.Task[None] | None = None
         self._detached_request_tasks: set[asyncio.Task[None]] = set()
+        self._abnormal_exit_tasks: set[asyncio.Task[None]] = set()
+        self._noted_config_option_updates: list[_AcpJsonObject] = []
         self._next_child_request_invocation_id = 0
         # Installed by ExecutorAdapter after report v3 and action v2 capability
         # negotiation. Child requests carry a validated immutable origin binding.
@@ -640,6 +653,7 @@ class AcpExecutor(Executor):
         self._policy_evaluator: _PolicyEvaluator | None = None
         self._elicitation_handler: _ElicitationHandler | None = None
         self._elicitation_choice_handler: _ElicitationChoiceHandler | None = None
+        self._elicitation_bridge: _TurnAbnormalExitBridge | None = None
         # Adapter-injected tool-execution bridge (the same ``_tool_executor``
         # attribute the SDK harnesses use); backs the Omnigent MCP relay.
         self._tool_executor: _ToolExecutor | None = None
@@ -810,6 +824,7 @@ class AcpExecutor(Executor):
         The StreamReader limit is raised to 16 MiB so a large ``session/new``
         response or tool-output line can't hit the default 64 KiB per-line cap.
         """
+        await self._await_abnormal_exit_tasks()
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
@@ -957,7 +972,9 @@ class AcpExecutor(Executor):
                         self._fail_report_delivery(
                             EOFError("ACP subprocess exited while session reporting was active")
                         )
-                    for fut in self._pending.values():
+                    pending_futs = list(self._pending.values())
+                    self._pending.clear()
+                    for fut in pending_futs:
                         if not fut.done():
                             fut.set_exception(EOFError("ACP subprocess closed stdout"))
                     break
@@ -1026,7 +1043,9 @@ class AcpExecutor(Executor):
             if self._session_reports_negotiated:
                 await self._record_transport_diagnostic("unconfirmed", "stdout_reader_error")
                 self._fail_report_delivery(exc)
-            for fut in self._pending.values():
+            pending_futs = list(self._pending.values())
+            self._pending.clear()
+            for fut in pending_futs:
                 if not fut.done():
                     fut.set_exception(exc)
             await self._queue.put({"type": "error", "message": describe_exception(exc)})
@@ -2169,9 +2188,37 @@ class AcpExecutor(Executor):
         """Write one newline-terminated JSON message to the agent's stdin."""
         assert self._proc and self._proc.stdin
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
+        on_written = _SEND_ON_WRITTEN.get()
         async with self._write_lock:
             self._proc.stdin.write(encoded)
+            if on_written is not None:
+                on_written()
             await self._proc.stdin.drain()
+
+    async def _send_with_write_callback(
+        self,
+        msg: _AcpJsonObject,
+        *,
+        on_written: Callable[[], None] | None = None,
+    ) -> None:
+        """Send *msg* and invoke *on_written* once bytes reach stdin.write()."""
+        if on_written is None:
+            await self._send(msg)
+            return
+        wrote_via_send = False
+
+        def _mark_written() -> None:
+            nonlocal wrote_via_send
+            wrote_via_send = True
+            on_written()
+
+        token = _SEND_ON_WRITTEN.set(_mark_written)
+        try:
+            await self._send(msg)
+        finally:
+            _SEND_ON_WRITTEN.reset(token)
+        if not wrote_via_send:
+            on_written()
 
     # acp-ext: port
     @property
@@ -2583,6 +2630,7 @@ class AcpExecutor(Executor):
         child_cwd: str | None = None,
         child_additional_directories: Sequence[str] | None = None,
         detached_child_action: bool = False,
+        on_reply_send: Callable[[], None] | None = None,
     ) -> None:
         """Answer a server-initiated ACP request from the agent.
 
@@ -2638,7 +2686,202 @@ class AcpExecutor(Executor):
             reply["error"] = error
         else:
             reply["result"] = result
-        await self._send(reply)
+        await self._send_with_write_callback(reply, on_written=on_reply_send)
+
+    async def _send_cancelled_agent_reply(
+        self,
+        request: _AcpJsonObject,
+        *,
+        code: int = _ACP_REQUEST_CANCELLED_CODE,
+        on_written: Callable[[], None] | None = None,
+    ) -> None:
+        """Send a terminal cancelled reply for an unanswered server-initiated request."""
+        req_id = request.get("id")
+        if req_id is None:
+            return
+        if self._proc is None or self._proc.returncode is not None or self._proc.stdin is None:
+            return
+        if self._proc.stdin.is_closing():
+            return
+        method = request.get("method", "")
+        if method == _AGENT_REQUEST_REQUEST_PERMISSION:
+            reply: _AcpJsonObject = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"outcome": {"outcome": "cancelled"}},
+            }
+        else:
+            reply = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": code, "message": "Request cancelled"},
+            }
+        try:
+            await self._send_with_write_callback(reply, on_written=on_written)
+        except (
+            BrokenPipeError,
+            ConnectionResetError,
+            OSError,
+            RuntimeError,
+            AssertionError,
+        ) as exc:
+            logger.debug(
+                "acp[%s] skipped cancelled reply for %s id=%s (transport closed): %s",
+                self._config.name,
+                method,
+                req_id,
+                exc,
+            )
+
+    def _requeue_front(self, items: Sequence[_AcpJsonObject]) -> None:
+        """Place *items* at the front of ``_queue`` while preserving FIFO order."""
+        if not items:
+            return
+        existing: list[_AcpJsonObject] = []
+        while not self._queue.empty():
+            try:
+                existing.append(self._queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        for item in items:
+            self._queue.put_nowait(item)
+        for item in existing:
+            self._queue.put_nowait(item)
+
+    async def _answer_queued_agent_requests(
+        self, *, code: int = _ACP_REQUEST_CANCELLED_CODE
+    ) -> None:
+        """Drain queued agent requests with cancelled replies while preserving config updates."""
+        preserved: list[_AcpJsonObject] = []
+        pending_replies: deque[_AcpJsonObject] = deque()
+
+        def _collect_from_queue() -> None:
+            while not self._queue.empty():
+                try:
+                    item = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                if item.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                    params = item.get("params")
+                    update = params.get("update") if isinstance(params, dict) else None
+                    if (
+                        isinstance(update, dict)
+                        and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                    ):
+                        preserved.append(item)
+                elif item.get("id") is not None and item.get("method"):
+                    pending_replies.append(item)
+
+        try:
+            while True:
+                _collect_from_queue()
+                if not pending_replies:
+                    break
+                req = pending_replies.popleft()
+                reply_written = False
+
+                def _mark_written() -> None:
+                    nonlocal reply_written
+                    reply_written = True
+
+                try:
+                    await self._send_cancelled_agent_reply(
+                        req, code=code, on_written=_mark_written
+                    )
+                except asyncio.CancelledError:
+                    if not reply_written:
+                        pending_replies.appendleft(req)
+                    raise
+        except asyncio.CancelledError:
+            _collect_from_queue()
+            self._requeue_front([*pending_replies, *preserved])
+            raise
+        else:
+            for item in preserved:
+                if not any(prev is item for prev in self._noted_config_option_updates):
+                    params = item.get("params")
+                    update = params.get("update") if isinstance(params, dict) else None
+                    if isinstance(update, dict):
+                        self._note_config_options(update.get("configOptions"))
+                        self._noted_config_option_updates.append(item)
+                self._queue.put_nowait(item)
+
+    async def _await_abnormal_exit_tasks(self) -> None:
+        """Join abnormal-exit cleanup tasks via shield so caller cancel keeps them alive."""
+        while True:
+            pending = tuple(task for task in self._abnormal_exit_tasks if not task.done())
+            if not pending:
+                return
+            for task in pending:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(task)
+
+    async def _abort_stuck_transport(self, *, preserve_turn_events: bool = False) -> None:
+        """Retire readers, terminate the agent, and discard dead-transport queued frames."""
+        proc = self._proc
+        reader_task = self._reader_task
+        stderr_task = self._stderr_task
+        self._reader_task = None
+        self._stderr_task = None
+        if reader_task is not None and not reader_task.done():
+            reader_task.cancel()
+            await asyncio.gather(reader_task, return_exceptions=True)
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+        if proc is not None:
+            if proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    _proc.terminate_tree(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001
+                    with contextlib.suppress(Exception):
+                        _proc.kill_tree(proc)
+            if self._proc is proc:
+                self._proc = None
+        pending_futs = list(self._pending.values())
+        self._pending.clear()
+        for fut in pending_futs:
+            if not fut.done():
+                fut.set_exception(
+                    EOFError("ACP transport closed after abnormal-exit drain timeout")
+                )
+        self._reset_session_state()
+        self._config_option_ids.clear()
+        self._model_config_option_id = None
+        self._active_model = None
+        preserved_events: list[_AcpJsonObject] = []
+        while not self._queue.empty():
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not preserve_turn_events or not isinstance(item, dict):
+                continue
+            if item.get("type") == "error":
+                preserved_events.append(item)
+            elif item.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                params = item.get("params")
+                update = params.get("update") if isinstance(params, dict) else None
+                if (
+                    isinstance(update, dict)
+                    and update.get("sessionUpdate") != _UPDATE_CONFIG_OPTION
+                ):
+                    preserved_events.append(item)
+        for item in preserved_events:
+            self._queue.put_nowait(item)
+
+    async def _on_turn_abnormal_exit(self) -> None:
+        """Notify an attached elicitation bridge when a turn exits abnormally."""
+        bridge = self._elicitation_bridge
+        if bridge is not None:
+            await bridge.cancel_all(reason="agent_gone")
 
     async def _validate_detached_action_origin(self) -> None:
         """Revalidate the captured root and child access before detached work."""
@@ -3199,6 +3442,7 @@ class AcpExecutor(Executor):
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
+        self._noted_config_option_updates.clear()
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
@@ -3532,6 +3776,7 @@ class AcpExecutor(Executor):
         (agents often report their model right after ``session/new``) is noted
         rather than lost, so the model it names and its option id are current.
         """
+        await self._await_abnormal_exit_tasks()
         while not self._queue.empty():
             try:
                 stale = self._queue.get_nowait()
@@ -3546,7 +3791,15 @@ class AcpExecutor(Executor):
                     isinstance(update, dict)
                     and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
                 ):
-                    self._note_config_options(update.get("configOptions"))
+                    already_noted = any(
+                        prev is stale for prev in self._noted_config_option_updates
+                    )
+                    if already_noted:
+                        self._noted_config_option_updates = [
+                            prev for prev in self._noted_config_option_updates if prev is not stale
+                        ]
+                    else:
+                        self._note_config_options(update.get("configOptions"))
             elif stale.get("id") is not None and stale.get("method"):
                 await self._respond_to_agent_request(stale)
 
@@ -3591,6 +3844,7 @@ class AcpExecutor(Executor):
         from omnigent.inner.acp_negotiation import AcpExtensionError  # acp-ext: negotiation
 
         try:
+            await self._await_abnormal_exit_tasks()
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             await self._ensure_initialized()
@@ -3693,102 +3947,195 @@ class AcpExecutor(Executor):
         self._active_prompt_response_received = False
         self._cancel_grace_deadline = None
 
-        await self._send(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": _AGENT_METHOD_SESSION_PROMPT,
-                "params": {
-                    "sessionId": session_id,
-                    "prompt": prompt_blocks,
-                    "_meta": {_META_INPUT_ITEM_ID: input_item_id},
-                },
-            }
-        )
-        self._report_prompt_started = True
-
-        deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
-        accumulated_text: list[str] = []
-        activity_event = asyncio.Event()
-        self._turn_activity_event = activity_event
-        getter: asyncio.Future[_AcpJsonObject] = asyncio.ensure_future(self._queue.get())
-        activity_waiter: asyncio.Task[bool] = asyncio.create_task(activity_event.wait())
+        activity_event: asyncio.Event | None = None
+        getter: asyncio.Future[_AcpJsonObject] | None = None
+        activity_waiter: asyncio.Task[bool] | None = None
         waiters_stopped = False
+        fut_callback_attached = False
+        getter_restored = False
 
         async def _stop_waiters() -> None:
-            nonlocal waiters_stopped
+            nonlocal waiters_stopped, fut_callback_attached, getter_restored
             if waiters_stopped:
                 return
-            waiters_stopped = True
-            if self._turn_activity_event is activity_event:
+            if activity_event is not None and self._turn_activity_event is activity_event:
                 self._turn_activity_event = None
             if fut.done():
                 if not fut.cancelled():
                     fut.exception()
-            else:
+            elif not fut_callback_attached:
+                fut_callback_attached = True
                 # Consume any delayed EOF/reader error if this turn already exited.
                 fut.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             pending_cancels: list[asyncio.Future[Any]] = []
-            if getter.done():
-                if not getter.cancelled() and getter.exception() is None:
-                    # Restore the prefetched item to the front of _queue to preserve FIFO order.
-                    prefetched = getter.result()
-                    pending_items: list[_AcpJsonObject] = []
-                    while not self._queue.empty():
-                        try:
-                            pending_items.append(self._queue.get_nowait())
-                        except asyncio.QueueEmpty:
-                            break
-                    self._queue.put_nowait(prefetched)
-                    for item in pending_items:
-                        self._queue.put_nowait(item)
-            else:
-                getter.cancel()
-                pending_cancels.append(getter)
-            if not activity_waiter.done():
+            if getter is not None:
+                if getter.done():
+                    if (
+                        not getter_restored
+                        and not getter.cancelled()
+                        and getter.exception() is None
+                    ):
+                        getter_restored = True
+                        # Restore prefetched item to front of _queue to preserve FIFO order.
+                        self._requeue_front([getter.result()])
+                else:
+                    getter.cancel()
+                    pending_cancels.append(getter)
+            if activity_waiter is not None and not activity_waiter.done():
                 activity_waiter.cancel()
                 pending_cancels.append(activity_waiter)
             if pending_cancels:
                 await asyncio.gather(*pending_cancels, return_exceptions=True)
+            waiters_stopped = True
+
+        turn_finished_cleanly = False
+        cleanup_task: asyncio.Task[None] | None = None
+        fallback_abort_task: asyncio.Task[None] | None = None
+
+        async def _run_abnormal_exit() -> None:
+            await _stop_waiters()
+            if fallback_abort_task is not None and not fallback_abort_task.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(fallback_abort_task)
+            try:
+                await asyncio.wait_for(
+                    self._answer_queued_agent_requests(),
+                    timeout=_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "acp[%s] abnormal-exit request drain timed out after %.2fs; closing transport",
+                    self._config.name,
+                    _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+                await self._abort_stuck_transport()
+            await self._on_turn_abnormal_exit()
+
+        def _cleanup_done(task: asyncio.Task[None]) -> None:
+            self._abnormal_exit_tasks.discard(task)
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug(
+                        "acp[%s] abnormal-exit cleanup failed: %s", self._config.name, exc
+                    )
+
+        async def _handle_abnormal_exit() -> None:
+            nonlocal cleanup_task
+            if cleanup_task is None:
+                cleanup_task = asyncio.create_task(_run_abnormal_exit())
+                self._abnormal_exit_tasks.add(cleanup_task)
+                cleanup_task.add_done_callback(_cleanup_done)
+            await asyncio.shield(cleanup_task)
+
+        async def _send_bounded_cancelled_reply(
+            req: _AcpJsonObject, *, on_written: Callable[[], None]
+        ) -> None:
+            nonlocal getter, fallback_abort_task
+            try:
+                await asyncio.wait_for(
+                    self._send_cancelled_agent_reply(req, on_written=on_written),
+                    timeout=_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "acp[%s] prompt-error fallback reply timed out after %.2fs; closing transport",
+                    self._config.name,
+                    _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+                on_written()
+                prev_getter = getter
+                getter = None
+
+                async def _retire_getter_and_abort() -> None:
+                    if prev_getter is not None:
+                        if prev_getter.done():
+                            if not prev_getter.cancelled() and prev_getter.exception() is None:
+                                self._requeue_front([prev_getter.result()])
+                        else:
+                            prev_getter.cancel()
+                            await asyncio.gather(prev_getter, return_exceptions=True)
+                            if not prev_getter.cancelled() and prev_getter.exception() is None:
+                                self._requeue_front([prev_getter.result()])
+                    await self._abort_stuck_transport(preserve_turn_events=True)
+
+                abort_task = asyncio.create_task(_retire_getter_and_abort())
+                fallback_abort_task = abort_task
+                self._abnormal_exit_tasks.add(abort_task)
+                abort_task.add_done_callback(_cleanup_done)
+                await asyncio.shield(abort_task)
+                getter = asyncio.ensure_future(self._queue.get())
+
+        def _prompt_failed() -> bool:
+            if not fut.done() or fut.cancelled():
+                return False
+            if fut.exception() is not None:
+                return True
+            result_msg = fut.result()
+            return isinstance(result_msg, dict) and "error" in result_msg
+
+        async def _finish_failed_prompt() -> ExecutorError:
+            try:
+                response = fut.result()
+            except Exception as exc:
+                logger.exception("ACP process response retrieval failed")
+                self._reset_session_state()
+                await _handle_abnormal_exit()
+                return _acp_relay.report_failure_executor_error(  # acp-ext: relay
+                    self._ext_policy,
+                    self._report_failure,
+                    default_message=f"ACP process error: {exc}",
+                    default_retryable=True,
+                )
+            error_msg = response["error"].get("message", "Unknown ACP error")
+            if "Session not found" in error_msg:
+                self._reset_session_state()
+            elif self._active_prompt_request_id == req_id:
+                self._active_prompt_request_id = None
+                self._active_prompt_response_received = False
+            await _handle_abnormal_exit()
+            from omnigent.inner.acp_negotiation import (  # acp-ext: continuity
+                should_preserve_opted_session,
+            )
+
+            return ExecutorError(
+                message=error_msg,
+                retryable=True,
+                preserve_session=should_preserve_opted_session(
+                    self._ext_policy, error_msg, self._proc, self._reader_task
+                ),
+            )
 
         try:
+            await self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": _AGENT_METHOD_SESSION_PROMPT,
+                    "params": {
+                        "sessionId": session_id,
+                        "prompt": prompt_blocks,
+                        "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                    },
+                }
+            )
+            self._report_prompt_started = True
+
+            deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+            accumulated_text: list[str] = []
+            activity_event = asyncio.Event()
+            self._turn_activity_event = activity_event
+            getter = asyncio.ensure_future(self._queue.get())
+            activity_waiter = asyncio.create_task(activity_event.wait())
+
             while True:
                 # Complete only once the future is resolved AND the queue is drained,
                 # so trailing chunks aren't truncated.
                 if fut.done() and not getter.done() and self._queue.empty():
-                    try:
-                        response = fut.result()
-                    except Exception as exc:
-                        logger.exception("ACP process response retrieval failed")
-                        self._reset_session_state()
-                        await _stop_waiters()
-                        yield _acp_relay.report_failure_executor_error(  # acp-ext: relay
-                            self._ext_policy,
-                            self._report_failure,
-                            default_message=f"ACP process error: {exc}",
-                            default_retryable=True,
-                        )
+                    if _prompt_failed():
+                        yield await _finish_failed_prompt()
                         return
-                    if "error" in response:
-                        error_msg = response["error"].get("message", "Unknown ACP error")
-                        if "Session not found" in error_msg:
-                            self._reset_session_state()
-                        elif self._active_prompt_request_id == req_id:
-                            self._active_prompt_request_id = None
-                            self._active_prompt_response_received = False
-                        await _stop_waiters()
-                        from omnigent.inner.acp_negotiation import (  # acp-ext: continuity
-                            should_preserve_opted_session,
-                        )
-
-                        yield ExecutorError(
-                            message=error_msg,
-                            retryable=True,
-                            preserve_session=should_preserve_opted_session(
-                                self._ext_policy, error_msg, self._proc, self._reader_task
-                            ),
-                        )
-                        return
+                    response = fut.result()
                     result = response.get("result", {}) if isinstance(response, dict) else {}
                     usage = (
                         self._usage_with_active_model(result) if isinstance(result, dict) else None
@@ -3803,6 +4150,7 @@ class AcpExecutor(Executor):
                     if err is not None:
                         yield err
                         return
+                    turn_finished_cleanly = True
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
 
@@ -3814,7 +4162,7 @@ class AcpExecutor(Executor):
                     params = notification.get("params", {})
 
                     if notification.get("type") == "error":
-                        await _stop_waiters()
+                        await _handle_abnormal_exit()
                         yield ExecutorError(
                             message=(
                                 "ACP stdout reader failed: "
@@ -3836,7 +4184,69 @@ class AcpExecutor(Executor):
                     elif notification.get("id") is not None and notification.get("method"):
                         # Server-initiated request (session/request_permission / fs/*):
                         # routes through policy + elicitation. Blocks while the human decides.
-                        await self._respond_to_agent_request(notification)
+                        reply_sent = False
+
+                        def _mark_reply_sent() -> None:
+                            nonlocal reply_sent
+                            reply_sent = True
+
+                        if _prompt_failed():
+                            try:
+                                await _send_bounded_cancelled_reply(
+                                    notification, on_written=_mark_reply_sent
+                                )
+                            except (asyncio.CancelledError, GeneratorExit):
+                                if not reply_sent:
+                                    self._requeue_front([notification])
+                                raise
+                        else:
+                            respond_task: asyncio.Task[None] = asyncio.create_task(
+                                self._respond_to_agent_request(
+                                    notification,
+                                    on_reply_send=_mark_reply_sent,
+                                )
+                            )
+                            try:
+                                if not fut.done():
+                                    await asyncio.wait(
+                                        {respond_task, fut},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                if not respond_task.done():
+                                    if _prompt_failed():
+                                        respond_task.cancel()
+                                        await asyncio.gather(respond_task, return_exceptions=True)
+                                        if not reply_sent:
+                                            await _send_bounded_cancelled_reply(
+                                                notification, on_written=_mark_reply_sent
+                                            )
+                                    else:
+                                        await respond_task
+                                else:
+                                    task_exc = respond_task.exception()
+                                    if task_exc is not None:
+                                        if _prompt_failed() and isinstance(
+                                            task_exc,
+                                            (BrokenPipeError, ConnectionResetError, OSError),
+                                        ):
+                                            logger.debug(
+                                                "acp[%s] reply failed after prompt error: %s",
+                                                self._config.name,
+                                                task_exc,
+                                            )
+                                        else:
+                                            raise task_exc
+                            except (asyncio.CancelledError, GeneratorExit):
+                                if not respond_task.done():
+                                    respond_task.cancel()
+                                    try:
+                                        await asyncio.gather(respond_task, return_exceptions=True)
+                                    finally:
+                                        if not reply_sent:
+                                            self._requeue_front([notification])
+                                elif not reply_sent:
+                                    self._requeue_front([notification])
+                                raise
 
                     # Inbound message = progress; reset the idle deadline.
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
@@ -3860,7 +4270,7 @@ class AcpExecutor(Executor):
 
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    await _stop_waiters()
+                    await _handle_abnormal_exit()
                     yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
                     return
 
@@ -3870,7 +4280,10 @@ class AcpExecutor(Executor):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
         finally:
-            await _stop_waiters()
+            if turn_finished_cleanly or (cleanup_task is not None and cleanup_task.done()):
+                await _stop_waiters()
+            else:
+                await _handle_abnormal_exit()
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
@@ -3923,6 +4336,7 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
+        await self._await_abnormal_exit_tasks()
         self._cancel_detached_request_tasks()
         detached = tuple(self._detached_request_tasks)
         if detached:
