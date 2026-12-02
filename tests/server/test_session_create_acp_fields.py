@@ -647,3 +647,118 @@ def test_split_db_duplicate_create_preserves_existing_acp_settings(tmp_path: Pat
     assert existing is not None
     assert existing.id == target_id
     assert store.get_acp_session_settings(target_id) == original_settings
+
+
+def test_split_db_concurrent_duplicate_create_preserves_winner_acp_settings(
+    tmp_path: Path,
+) -> None:
+    """Concurrent split-DB same-ID create: loser fails without deleting winner settings."""
+    import threading
+    from contextlib import contextmanager
+
+    from omnigent.stores.conversation_store import ConversationAlreadyExistsError
+
+    meta_uri = f"sqlite:///{tmp_path / 'concurrent_meta.db'}"
+    conv_uri = f"sqlite:///{tmp_path / 'concurrent_conv.db'}"
+    winner_store = SqlAlchemyConversationStore(meta_uri, conv_uri)
+    loser_store = SqlAlchemyConversationStore(meta_uri, conv_uri)
+    assert winner_store._conv_engine is not winner_store._engine
+
+    target_id = uuid.uuid4().hex
+    winner_conv_committed = threading.Event()
+    loser_finished = threading.Event()
+    orig_meta_maker = winner_store._session_immediate
+
+    class _PausedMetaMaker:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_meta_maker, name)
+
+        @contextmanager
+        def __call__(self, op: str) -> Any:
+            winner_conv_committed.set()
+            assert loser_finished.wait(timeout=5.0)
+            with orig_meta_maker(op) as sess:
+                yield sess
+
+    winner_store._session_immediate = _PausedMetaMaker()  # type: ignore[assignment]
+    winner_settings = {"extensions": ["com.example/demo@2"]}
+    winner_error: list[BaseException] = []
+
+    def _run_winner() -> None:
+        try:
+            winner_store.create_conversation(
+                conversation_id=target_id,
+                acp_session_settings=winner_settings,
+            )
+        except BaseException as exc:
+            winner_error.append(exc)
+
+    t = threading.Thread(target=_run_winner)
+    t.start()
+    try:
+        assert winner_conv_committed.wait(timeout=5.0)
+        with pytest.raises(ConversationAlreadyExistsError):
+            loser_store.create_conversation(
+                conversation_id=target_id,
+                acp_session_settings={"extensions": ["com.example/demo@1"]},
+            )
+    finally:
+        loser_finished.set()
+        t.join(timeout=5.0)
+
+    assert not winner_error
+    existing = loser_store.get_conversation(target_id)
+    assert existing is not None
+    assert existing.id == target_id
+    assert loser_store.get_acp_session_settings(target_id) == winner_settings
+
+
+def test_split_db_different_host_duplicate_create_preserves_original_session(
+    tmp_path: Path,
+) -> None:
+    """Sequential split-DB retry on a different host must keep original row and settings."""
+    from omnigent.stores.conversation_store import ConversationAlreadyExistsError
+
+    meta_uri = f"sqlite:///{tmp_path / 'diff_host_meta.db'}"
+    conv_uri = f"sqlite:///{tmp_path / 'diff_host_conv.db'}"
+    store = SqlAlchemyConversationStore(meta_uri, conv_uri)
+    assert store._conv_engine is not store._engine
+
+    host_store = HostStore(meta_uri)
+    host_a = uuid.uuid4().hex
+    host_b = uuid.uuid4().hex
+    for hid, name in ((host_a, "host-a"), (host_b, "host-b")):
+        host_store.upsert_on_connect(
+            host_id=hid,
+            name=name,
+            user_id="local",
+            acp_extensions={"acp:demo": ["com.example/demo@1", "com.example/demo@2"]},
+        )
+
+    target_id = uuid.uuid4().hex
+    original_settings = {
+        "extensions": ["com.example/demo@1"],
+        "config_desired": {"mode": "supervised"},
+    }
+    created = store.create_conversation(
+        conversation_id=target_id,
+        host_id=host_a,
+        workspace=str(tmp_path),
+        acp_session_settings=original_settings,
+    )
+    assert created.host_id == host_a
+
+    with pytest.raises(ConversationAlreadyExistsError):
+        store.create_conversation(
+            conversation_id=target_id,
+            host_id=host_b,
+            workspace=str(tmp_path),
+            acp_session_settings={"extensions": ["com.example/demo@2"]},
+        )
+
+    # Original conversation row, host binding, and @1 ACP settings are untouched.
+    existing = store.get_conversation(target_id)
+    assert existing is not None
+    assert existing.id == target_id
+    assert existing.host_id == host_a
+    assert store.get_acp_session_settings(target_id) == original_settings
