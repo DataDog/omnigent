@@ -171,6 +171,7 @@ async def test_opted_session_preserves_session_on_prompt_rpc_error(tmp_path: Pat
         report_features=(*REPORT_FEATURES, EXTENSION_RELAY_FEATURE),
     )
     ex.set_session_report_sink(journal)
+    ex.bind_session_action_origin("tok-pe", None, "gen-pe", "ctx-pe")
 
     try:
         events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hello"}], [], "")]
@@ -182,6 +183,47 @@ async def test_opted_session_preserves_session_on_prompt_rpc_error(tmp_path: Pat
     errors = [ev for ev in events if isinstance(ev, ExecutorError)]
     assert len(errors) == 1
     assert "temporary refusal" in errors[0].message
+    page = journal.get_after(0, subscriber_generation="sub-1")
+    obs_reports = [r for r in page.records if r.kind == "observation.patch"]
+    assert obs_reports
+    assert "extension_negotiation" in obs_reports[0].data["operation"]["observation"]
+
+
+@pytest.mark.asyncio
+async def test_opted_turn_fails_closed_without_report_identity_and_never_prompts(
+    tmp_path: Path,
+) -> None:
+    cmd, record = _agent_cmd(tmp_path, "ack")
+    journal = SessionReportJournal(
+        "conv_no_identity",
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / "journal_no_id",
+    )
+    journal.acquire_owner()
+    ex = AcpExecutor(
+        AcpAgentConfig(command=cmd, acp_extensions=("com.example/demo@1",)),
+        cwd=str(tmp_path),
+    )
+    ex.enable_session_extensions(
+        requested=("com.example/demo@1",),
+        observed=True,
+        report_features=(*REPORT_FEATURES, EXTENSION_RELAY_FEATURE),
+    )
+    # Deliberately omit set_session_report_context so report_identity_ready() is False.
+    ex.set_session_report_sink(journal)
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hello"}], [], "")]
+    finally:
+        await ex.close()
+
+    errors = [ev for ev in events if isinstance(ev, ExecutorError)]
+    assert len(errors) == 1
+    assert errors[0].code == "acp_extension_delivery_failed"
+    methods = [
+        json.loads(line)["method"] for line in record.read_text("utf-8").splitlines() if line
+    ]
+    assert "session/prompt" not in methods
 
 
 @pytest.mark.asyncio

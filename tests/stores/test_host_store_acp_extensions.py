@@ -61,3 +61,12 @@ def test_host_store_persists_and_preserves_acp_extensions(db_uri: str) -> None:
     )
     loaded = store.get_host(host_id)
     assert loaded is not None and loaded.acp_extensions == updated
+
+    # Explicit empty dict clears stored grants to None (withdrawal).
+    store.update_harness_readiness(
+        host_id,
+        configured_harnesses={"acp:demo": True},
+        acp_extensions={},
+    )
+    loaded = store.get_host(host_id)
+    assert loaded is not None and loaded.acp_extensions is None

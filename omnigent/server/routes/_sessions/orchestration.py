@@ -141,6 +141,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
+from omnigent.server import acp_session_settings as _acp_set  # acp-ext: session-settings
 from omnigent.server import session_live_state, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -6585,7 +6586,10 @@ async def _ensure_runner_session_initialized(
                 runner_client=runner_client,
             )
 
-            resp = await runner_client.post(
+            resp = await _acp_set.post_init(  # acp-ext: session-settings
+                runner_client,
+                conversation_store,
+                conv.id,
                 "/v1/sessions",
                 json=build_runner_session_init_payload(
                     conv,
@@ -8391,12 +8395,7 @@ async def _forward_event_to_runner(
     _effective_harness = _routed_harness or conv.harness_override
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
-    # acp-ext: session-settings
-    from omnigent.server.acp_session_settings import attach_runner_body_acp_settings
-
-    _acp_forward_headers = await attach_runner_body_acp_settings(
-        runner_body, conversation_store, session_id
-    )
+    _acp_forward_headers = await _acp_set.attach_init(runner_body, conversation_store, session_id)
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
@@ -12921,12 +12920,10 @@ async def _create_session_from_existing_agent(
         labels=body.labels,
         host_registry=getattr(request.app.state, "host_registry", None),
     )
-    from omnigent.server.acp_session_settings import (  # acp-ext: session-settings
-        validate_existing_agent_acp_settings,
-    )
-
-    acp_settings = await validate_existing_agent_acp_settings(
-        body, selected_harness, request, agent, selection_spec, harness_override, agent_cache
+    acp_settings = (
+        await _acp_set.validate_existing_agent_acp_settings(  # acp-ext: session-settings
+            body, selected_harness, request, agent, selection_spec, harness_override, agent_cache
+        )
     )
 
     # Git worktree options (optional). Two modes on body.git:
@@ -14986,10 +14983,9 @@ async def _get_session_snapshot(
         conv_store.get_acp_session_observation,
         conv.id,
     )
-    # acp-ext: observation-projection
-    from omnigent.server.acp_session_settings import enrich_acp_observation
-
-    acp_observation_data = await enrich_acp_observation(acp_observation_data, conv_store, conv.id)
+    acp_observation_data = await _acp_set.enrich_acp_observation(
+        acp_observation_data, conv_store, conv.id
+    )  # acp-ext: observation-projection
     acp_session_observation = (
         AcpSessionObservation.model_validate(acp_observation_data)
         if acp_observation_data is not None

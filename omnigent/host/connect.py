@@ -5859,7 +5859,9 @@ class HostProcess:
                             configured_harnesses=configured,
                             harness_accounts=self._harness_accounts,
                             gateway_inference=gateway,
-                            acp_extensions=self._acp_extensions,  # acp-ext: host-report
+                            acp_extensions={}
+                            if self._acp_extensions is None and published_acp_ext is not None
+                            else self._acp_extensions,  # acp-ext: host-report
                         )
                     ),
                 )

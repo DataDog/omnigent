@@ -8,6 +8,7 @@ import tarfile
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -490,3 +491,125 @@ async def test_atomic_acp_settings_persistence_json_and_multipart(
         )
     after_ids = {c.id for c in conv_store.list_conversations(limit=100).data}
     assert after_ids == before_ids
+
+
+@pytest.mark.asyncio
+async def test_json_create_commits_conversation_and_acp_settings_atomically(
+    db_uri: str,
+) -> None:
+    """Concurrent readers never observe a conversation row before its ACP settings commit."""
+    from contextlib import contextmanager
+
+    store = SqlAlchemyConversationStore(db_uri)
+    reader = SqlAlchemyConversationStore(db_uri)
+    target_id = f"conv_{uuid.uuid4().hex}"
+    tx_observations: list[tuple[str, bool, dict[str, object] | None]] = []
+
+    class _WrappedMaker:
+        def __init__(self, orig: Any, label: str) -> None:
+            self._orig = orig
+            self._label = label
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._orig, name)
+
+        @contextmanager
+        def __call__(self, op: str) -> Any:
+            with self._orig(op) as sess:
+                yield sess
+            tx_observations.append(
+                (
+                    f"{self._label}:{op}",
+                    reader.get_conversation(target_id) is not None,
+                    reader.get_acp_session_settings(target_id),
+                )
+            )
+
+    def _wrap(orig: Any, label: str) -> Any:
+        return _WrappedMaker(orig, label)
+
+    store._conv_session_immediate = _wrap(store._conv_session_immediate, "conv")  # type: ignore[assignment]
+    store._session_immediate = _wrap(store._session_immediate, "meta")  # type: ignore[assignment]
+
+    store.create_conversation(
+        conversation_id=target_id,
+        acp_session_settings={
+            "extensions": ["com.example/demo@1"],
+            "config_desired": {"mode": "supervised"},
+        },
+    )
+
+    # Single atomic write transaction commits both the conversation row and ACP settings together.
+    assert tx_observations == [
+        (
+            "meta:insert_conversation_metadata_atomic",
+            True,
+            {"extensions": ["com.example/demo@1"], "config_desired": {"mode": "supervised"}},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_invalid_harness_override_and_newline_config_key_return_400(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Finding 4: non-ACP harness_override and trailing-newline config keys/entries return 400."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "acp": {
+                    "agents": [
+                        {
+                            "name": "Demo",
+                            "command": "demo acp",
+                            "acp_extensions": ["com.example/demo@1"],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent_id = generate_agent_id()
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    artifact_store.put(f"{agent_id}/bundle.tar.gz", _make_acp_bundle("demo-override", "acp:demo"))
+    agent_store.create(agent_id, name="demo-override", bundle_location=f"{agent_id}/bundle.tar.gz")
+
+    # 1. Explicit non-ACP harness_override ("pi") must NOT inherit agent's acp:demo grant.
+    r_override = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "harness_override": "pi",
+            "acp_extensions": ["com.example/demo@1"],
+        },
+    )
+    assert r_override.status_code == 400, r_override.text
+    assert r_override.json()["error"]["code"] == "acp_extension_not_allowed"
+
+    # 2. Trailing newline in acp_config_options key must be rejected with 400.
+    r_nl_key = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "acp_config_options": {"mode\n": "fast"},
+        },
+    )
+    assert r_nl_key.status_code == 400, r_nl_key.text
+    assert r_nl_key.json()["error"]["code"] == "acp_config_options_invalid"
+
+    # 3. Trailing newline in acp_extensions entry must be rejected with 400.
+    r_nl_ext = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_id,
+            "acp_extensions": ["com.example/demo@1\n"],
+        },
+    )
+    assert r_nl_ext.status_code == 400, r_nl_ext.text
+    assert r_nl_ext.json()["error"]["code"] == "acp_extension_not_allowed"

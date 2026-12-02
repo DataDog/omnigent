@@ -61,3 +61,25 @@ def test_malformed_acp_extensions_decodes_to_none_and_unknown_keys_ignored() -> 
     decoded = decode_host_frame(raw)
     assert isinstance(decoded, HostHelloFrame)
     assert decoded.acp_extensions is None
+
+
+def test_readiness_frame_distinguishes_withdrawal_from_omission() -> None:
+    # Explicit empty dict signals withdrawal of all previously reported grants.
+    withdraw = HostHarnessReadinessFrame(
+        configured_harnesses={"acp:demo": True}, acp_extensions={}
+    )
+    encoded = json.loads(encode_host_frame(withdraw))
+    assert encoded["acp_extensions"] == {}
+    decoded = decode_host_frame(json.dumps(encoded))
+    assert isinstance(decoded, HostHarnessReadinessFrame)
+    assert decoded.acp_extensions == {}
+
+    # Legacy frame omitting acp_extensions decodes to None (preserve stored grants).
+    legacy = HostHarnessReadinessFrame(
+        configured_harnesses={"acp:demo": True}, acp_extensions=None
+    )
+    legacy_encoded = json.loads(encode_host_frame(legacy))
+    assert "acp_extensions" not in legacy_encoded
+    legacy_decoded = decode_host_frame(json.dumps(legacy_encoded))
+    assert isinstance(legacy_decoded, HostHarnessReadinessFrame)
+    assert legacy_decoded.acp_extensions is None

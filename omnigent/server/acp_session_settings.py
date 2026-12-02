@@ -37,7 +37,7 @@ RUNNER_ACP_EXTENSIONS_KEY = "_omnigent_acp_extensions"
 RUNNER_ACP_INITIAL_CONFIG_OPTIONS_KEY = "_omnigent_acp_initial_config_options"
 _PRIVATE_ACP_KEY_PREFIX = "_omnigent_acp_"
 
-CONFIG_OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CONFIG_OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 MAX_CONFIG_OPTIONS = 16
 MAX_CONFIG_VALUE_LEN = 256
 RESERVED_CONFIG_OPTION_KEYS = frozenset({"model"})
@@ -122,7 +122,7 @@ def _validate_config_options(raw: object) -> dict[str, str]:
         )
     validated: dict[str, str] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or not CONFIG_OPTION_KEY_RE.match(key):
+        if not isinstance(key, str) or not CONFIG_OPTION_KEY_RE.fullmatch(key):
             raise OmnigentError(
                 f"Invalid acp_config_options key: {key!r}",
                 code=ErrorCode.ACP_CONFIG_OPTIONS_INVALID,
@@ -244,10 +244,13 @@ def _resolve_raw_acp_harness(
     agent_cache: Any = None,
 ) -> str | None:
     """Return the un-canonicalized ``acp:<slug>`` harness when applicable."""
+    if isinstance(harness_override, str) and harness_override.strip():
+        raw_override = harness_override.strip()
+        return raw_override if raw_override.startswith("acp:") else selected_harness
     if isinstance(selected_harness, str) and selected_harness.startswith("acp:"):
         return selected_harness
-    if isinstance(harness_override, str) and harness_override.startswith("acp:"):
-        return harness_override
+    if selected_harness is not None and selected_harness != "acp":
+        return selected_harness
     if selection_spec is not None:
         raw = getattr(getattr(selection_spec, "executor", None), "harness_kind", None)
         if isinstance(raw, str) and raw.startswith("acp:"):
@@ -371,14 +374,44 @@ async def validate_multipart_acp_settings(
     metadata: Any,
     spec: Any,
     request: Any,
-) -> AcpSessionSettings | None:
-    """Validate multipart session-create ACP settings."""
-    return await validate_session_create_acp_settings(
+) -> dict[str, Any] | None:
+    """Validate multipart session-create ACP settings and return the stored dict."""
+    settings = await validate_session_create_acp_settings(
         metadata,
         spec.executor.harness_kind,
         host_store=getattr(request.app.state, "host_store", None),
         is_multipart=True,
     )
+    return settings_to_dict(settings)
+
+
+async def with_runner_session_init_acp_settings(
+    payload: dict[str, Any],
+    conversation_store: Any,
+    session_id: str,
+) -> dict[str, Any]:
+    """Attach persisted ACP settings to a runner session-init payload and return it."""
+    await attach_runner_body_acp_settings(payload, conversation_store, session_id)
+    return payload
+
+
+async def post_runner_session_init(
+    client: Any,
+    conversation_store: Any,
+    session_id: str,
+    path: str,
+    *,
+    json: dict[str, Any],
+    timeout: float = 10.0,
+) -> Any:
+    """Attach persisted ACP settings to *json* and POST runner session init."""
+    await attach_runner_body_acp_settings(json, conversation_store, session_id)
+    return await client.post(path, json=json, timeout=timeout)
+
+
+validate_mp = validate_multipart_acp_settings
+attach_init = attach_runner_body_acp_settings
+post_init = post_runner_session_init
 
 
 def raise_if_acp_field_validation_error(exc: Exception) -> None:

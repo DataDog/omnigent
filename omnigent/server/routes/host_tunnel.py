@@ -903,7 +903,9 @@ async def _receive_loop(
             )
             conn.hello.configured_harnesses = dict(frame.configured_harnesses)
             if frame.acp_extensions is not None:  # acp-ext: host-report
-                conn.hello.acp_extensions = {k: list(v) for k, v in frame.acp_extensions.items()}
+                conn.hello.acp_extensions = {
+                    k: list(v) for k, v in frame.acp_extensions.items()
+                } or None
             if frame.harness_accounts is not None:
                 conn.hello.harness_accounts = dict(frame.harness_accounts)
             conn.hello.gateway_inference = (

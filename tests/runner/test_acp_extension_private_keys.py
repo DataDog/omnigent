@@ -75,6 +75,15 @@ class _RelayInfoServerClient(NullServerClient):
 
     async def post(self, url: str, **kwargs: Any) -> httpx.Response:
         request = httpx.Request("POST", f"http://server{url}")
+        if url.endswith("/bind"):
+            from tests.runner.test_acp_session_actions import _complete_action_origin_bind_result
+
+            session_id = url.split("/v1/sessions/", 1)[1].split("/", 1)[0]
+            return httpx.Response(
+                200, json=_complete_action_origin_bind_result(session_id), request=request
+            )
+        if url.endswith(("/settle", "/discard")):
+            return httpx.Response(200, json={"settled": True}, request=request)
         if "/acp_session_reports" in url or "/background_work" in url or url.endswith("/events"):
             return httpx.Response(200, json={"ok": True}, request=request)
         return await super().post(url, **kwargs)
@@ -269,10 +278,41 @@ async def test_runner_gates_relay_feature_from_info_and_kill_switch(
     else:
         monkeypatch.setenv("OMNIGENT_ACP_EXTENSION_RELAY", env_kill)
 
-    spec = _write_demo_acp_config(tmp_path, monkeypatch)
+    from omnigent.runner.native.orchestration import ResolvedSpec
 
-    async def resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
-        return spec
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:gemini-test"}),
+    )
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "acp": {
+                    "agents": [
+                        {
+                            "name": "Gemini Test",
+                            "command": "demo acp",
+                            "acp_extensions": ["com.example/demo@1"],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
 
     harness = _ReportingHarnessClient(
         [
@@ -308,13 +348,16 @@ async def test_runner_gates_relay_feature_from_info_and_kill_switch(
         assert init_resp.status_code == 201, init_resp.text
 
         # Send an unauthenticated event with spoofed private keys; runner strips them.
+        # Include an action origin token so the unchanged report+action gate is satisfied.
         spoof_resp = await client.post(
             "/v1/sessions/sess_relay_gate/events?stream=true",
             json={
                 "type": "message",
                 "role": "user",
                 "agent_id": "agent-1",
+                "caller_user_id": "alice@example.com",
                 "content": [{"type": "input_text", "text": "hello"}],
+                "_omnigent_action_origin_token": "0" * 32,
                 "_omnigent_acp_extensions": ["com.evil/spoof@1"],
                 "_omnigent_acp_initial_config_options": {"spoof": "1"},
             },
@@ -326,6 +369,19 @@ async def test_runner_gates_relay_feature_from_info_and_kill_switch(
         assert "_omnigent_acp_initial_config_options" not in sent
         features = sent.get("_omnigent_acp_report_features", [])
         assert (EXTENSION_RELAY_FEATURE in features) is expect_relay_feature
+
+        # Without an action origin token (report+action gate unmet), relay feature is omitted.
+        no_action_resp = await client.post(
+            "/v1/sessions/sess_relay_gate/events?stream=true",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent-1",
+                "content": [{"type": "input_text", "text": "no-action"}],
+            },
+        )
+        assert no_action_resp.status_code == 200, no_action_resp.text
+        assert "_omnigent_acp_report_features" not in harness.posted_bodies[-1]
         await client.delete("/v1/sessions/sess_relay_gate")
 
 
@@ -427,6 +483,104 @@ async def test_runner_recovery_preserves_acp_extensions_and_triggers_continuity_
     ctx = TurnContext(
         response_id="resp_rec_2",
         session_id="sess_rec",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    with pytest.raises(InnerExecutorError) as exc_info:
+        await adapter.run_turn(req, ctx)
+    assert exc_info.value.code == "acp_extension_session_lost"
+
+
+@pytest.mark.asyncio
+async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fail_closed(
+    tmp_path: Path,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.acp_extensions import (
+        apply_runner_acp_settings,
+        cache_runner_acp_settings,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+    from omnigent.server.acp_session_settings import post_runner_session_init
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        acp_session_settings={
+            "extensions": ["com.example/demo@1"],
+            "config_desired": {"mode": "supervised"},
+        }
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeInitClient:
+        async def post(self, path: str, *, json: dict[str, Any], timeout: float = 10.0) -> Any:
+            captured.append(dict(json))
+            return httpx.Response(201, json={"session_id": conv.id})
+
+    # Rebind POST /v1/sessions attaches persisted ACP settings onto the init payload.
+    init_payload: dict[str, Any] = {"session_id": conv.id, "agent_id": "agent-1"}
+    resp = await post_runner_session_init(
+        _FakeInitClient(), store, conv.id, "/v1/sessions", json=init_payload, timeout=10.0
+    )
+    assert resp.status_code == 201
+    assert captured[0]["_omnigent_acp_extensions"] == ["com.example/demo@1"]
+    assert captured[0]["_omnigent_acp_initial_config_options"] == {"mode": "supervised"}
+
+    # Runner caches settings from rebind init and re-attaches them to a reconnect catch-up turn.
+    cache: dict[str, dict[str, Any]] = {}
+    cache_runner_acp_settings(cache, conv.id, captured[0])
+    catch_up_body: dict[str, Any] = {
+        "agent_id": "agent-1",
+        "model": "agent-1",
+        "browser_renderer_available": False,
+    }
+    apply_runner_acp_settings(catch_up_body, cache, conv.id)
+    assert catch_up_body["_omnigent_acp_extensions"] == ["com.example/demo@1"]
+    assert catch_up_body["_omnigent_acp_initial_config_options"] == {"mode": "supervised"}
+
+    # Passing the recovered catch-up turn to ExecutorAdapter with an already-bound journal
+    # fails closed with acp_extension_session_lost instead of silently spawning a plain session.
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runtime.harnesses._executor_adapter import InnerExecutorError
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    journal = SessionReportJournal(
+        conv.id,
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / "journal_catchup",
+    )
+    journal.acquire_owner()
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session(native_epoch="ep-1", native_session_id="native-1")
+    adapter = ExecutorAdapter(
+        lambda: AcpExecutor(
+            AcpAgentConfig(command="demo acp", acp_extensions=("com.example/demo@1",)),
+            cwd=str(tmp_path),
+        ),
+        harness_label="ACP",
+        session_report_protocol="acp-session-reports",
+        session_report_server_identity="srv-1",
+        session_report_subscriber_generation="sub-1",
+        session_report_root=tmp_path / "journal_catchup",
+    )
+    adapter._session_report_journal = journal
+    adapter._session_report_conversation_id = conv.id
+    req = MessageEvent(
+        type="message",
+        role="user",
+        content="catch-up message",
+        model="demo",
+        _omnigent_acp_extensions=catch_up_body["_omnigent_acp_extensions"],
+        _omnigent_acp_initial_config_options=catch_up_body["_omnigent_acp_initial_config_options"],
+        _omnigent_acp_report_features=[*REPORT_FEATURES, EXTENSION_RELAY_FEATURE],
+    ).to_create_request()
+    ctx = TurnContext(
+        response_id="resp_catchup",
+        session_id=conv.id,
         event_queue=asyncio.Queue(),
         cancelled=asyncio.Event(),
     )

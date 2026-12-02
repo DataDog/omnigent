@@ -233,7 +233,6 @@ _FAMILY_READ_BATCH_SIZE = 10
 
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _SESSION_ACTION_ORIGINS_KEY = "_omnigent_private_session_action_origins_v1"
-
 _SESSION_ACTION_ORIGINS_MAX_COUNT = 128
 _SESSION_ACTION_ORIGIN_MAX_BYTES = 8_192
 _SESSION_ACTION_ORIGINS_MAX_BYTES = 8_192
@@ -1645,7 +1644,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _upsert_prepared_labels(ap_sess, new_id, prepared_labels, now)
                 return row
 
-            row = run_write_transaction(
+            _tx = _acp_ext.create_tx(self, acp_session_settings)  # acp-ext: session-settings
+            row = _tx.conv(
                 self._conv_session_immediate,
                 "insert_conversation",
                 insert_conversation,
@@ -1685,7 +1685,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return meta
 
             try:
-                meta = run_write_transaction(
+                row, meta = _tx.meta(
                     self._session_immediate,
                     "insert_conversation_metadata",
                     insert_metadata,
@@ -2165,17 +2165,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q = q.with_for_update()
             meta = session.scalars(q).first()
             if meta is not None:
-                old_state, todos, origins = _decode_session_state_private(meta.session_state)
-                merged = _acp_ext.merge_acp_session_state(
-                    state, old_state
-                )  # acp-ext: session-settings
-                meta.session_state = _encode_session_state(merged, todos, origins)
+                meta.session_state = _acp_ext.merge_encoded_state(
+                    meta.session_state, state, _decode_session_state_private, _encode_session_state
+                )
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
 
-    # acp-ext: session-settings
     def get_acp_session_settings(self, conversation_id: str) -> dict[str, Any] | None:
-        meta = self._get_meta(conversation_id)
+        meta = self._get_meta(conversation_id)  # acp-ext: session-settings
         return _acp_ext.decode_acp_settings(meta.session_state) if meta else None
 
     def register_session_action_origin(
@@ -5741,8 +5738,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "mode",
                     "plan",
                     "transport",
-                    # acp-ext: observation-projection
-                    *("extensions", "extension_negotiation", "config_option_results"),
+                    *_acp_ext.OBS_KEYS,  # acp-ext: observation-projection
                 )
                 if field_name in observation
             },
@@ -9812,7 +9808,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _upsert_prepared_labels(ap_sess, conversation_id, prepared_labels, now)
             return conversation_row
 
-        conversation_row = run_write_transaction(
+        _tx = _acp_ext.create_tx(self, acp_session_settings)  # acp-ext: session-settings
+        conversation_row = _tx.conv(
             self._conv_session_immediate,
             "create_session_with_agent_conversation",
             insert_ap,
@@ -9847,7 +9844,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return meta_row, agent_row
 
         try:
-            meta_row, agent_row = run_write_transaction(
+            conversation_row, (meta_row, agent_row) = _tx.meta(
                 self._session_immediate,
                 "create_session_with_agent_metadata",
                 insert_metadata,

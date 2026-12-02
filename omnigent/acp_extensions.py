@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-NAMESPACE_ENTRY_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9-]+)+(/[a-z0-9_-]+)+@[1-9][0-9]{0,3}$")
+NAMESPACE_ENTRY_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9-]+)+(/[a-z0-9_-]+)+@[1-9][0-9]{0,3}\Z")
 MAX_ENTRIES = 8
 RELAY_API_VERSION = 1
 RELAY_META_KEY = "ai.omnigent/extensionRelay"
@@ -195,10 +195,45 @@ def encode_host_report_field(
     return {"acp_extensions": json.dumps(report) if as_json else report}
 
 
-def parse_host_report_lists(raw: object) -> dict[str, list[str]] | None:
-    """Tolerantly parse a host report as ``dict[str, list[str]]`` (or ``None``)."""
+def parse_host_report_lists(
+    raw: object, *, allow_empty: bool = False
+) -> dict[str, list[str]] | None:
+    """Tolerantly parse a host report as ``dict[str, list[str]]`` (or ``None``).
+
+    When *allow_empty* is True (readiness refresh frames), an explicit empty
+    ``{}`` dict is preserved as ``{}`` so hosts can withdraw their final grant
+    while legacy frames that omit ``acp_extensions`` still decode to ``None``.
+    """
+    if allow_empty and isinstance(raw, dict) and not raw:
+        return {}
     parsed = parse_host_report(raw)
     return {harness: list(entries) for harness, entries in parsed.items()} if parsed else None
+
+
+def encode_host_readiness_ext_field(
+    current: dict[str, list[str]] | None, published: dict[str, list[str]] | None
+) -> dict[str, list[str]] | None:
+    """Encode the readiness-frame ``acp_extensions`` value for live refreshes.
+
+    Emits ``{}`` when withdrawing previously-published grants, ``None`` when
+    the host has never published grants, and *current* otherwise.
+    """
+    if current is not None:
+        return current
+    return {} if published is not None else None
+
+
+def encode_host_readiness_db_values(
+    acp_extensions: dict[str, list[str]] | None,
+) -> dict[str, Any]:
+    """Return the DB column update dict for ``update_harness_readiness``.
+
+    ``None`` (omitted legacy frame) returns ``{}`` to preserve the stored column;
+    ``{}`` (explicit grant withdrawal) returns ``{"acp_extensions": None}``.
+    """
+    if acp_extensions is None:
+        return {}
+    return {"acp_extensions": json.dumps(acp_extensions) if acp_extensions else None}
 
 
 def parse_host_report_json(raw: str | None) -> dict[str, list[str]] | None:
@@ -243,24 +278,25 @@ def attach_runner_acp_report_features(
     event_body: dict[str, Any],
     reporter: Any,
     action_subscriber: Any,
-    *,
     report_support: bool | None,
     relay_support: bool | None,
     action_origin_token: str | None,
     action_generation: str | None,
 ) -> None:
-    """Attach proven ACP report/action features to an outgoing harness event."""
-    if report_support is not True or reporter is None or not reporter.is_ready:
+    """Attach proven ACP report/action features under the unchanged report+action gate."""
+    if not (
+        report_support is True
+        and action_origin_token is not None
+        and reporter is not None
+        and reporter.is_ready
+        and action_subscriber is not None
+        and action_subscriber.generation == action_generation
+    ):
         return
     event_body["_omnigent_acp_report_features"] = filter_runner_report_features(
         reporter.features, server_relay_supported=relay_support is True
     )
-    if (
-        action_origin_token is not None
-        and action_subscriber is not None
-        and action_subscriber.generation == action_generation
-    ):
-        event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
+    event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
 
 
 def filter_runner_report_features(
@@ -285,7 +321,93 @@ def cache_runner_acp_settings(
         cache[session_id] = saved
 
 
+RUNNER_PRIVATE_KEYS: tuple[str, ...] = (
+    "_omnigent_acp_extensions",
+    "_omnigent_acp_initial_config_options",
+)
 ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
+
+
+class AtomicCreateTx:
+    """Coordinate atomic conversation + metadata/ACP-settings creation.
+
+    When *acp_session_settings* is set:
+    - Single-DB (*same_engine* is True): runs both inserts inside one write
+      transaction so no reader can observe the conversation row before its
+      ACP settings commit.
+    - Split-DB (*same_engine* is False): commits metadata (and ACP settings)
+      before inserting the conversation row, cleaning up metadata if the
+      conversation insert fails.
+    When *acp_session_settings* is None, delegates unchanged to both transactions.
+    """
+
+    def __init__(self, store: Any, acp_session_settings: Any) -> None:
+        self._defer = acp_session_settings is not None
+        self._same_engine = store._conv_engine is store._engine
+        self._row: Any = None
+        self._conv_maker: Any = None
+        self._conv_op: str = ""
+        self._conv_fn: Any = None
+
+    def conv(self, maker: Any, op: str, fn: Any) -> Any:
+        from omnigent.db.utils import run_write_transaction
+
+        if not self._defer:
+            self._row = run_write_transaction(maker, op, fn)
+            return self._row
+        self._conv_maker = maker
+        self._conv_op = op
+        self._conv_fn = fn
+        return None
+
+    def meta(self, maker: Any, op: str, fn: Any) -> tuple[Any, Any]:
+        from omnigent.db.utils import run_write_transaction
+
+        if not self._defer:
+            return self._row, run_write_transaction(maker, op, fn)
+        conv_fn = self._conv_fn
+        if self._same_engine:
+            return run_write_transaction(
+                maker, f"{op}_atomic", lambda sess: (conv_fn(sess), fn(sess))
+            )
+        meta = run_write_transaction(maker, op, fn)
+        try:
+            created_row = run_write_transaction(self._conv_maker, self._conv_op, conv_fn)
+        except Exception:
+            self._cleanup_split_meta(run_write_transaction, maker, meta)
+            raise
+        return created_row, meta
+
+    @staticmethod
+    def _cleanup_split_meta(run_tx: Any, maker: Any, meta: Any) -> None:
+        from sqlalchemy import delete
+
+        from omnigent.db.db_models import SqlAgent, SqlConversationMetadata, current_workspace_id
+
+        meta_row = meta[0] if isinstance(meta, tuple) else meta
+        agent_row = meta[1] if isinstance(meta, tuple) and len(meta) > 1 else None
+        conv_id = getattr(meta_row, "id", None)
+        agent_id = getattr(agent_row, "id", None)
+        if not isinstance(conv_id, str):
+            return
+
+        def _cleanup(sess: Any) -> None:
+            ws = current_workspace_id()
+            sess.execute(
+                delete(SqlConversationMetadata).where(
+                    SqlConversationMetadata.workspace_id == ws,
+                    SqlConversationMetadata.id == conv_id,
+                )
+            )
+            if isinstance(agent_id, str):
+                sess.execute(
+                    delete(SqlAgent).where(
+                        SqlAgent.workspace_id == ws,
+                        SqlAgent.id == agent_id,
+                    )
+                )
+
+        run_tx(maker, "cleanup_orphan_acp_metadata", _cleanup)
 
 
 def decode_acp_settings(raw_session_state: str | None) -> dict[str, Any] | None:
@@ -333,6 +455,12 @@ def sanitize_runner_acp_event(
         cache_runner_acp_settings(cache, session_id, body)
 
 
+def merge_encoded_state(raw: str | None, state: Mapping[str, Any], dec: Any, enc: Any) -> str:
+    """Decode private state, merge public update preserving ACP settings, and re-encode."""
+    old, todos, origins = dec(raw)
+    return enc(merge_acp_session_state(state, old), todos, origins)
+
+
 def apply_runner_acp_settings(
     target_body: dict[str, Any], cache: Mapping[str, dict[str, Any]], session_id: str
 ) -> None:
@@ -342,3 +470,9 @@ def apply_runner_acp_settings(
         return
     for key, value in saved.items():
         target_body.setdefault(key, value)
+
+
+OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
+apply_acp = apply_runner_acp_settings
+create_tx = AtomicCreateTx
+merge_state = merge_acp_session_state
