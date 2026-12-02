@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from omnigent.acp_extensions import namespace_of_key, to_grants
-from omnigent.server.acp_session_settings import AcpSessionSettings
+from omnigent.server.acp_session_settings import (
+    AcpSessionSettings,
+    _load_acp_session_settings,
+)
 from omnigent.server.schemas import SessionAcpExtensionEvent
 
 if TYPE_CHECKING:
@@ -36,7 +38,7 @@ async def publish_extension_events(
     if not isinstance(raw_ext, Mapping):
         return 0
 
-    raw_settings = await asyncio.to_thread(conversation_store.get_acp_session_settings, root_id)
+    raw_settings = await _load_acp_session_settings(conversation_store, root_id)
     settings = AcpSessionSettings.from_dict(raw_settings)
     if settings is None or not settings.extensions:
         return 0
