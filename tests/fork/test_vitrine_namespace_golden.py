@@ -314,7 +314,11 @@ for line in sys.stdin:
                     "messageId": "m-lead-1",
                     "content": {"type": "text", "text": "Starting task."},
                     "_meta": {
-                        "com.datadog.vitrine/root/actor": {"role": "lead", "id": "lead-1"},
+                        "com.datadog.vitrine/root/actor": {
+                            "v": 1,
+                            "role": "lead",
+                            "agentId": "ch_lead_01",
+                        },
                         "com.datadog.vitrine/root2/spoof": {"role": "evil"},
                     },
                 },
@@ -378,7 +382,6 @@ async def test_actor_meta_survives_text_path(tmp_path: Path) -> None:
     validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(wire_json)
     assert isinstance(validated, OutputTextDeltaEvent)
     assert validated.message_id == "m-lead-1"
-    assert validated.acp_meta == {_ACTOR_META_KEY: {"role": "lead", "id": "lead-1"}}
-    assert validated.model_dump()["acp_meta"] == {
-        _ACTOR_META_KEY: {"role": "lead", "id": "lead-1"}
-    }
+    expected_actor = {"v": 1, "role": "lead", "agentId": "ch_lead_01"}
+    assert validated.acp_meta == {_ACTOR_META_KEY: expected_actor}
+    assert validated.model_dump()["acp_meta"] == {_ACTOR_META_KEY: expected_actor}
