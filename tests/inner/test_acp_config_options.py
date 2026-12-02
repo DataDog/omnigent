@@ -12,12 +12,19 @@ from typing import Any
 import pytest
 from pydantic import TypeAdapter
 
-from omnigent.inner.acp_config_options import ConfigOptionState, observation_patch
+from omnigent.errors import OmnigentError
+from omnigent.inner.acp_config_options import (
+    ConfigOptionState,
+    apply_single_config_option,
+    observation_patch,
+    state_of,
+)
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-from omnigent.inner.executor import TurnComplete
+from omnigent.inner.executor import ExecutorConfig, TurnComplete
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import AcpConfigOptionEvent, InboundEventRequest
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+from omnigent.server.acp_session_settings import validate_config_option_known
 
 _CONFIG_AGENT = r"""
 import json, sys, time
@@ -90,11 +97,30 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": msg["id"], "result": res})
     elif method == "session/new":
         session_counter += 1
-        send({
-            "jsonrpc": "2.0",
-            "id": msg["id"],
-            "result": {"sessionId": f"cfg-s{session_counter}", "configOptions": options_list()},
-        })
+        sid = f"cfg-s{session_counter}"
+        if mode == "omit-config-options":
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": sid}})
+        elif mode == "startup-buffered-update":
+            line1 = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": sid}})
+            line2 = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": options_list(),
+                    },
+                },
+            })
+            sys.stdout.write(line1 + "\n" + line2 + "\n")
+            sys.stdout.flush()
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"sessionId": sid, "configOptions": options_list()},
+            })
     elif method == "session/set_config_option":
         params = msg["params"]
         cid = params["configId"]
@@ -102,6 +128,28 @@ for line in sys.stdin:
         if cid == "reject_me":
             err = {"code": -32000, "message": "refused"}
             send({"jsonrpc": "2.0", "id": msg["id"], "error": err})
+            continue
+        if mode == "reply-then-effective" and cid == "interaction_mode":
+            state[cid] = val
+            req_opts = options_list()
+            state[cid] = "autonomous"
+            eff_opts = options_list()
+            line1 = json.dumps(
+                {"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": req_opts}}
+            )
+            line2 = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": params["sessionId"],
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": eff_opts,
+                    },
+                },
+            })
+            sys.stdout.write(line1 + "\n" + line2 + "\n")
+            sys.stdout.flush()
             continue
         if mode == "slow-then-update" and cid == "interaction_mode":
             time.sleep(0.35)
@@ -505,3 +553,232 @@ async def test_scaffold_and_adapter_dispatch_acp_config_option_event(tmp_path: P
     resp = await adapter._handle_acp_config_option_event(parsed)
     assert resp.status_code == 204
     assert recorded == [("interaction_mode", "supervised")]
+
+
+@pytest.mark.asyncio
+async def test_wire_order_preserves_back_to_back_agent_update_over_rpc_reply(
+    tmp_path: Path,
+) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "reply-then-effective")
+    journal = _make_journal(tmp_path, "conv_wire_order")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex.set_desired_config_options({"interaction_mode": "supervised"})
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        opts = state_of(ex).options
+        assert opts is not None
+        by_id = {o["id"]: o["currentValue"] for o in opts}
+        assert by_id["interaction_mode"] == "autonomous"
+    finally:
+        await ex.close()
+
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    assert obs_patches
+    last_by_id = {o["id"]: o["currentValue"] for o in obs_patches[-1]["config_options"]}
+    assert last_by_id["interaction_mode"] == "autonomous"
+    set_patches = [p for p in obs_patches if p.get("config_options_source") == "set_config_option"]
+    assert len(set_patches) == 1
+    assert set_patches[0]["config_option_results"] == {"interaction_mode": "applied"}
+    set_by_id = {o["id"]: o["currentValue"] for o in set_patches[0]["config_options"]}
+    assert set_by_id["interaction_mode"] == "autonomous"
+
+
+@pytest.mark.asyncio
+async def test_in_flight_live_config_option_fenced_and_cancelled_across_session_reset(
+    tmp_path: Path,
+) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "normal", label="fence")
+    journal = _make_journal(tmp_path, "conv_fence")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    try:
+        _ = [ev async for ev in ex.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        s1 = ex.root_session_id
+        assert s1 is not None
+        st = state_of(ex)
+        epoch_s1 = st.session_epoch
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _blocking_send(sid: str, cid: str, val: str) -> dict[str, Any]:
+            started.set()
+            await release.wait()
+            return {
+                "jsonrpc": "2.0",
+                "result": {
+                    "configOptions": [{"id": cid, "currentValue": val}],
+                },
+            }
+
+        # 1. Tracked live task via request_config_option is cancelled on reset.
+        orig_send = ex._send_set_config_option
+        ex._send_set_config_option = _blocking_send  # type: ignore[method-assign]
+        ex.request_config_option("interaction_mode", "supervised")
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        tracked = list(st.live_tasks)
+        assert len(tracked) == 1
+        ex._reset_session_state()
+        assert st.session_epoch == epoch_s1 + 1
+        await asyncio.gather(*tracked, return_exceptions=True)
+        assert tracked[0].cancelled()
+
+        # 2. Even if an in-flight RPC ignores cancellation and resolves after
+        # a replacement session binds, the epoch/session fence drops its mutation.
+        ex._send_set_config_option = orig_send  # type: ignore[method-assign]
+        st.desired.clear()
+        _ = [ev async for ev in ex.run_turn([{"role": "user", "content": "t2"}], [], "")]
+        s2 = ex.root_session_id
+        assert s2 is not None and s2 != s1
+        before_records = len(journal.get_after(0, subscriber_generation="sub-1").records)
+        s2_opts_before = list(st.options or [])
+        epoch_s2 = st.session_epoch
+
+        started2 = asyncio.Event()
+        release2 = asyncio.Event()
+
+        async def _paused_unshielded(sid: str, cid: str, val: str) -> dict[str, Any]:
+            started2.set()
+            await release2.wait()
+            return {
+                "jsonrpc": "2.0",
+                "result": {"configOptions": [{"id": cid, "currentValue": "stale-val"}]},
+            }
+
+        stale_task = asyncio.create_task(
+            apply_single_config_option(
+                ex,
+                st,
+                s2,
+                "interaction_mode",
+                "stale-val",
+                _paused_unshielded,
+                journal=True,
+                on_echo=ex._note_config_options,
+                expected_epoch=epoch_s2,
+            )
+        )
+        await asyncio.wait_for(started2.wait(), timeout=2.0)
+        # Reset and re-bind to a fresh session (s3) before the old reply resolves.
+        ex._reset_session_state()
+        ex._session_id = "cfg-s3"
+        st.options = s2_opts_before
+        release2.set()
+        await stale_task
+        assert st.options == s2_opts_before
+        assert st.results == {}
+        after_records = len(journal.get_after(0, subscriber_generation="sub-1").records)
+        assert after_records == before_records
+    finally:
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_absent_config_options_not_coerced_to_empty_list(tmp_path: Path) -> None:
+    cmd, _ = _agent_cmd(tmp_path, "omit-config-options")
+    journal = _make_journal(tmp_path, "conv_absent")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex.set_desired_config_options({"interaction_mode": "supervised"})
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        assert state_of(ex).options is None
+    finally:
+        await ex.close()
+
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    assert len(obs_patches) == 1
+    patch = obs_patches[0]
+    assert "config_options" not in patch
+    assert patch["config_options_source"] == "set_config_option"
+    assert patch["config_option_results"] == {"interaction_mode": "unknown_option"}
+    # Absent config_options stays unknown (does NOT raise 422).
+    validate_config_option_known(patch, "interaction_mode", "autonomous")
+    # Explicitly advertised empty list DOES reject with 422.
+    empty_patch = observation_patch([], "session_new", None)
+    assert empty_patch["config_options"] == []
+    with pytest.raises(OmnigentError) as exc_info:
+        validate_config_option_known(empty_patch, "interaction_mode", "autonomous")
+    assert exc_info.value.http_status == 422
+
+
+@pytest.mark.asyncio
+async def test_startup_buffered_config_option_update_journaled_and_used_for_initial_plan(
+    tmp_path: Path,
+) -> None:
+    cmd, record = _agent_cmd(tmp_path, "startup-buffered-update")
+    journal = _make_journal(tmp_path, "conv_startup_buf")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex.set_desired_config_options({"interaction_mode": "supervised"})
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+    finally:
+        await ex.close()
+
+    wire = [json.loads(line) for line in record.read_text().splitlines()]
+    methods = [m["method"] for m in wire]
+    assert methods == ["initialize", "session/new", "session/set_config_option", "session/prompt"]
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    sources = [p["config_options_source"] for p in obs_patches]
+    assert sources == ["agent_update", "set_config_option"]
+    assert obs_patches[1]["config_option_results"] == {"interaction_mode": "applied"}
+
+
+@pytest.mark.asyncio
+async def test_warm_model_override_echo_journaled_only_when_observed(tmp_path: Path) -> None:
+    # Observed session: warm model switch journals echoed configOptions.
+    cmd_obs, _ = _agent_cmd(tmp_path, "normal", label="model_obs")
+    journal_obs = _make_journal(tmp_path, "conv_model_obs")
+    ex_obs = _make_observed_executor(tmp_path, cmd_obs, journal_obs)
+    try:
+        _ = [ev async for ev in ex_obs.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        _ = [
+            ev
+            async for ev in ex_obs.run_turn(
+                [{"role": "user", "content": "t2"}], [], "", ExecutorConfig(model="demo-v2")
+            )
+        ]
+        assert ex_obs._active_model == "demo-v2"
+        st_opts = state_of(ex_obs).options
+        assert st_opts is not None
+        assert {o["id"]: o["currentValue"] for o in st_opts}["model"] == "demo-v2"
+    finally:
+        await ex_obs.close()
+
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal_obs.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    sources = [p["config_options_source"] for p in obs_patches]
+    assert sources == ["session_new", "set_config_option"]
+    assert {o["id"]: o["currentValue"] for o in obs_patches[1]["config_options"]}[
+        "model"
+    ] == "demo-v2"
+
+    # Non-observed session: warm model switch still works with zero journaling.
+    cmd_plain, _ = _agent_cmd(tmp_path, "normal", label="model_plain")
+    ex_plain = AcpExecutor(AcpAgentConfig(command=cmd_plain, name="cfg-plain"))
+    try:
+        _ = [ev async for ev in ex_plain.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        _ = [
+            ev
+            async for ev in ex_plain.run_turn(
+                [{"role": "user", "content": "t2"}], [], "", ExecutorConfig(model="demo-v2")
+            )
+        ]
+        assert ex_plain._active_model == "demo-v2"
+    finally:
+        await ex_plain.close()

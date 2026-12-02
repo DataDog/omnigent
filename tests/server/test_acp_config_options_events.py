@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -218,3 +220,96 @@ async def test_root_observation_patch_emits_sse_and_populates_snapshot(
     assert cfg_events[2]["source"] == "agent_update"
     assert "results" not in cfg_events[2]
     assert all(ev["conversation_id"] == observed.id for ev in cfg_events)
+
+
+@pytest.mark.asyncio
+async def test_stream_live_events_omits_results_on_session_new_and_agent_update(
+    tmp_path: Path,
+) -> None:
+    """Assert against actual serialized SSE frames produced by _stream_live_events."""
+    from omnigent.server.routes.sessions import _stream_live_events
+
+    db_uri = f"sqlite:///{tmp_path / 'acp_cfg_sse_wire.db'}"
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(db_uri, artifact_store=artifacts)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    agent_cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    app = create_app(
+        conversation_store=conv_store,
+        agent_store=agent_store,
+        file_store=file_store,
+        artifact_store=artifacts,
+        agent_cache=agent_cache,
+        runner_tunnel_tokens=frozenset({_RUNNER_TOKEN}),
+    )
+    observed = conv_store.create_conversation(
+        agent_id=_AGENT_ID,
+        runner_id=_RUNNER_ID,
+        acp_session_settings={"extensions": [], "config_desired": {}},
+    )
+    delivery = _admit_root(conv_store, observed.id)
+    opts_v1 = [{"id": "interaction_mode", "currentValue": "autonomous"}]
+    opts_v2 = [{"id": "interaction_mode", "currentValue": "supervised"}]
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
+
+    class _FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    frames: list[dict[str, Any]] = []
+    subscribed = asyncio.Event()
+
+    async def _consume() -> None:
+        gen = _stream_live_events(_FakeRequest(), observed.id)  # type: ignore[arg-type]
+        try:
+            async for chunk in gen:
+                for line in chunk.splitlines():
+                    if not line.startswith("data: "):
+                        continue
+                    raw = line[len("data: ") :]
+                    if raw == "[DONE]":
+                        return
+                    payload = json.loads(raw)
+                    if payload.get("type") == "session.heartbeat":
+                        subscribed.set()
+                    elif payload.get("type") == "session.acp_config_options":
+                        frames.append(payload)
+                        if len(frames) == 3:
+                            return
+        finally:
+            await gen.aclose()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        reader = asyncio.create_task(_consume())
+        await asyncio.wait_for(subscribed.wait(), timeout=3.0)
+        try:
+            for seq, obs_body in [
+                (1, {"config_options": opts_v1, "config_options_source": "session_new"}),
+                (
+                    2,
+                    {
+                        "config_options": opts_v2,
+                        "config_options_source": "set_config_option",
+                        "config_option_results": {"interaction_mode": "applied"},
+                    },
+                ),
+                (3, {"config_options": opts_v2, "config_options_source": "agent_update"}),
+            ]:
+                r = await client.post(
+                    f"/v1/sessions/{observed.id}/events",
+                    json=_root_obs_event(observed.id, delivery, seq, obs_body),
+                    headers=headers,
+                )
+                assert r.status_code == 202
+            await asyncio.wait_for(reader, timeout=5.0)
+        finally:
+            if not reader.done():
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+
+    assert [f["source"] for f in frames] == ["session_new", "set_config_option", "agent_update"]
+    assert "results" not in frames[0]
+    assert frames[1]["results"] == {"interaction_mode": "applied"}
+    assert "results" not in frames[2]
