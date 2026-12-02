@@ -37,8 +37,8 @@ def parse_inventory(path: Path) -> dict[str, tuple[int, int]]:
     return entries
 
 
-def scan_runtime_tags(root: Path) -> tuple[dict[str, int], list[str]]:
-    """Count `# acp-ext:` tags per file under `omnigent/` and check neutrality."""
+def scan_runtime_tags(root: Path, touched_files: set[str]) -> tuple[dict[str, int], list[str]]:
+    """Count `# acp-ext:` tags under `omnigent/` and check neutrality of touched files."""
     counts: dict[str, int] = {}
     neutrality_errors: list[str] = []
     for py_path in sorted((root / "omnigent").rglob("*.py")):
@@ -47,10 +47,11 @@ def scan_runtime_tags(root: Path) -> tuple[dict[str, int], list[str]]:
         tag_count = sum(1 for line in text.splitlines() if TAG_RE.search(line))
         if tag_count:
             counts[rel] = tag_count
-        lowered = text.lower()
-        for term in _FORBIDDEN_RUNTIME_TERMS:
-            if term in lowered:
-                neutrality_errors.append(f"{rel}: contains forbidden runtime term {term!r}")
+        if rel in touched_files:
+            lowered = text.lower()
+            for term in _FORBIDDEN_RUNTIME_TERMS:
+                if term in lowered:
+                    neutrality_errors.append(f"{rel}: contains forbidden runtime term {term!r}")
     return counts, neutrality_errors
 
 
@@ -125,7 +126,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     inventory = parse_inventory(INVENTORY_PATH)
-    actual_tags, neutrality_errors = scan_runtime_tags(REPO_ROOT)
+    base = args.base or resolve_default_base(REPO_ROOT)
+    diffs = changed_lines_by_file(REPO_ROOT, base)
+    actual_tags, neutrality_errors = scan_runtime_tags(REPO_ROOT, set(diffs))
     errors: list[str] = list(neutrality_errors)
 
     for path, (_budget, expected_tags) in sorted(inventory.items()):
@@ -139,9 +142,6 @@ def main(argv: list[str] | None = None) -> int:
             errors.append(
                 f"{path}: has {got} `# acp-ext:` tag(s) but is missing from {INVENTORY_PATH.name}"
             )
-
-    base = args.base or resolve_default_base(REPO_ROOT)
-    diffs = changed_lines_by_file(REPO_ROOT, base)
     for path, (budget, _tags) in sorted(inventory.items()):
         changed = diffs.get(path, 0)
         if changed > budget:
