@@ -1384,7 +1384,14 @@ class AcpExecutor(Executor):
         if latch_on_failure:  # acp-ext: port
             await self._call_report_sink(sink.append, report)
         else:
-            await asyncio.to_thread(sink.append, report)
+            from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+            try:
+                await asyncio.to_thread(sink.append, report)
+            except SessionReportJournalBusy:
+                if self._next_ingress_sequence == ingress_sequence + 1:
+                    self._next_ingress_sequence = ingress_sequence
+                raise
         self._report_event_count += 1
         return source_id
 
