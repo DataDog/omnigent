@@ -210,19 +210,6 @@ def parse_host_report_lists(
     return {harness: list(entries) for harness, entries in parsed.items()} if parsed else None
 
 
-def encode_host_readiness_ext_field(
-    current: dict[str, list[str]] | None, published: dict[str, list[str]] | None
-) -> dict[str, list[str]] | None:
-    """Encode the readiness-frame ``acp_extensions`` value for live refreshes.
-
-    Emits ``{}`` when withdrawing previously-published grants, ``None`` when
-    the host has never published grants, and *current* otherwise.
-    """
-    if current is not None:
-        return current
-    return {} if published is not None else None
-
-
 def encode_host_readiness_db_values(
     acp_extensions: dict[str, list[str]] | None,
 ) -> dict[str, Any]:
@@ -370,7 +357,33 @@ class AtomicCreateTx:
             return run_write_transaction(
                 maker, f"{op}_atomic", lambda sess: (conv_fn(sess), fn(sess))
             )
-        meta = run_write_transaction(maker, op, fn)
+
+        class _ExistingMetaConflict(Exception):
+            pass
+
+        def _guarded_meta(sess: Any) -> Any:
+            from sqlalchemy import event as sa_event
+
+            from omnigent.db.db_models import SqlConversationMetadata
+
+            def _before_flush(s: Any, _flush_context: Any, _instances: Any) -> None:
+                if any(isinstance(obj, SqlConversationMetadata) for obj in s.deleted):
+                    raise _ExistingMetaConflict()
+
+            sa_event.listen(sess, "before_flush", _before_flush)
+            try:
+                return fn(sess)
+            finally:
+                sa_event.remove(sess, "before_flush", _before_flush)
+
+        try:
+            meta = run_write_transaction(maker, op, _guarded_meta)
+        except _ExistingMetaConflict:
+            # An existing metadata row was present; insert the conversation first so a
+            # duplicate create fails cleanly without overwriting or deleting existing state.
+            created_row = run_write_transaction(self._conv_maker, self._conv_op, conv_fn)
+            meta = run_write_transaction(maker, op, fn)
+            return created_row, meta
         try:
             created_row = run_write_transaction(self._conv_maker, self._conv_op, conv_fn)
         except Exception:
