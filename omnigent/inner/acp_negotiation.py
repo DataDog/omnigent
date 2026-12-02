@@ -175,6 +175,28 @@ def should_preserve_opted_session(
     )
 
 
+async def journal_extension_negotiation(
+    port: Any,
+    policy: SessionExtensionPolicy | None,
+    negotiation: dict[str, dict[str, Any]] | None,
+) -> None:
+    """Journal ``extension_negotiation`` as the first root observation patch after bind."""
+    if policy is None or not policy.grants or negotiation is None:
+        return
+    if not port.report_identity_ready():
+        return
+    try:
+        await port.append_root_observation(
+            {"extension_negotiation": negotiation}, latch_on_failure=True
+        )
+    except Exception as exc:
+        raise AcpExtensionError(
+            "acp_extension_delivery_failed",
+            f"Failed to journal ACP extension negotiation: {exc}",
+            remediation="Start a new session.",
+        ) from exc
+
+
 def configure_adapter_acp_extensions(
     executor: Any,
     *,

@@ -67,6 +67,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import acp_session_settings as _acp_set  # acp-ext: session-settings
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -1301,6 +1302,7 @@ def register_core_routes(
                 ],
             ) from exc
         except ValidationError as exc:
+            _acp_set.raise_if_acp_field_validation_error(exc)  # acp-ext: session-settings
             # include_context=False: pydantic v2 puts the RAW exception
             # object in ctx for validator-raised ValueErrors, which
             # JSONResponse cannot serialize — every model_validator 422
@@ -1757,12 +1759,9 @@ def register_core_routes(
             bundle_bytes,
             enforce_handler_allowlist=True,
         )
-        from omnigent.server.acp_session_settings import (  # acp-ext: session-settings
-            persist_acp_session_settings,
-            validate_multipart_acp_settings,
-        )
-
-        acp_settings = await validate_multipart_acp_settings(parsed_metadata, spec, request)
+        acp_settings = await _acp_set.validate_multipart_acp_settings(
+            parsed_metadata, spec, request
+        )  # acp-ext: session-settings
 
         if parsed_metadata.mcp_registry_services:
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
@@ -1894,6 +1893,9 @@ def register_core_routes(
                     git_branch=git_branch,
                     created_by=user_id,
                     agent_store=agent_store,
+                    acp_session_settings=_acp_set.settings_to_dict(
+                        acp_settings
+                    ),  # acp-ext: session-settings
                 )
             if parsed_metadata.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
@@ -1904,8 +1906,6 @@ def register_core_routes(
                     result.session_id,
                     user_id=user_id,
                 )
-            # acp-ext: session-settings
-            await persist_acp_session_settings(conversation_store, result.session_id, acp_settings)
             await record_profile(request, result.session_id, sandbox_profile, conversation_store)
         except Exception:
             if (

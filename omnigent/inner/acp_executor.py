@@ -2439,15 +2439,9 @@ class AcpExecutor(Executor):
         self._session_translation_contexts.clear()
         self._root_tool_call_scopes.clear()
         # acp-ext: negotiation
-        if (
-            self._ext_policy is not None
-            and self._ext_policy.grants
-            and self._extension_negotiation is not None
-            and self.report_identity_ready()
-        ):
-            await self.append_root_observation(
-                {"extension_negotiation": self._extension_negotiation}, latch_on_failure=True
-            )
+        from omnigent.inner.acp_negotiation import journal_extension_negotiation
+
+        await journal_extension_negotiation(self, self._ext_policy, self._extension_negotiation)
         if self._standard_subagents_enabled:
             self._standard_associations[session_id] = _StandardSessionAssociation(
                 parent_session_id=None,
