@@ -78,13 +78,13 @@ def resolve_default_base(root: Path) -> str:
 def changed_lines_by_file(root: Path, base: str) -> dict[str, int]:
     """Return per-file (added + removed) lines from ``base..HEAD`` excluding `[upstream-fix]`."""
     commits = subprocess.run(
-        ["git", "log", "--format=%H %s", f"{base}..HEAD"],
+        ["git", "log", "--reverse", "--format=%H %s", f"{base}..HEAD"],
         cwd=root,
         capture_output=True,
         text=True,
         check=True,
     ).stdout.splitlines()
-    excluded = [line.split(" ", 1)[0] for line in commits if "[upstream-fix]" in line]
+    excluded = {line.split(" ", 1)[0] for line in commits if "[upstream-fix]" in line}
     totals: dict[str, int] = {}
     if not excluded:
         numstat = subprocess.run(
@@ -96,12 +96,33 @@ def changed_lines_by_file(root: Path, base: str) -> dict[str, int]:
         ).stdout.splitlines()
         _accumulate_numstat(totals, numstat)
         return totals
+    span_base = subprocess.run(
+        ["git", "merge-base", base, "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    span_end: str | None = None
     for line in commits:
-        sha, _, subject = line.partition(" ")
-        if "[upstream-fix]" in subject:
-            continue
+        sha, _, _subject = line.partition(" ")
+        if sha in excluded:
+            if span_end is not None:
+                numstat = subprocess.run(
+                    ["git", "diff", "--numstat", f"{span_base}..{span_end}"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.splitlines()
+                _accumulate_numstat(totals, numstat)
+                span_end = None
+            span_base = sha
+        else:
+            span_end = sha
+    if span_end is not None:
         numstat = subprocess.run(
-            ["git", "diff-tree", "--no-commit-id", "--numstat", "-r", sha],
+            ["git", "diff", "--numstat", f"{span_base}..{span_end}"],
             cwd=root,
             capture_output=True,
             text=True,
