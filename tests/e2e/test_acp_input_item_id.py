@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 
 import httpx
@@ -183,3 +184,175 @@ def test_acp_prompt_names_readable_input_item(tmp_path: Path) -> None:
             meta = records()[2]["item"]
             assert meta["type"] == "message" and meta["is_meta"] is True
             assert "Summarize the current task." in meta["content"][0]["text"]
+
+
+_I6_OPTED_ACP_AGENT = r"""
+import json, sys
+
+def send(payload):
+    print(json.dumps(payload), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "_meta": {
+                            "com.example/demo": {"version": 1, "features": []},
+                        }
+                    },
+                },
+            }
+        )
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s-e2e-i6"}})
+    elif method == "session/prompt":
+        chunks = [
+            (
+                "a1",
+                "m-1",
+                {
+                    "com.example/demo/speaker": "lead",
+                    "com.example/demo2/spoof": "drop",
+                    "com.other/ns/key": "drop",
+                },
+            ),
+            ("a2", "m-1", {"com.example/demo/speaker": "lead"}),
+            ("b1", "m-2", {"com.example/demo/speaker": "worker"}),
+            ("a3", "m-1", {"com.example/demo/speaker": "lead-2"}),
+        ]
+        for text, mid, meta in chunks:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s-e2e-i6",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": mid,
+                            "content": {"type": "text", "text": text},
+                            "_meta": meta,
+                        },
+                    },
+                }
+            )
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+"""
+
+
+def test_acp_opted_text_deltas_preserve_message_id_and_filtered_meta(
+    tmp_path: Path,
+) -> None:
+    """Opted message_id and filtered acp_meta survive adapter -> runner -> server SSE."""
+    agent_script = tmp_path / "opted_agent.py"
+    agent_script.write_text(f"#!{sys.executable}\n" + _I6_OPTED_ACP_AGENT, encoding="utf-8")
+    agent_script.chmod(0o755)
+    config = tmp_path / "acp-config"
+    config.mkdir()
+    (config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "acp": {
+                    "agents": [
+                        {
+                            "name": "Demo",
+                            "command": str(agent_script),
+                            "acp_extensions": ["com.example/demo@1"],
+                            "standard_subagents": False,
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    repo = Path(__file__).resolve().parents[2]
+    env = {
+        "OMNIGENT_AUTH_PROVIDER": "header",
+        "OMNIGENT_AUTH_ENABLED": "0",
+        "OPENAI_API_KEY": "unused-test-key",
+        "OMNIGENT_CONFIG_HOME": str(config),
+    }
+    with server_runner(
+        tmp_path / "stack", server_env=env, server_cwd=repo, poll_interval=0.1
+    ) as stack:
+        stack.start_runner(cwd=repo, env=env)
+        with httpx.Client(base_url=stack.base_url, timeout=30, trust_env=False) as client:
+            agents = client.get("/v1/agents").json()["data"]
+            demo_agent = next(
+                a for a in agents if a.get("acp_extensions") == ["com.example/demo@1"]
+            )
+            created = client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": demo_agent["id"],
+                    "acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert created.status_code == 201, created.text
+            chat = created.json()["id"]
+            bind_session_runner(client.patch, stack.base_url, chat, stack.runner_id)
+
+            stream_ready = threading.Event()
+            received_deltas: list[dict[str, object]] = []
+            stream_errors: list[BaseException] = []
+
+            def _read_sse() -> None:
+                try:
+                    with httpx.Client(
+                        base_url=stack.base_url, timeout=30, trust_env=False
+                    ) as sse_client:
+                        with sse_client.stream("GET", f"/v1/sessions/{chat}/stream") as resp:
+                            resp.raise_for_status()
+                            for line in resp.iter_lines():
+                                if not line.startswith("data: "):
+                                    continue
+                                payload = line[len("data: ") :]
+                                if payload == "[DONE]":
+                                    break
+                                data = json.loads(payload)
+                                if data.get("type") == "session.heartbeat":
+                                    stream_ready.set()
+                                elif data.get("type") == "response.output_text.delta":
+                                    received_deltas.append(data)
+                                elif data.get("type") == "response.completed":
+                                    break
+                except BaseException as exc:
+                    stream_errors.append(exc)
+
+            reader = threading.Thread(target=_read_sse, daemon=True)
+            reader.start()
+            assert stream_ready.wait(timeout=15), "SSE stream did not become ready"
+            send_user_text(client, session_id=chat, text="hello")
+            reader.join(timeout=30)
+            assert not reader.is_alive(), "SSE stream did not receive response.completed"
+            assert not stream_errors, f"SSE reader error: {stream_errors!r}"
+
+            assert [
+                (d.get("delta"), d.get("message_id"), d.get("acp_meta")) for d in received_deltas
+            ] == [
+                ("a1", "m-1", {"com.example/demo/speaker": "lead"}),
+                ("a2", "m-1", None),
+                ("b1", "m-2", {"com.example/demo/speaker": "worker"}),
+                ("a3", "m-1", {"com.example/demo/speaker": "lead-2"}),
+            ]
+            assert "acp_meta" not in received_deltas[1]
+
+            poll_until(
+                lambda: client.get(f"/v1/sessions/{chat}").json()["status"] == "idle",
+                timeout_s=30,
+            )
+            items = client.get(f"/v1/sessions/{chat}/items").json()["data"]
+            assistant_msgs = [
+                it for it in items if it.get("type") == "message" and it.get("role") == "assistant"
+            ]
+            assert len(assistant_msgs) == 1
+            assert assistant_msgs[0]["content"] == [{"type": "output_text", "text": "a1a2b1a3"}]
+            assert "acp_meta" not in assistant_msgs[0]

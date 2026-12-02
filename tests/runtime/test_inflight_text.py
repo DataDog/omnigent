@@ -718,3 +718,210 @@ def test_native_discard_clears_previews() -> None:
     inflight_text.discard(cid)
 
     assert inflight_text.snapshot_for(cid) == []
+
+
+# ── Index-less ACP text deltas (message_id without index) ────────────
+
+
+def _acp_delta(
+    text: str,
+    *,
+    message_id: str | None = None,
+    acp_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ev: dict[str, Any] = {"type": "response.output_text.delta", "delta": text}
+    if message_id is not None:
+        ev["message_id"] = message_id
+    if acp_meta is not None:
+        ev["acp_meta"] = acp_meta
+    return ev
+
+
+def test_indexless_acp_reconnect_preserves_message_id_and_acp_meta() -> None:
+    """Mid-turn reconnect preserves ACP message_id and switch acp_meta across continuations."""
+    cid = "conv_acp_reconnect_identity"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    a_meta = {"com.example/demo/actor": {"v": 1, "role": "lead"}}
+    inflight_text.record_publish(cid, _acp_delta("Hello ", message_id="A", acp_meta=a_meta))
+
+    snap1 = inflight_text.snapshot_for(cid)
+    assert len(snap1) == 2
+    assert snap1[0]["type"] == "response.created"
+    assert snap1[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Hello ",
+        "message_id": "A",
+        "acp_meta": a_meta,
+    }
+    # Mutating replayed metadata must not poison stored state.
+    snap1[1]["acp_meta"]["com.example/demo/actor"]["role"] = "mutated"
+
+    # Continuing live chunk without acp_meta coalesces and retains A's switch meta.
+    live_cont = _acp_delta("there", message_id="A")
+    assert inflight_text.record_publish(cid, live_cont) == live_cont
+    snap2 = inflight_text.snapshot_for(cid)
+    assert snap2[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Hello there",
+        "message_id": "A",
+        "acp_meta": {"com.example/demo/actor": {"v": 1, "role": "lead"}},
+    }
+
+
+def test_indexless_acp_switch_after_narration_flush_keeps_delta_and_acp_meta() -> None:
+    """Index-less ACP deltas never hit native prefix dedup or drop switch acp_meta."""
+    cid = "conv_acp_switch_after_flush"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    first_a = _acp_delta(
+        "Checking files.",
+        message_id="A",
+        acp_meta={"com.example/demo/speaker": "lead"},
+    )
+    assert inflight_text.record_publish(cid, first_a) == first_a
+
+    # Tool-boundary narration flush commits A and publishes output_item.done.
+    inflight_text.record_publish(cid, _message_done("ci_1", text="Checking files."))
+    assert inflight_text.snapshot_for(cid) == []
+
+    # Message B starts with a prefix of committed A and carries B's acp_meta.
+    b_meta = {"com.example/demo/speaker": "worker"}
+    first_b = _acp_delta("Checking ", message_id="B", acp_meta=b_meta)
+    second_b = _acp_delta("tests.", message_id="B")
+    assert inflight_text.record_publish(cid, first_b) == first_b
+    assert inflight_text.record_publish(cid, second_b) == second_b
+    snap = inflight_text.snapshot_for(cid)
+    assert len(snap) == 2 and snap[0]["type"] == "response.created"
+    assert snap[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Checking tests.",
+        "message_id": "B",
+        "acp_meta": b_meta,
+    }
+
+
+def test_indexless_acp_reconnect_mixed_id_and_idless_chunks_keeps_all_text() -> None:
+    """Mixed identified and id-less ACP chunks replay in order without dropping text."""
+    cid = "conv_acp_mixed_id"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    inflight_text.record_publish(
+        cid, _acp_delta("Hello ", message_id="A", acp_meta={"com.example/demo/k": 1})
+    )
+    inflight_text.record_publish(cid, _acp_delta("and "))
+    inflight_text.record_publish(cid, _acp_delta("welcome", message_id="A"))
+
+    snap = inflight_text.snapshot_for(cid)
+    assert len(snap) == 4
+    assert snap[0]["type"] == "response.created"
+    assert snap[1:] == [
+        {
+            "type": "response.output_text.delta",
+            "delta": "Hello ",
+            "message_id": "A",
+            "acp_meta": {"com.example/demo/k": 1},
+        },
+        {"type": "response.output_text.delta", "delta": "and "},
+        {"type": "response.output_text.delta", "delta": "welcome", "message_id": "A"},
+    ]
+
+
+def test_indexless_acp_reconnect_after_committed_ab_segment_does_not_replay_b() -> None:
+    """Committing a multi-message A+B segment via output_item.done clears all segments."""
+    cid = "conv_acp_ab_commit"
+    inflight_text.record_publish(cid, _created("resp_1"))
+    inflight_text.record_publish(
+        cid, _acp_delta("Hello ", message_id="A", acp_meta={"com.example/demo/speaker": "a"})
+    )
+    inflight_text.record_publish(
+        cid, _acp_delta("world.", message_id="B", acp_meta={"com.example/demo/speaker": "b"})
+    )
+
+    inflight_text.record_publish(cid, _message_done("ci_1", text="Hello world."))
+
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_legacy_external_delta_without_index_survives_idle_before_commit() -> None:
+    """Legacy external deltas with message_id and no index keep native idle-surviving replay."""
+    cid = "conv_legacy_external"
+    legacy = {
+        "type": "response.output_text.delta",
+        "delta": "preview",
+        "message_id": "legacy-1",
+    }
+    expected_snap = [
+        {
+            "type": "response.output_text.delta",
+            "delta": "preview",
+            "message_id": "legacy-1",
+            "index": -1,
+        }
+    ]
+    assert inflight_text.record_publish(cid, legacy) == legacy
+    assert inflight_text.snapshot_for(cid) == expected_snap
+
+    # Before commit, session.status: idle preserves legacy native preview.
+    inflight_text.record_publish(cid, _status("idle"))
+    assert inflight_text.snapshot_for(cid) == expected_snap
+
+    # Authoritative commit clears the legacy preview.
+    inflight_text.record_publish(cid, _message_done("ci_legacy", text="preview"))
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_indexless_acp_retains_attribution_across_reset_text_for_same_id() -> None:
+    """Same-ID continuation after tool-boundary reset_text retains actor acp_meta on replay."""
+    cid = "conv_acp_reset_retain_attr"
+    actor_meta = {"com.example/demo/actor": {"v": 1, "role": "lead"}}
+    inflight_text.record_publish(cid, _created("resp_1"))
+    inflight_text.record_publish(
+        cid, _acp_delta("Checking files.", message_id="A", acp_meta=actor_meta)
+    )
+
+    # Tool-boundary narration commit clears buffered text.
+    inflight_text.reset_text(cid)
+    inflight_text.record_publish(cid, _message_done("ci_1", text="Checking files."))
+    assert inflight_text.snapshot_for(cid) == []
+
+    # Same-ID continuation without acp_meta leaves live fanout unchanged but
+    # seeds replay with retained actor acp_meta.
+    cont = _acp_delta("Tests are next.", message_id="A")
+    assert inflight_text.record_publish(cid, cont) == cont
+    snap = inflight_text.snapshot_for(cid)
+    assert len(snap) == 2 and snap[0]["type"] == "response.created"
+    assert snap[1] == {
+        "type": "response.output_text.delta",
+        "delta": "Tests are next.",
+        "message_id": "A",
+        "acp_meta": actor_meta,
+    }
+
+
+def test_legacy_external_delta_after_idless_external_delta_survives_idle() -> None:
+    """An earlier ID-less external delta must not hijack a following legacy message_id preview."""
+    from omnigent.server.routes._sessions.helpers import _publish_external_output_text_delta
+    from omnigent.server.schemas import SessionEventInput
+
+    cid = "conv_legacy_after_idless"
+    _publish_external_output_text_delta(
+        cid,
+        SessionEventInput(type="external_output_text_delta", data={"delta": "preamble "}),
+    )
+    _publish_external_output_text_delta(
+        cid,
+        SessionEventInput(
+            type="external_output_text_delta",
+            data={"delta": "preview", "message_id": "legacy-1"},
+        ),
+    )
+    expected = [
+        {
+            "type": "response.output_text.delta",
+            "delta": "preview",
+            "message_id": "legacy-1",
+            "index": -1,
+        }
+    ]
+    assert inflight_text.snapshot_for(cid) == expected
+
+    inflight_text.record_publish(cid, _status("idle"))
+    assert inflight_text.snapshot_for(cid) == expected
