@@ -2818,8 +2818,8 @@ class AcpExecutor(Executor):
                 with contextlib.suppress(Exception):
                     await asyncio.shield(task)
 
-    async def _abort_stuck_transport(self) -> None:
-        """Retire readers, terminate the agent, and discard queued frames on drain timeout."""
+    async def _abort_stuck_transport(self, *, preserve_turn_events: bool = False) -> None:
+        """Retire readers, terminate the agent, and discard dead-transport queued frames."""
         proc = self._proc
         reader_task = self._reader_task
         stderr_task = self._stderr_task
@@ -2856,11 +2856,26 @@ class AcpExecutor(Executor):
         self._config_option_ids.clear()
         self._model_config_option_id = None
         self._active_model = None
+        preserved_events: list[_AcpJsonObject] = []
         while not self._queue.empty():
             try:
-                self._queue.get_nowait()
+                item = self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            if not preserve_turn_events or not isinstance(item, dict):
+                continue
+            if item.get("type") == "error":
+                preserved_events.append(item)
+            elif item.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                params = item.get("params")
+                update = params.get("update") if isinstance(params, dict) else None
+                if (
+                    isinstance(update, dict)
+                    and update.get("sessionUpdate") != _UPDATE_CONFIG_OPTION
+                ):
+                    preserved_events.append(item)
+        for item in preserved_events:
+            self._queue.put_nowait(item)
 
     async def _on_turn_abnormal_exit(self) -> None:
         """Notify an attached elicitation bridge when a turn exits abnormally."""
@@ -4024,7 +4039,9 @@ class AcpExecutor(Executor):
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
                 on_written()
-                abort_task = asyncio.create_task(self._abort_stuck_transport())
+                abort_task = asyncio.create_task(
+                    self._abort_stuck_transport(preserve_turn_events=True)
+                )
                 self._abnormal_exit_tasks.add(abort_task)
                 abort_task.add_done_callback(_cleanup_done)
                 await asyncio.shield(abort_task)
