@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -55,6 +56,7 @@ async def test_permission_pending_when_consumer_cancels_gets_cancelled_outcome(
         except asyncio.CancelledError:
             permission_cancelled.set()
             raise
+        return False
 
     ex._elicitation_handler = block_permission  # type: ignore[assignment]
 
@@ -167,13 +169,248 @@ async def test_cancel_after_reply_written_does_not_duplicate_reply(
     try:
         with pytest.raises(asyncio.CancelledError):
             await consumer
-        responses = await agent.wait_for_response_ids({711})
+        # FIFO barrier guarantees any stray duplicate reply would be logged before reading.
+        responses = await agent.wait_for_barrier("after_cancel_711")
     finally:
         await ex.close()
 
     # Exactly one reply (the normal allow selection) — no duplicate cancelled outcome.
     assert len(responses[711]) == 1
     assert responses[711][0]["result"]["outcome"]["outcome"] == "selected"
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_reply_waits_for_write_lock_sends_cancelled_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling while _send waits on _write_lock sends the fallback cancelled outcome."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_write_lock",
+        prompt_steps=[
+            {"op": "permission", "id": 721},
+            {"op": "wait_replies", "ids": [721]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    orig_send = ex._send
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+    send_entered = asyncio.Event()
+    holder_task: asyncio.Task[None] | None = None
+
+    async def hold_write_lock() -> None:
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    async def approve_after_locking(_tool_name: str, _tool_input: dict[str, Any]) -> bool:
+        nonlocal holder_task
+        holder_task = asyncio.create_task(hold_write_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=2.0)
+        return True
+
+    ex._elicitation_handler = approve_after_locking  # type: ignore[assignment]
+
+    blocked_once = False
+
+    async def observe_send(msg: dict[str, Any]) -> None:
+        nonlocal blocked_once
+        if not blocked_once and msg.get("id") == 721 and "method" not in msg:
+            blocked_once = True
+            send_entered.set()
+            try:
+                await orig_send(msg)
+            except asyncio.CancelledError:
+                release_lock.set()
+                raise
+            return
+        await orig_send(msg)
+
+    monkeypatch.setattr(ex, "_send", observe_send)
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+        # Let _send enter `async with self._write_lock` before canceling.
+        await asyncio.sleep(0)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        if holder_task is not None:
+            await asyncio.wait_for(holder_task, timeout=2.0)
+        responses = await agent.wait_for_barrier("after_write_lock_cancel")
+    finally:
+        release_lock.set()
+        await ex.close()
+
+    assert len(responses[721]) == 1
+    assert responses[721][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_initial_prompt_send_answers_queued_requests_and_notifies_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling during initial session/prompt send drains queued requests and calls bridge."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="cancel_initial_prompt",
+        prompt_steps=[],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    orig_send = ex._send
+    prompt_send_started = asyncio.Event()
+
+    async def block_prompt_send(msg: dict[str, Any]) -> None:
+        if msg.get("method") == "session/prompt":
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 731,
+                    "method": "custom/queued_during_prompt_send",
+                    "params": {"sessionId": "scripted-session-1"},
+                }
+            )
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "scripted-session-1",
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": [
+                                {"id": "model", "currentValue": "prompt-send-model"}
+                            ],
+                        },
+                    },
+                }
+            )
+            prompt_send_started.set()
+            await asyncio.Future()
+        await orig_send(msg)
+
+    monkeypatch.setattr(ex, "_send", block_prompt_send)
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(prompt_send_started.wait(), timeout=2.0)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        responses = await agent.wait_for_barrier("after_prompt_send_cancel")
+    finally:
+        await ex.close()
+
+    assert len(responses[731]) == 1
+    assert responses[731][0]["error"]["code"] == -32800
+    assert ex._active_model == "prompt-send-model"
+    assert bridge.reasons == ["agent_gone"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_after_write", [False, True])
+async def test_cancel_during_abnormal_exit_drain_completes_all_replies_and_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_after_write: bool
+) -> None:
+    """Canceling mid-drain keeps unwritten requests, avoids duplicates, and calls bridge."""
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name=f"cancel_drain_{cancel_after_write}",
+        prompt_steps=[],
+    )
+    ex = agent.executor
+    bridge = _RecordingBridge()
+    ex._elicitation_bridge = bridge
+    orig_send = ex._send
+    consumer: asyncio.Task[None] | None = None
+    cancelled_once = False
+
+    async def intercept_send(msg: dict[str, Any]) -> None:
+        nonlocal cancelled_once
+        if msg.get("method") == "session/prompt":
+            await orig_send(msg)
+            ex._queue.put_nowait({"type": "error", "message": "reader failed"})
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 741,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "scripted-session-1",
+                        "options": [{"optionId": "ok", "kind": "allow_once"}],
+                    },
+                }
+            )
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 742,
+                    "method": "custom/second_in_drain",
+                    "params": {"sessionId": "scripted-session-1"},
+                }
+            )
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "scripted-session-1",
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": [
+                                {"id": "model", "currentValue": "drain-cancel-model"}
+                            ],
+                        },
+                    },
+                }
+            )
+            return
+        if not cancelled_once and msg.get("id") == 741 and "method" not in msg:
+            cancelled_once = True
+            assert consumer is not None
+            if cancel_after_write:
+                await orig_send(msg)
+                consumer.cancel()
+                await asyncio.sleep(0)
+            else:
+                consumer.cancel()
+                await asyncio.sleep(0)
+            return
+        await orig_send(msg)
+
+    monkeypatch.setattr(ex, "_send", intercept_send)
+
+    async def consume() -> None:
+        async for _ in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        responses = await agent.wait_for_barrier(f"after_drain_{cancel_after_write}")
+    finally:
+        await ex.close()
+
+    assert len(responses[741]) == 1
+    assert responses[741][0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert len(responses[742]) == 1
+    assert responses[742][0]["error"]["code"] == -32800
+    assert ex._active_model == "drain-cancel-model"
+    assert bridge.reasons == ["agent_gone"]
 
 
 @pytest.mark.asyncio
@@ -367,7 +604,7 @@ async def test_eof_leaves_no_waiters(tmp_path: Path) -> None:
             {"op": "chunk", "text": "partial"},
             {"op": "permission", "id": 901},
             {"op": "request", "id": 902, "method": "custom/queued_before_eof", "params": {}},
-            {"op": "sleep", "seconds": 0.05},
+            {"op": "wait_notification", "method": "test/trigger_eof"},
             {"op": "exit", "code": 0},
         ],
     )
@@ -385,6 +622,7 @@ async def test_eof_leaves_no_waiters(tmp_path: Path) -> None:
         except asyncio.CancelledError:
             permission_cancelled.set()
             raise
+        return False
 
     ex._elicitation_handler = block_until_eof  # type: ignore[assignment]
 
@@ -394,15 +632,26 @@ async def test_eof_leaves_no_waiters(tmp_path: Path) -> None:
     loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
 
     events: list[Any] = []
+
+    async def trigger_eof_once_waiting() -> None:
+        await asyncio.wait_for(permission_started.wait(), timeout=2.0)
+        await ex._send({"jsonrpc": "2.0", "method": "test/trigger_eof", "params": {}})
+
+    trigger_task = asyncio.create_task(trigger_eof_once_waiting())
     try:
         async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
             events.append(ev)
+        await asyncio.wait_for(trigger_task, timeout=2.0)
         reader_task = ex._reader_task
         if reader_task is not None:
             await asyncio.wait_for(reader_task, timeout=2.0)
         gc.collect()
         await asyncio.sleep(0)
     finally:
+        if not trigger_task.done():
+            trigger_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await trigger_task
         loop.set_exception_handler(previous_handler)
         await ex.close()
 
