@@ -15,6 +15,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import difflib
 import re
 import subprocess
 import sys
@@ -233,9 +234,47 @@ def _diff_numstat(root: Path, left: str, right: str) -> dict[str, int]:
     return totals
 
 
-def _apply_zero_context_hunks(base_text: str, patch_text: str) -> str | None:
+def _map_insertion_index(
+    before_lines: list[str],
+    base_lines: list[str],
+    before_idx: int,
+) -> int | None:
+    """Map a ``before_lines`` insertion index onto ``base_lines``, or ``None`` if ambiguous."""
+    blocks = [
+        block
+        for block in difflib.SequenceMatcher(
+            None, before_lines, base_lines, autojunk=False
+        ).get_matching_blocks()
+        if block.size > 0
+    ]
+    if not blocks:
+        return None
+    candidates = {
+        block.b + (before_idx - block.a)
+        for block in blocks
+        if block.a <= before_idx <= block.a + block.size
+    }
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    if len(candidates) > 1:
+        return None
+    # Insertion at SOF or EOF separated from shared context only by feature-inserted lines.
+    if before_idx == 0 and blocks[0].b == 0:
+        return 0
+    if before_idx == len(before_lines) and blocks[-1].b + blocks[-1].size == len(base_lines):
+        return len(base_lines)
+    return None
+
+
+def _apply_zero_context_hunks(
+    base_text: str,
+    before_text: str,
+    patch_text: str,
+) -> str | None:
     """Apply zero-context unified diff hunks when merge-file conflicts on adjacent context."""
-    lines = base_text.splitlines(keepends=True)
+    base_lines = base_text.splitlines(keepends=True)
+    before_lines = before_text.splitlines(keepends=True)
+    lines = list(base_lines)
     hunks: list[tuple[int, list[str], list[str]]] = []
     cur_old_start: int | None = None
     cur_old: list[str] = []
@@ -277,11 +316,15 @@ def _apply_zero_context_hunks(base_text: str, patch_text: str) -> str | None:
             ]
             if not matches:
                 return None
-            target_idx = max(0, old_start - 1 + delta)
+            mapped = _map_insertion_index(before_lines, base_lines, max(0, old_start - 1))
+            target_idx = max(0, (mapped if mapped is not None else old_start - 1) + delta)
             best_idx = min(matches, key=lambda idx: abs(idx - target_idx))
             lines[best_idx : best_idx + span_len] = new_lines
         else:
-            insert_idx = min(max(0, old_start + delta), len(lines))
+            mapped = _map_insertion_index(before_lines, base_lines, old_start)
+            if mapped is None:
+                return None
+            insert_idx = min(max(0, mapped + delta), len(lines))
             lines[insert_idx:insert_idx] = new_lines
         delta += len(new_lines) - len(old_lines)
     return "".join(lines)
@@ -335,10 +378,11 @@ def _replay_file_change(
     # any hunk whose removed lines are absent from the baseline still fails closed.
     try:
         base_text = current.decode("utf-8")
+        before_text = before.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ExemptReplayError(path, left, right, "binary conflict during replay") from exc
     zero_patch = _git(root, "diff", "--no-renames", "--unified=0", left, right, "--", path)
-    patched = _apply_zero_context_hunks(base_text, zero_patch)
+    patched = _apply_zero_context_hunks(base_text, before_text, zero_patch)
     if patched is not None:
         return patched.encode("utf-8")
     raise ExemptReplayError(

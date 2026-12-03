@@ -242,6 +242,35 @@ def test_exempt_replay_does_not_mutate_git_objects_or_index(tmp_path: Path) -> N
         assert path.stat().st_mtime_ns == before_mtime
 
 
+@pytest.mark.parametrize(("move_helper", "expected_diff"), [(False, 1), (True, 3)])
+def test_adjacent_insertion_maps_offset_onto_surviving_baseline(
+    tmp_path: Path,
+    move_helper: bool,
+    expected_diff: int,
+) -> None:
+    checker = _load_checker()
+    _init_repo(tmp_path)
+    target = tmp_path / "omnigent" / "target.py"
+    target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "reset target to alpha/beta/gamma")
+    _git(tmp_path, "checkout", "-b", "feature")
+
+    # Feature prepends one line, shifting alpha from line 1 to line 2.
+    target.write_text("feature = 1\nalpha\nbeta\ngamma\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: prepend feature line")
+
+    # Exempt commit inserts helper = 1 between feature = 1 and alpha (adjacent conflict).
+    target.write_text("feature = 1\nhelper = 1\nalpha\nbeta\ngamma\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "fix: insert helper before alpha [upstream-fix]")
+
+    if move_helper:
+        target.write_text("feature = 1\nalpha\nhelper = 1\nbeta\ngamma\n", encoding="utf-8")
+        _git(tmp_path, "commit", "-am", "feat: move helper after alpha")
+
+    diffs = checker.changed_lines_by_file(tmp_path, "main")
+    assert diffs["omnigent/target.py"] == expected_diff
+
+
 def test_exempt_ref_excluded_across_merge_while_conflict_edits_counted(tmp_path: Path) -> None:
     checker = _load_checker()
     _init_repo(tmp_path)
