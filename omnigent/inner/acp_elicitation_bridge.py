@@ -143,6 +143,8 @@ class AcpElicitationBridge:
         self._meta_namespaces = tuple(meta_namespaces)
         self._hold_absolute = bool(hold_absolute)
         self._pending: dict[Any, _PendingEntry] = {}
+        # Keeps request ids guarded against duplicates until their wire reply finishes.
+        self._in_flight_wire_ids: set[Any] = set()
         self._settle_epoch: int = 0
         self._seen_tool_calls: set[str] = set()
 
@@ -216,14 +218,20 @@ class AcpElicitationBridge:
                     entry.task.cancel()
             else:
                 self._record_settle_reason(entry.elicitation_id, "agent_gone")
+                self._cancel_elicitation_future(entry.elicitation_id)
                 entry.task.cancel()
 
         try:
             for req_id, _entry in items:
-                await self._send_result_best_effort(req_id, {"action": "cancel"})
+                try:
+                    await self._send_result_best_effort(req_id, {"action": "cancel"})
+                finally:
+                    self._in_flight_wire_ids.discard(req_id)
             if completed_tasks:
                 await asyncio.gather(*completed_tasks, return_exceptions=True)
         finally:
+            for req_id, _entry in items:
+                self._in_flight_wire_ids.discard(req_id)
             for task in completed_tasks:
                 if not task.done():
                     task.cancel()
@@ -236,8 +244,10 @@ class AcpElicitationBridge:
         self._pending.clear()
         self._settle_epoch += len(items)
         self._port.note_agent_activity()
-        for _req_id, entry in items:
+        for req_id, entry in items:
+            self._in_flight_wire_ids.discard(req_id)
             self._record_settle_reason(entry.elicitation_id, "agent_gone")
+            self._cancel_elicitation_future(entry.elicitation_id)
             entry.task.cancel()
 
     def _is_known_root_tool_call(self, tool_call_id: object) -> bool:
@@ -278,15 +288,29 @@ class AcpElicitationBridge:
                 setter(elicitation_id, reason)
                 return
 
-    def _is_elicitation_resolved(self, elicitation_id: str) -> bool:
+    def _is_entry_resolved(self, entry: _PendingEntry) -> bool:
+        if entry.task.done():
+            return True
+        ctx = self._active_turn_context()
+        if ctx is not None:
+            pending = getattr(ctx, "_pending_elicitations", None)
+            if isinstance(pending, Mapping):
+                fut = pending.get(entry.elicitation_id)
+                if fut is not None and fut.done() and not fut.cancelled():
+                    return True
+        waiter = getattr(entry.task, "_fut_waiter", None)
+        return isinstance(waiter, asyncio.Future) and waiter.done() and not waiter.cancelled()
+
+    def _cancel_elicitation_future(self, elicitation_id: str) -> None:
         ctx = self._active_turn_context()
         if ctx is None:
-            return False
+            return
         pending = getattr(ctx, "_pending_elicitations", None)
         if not isinstance(pending, Mapping):
-            return False
+            return
         fut = pending.get(elicitation_id)
-        return fut is not None and fut.done()
+        if fut is not None and not fut.done():
+            fut.cancel()
 
     def _complete_cancel(self, elicitation_id: str) -> bool:
         ctx = self._active_turn_context()
@@ -320,11 +344,14 @@ class AcpElicitationBridge:
         entry = self._claim_terminal(req_id)
         if entry is None:
             return False
-        if error is not None:
-            code, message, data = error
-            await self._reply_error_best_effort(req_id, code, message, data)
-        elif result is not None:
-            await self._send_result_best_effort(req_id, result)
+        try:
+            if error is not None:
+                code, message, data = error
+                await self._reply_error_best_effort(req_id, code, message, data)
+            elif result is not None:
+                await self._send_result_best_effort(req_id, result)
+        finally:
+            self._in_flight_wire_ids.discard(req_id)
         return True
 
     async def _send_result_best_effort(self, req_id: Any, result: dict[str, Any]) -> None:
@@ -358,29 +385,21 @@ class AcpElicitationBridge:
         target_id = params.get("requestId") if isinstance(params, Mapping) else None
         if not _is_valid_request_id(target_id):
             return
-        original_entry = self._pending.get(target_id)
-        if original_entry is None:
-            return
-        if original_entry.task.done() or self._is_elicitation_resolved(
-            original_entry.elicitation_id
-        ):
-            return
-        # Let an already-resolved handler/future resume and claim terminal first.
-        await asyncio.sleep(0)
-        if self._pending.get(target_id) is not original_entry:
-            return
-        if original_entry.task.done() or self._is_elicitation_resolved(
-            original_entry.elicitation_id
-        ):
+        existing = self._pending.get(target_id)
+        if existing is None or self._is_entry_resolved(existing):
             return
         entry = self._claim_terminal(target_id)
         if entry is None:
             return
         self._record_settle_reason(entry.elicitation_id, "withdrawn")
+        self._cancel_elicitation_future(entry.elicitation_id)
         entry.task.cancel()
-        await self._reply_error_best_effort(
-            target_id, _ACP_REQUEST_CANCELLED_CODE, "Request cancelled"
-        )
+        try:
+            await self._reply_error_best_effort(
+                target_id, _ACP_REQUEST_CANCELLED_CODE, "Request cancelled"
+            )
+        finally:
+            self._in_flight_wire_ids.discard(target_id)
 
     async def _handle_elicitation_create(self, msg: Mapping[str, Any]) -> None:
         req_id = msg.get("id")
@@ -392,7 +411,7 @@ class AcpElicitationBridge:
             )
             return
 
-        if req_id in self._pending:
+        if req_id in self._pending or req_id in self._in_flight_wire_ids:
             # Use id=None (JSON-RPC Invalid Request) so no correlated id gets two replies.
             await self._reply_error_best_effort(
                 None,
@@ -402,14 +421,18 @@ class AcpElicitationBridge:
             )
             return
 
+        self._in_flight_wire_ids.add(req_id)
         raw_params = msg.get("params")
         if not isinstance(raw_params, dict):
-            await self._reply_error_best_effort(
-                req_id,
-                -32602,
-                "elicitation/create params must be an object",
-                {"reason": "bad_schema"},
-            )
+            try:
+                await self._reply_error_best_effort(
+                    req_id,
+                    -32602,
+                    "elicitation/create params must be an object",
+                    {"reason": "bad_schema"},
+                )
+            finally:
+                self._in_flight_wire_ids.discard(req_id)
             return
 
         session_id = raw_params.get("sessionId")
@@ -420,12 +443,15 @@ class AcpElicitationBridge:
             or root_session_id is None
             or session_id != root_session_id
         ):
-            await self._reply_error_best_effort(
-                req_id,
-                -32602,
-                "elicitation/create sessionId does not match the root ACP session",
-                {"reason": "bad_session"},
-            )
+            try:
+                await self._reply_error_best_effort(
+                    req_id,
+                    -32602,
+                    "elicitation/create sessionId does not match the root ACP session",
+                    {"reason": "bad_session"},
+                )
+            finally:
+                self._in_flight_wire_ids.discard(req_id)
             return
 
         try:
@@ -436,28 +462,37 @@ class AcpElicitationBridge:
                 meta_namespaces=self._meta_namespaces,
             )
         except _BadElicitation as exc:
-            await self._reply_error_best_effort(
-                req_id,
-                -32602,
-                exc.message,
-                {"reason": exc.reason},
-            )
+            try:
+                await self._reply_error_best_effort(
+                    req_id,
+                    -32602,
+                    exc.message,
+                    {"reason": exc.reason},
+                )
+            finally:
+                self._in_flight_wire_ids.discard(req_id)
             return
 
         if len(self._pending) >= MAX_PENDING_ELICITATIONS:
-            await self._reply_error_best_effort(
-                req_id,
-                -32603,
-                f"Too many pending ACP elicitations (limit {MAX_PENDING_ELICITATIONS})",
-                {"reason": "bridge_failed"},
-            )
+            try:
+                await self._reply_error_best_effort(
+                    req_id,
+                    -32603,
+                    f"Too many pending ACP elicitations (limit {MAX_PENDING_ELICITATIONS})",
+                    {"reason": "bridge_failed"},
+                )
+            finally:
+                self._in_flight_wire_ids.discard(req_id)
             return
 
         handler = self._port.form_elicitation_handler()
         if handler is None:
             self._settle_epoch += 1
             self._port.note_agent_activity()
-            await self._send_result_best_effort(req_id, {"action": "cancel"})
+            try:
+                await self._send_result_best_effort(req_id, {"action": "cancel"})
+            finally:
+                self._in_flight_wire_ids.discard(req_id)
             return
 
         elicitation_id = f"{ELICITATION_ID_PREFIX}{secrets.token_hex(16)}"

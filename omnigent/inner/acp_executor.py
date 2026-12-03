@@ -4017,6 +4017,9 @@ class AcpExecutor(Executor):
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
                 await self._abort_stuck_transport()
+            if self._proc is not None and drain_deadline <= loop.time():
+                _acp_relay.abandon_router_elicitations(self._agent_request_router)
+                await self._abort_stuck_transport()
             bridge_timeout = (
                 max(0.0, drain_deadline - loop.time())
                 if self._proc is not None
@@ -4031,6 +4034,7 @@ class AcpExecutor(Executor):
                     self._config.name,
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
+                _acp_relay.abandon_router_elicitations(self._agent_request_router)
                 await self._abort_stuck_transport()
 
         def _cleanup_done(task: asyncio.Task[None]) -> None:

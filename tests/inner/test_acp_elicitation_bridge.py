@@ -1098,3 +1098,212 @@ async def test_abnormal_exit_elicitation_cancel_respects_drain_timeout(
         if holder is not None and not holder.done():
             await holder
         await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_abnormal_exit_zero_remaining_drain_budget_still_settles_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When queued-request drain exhausts the budget (remaining=0), cards are still settled."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    ex, _log = _setup_executor(tmp_path, "hang_pending", opted=True)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_zero", queue, asyncio.Event(), session_id="conv_zero")
+    recorded_reasons: list[tuple[str, str | None]] = []
+    ctx.set_elicitation_settle_reason = lambda eid, reason: recorded_reasons.append(  # type: ignore[attr-defined]
+        (eid, reason)
+    )
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext:
+            return self._current_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    ex._form_elicitation_handler = adapter._stable_form_elicitation_handler
+
+    orig_answer_queued = ex._answer_queued_agent_requests
+
+    async def _slow_queued_drain(*, code: int = -32800) -> None:
+        await orig_answer_queued(code=code)
+        # Spend the full drain budget synchronously so remaining == 0.0 on return.
+        time.sleep(0.06)
+
+    monkeypatch.setattr(ex, "_answer_queued_agent_requests", _slow_queued_drain)
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+
+    async def _consume() -> None:
+        async for _ in gen:
+            pass
+
+    turn_task = asyncio.create_task(_consume())
+    try:
+        req_ev = await asyncio.wait_for(queue.get(), timeout=10)
+        assert isinstance(req_ev, ElicitationRequestEvent)
+        assert req_ev.elicitation_id in ctx._pending_elicitations
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn_task, timeout=2.0)
+        await asyncio.wait_for(gen.aclose(), timeout=2.0)
+        assert ex._agent_request_router is not None
+        bridge = ex._agent_request_router.elicitation_bridge
+        assert bridge is not None
+        assert not bridge.pending
+        assert ctx._pending_elicitations == {}
+        assert recorded_reasons == [(req_ev.elicitation_id, "agent_gone")]
+    finally:
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_first_not_overtaken_by_queued_resolve() -> None:
+    """Queued withdrawal-first + resolve-second yields -32800; resolve-first yields accept."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_ord", queue, asyncio.Event(), session_id="conv_ord")
+    recorded_reasons: list[tuple[str, str | None]] = []
+    ctx.set_elicitation_settle_reason = lambda eid, reason: recorded_reasons.append(  # type: ignore[attr-defined]
+        (eid, reason)
+    )
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext:
+            return self._current_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    port = _FakePort(handler=adapter._stable_form_elicitation_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    await bridge.handle(_make_create(120))
+    req_ev = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(req_ev, ElicitationRequestEvent)
+
+    # Queue withdrawal first and resolve second as separate loop callbacks.
+    loop = asyncio.get_running_loop()
+    cancel_task = asyncio.create_task(
+        bridge.handle(
+            {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 120}}
+        )
+    )
+    resolve_outcome: list[bool] = []
+
+    def _late_resolve() -> None:
+        resolve_outcome.append(
+            ctx._complete_elicitation(
+                req_ev.elicitation_id,
+                ElicitationResult(action="accept", content={"choice": "late"}),
+            )
+        )
+
+    loop.call_soon(_late_resolve)
+    await asyncio.wait_for(cancel_task, timeout=5)
+    await _drain_bridge(bridge)
+    assert resolve_outcome == [False]
+    assert port.sent == []
+    assert port.errors == [(120, -32800, "Request cancelled", None)]
+    assert recorded_reasons == [(req_ev.elicitation_id, "withdrawn")]
+
+    # Drain the resolved event from req 120, then test resolve-first + withdrawal-second.
+    resolved_ev = await asyncio.wait_for(queue.get(), timeout=5)
+    assert resolved_ev.elicitation_id == req_ev.elicitation_id
+    await bridge.handle(_make_create(121))
+    req_ev2 = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(req_ev2, ElicitationRequestEvent)
+    resolve2_outcome: list[bool] = []
+    cancel2_holder: list[asyncio.Task[None]] = []
+
+    def _first_resolve() -> None:
+        resolve2_outcome.append(
+            ctx._complete_elicitation(
+                req_ev2.elicitation_id,
+                ElicitationResult(action="accept", content={"choice": "first"}),
+            )
+        )
+
+    def _second_cancel() -> None:
+        cancel2_holder.append(
+            asyncio.create_task(
+                bridge.handle(
+                    {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 121}}
+                )
+            )
+        )
+
+    loop.call_soon(_first_resolve)
+    loop.call_soon(_second_cancel)
+    await asyncio.sleep(0)
+    await asyncio.wait_for(cancel2_holder[0], timeout=5)
+    await _drain_bridge(bridge)
+    assert resolve2_outcome == [True]
+    assert port.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 121,
+            "result": {"action": "accept", "content": {"choice": "first"}},
+        },
+    ]
+    assert len(port.errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_id_during_blocked_reply_write_rejected_with_32600() -> None:
+    """A duplicate id arriving while the first reply is blocked on send_raw gets -32600."""
+    gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    write_started = asyncio.Event()
+    release_write = asyncio.Event()
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        return await gate
+
+    class _WriteLockedPort(_FakePort):
+        async def send_raw(self, payload: dict[str, Any]) -> None:
+            if payload.get("id") == 210:
+                write_started.set()
+                await release_write.wait()
+            await super().send_raw(payload)
+
+    port = _WriteLockedPort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(210))
+    gate.set_result({"action": "accept", "content": {"choice": "first"}})
+    await asyncio.wait_for(write_started.wait(), timeout=5)
+    # First card is settled (bridge.pending is False) while its wire reply is still in flight.
+    assert not bridge.pending
+
+    await bridge.handle(_make_create(210))
+    assert port.errors == [
+        (
+            None,
+            -32600,
+            "Duplicate in-flight elicitation request id: 210",
+            {"reason": "duplicate_id", "requestId": 210},
+        )
+    ]
+    release_write.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert port.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 210,
+            "result": {"action": "accept", "content": {"choice": "first"}},
+        },
+    ]
+    correlated_210 = [m for m in port.sent if m.get("id") == 210] + [
+        e for e in port.errors if e[0] == 210
+    ]
+    assert len(correlated_210) == 1
