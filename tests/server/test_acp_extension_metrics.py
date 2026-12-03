@@ -609,6 +609,69 @@ async def test_relay_stats_delta_survives_cold_cache_replica_boundary(
 
 
 @pytest.mark.asyncio
+async def test_malformed_relay_stats_preserves_prior_persisted_totals(
+    metrics_harness: _MetricsHarness,
+) -> None:
+    store = _FakeConversationStore({"conv_opted": {"extensions": [_GRANT]}})
+    stream = _FakeSessionStream()
+    persisted_obs: dict[str, Any] = {}
+
+    # 1. Valid stats {stale: 3, invalid_params: 1} -> delta (3, 1).
+    obs1 = {
+        "extensions": {f"{_NS}/run_state": {"seq": 1, "value": {"step": 1}}},
+        "extension_relay_stats": {"stale": 3, "invalid_params": 1},
+    }
+    res1 = apply_observation_patch(persisted_obs, obs1)
+    await handle_root_observation_patch(
+        store,  # type: ignore[arg-type]
+        stream,
+        root_id="conv_opted",
+        native_epoch="epoch-1",
+        operation_observation=obs1,
+        applied_keys=res1,
+        relay_stats_delta=getattr(res1, "relay_stats_delta", None),
+    )
+
+    # 2. Malformed {} and non-dict stats must NOT wipe previously persisted totals.
+    for bad_stats in ({}, "invalid", {"stale": -1}):
+        bad_obs = {"state": {"present": True, "value": "busy"}, "extension_relay_stats": bad_stats}
+        bad_res = apply_observation_patch(persisted_obs, bad_obs)
+        assert getattr(bad_res, "relay_stats_delta", None) is None
+        assert persisted_obs["extension_relay_stats"] == {"stale": 3, "invalid_params": 1}
+        await handle_root_observation_patch(
+            store,  # type: ignore[arg-type]
+            stream,
+            root_id="conv_opted",
+            native_epoch="epoch-1",
+            operation_observation=bad_obs,
+            applied_keys=bad_res,
+            relay_stats_delta=getattr(bad_res, "relay_stats_delta", None),
+        )
+
+    # 3. Subsequent valid stats {stale: 4, invalid_params: 1} -> delta (1, 0), totals (4, 1).
+    obs3 = {
+        "extensions": {f"{_NS}/run_state": {"seq": 2, "value": {"step": 2}}},
+        "extension_relay_stats": {"stale": 4, "invalid_params": 1},
+    }
+    res3 = apply_observation_patch(persisted_obs, obs3)
+    assert getattr(res3, "relay_stats_delta", None) == {"stale": 1, "invalid_params": 0}
+    await handle_root_observation_patch(
+        store,  # type: ignore[arg-type]
+        stream,
+        root_id="conv_opted",
+        native_epoch="epoch-1",
+        operation_observation=obs3,
+        applied_keys=res3,
+        relay_stats_delta=getattr(res3, "relay_stats_delta", None),
+    )
+    assert metrics_harness.count(RELAY_WRITES_COUNTER_NAME, applied="false", result="ok") == 4
+    assert (
+        metrics_harness.count(RELAY_WRITES_COUNTER_NAME, applied="false", result="invalid_params")
+        == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_metrics_only_settings_lookup_failure_is_fail_open(
     metrics_harness: _MetricsHarness,
 ) -> None:
