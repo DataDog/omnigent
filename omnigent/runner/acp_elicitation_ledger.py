@@ -26,6 +26,7 @@ _TURN_TERMINAL_EVENT_TYPES = frozenset(
     }
 )
 _GUARDED_ATTR = "_acp_elicitation_ledger_guarded"
+_ACTIVE_LEDGER_ATTR = "_acp_elicitation_active_ledger"
 
 
 def _acp_request_id(event: Any) -> str | None:
@@ -69,6 +70,7 @@ class AcpElicitationLedger:
         if queue is None:
             queue = asyncio.Queue()
             queues[session_id] = queue
+        setattr(queue, _ACTIVE_LEDGER_ATTR, self)
         if getattr(queue, _GUARDED_ATTR, False):
             return
 
@@ -76,22 +78,28 @@ class AcpElicitationLedger:
         orig_get = queue.get
         orig_get_nowait = queue.get_nowait
 
+        def _is_stale(item: Any) -> bool:
+            active = getattr(queue, _ACTIVE_LEDGER_ATTR, None)
+            return isinstance(active, AcpElicitationLedger) and active.is_stale_acp_request(
+                session_id, item
+            )
+
         def _guarded_put_nowait(item: Any) -> None:
-            if self.is_stale_acp_request(session_id, item):
+            if _is_stale(item):
                 return
             orig_put_nowait(item)
 
         async def _guarded_get() -> Any:
             while True:
                 item = await orig_get()
-                if self.is_stale_acp_request(session_id, item):
+                if _is_stale(item):
                     continue
                 return item
 
         def _guarded_get_nowait() -> Any:
             while True:
                 item = orig_get_nowait()
-                if self.is_stale_acp_request(session_id, item):
+                if _is_stale(item):
                     continue
                 return item
 
@@ -150,6 +158,9 @@ def install_acp_elicitation_ledger(
 ) -> AcpElicitationLedger:
     """Create and attach an :class:`AcpElicitationLedger` to *app.state*."""
     ledger = AcpElicitationLedger(session_event_queues)
+    if session_event_queues is not None:
+        for session_id in list(session_event_queues):
+            ledger._guard_session_queue(session_id)
     app.state.acp_elicitation_ledger = ledger
     return ledger
 
