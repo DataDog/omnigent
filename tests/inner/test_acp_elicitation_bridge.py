@@ -774,29 +774,30 @@ async def test_handler_missing_between_turns_replies_cancel() -> None:
 
 @pytest.mark.asyncio
 async def test_first_terminal_wins() -> None:
-    # Case 1: accepted answer resolves before $/cancel_request in the same tick -> accept wins.
-    gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    # Case 1: custom handler finishing an intermediate await does NOT suppress $/cancel_request.
+    step1: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    step2: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     started = asyncio.Event()
 
     async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
         started.set()
-        return await gate
+        await step1
+        return await step2
 
     port = _FakePort(handler=handler)
     bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
     await bridge.handle(_make_create(55))
     await started.wait()
 
-    gate.set_result({"action": "accept", "content": {"choice": "yes"}})
+    step1.set_result(None)
     await bridge.handle(
         {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 55}}
     )
     await _drain_bridge(bridge)
-    assert port.sent == [
-        {"jsonrpc": "2.0", "id": 55, "result": {"action": "accept", "content": {"choice": "yes"}}},
-    ]
-    assert port.errors == []
-    assert port.settle_reasons == []
+    assert port.sent == []
+    assert port.errors == [(55, -32800, "Request cancelled", None)]
+    assert len(port.settle_reasons) == 1
+    assert port.settle_reasons[0][1] == "withdrawn"
 
     # Case 2: real TurnContext.elicit resolved (204) before $/cancel_request -> accept wins.
     queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -1137,6 +1138,17 @@ async def test_abnormal_exit_zero_remaining_drain_budget_still_settles_cards(
         time.sleep(0.06)
 
     monkeypatch.setattr(ex, "_answer_queued_agent_requests", _slow_queued_drain)
+    state_at_abort: list[tuple[bool, bool]] = []
+    orig_abort = ex._abort_stuck_transport
+
+    async def _spy_abort() -> None:
+        router = ex._agent_request_router
+        br = router.elicitation_bridge if router is not None else None
+        fut = next(iter(ctx._pending_elicitations.values()), None)
+        state_at_abort.append((bool(br and br.pending), fut is None or fut.done()))
+        await orig_abort()
+
+    monkeypatch.setattr(ex, "_abort_stuck_transport", _spy_abort)
     gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
 
     async def _consume() -> None:
@@ -1152,12 +1164,73 @@ async def test_abnormal_exit_zero_remaining_drain_budget_still_settles_cards(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(turn_task, timeout=2.0)
         await asyncio.wait_for(gen.aclose(), timeout=2.0)
+        assert state_at_abort == [(False, True)]
         assert ex._agent_request_router is not None
         bridge = ex._agent_request_router.elicitation_bridge
         assert bridge is not None
         assert not bridge.pending
         assert ctx._pending_elicitations == {}
         assert recorded_reasons == [(req_ev.elicitation_id, "agent_gone")]
+    finally:
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_queued_drain_timeout_settles_cards_before_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Queued-request drain timeout settles bridge cards before _abort_stuck_transport."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    ex, _log = _setup_executor(tmp_path, "hang_pending", opted=True)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_qto", queue, asyncio.Event(), session_id="conv_qto")
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext:
+            return self._current_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    ex._form_elicitation_handler = adapter._stable_form_elicitation_handler
+
+    async def _hung_queued_drain(*, code: int = -32800) -> None:
+        await asyncio.Event().wait()
+
+    state_at_abort: list[tuple[bool, bool]] = []
+    orig_abort = ex._abort_stuck_transport
+
+    async def _spy_abort() -> None:
+        router = ex._agent_request_router
+        br = router.elicitation_bridge if router is not None else None
+        fut = next(iter(ctx._pending_elicitations.values()), None)
+        state_at_abort.append((bool(br and br.pending), fut is None or fut.done()))
+        await orig_abort()
+
+    monkeypatch.setattr(ex, "_answer_queued_agent_requests", _hung_queued_drain)
+    monkeypatch.setattr(ex, "_abort_stuck_transport", _spy_abort)
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+
+    async def _consume() -> None:
+        async for _ in gen:
+            pass
+
+    turn_task = asyncio.create_task(_consume())
+    try:
+        req_ev = await asyncio.wait_for(queue.get(), timeout=10)
+        assert isinstance(req_ev, ElicitationRequestEvent)
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn_task, timeout=2.0)
+        await asyncio.wait_for(gen.aclose(), timeout=2.0)
+        assert state_at_abort == [(False, True)]
+        assert ctx._pending_elicitations == {}
     finally:
         await ex.close()
 
@@ -1307,3 +1380,43 @@ async def test_duplicate_id_during_blocked_reply_write_rejected_with_32600() -> 
         e for e in port.errors if e[0] == 210
     ]
     assert len(correlated_210) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_finally_does_not_clear_reused_wire_id_reservation() -> None:
+    """Cancelling cancel_all on req 2 preserves a legally reused reservation for req 1."""
+    write2_started = asyncio.Event()
+    unblock_write2 = asyncio.Event()
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        await asyncio.Event().wait()
+        return {"action": "cancel"}
+
+    class _BlockSecondPort(_FakePort):
+        async def send_raw(self, payload: dict[str, Any]) -> None:
+            if payload.get("id") == 302:
+                write2_started.set()
+                await unblock_write2.wait()
+            await super().send_raw(payload)
+
+    port = _BlockSecondPort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(301))
+    await bridge.handle(_make_create(302))
+
+    cancel_task = asyncio.create_task(bridge.cancel_all(reason="agent_gone"))
+    await asyncio.wait_for(write2_started.wait(), timeout=5)
+    # 301 finished writing, so reusing 301 is now legal; 302 is still blocked.
+    await bridge.handle(_make_create(301))
+    assert bridge.pending
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    # The new reservation for 301 must still guard against duplicates.
+    await bridge.handle(_make_create(301))
+    assert len(port.errors) == 1
+    assert port.errors[0][0] is None
+    assert port.errors[0][1] == -32600
+    assert port.errors[0][3] == {"reason": "duplicate_id", "requestId": 301}
+    bridge.abandon_all()
