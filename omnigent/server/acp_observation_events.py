@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
-from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-from cachetools import LRUCache
-
 from omnigent.acp_extensions import MAX_EXTENSION_SEQ, namespace_of_key, to_grants
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.acp_extension_metrics import (
     record_negotiation_outcome,
     record_relay_writes,
@@ -23,17 +20,8 @@ from omnigent.server.schemas import SessionAcpExtensionEvent
 if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
 
+_logger = logging.getLogger(__name__)
 _OBSERVED_ROOT_PATCH_KEYS = ("extensions", "extension_negotiation", "extension_relay_stats")
-_relay_stats_cache: WorkspaceScopedCache[tuple[str, str], tuple[int, int]] = WorkspaceScopedCache(
-    lambda: LRUCache(maxsize=4096)
-)
-_relay_stats_lock = Lock()
-
-
-def reset_relay_stats_cache_for_tests() -> None:
-    """Clear per-(root_id, native_epoch) relay stats delta cache for test isolation."""
-    with _relay_stats_lock:
-        _relay_stats_cache.clear()
 
 
 def _is_valid_extension_entry(entry: object) -> bool:
@@ -74,45 +62,22 @@ def _publish_opted_extension_events(
     return published
 
 
-def _consume_runner_relay_stats(
-    root_id: str,
-    native_epoch: str | None,
-    raw_stats: object,
-) -> tuple[int, int]:
-    """Compute monotonic (stale, invalid_params) deltas from piggybacked runner stats."""
-    if not isinstance(raw_stats, Mapping):
+def _extract_relay_stats_delta(raw_delta: object) -> tuple[int, int]:
+    """Extract non-negative ``(stale, invalid_params)`` deltas computed at report ingest."""
+    if not isinstance(raw_delta, Mapping):
         return 0, 0
-    raw_stale = raw_stats.get("stale")
-    raw_invalid = raw_stats.get("invalid_params")
-    stale_total = (
+    raw_stale = raw_delta.get("stale")
+    raw_invalid = raw_delta.get("invalid_params")
+    stale_delta = (
         raw_stale
-        if isinstance(raw_stale, int) and not isinstance(raw_stale, bool) and raw_stale >= 0
-        else None
+        if isinstance(raw_stale, int) and not isinstance(raw_stale, bool) and raw_stale > 0
+        else 0
     )
-    invalid_total = (
+    invalid_delta = (
         raw_invalid
-        if isinstance(raw_invalid, int) and not isinstance(raw_invalid, bool) and raw_invalid >= 0
-        else None
+        if isinstance(raw_invalid, int) and not isinstance(raw_invalid, bool) and raw_invalid > 0
+        else 0
     )
-    if stale_total is None and invalid_total is None:
-        return 0, 0
-
-    cache_key = (root_id, native_epoch or "")
-    with _relay_stats_lock:
-        prev_stale, prev_invalid = _relay_stats_cache.get(cache_key, (0, 0))
-        stale_delta = 0
-        invalid_delta = 0
-        next_stale = prev_stale
-        next_invalid = prev_invalid
-        if stale_total is not None:
-            stale_delta = stale_total - prev_stale if stale_total >= prev_stale else stale_total
-            next_stale = stale_total
-        if invalid_total is not None:
-            invalid_delta = (
-                invalid_total - prev_invalid if invalid_total >= prev_invalid else invalid_total
-            )
-            next_invalid = invalid_total
-        _relay_stats_cache[cache_key] = (next_stale, next_invalid)
     return stale_delta, invalid_delta
 
 
@@ -158,30 +123,46 @@ async def handle_root_observation_patch(
     session_stream: Any,
     *,
     root_id: str,
-    native_epoch: str | None,
+    native_epoch: str | None = None,
     operation_observation: object,
     applied_keys: Iterable[str] | None,
+    relay_stats_delta: Mapping[str, Any] | None = None,
 ) -> int:
     """Handle a non-duplicate root ``observation.patch``: publish SSE and emit counters.
 
     Fast-paths out with zero DB reads and zero counters for non-extension patches
-    and non-opted sessions.
+    and non-opted sessions. Settings lookup failures are swallowed on metrics-only
+    patches so telemetry never fails an already-committed durable report.
     """
+    del native_epoch
     if not isinstance(operation_observation, Mapping):
         return 0
     if not any(key in operation_observation for key in _OBSERVED_ROOT_PATCH_KEYS):
         return 0
 
-    raw_settings = await _load_acp_session_settings(conversation_store, root_id)
+    applied_list = [k for k in applied_keys if isinstance(k, str)] if applied_keys else []
+    raw_ext = operation_observation.get("extensions")
+    has_applied_extensions = bool(applied_list) and isinstance(raw_ext, Mapping)
+
+    try:
+        raw_settings = await _load_acp_session_settings(conversation_store, root_id)
+    except Exception:
+        if has_applied_extensions:
+            raise
+        _logger.debug(
+            "Skipping ACP extension metrics for root %s after settings lookup error",
+            root_id,
+            exc_info=True,
+        )
+        return 0
+
     settings = AcpSessionSettings.from_dict(raw_settings)
     if settings is None or not settings.is_opted:
         return 0
 
     opted_namespaces = tuple(grant.namespace for grant in to_grants(settings.extensions))
-    applied_list = [k for k in applied_keys if isinstance(k, str)] if applied_keys else []
     applied_set = set(applied_list)
 
-    raw_ext = operation_observation.get("extensions")
     published = 0
     store_stale = 0
     store_invalid = 0
@@ -203,11 +184,7 @@ async def handle_root_observation_patch(
             else:
                 store_invalid += 1
 
-    runner_stale_delta, runner_invalid_delta = _consume_runner_relay_stats(
-        root_id,
-        native_epoch,
-        operation_observation.get("extension_relay_stats"),
-    )
+    runner_stale_delta, runner_invalid_delta = _extract_relay_stats_delta(relay_stats_delta)
     record_relay_writes(
         applied=published,
         stale=store_stale + runner_stale_delta,
@@ -224,5 +201,4 @@ async def handle_root_observation_patch(
 __all__ = [
     "handle_root_observation_patch",
     "publish_extension_events",
-    "reset_relay_stats_cache_for_tests",
 ]
