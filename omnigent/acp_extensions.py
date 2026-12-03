@@ -660,13 +660,15 @@ def apply_observation_patch(
         observation.get("extension_relay_stats"),
     )
     if "extensions" not in observation:
-        current_observation.update(observation)
+        for key, value in observation.items():
+            if key != "extension_relay_stats":
+                current_observation[key] = value
         if next_stats is not None:
             current_observation["extension_relay_stats"] = next_stats
         return _ObservationPatchResult(relay_stats_delta=delta) if delta is not None else []
     applied = merge_extension_observation(current_observation, observation["extensions"])
     for key, value in observation.items():
-        if key != "extensions":
+        if key not in ("extensions", "extension_relay_stats"):
             current_observation[key] = value
     if next_stats is not None:
         current_observation["extension_relay_stats"] = next_stats
