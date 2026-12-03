@@ -636,6 +636,17 @@ describe("parseEvent — response.elicitation_resolved", () => {
       type: "elicitation_resolved",
       elicitationId: "elic_5",
     } satisfies ElicitationResolved);
+    for (const reason of ["withdrawn", "agent_gone"] as const) {
+      const acpEv = parseEvent("response.elicitation_resolved", {
+        elicitation_id: `elic_${reason}`,
+        reason,
+      });
+      expect(acpEv).toEqual({
+        type: "elicitation_resolved",
+        elicitationId: `elic_${reason}`,
+        reason,
+      } satisfies ElicitationResolved);
+    }
     // A verdict and a no-verdict reason are exclusive: the verdict wins.
     const both = parseEvent("response.elicitation_resolved", {
       elicitation_id: "elic_6",
