@@ -584,15 +584,19 @@ async def test_duplicate_request_id_32600() -> None:
     await bridge.handle(_make_create(10))
     await bridge.handle(_make_create(10))
     assert len(port.errors) == 1
-    assert port.errors[0][0] == 10
+    assert port.errors[0][0] is None
     assert port.errors[0][1] == -32600
-    assert port.errors[0][3] == {"reason": "duplicate_id"}
+    assert port.errors[0][3] == {"reason": "duplicate_id", "requestId": 10}
     assert bridge.pending
     gate.set_result({"action": "accept", "content": {"choice": "a"}})
     await _drain_bridge(bridge)
     assert port.sent == [
         {"jsonrpc": "2.0", "id": 10, "result": {"action": "accept", "content": {"choice": "a"}}},
     ]
+    correlated_10 = [m for m in port.sent if m.get("id") == 10] + [
+        e for e in port.errors if e[0] == 10
+    ]
+    assert len(correlated_10) == 1
 
 
 @pytest.mark.asyncio
@@ -770,6 +774,7 @@ async def test_handler_missing_between_turns_replies_cancel() -> None:
 
 @pytest.mark.asyncio
 async def test_first_terminal_wins() -> None:
+    # Case 1: accepted answer resolves before $/cancel_request in the same tick -> accept wins.
     gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     started = asyncio.Event()
 
@@ -782,14 +787,80 @@ async def test_first_terminal_wins() -> None:
     await bridge.handle(_make_create(55))
     await started.wait()
 
-    # Resolve future AND send $/cancel_request in the same turn.
     gate.set_result({"action": "accept", "content": {"choice": "yes"}})
     await bridge.handle(
         {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 55}}
     )
     await _drain_bridge(bridge)
-    total_wire_replies = len(port.sent) + len(port.errors)
-    assert total_wire_replies == 1
+    assert port.sent == [
+        {"jsonrpc": "2.0", "id": 55, "result": {"action": "accept", "content": {"choice": "yes"}}},
+    ]
+    assert port.errors == []
+    assert port.settle_reasons == []
+
+    # Case 2: real TurnContext.elicit resolved (204) before $/cancel_request -> accept wins.
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_race", queue, asyncio.Event(), session_id="conv_race")
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext:
+            return self._current_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    port2 = _FakePort(handler=adapter._stable_form_elicitation_handler)
+    bridge2 = AcpElicitationBridge(port2, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge2.handle(_make_create(56))
+    req_ev = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(req_ev, ElicitationRequestEvent)
+
+    assert ctx._complete_elicitation(
+        req_ev.elicitation_id,
+        ElicitationResult(action="accept", content={"choice": "confirmed"}),
+    )
+    await bridge2.handle(
+        {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 56}}
+    )
+    await _drain_bridge(bridge2)
+    assert port2.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 56,
+            "result": {"action": "accept", "content": {"choice": "confirmed"}},
+        },
+    ]
+    assert port2.errors == []
+    assert port2.settle_reasons == []
+
+    # Case 3: $/cancel_request arrives first while still parked -> -32800 wins.
+    gate3: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    started3 = asyncio.Event()
+
+    async def handler3(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        started3.set()
+        return await gate3
+
+    port3 = _FakePort(handler=handler3)
+    bridge3 = AcpElicitationBridge(port3, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge3.handle(_make_create(57))
+    await started3.wait()
+    await bridge3.handle(
+        {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 57}}
+    )
+    if not gate3.done():
+        gate3.set_result({"action": "accept", "content": {"choice": "too_late"}})
+    await _drain_bridge(bridge3)
+    assert port3.sent == []
+    assert port3.errors == [(57, -32800, "Request cancelled", None)]
+    assert len(port3.settle_reasons) == 1
+    assert port3.settle_reasons[0][1] == "withdrawn"
 
 
 @pytest.mark.asyncio
@@ -908,3 +979,122 @@ def test_executor_exposes_form_elicitation_handler_slot_for_adapter_wiring(
 
     ex._form_elicitation_handler = _stub
     assert ex.form_elicitation_handler() is _stub
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_blocked_write_cancels_all_cards_without_orphans() -> None:
+    """Cancelling cancel_all while blocked on the first write leaves zero parked cards."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_blk", queue, asyncio.Event(), session_id="conv_blk")
+    recorded_reasons: list[tuple[str, str | None]] = []
+    ctx.set_elicitation_settle_reason = lambda eid, reason: recorded_reasons.append(  # type: ignore[attr-defined]
+        (eid, reason)
+    )
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext:
+            return self._current_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            return await self._current_ctx.elicit(eid, params)
+
+    write_started = asyncio.Event()
+    unblock_write = asyncio.Event()
+
+    class _BlockingPort(_FakePort):
+        async def send_raw(self, payload: dict[str, Any]) -> None:
+            write_started.set()
+            await unblock_write.wait()
+            await super().send_raw(payload)
+
+    adapter = _AdapterStub(ctx)
+    port = _BlockingPort(handler=adapter._stable_form_elicitation_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    await bridge.handle(_make_create(101))
+    await bridge.handle(_make_create(102))
+    ev1 = await asyncio.wait_for(queue.get(), timeout=5)
+    ev2 = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(ev1, ElicitationRequestEvent)
+    assert isinstance(ev2, ElicitationRequestEvent)
+    assert len(ctx._pending_elicitations) == 2
+
+    cancel_task = asyncio.create_task(bridge.cancel_all(reason="agent_gone"))
+    await asyncio.wait_for(write_started.wait(), timeout=5)
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    bridge.abandon_all()
+    await asyncio.sleep(0)
+    assert not bridge.pending
+    assert ctx._pending_elicitations == {}
+    assert sorted(eid for eid, _ in recorded_reasons) == sorted(
+        [ev1.elicitation_id, ev2.elicitation_id]
+    )
+    assert all(reason == "agent_gone" for _, reason in recorded_reasons)
+
+
+@pytest.mark.asyncio
+async def test_abnormal_exit_elicitation_cancel_respects_drain_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stuck _write_lock during abnormal-exit bridge cancel_all obeys the drain deadline."""
+    monkeypatch.setattr(acp_executor_module, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    ex, _log = _setup_executor(tmp_path, "hang_pending", opted=True)
+    parked = asyncio.Event()
+    cancelled = asyncio.Event()
+    recorded_reasons: list[tuple[str, str | None]] = []
+
+    class _RecordingHandler:
+        def set_elicitation_settle_reason(self, eid: str, reason: str | None) -> None:
+            recorded_reasons.append((eid, reason))
+
+        async def __call__(self, eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+            parked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"action": "cancel"}
+
+    ex._form_elicitation_handler = _RecordingHandler()
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+
+    async def _consume() -> None:
+        async for _ in gen:
+            pass
+
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def _hold_lock() -> None:
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    turn_task = asyncio.create_task(_consume())
+    holder: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(parked.wait(), timeout=10)
+        holder = asyncio.create_task(_hold_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=5)
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn_task, timeout=2.0)
+        await asyncio.wait_for(gen.aclose(), timeout=2.0)
+        assert ex._proc is None
+        assert cancelled.is_set()
+        assert len(recorded_reasons) == 1
+        assert recorded_reasons[0][1] == "agent_gone"
+    finally:
+        release_lock.set()
+        if holder is not None and not holder.done():
+            await holder
+        await ex.close()
