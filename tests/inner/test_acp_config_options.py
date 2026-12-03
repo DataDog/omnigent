@@ -260,6 +260,8 @@ for line in sys.stdin:
             })
             continue
         state[cid] = val
+        if mode == "staged-then-newer" and cid == "interaction_mode":
+            state["model"] = "newer"
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": options_list()}})
         if mode == "mid-turn" and pending_prompt_id is not None:
             send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "end_turn"}})
@@ -291,6 +293,18 @@ for line in sys.stdin:
                     "update": {
                         "sessionUpdate": "config_option_update",
                         "configOptions": options_list(),
+                    },
+                },
+            })
+        if mode == "staged-then-newer":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"prompt_model={state['model']}"},
                     },
                 },
             })
@@ -1405,3 +1419,98 @@ async def test_abnormal_exit_and_stale_drain_skip_already_noted_config_option_up
         assert ex._noted_config_option_updates == []
     finally:
         await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_staged_config_option_update_does_not_roll_back_model_on_first_turn(
+    tmp_path: Path,
+) -> None:
+    """A staged update during session_new journaling must not roll back _active_model."""
+    cmd, record = _agent_cmd(tmp_path, "staged-then-newer", label="staged_guard")
+    journal = _make_journal(tmp_path, "conv_staged_guard")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex.set_desired_config_options({"interaction_mode": "supervised"})
+
+    orig_append = ex.append_root_observation
+    injected_during_session_new = False
+
+    async def _inject_staged_during_session_new(
+        patch: dict[str, Any], *, latch_on_failure: bool = True
+    ) -> None:
+        nonlocal injected_during_session_new
+        if patch.get("config_options_source") == "session_new":
+            assert state_of(ex).startup_ready is False
+            older_msg: dict[str, Any] = {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "cfg-s1",
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "older",
+                            },
+                            {
+                                "id": "interaction_mode",
+                                "category": "mode",
+                                "type": "select",
+                                "currentValue": "autonomous",
+                                "options": [
+                                    {"value": "supervised", "name": "Supervised"},
+                                    {"value": "autonomous", "name": "Autonomous"},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            }
+            assert await ex._dispatch_session_report(older_msg) is False
+            ex._queue.put_nowait(older_msg)
+            injected_during_session_new = True
+        await orig_append(patch, latch_on_failure=latch_on_failure)
+
+    ex.append_root_observation = _inject_staged_during_session_new  # type: ignore[method-assign]
+    try:
+        events = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "",
+                config=ExecutorConfig(model="older"),
+            )
+        ]
+        assert injected_during_session_new is True
+        complete = [ev for ev in events if isinstance(ev, TurnComplete)]
+        assert len(complete) == 1
+        assert complete[0].response == "prompt_model=older"
+        assert ex._active_model == "older"
+        assert ex._noted_config_option_updates == []
+    finally:
+        await ex.close()
+
+    wire = [json.loads(line) for line in record.read_text().splitlines()]
+    methods_and_params = [
+        (m["method"], m.get("params", {}))
+        for m in wire
+        if m["method"] in ("session/set_config_option", "session/prompt")
+    ]
+    assert [m for m, _ in methods_and_params] == [
+        "session/set_config_option",
+        "session/set_config_option",
+        "session/prompt",
+    ]
+    assert methods_and_params[0][1] == {
+        "sessionId": "cfg-s1",
+        "configId": "interaction_mode",
+        "value": "supervised",
+    }
+    assert methods_and_params[1][1] == {
+        "sessionId": "cfg-s1",
+        "configId": "model",
+        "value": "older",
+    }
