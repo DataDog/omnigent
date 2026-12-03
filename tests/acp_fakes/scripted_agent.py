@@ -42,7 +42,7 @@ Top-level keys (all optional):
     ``{"com.example/demo": {"version": 1, "features": []}}``.
   - ``auto_ack_extensions`` (``bool``): When ``True``, acknowledges every
     namespace offered under
-    ``clientCapabilities._meta["ai.omnigent/acpExtensionRelay"]["namespaces"]``
+    ``clientCapabilities._meta["ai.omnigent/extensionRelay"]["namespaces"]``
     with its highest offered major version.
   - ``omit_ack`` (``bool``): When ``True``, strips ``_meta`` from
     ``agentCapabilities`` so missing-ack paths can be tested cleanly.
@@ -114,7 +114,7 @@ if TYPE_CHECKING:
     from omnigent.inner.acp_executor import AcpExecutor
 
 SCRIPTED_AGENT_PATH = Path(__file__).resolve()
-_RELAY_META_KEY = "ai.omnigent/acpExtensionRelay"
+_RELAY_META_KEY = "ai.omnigent/extensionRelay"
 
 
 # ---------------------------------------------------------------------------
