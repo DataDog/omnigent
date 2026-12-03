@@ -310,6 +310,8 @@ export interface ElicitationRequest {
  * events are deliberately not used as a fallback because they do not
  * carry an elicitation id.
  */
+export type ElicitationResolvedReason = "unanswered" | "withdrawn" | "agent_gone";
+
 export interface ElicitationResolved {
   type: "elicitation_resolved";
   elicitationId: string;
@@ -322,11 +324,11 @@ export interface ElicitationResolved {
   action?: "accept" | "decline" | "cancel";
   /**
    * Why the prompt resolved without a verdict, when the server knows:
-   * `"unanswered"` means the hook stopped waiting (a severed poll never
-   * re-parked, the ask timed out) before anyone answered, so the prompt
-   * is gone rather than decided. Never present alongside `action`.
+   * `"unanswered"` means the hook stopped waiting before anyone answered,
+   * `"withdrawn"` means the agent cancelled its request, and `"agent_gone"`
+   * means the turn aborted or the agent exited. Never present alongside `action`.
    */
-  reason?: "unanswered";
+  reason?: ElicitationResolvedReason;
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */
