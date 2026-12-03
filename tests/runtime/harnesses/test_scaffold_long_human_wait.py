@@ -516,6 +516,118 @@ async def test_interrupt_still_cancels_on_executor_error_and_404s_when_idle() ->
     assert ctx.cancelled.is_set()
 
 
+@pytest.mark.asyncio
+async def test_interrupt_returns_204_when_admitted_turn_finishes_during_interrupt_session() -> (
+    None
+):
+    """An admitted turn completing while interrupt_session awaits still returns 204."""
+    ctx_a = TurnContext("resp_a", asyncio.Queue(), asyncio.Event())
+
+    class _CompletingTurnExecutor:
+        async def interrupt_session(self, session_key: str) -> bool:
+            assert session_key == "sk_finish"
+            adapter._in_flight.pop("resp_a", None)
+            adapter._active_turn_ctx = None
+            return True
+
+    executor = _CompletingTurnExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk_finish")
+    adapter._executor = executor  # type: ignore[assignment]
+    adapter._in_flight["resp_a"] = ctx_a
+    adapter._active_turn_ctx = ctx_a
+
+    resp = await adapter._handle_interrupt_event()
+    assert resp.status_code == 204
+    assert not ctx_a.cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_does_not_cancel_successor_turn_started_during_interrupt_session() -> None:
+    """A successor turn B started while interrupt_session awaits is never cancelled."""
+    ctx_a = TurnContext("resp_a", asyncio.Queue(), asyncio.Event())
+    ctx_b = TurnContext("resp_b", asyncio.Queue(), asyncio.Event())
+    eid_b = "elicit_acp_turn_b"
+    elicit_b_task: asyncio.Task[ElicitationResult] | None = None
+
+    class _TurnSwapExecutor:
+        async def interrupt_session(self, session_key: str) -> bool:
+            nonlocal elicit_b_task
+            assert session_key == "sk_swap"
+            adapter._in_flight.pop("resp_a", None)
+            adapter._in_flight["resp_b"] = ctx_b
+            adapter._active_turn_ctx = ctx_b
+            elicit_b_task = asyncio.create_task(
+                ctx_b.elicit(eid_b, ElicitationRequestParams(mode="form", message="Turn B"))
+            )
+            await poll_until_async(
+                lambda: eid_b in ctx_b._pending_elicitations,
+                timeout_s=2.0,
+                interval_s=0.005,
+            )
+            return True
+
+    executor = _TurnSwapExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk_swap")
+    adapter._executor = executor  # type: ignore[assignment]
+    adapter._in_flight["resp_a"] = ctx_a
+    adapter._active_turn_ctx = ctx_a
+
+    try:
+        resp = await adapter._handle_interrupt_event()
+        assert resp.status_code == 204
+        assert not ctx_b.cancelled.is_set()
+        assert adapter._active_turn_ctx is ctx_b
+        assert elicit_b_task is not None and not elicit_b_task.done()
+        assert eid_b in ctx_b._pending_elicitations
+
+        assert ctx_b._complete_elicitation(eid_b, ElicitationResult(action="accept"))
+        result_b = await asyncio.wait_for(elicit_b_task, timeout=2.0)
+        assert result_b == ElicitationResult(action="accept")
+    finally:
+        if elicit_b_task is not None and not elicit_b_task.done():
+            elicit_b_task.cancel()
+        if elicit_b_task is not None:
+            await asyncio.gather(elicit_b_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_cancels_admitted_turn_on_cancelled_error() -> None:
+    """CancelledError from interrupt_session still cancels the turn and propagates."""
+    ctx = TurnContext("resp_cancel_err", asyncio.Queue(), asyncio.Event())
+    eid = "elicit_acp_cancel_err"
+
+    class _CancelledInterruptExecutor:
+        async def interrupt_session(self, session_key: str) -> bool:
+            assert session_key == "sk_cancel_err"
+            raise asyncio.CancelledError()
+
+    executor = _CancelledInterruptExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk_cancel_err")
+    adapter._executor = executor  # type: ignore[assignment]
+    adapter._in_flight["resp_cancel_err"] = ctx
+    adapter._active_turn_ctx = ctx
+
+    elicit_task = asyncio.create_task(
+        ctx.elicit(eid, ElicitationRequestParams(mode="form", message="Confirm"))
+    )
+    try:
+        await poll_until_async(
+            lambda: eid in ctx._pending_elicitations,
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await adapter._handle_interrupt_event()
+        assert ctx.cancelled.is_set()
+        assert adapter._active_turn_ctx is None
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(elicit_task, timeout=2.0)
+    finally:
+        if not elicit_task.done():
+            elicit_task.cancel()
+        await asyncio.gather(elicit_task, return_exceptions=True)
+
+
 def test_elicitation_request_params_omits_unset_acp() -> None:
     """Legacy ElicitationRequestParams dumps omit acp when unset and include it when set."""
     legacy = ElicitationRequestParams(
