@@ -699,3 +699,121 @@ def test_acp_extension_killed_agent_fails_next_turn_with_session_lost(
                 interval_s=0.1,
             )
             assert len(files.wire_log.requests_by_method("session/new")) == 1
+
+
+def test_acp_extension_turn_interrupt_sends_session_cancel_and_recovers(
+    acp_e2e_server: str, tmp_path: Path
+) -> None:
+    """Interrupting an in-flight opted ACP turn delivers session/cancel, runs on_cancel,
+    terminates the turn as interrupted, and preserves the session epoch for the next turn."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cancel_marker = tmp_path / "cancel_ran.flag"
+
+    files = write_scripted_agent_spec(
+        tmp_path / "agent",
+        name="interruptible",
+        spec={
+            "session_id": "acp-interrupt-e2e-1",
+            "initialize": {"auto_ack_extensions": True},
+            "turns": [
+                [
+                    {"op": "chunk", "text": "started-turn-1"},
+                    {"op": "wait_notification", "method": "session/cancel"},
+                ],
+                [
+                    {"op": "chunk", "text": "recovered-turn-2"},
+                    {"op": "done", "stop_reason": "end_turn"},
+                ],
+            ],
+            "on_cancel": [
+                {"op": "touch_file", "path": str(cancel_marker), "content": "cancelled"},
+                {"op": "done", "stop_reason": "cancelled"},
+            ],
+        },
+    )
+    host_config = {
+        "acp": {
+            "agents": [
+                {
+                    "name": "Interruptible",
+                    "command": files.command,
+                    "acp_extensions": [_NS_V1],
+                    "standard_subagents": False,
+                    "omnigent_mcp": False,
+                }
+            ]
+        }
+    }
+
+    with httpx.Client(base_url=acp_e2e_server, timeout=30.0, trust_env=False) as client:
+        agent_id = _install_user_acp_agent(
+            client, name=f"interruptible-{uuid.uuid4().hex[:8]}", harness="acp:interruptible"
+        )
+        with isolated_host(tmp_path / "host", acp_e2e_server, config=host_config) as host:
+            host.wait_online(client, timeout=30.0, poll_interval=0.2)
+            session_id = _create_host_session(
+                client,
+                agent_id=agent_id,
+                host_id=host.host_id,
+                workspace=workspace,
+                acp_extensions=[_NS_V1],
+            )
+            with _collect_sse(acp_e2e_server, session_id) as sse:
+                send_user_text(client, session_id=session_id, text="turn 1 interrupt me")
+                sse.wait_for(
+                    lambda ev: (
+                        ev.get("type") == "response.output_text.delta"
+                        and "started-turn-1" in str(ev.get("delta", ""))
+                    ),
+                    timeout_s=45.0,
+                    desc="turn 1 initial delta before interrupt",
+                )
+
+                interrupt_resp = client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "interrupt"},
+                )
+                assert interrupt_resp.status_code == 202, interrupt_resp.text
+
+                poll_until(cancel_marker.exists, timeout_s=20.0, interval_s=0.05)
+                assert cancel_marker.read_text(encoding="utf-8") == "cancelled"
+
+                sse.wait_for(
+                    lambda ev: ev.get("type") in {"session.interrupted", "response.incomplete"},
+                    timeout_s=30.0,
+                    desc="turn 1 interrupted SSE event",
+                )
+                _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
+
+                # Verify wire ordering: turn 1 prompt -> session/cancel -> cancelled reply.
+                transcript = files.wire_log.transcript()
+                prompt1_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "in" and row.get("method") == "session/prompt"
+                )
+                prompt1_id = transcript[prompt1_idx]["id"]
+                cancel_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "in" and row.get("method") == "session/cancel"
+                )
+                prompt1_resp_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "out" and row.get("id") == prompt1_id
+                )
+                assert prompt1_idx < cancel_idx < prompt1_resp_idx
+                assert transcript[prompt1_resp_idx]["result"] == {"stopReason": "cancelled"}
+
+                # A subsequent turn succeeds on the same ACP session epoch.
+                send_user_text(client, session_id=session_id, text="turn 2 after interrupt")
+                sse.wait_for(
+                    lambda ev: ev.get("type") == "response.completed",
+                    timeout_s=45.0,
+                    desc="turn 2 response.completed after interrupt",
+                )
+                _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
+                assert any("recovered-turn-2" in t for t in _assistant_texts(client, session_id))
+                assert len(files.wire_log.requests_by_method("session/new")) == 1
