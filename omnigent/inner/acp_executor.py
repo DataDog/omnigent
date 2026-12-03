@@ -4004,7 +4004,7 @@ class AcpExecutor(Executor):
             if fallback_abort_task is not None and not fallback_abort_task.done():
                 with contextlib.suppress(Exception):
                     await asyncio.shield(fallback_abort_task)
-            drain_deadline = loop.time() + _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS
+            drain_start = loop.time()
             try:
                 await asyncio.wait_for(
                     self._answer_queued_agent_requests(),
@@ -4018,25 +4018,9 @@ class AcpExecutor(Executor):
                 )
                 _acp_relay.abandon_router_elicitations(self._agent_request_router)
                 await self._abort_stuck_transport()
-            if self._proc is not None and drain_deadline <= loop.time():
-                _acp_relay.abandon_router_elicitations(self._agent_request_router)
-                await self._abort_stuck_transport()
-            bridge_timeout = (
-                max(0.0, drain_deadline - loop.time())
-                if self._proc is not None
-                else _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS
+            await _acp_relay.drain_abnormal_exit(
+                self, drain_start, _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS
             )
-            try:
-                await asyncio.wait_for(self._on_turn_abnormal_exit(), timeout=bridge_timeout)
-            except TimeoutError:
-                logger.warning(
-                    "acp[%s] abnormal-exit elicitation drain timed out after %.2fs; "
-                    "closing transport",
-                    self._config.name,
-                    _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
-                )
-                _acp_relay.abandon_router_elicitations(self._agent_request_router)
-                await self._abort_stuck_transport()
 
         def _cleanup_done(task: asyncio.Task[None]) -> None:
             self._abnormal_exit_tasks.discard(task)
@@ -4154,10 +4138,7 @@ class AcpExecutor(Executor):
             self._turn_activity_event = activity_event
             getter = asyncio.ensure_future(self._queue.get())
             activity_waiter = asyncio.create_task(activity_event.wait())
-            elicitation_bridge = _acp_relay.router_elicitation_bridge(self._agent_request_router)
-            seen_elicitation_epoch = (
-                elicitation_bridge.settle_epoch if elicitation_bridge is not None else 0
-            )
+            elicit_clock = _acp_relay.elicitation_deadline_tracker(self._agent_request_router)
 
             while True:
                 # Complete only once the future is resolved AND the queue is drained,
@@ -4300,12 +4281,7 @@ class AcpExecutor(Executor):
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
                     continue
 
-                if elicitation_bridge is not None and (
-                    elicitation_bridge.pending
-                    or elicitation_bridge.settle_epoch != seen_elicitation_epoch
-                ):
-                    seen_elicitation_epoch = elicitation_bridge.settle_epoch
-                    deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                deadline = elicit_clock.refresh(deadline, loop.time(), _PROMPT_TIMEOUT_SECONDS)
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     await _handle_abnormal_exit()
@@ -4333,9 +4309,7 @@ class AcpExecutor(Executor):
         if self._proc is None or self._proc.returncode is not None or self._session_id is None:
             return False
         try:
-            await _acp_relay.cancel_router_elicitations(
-                self._agent_request_router, reason="interrupted"
-            )
+            await _acp_relay.cancel_router_elicitations(self._agent_request_router)
             await self._send(
                 {
                     "jsonrpc": "2.0",
