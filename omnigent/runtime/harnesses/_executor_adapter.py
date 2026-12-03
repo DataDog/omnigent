@@ -2355,6 +2355,8 @@ def _extract_role_keyed_messages(
         # must not make an older user message look like the initiating item.
         if is_initiating_user:
             message["input_item_id"] = item.get("id")
+            if isinstance(item.get("acp_meta"), dict):  # acp-ext: prompt-meta
+                message["acp_meta"] = item["acp_meta"]
         messages.append(message)
     return messages
 
