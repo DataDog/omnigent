@@ -1384,39 +1384,149 @@ async def test_duplicate_id_during_blocked_reply_write_rejected_with_32600() -> 
 
 @pytest.mark.asyncio
 async def test_cancel_all_finally_does_not_clear_reused_wire_id_reservation() -> None:
-    """Cancelling cancel_all on req 2 preserves a legally reused reservation for req 1."""
-    write2_started = asyncio.Event()
-    unblock_write2 = asyncio.Event()
+    """Old cancel_all finally preserves a reused id wire reservation after it leaves _pending."""
+    write12_started = asyncio.Event()
+    unblock_write12 = asyncio.Event()
+    write11_reused_started = asyncio.Event()
+    unblock_write11_reused = asyncio.Event()
+    reused_gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    call_count = 0
 
     async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
-        await asyncio.Event().wait()
-        return {"action": "cancel"}
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            await asyncio.Event().wait()
+            return {"action": "cancel"}
+        return await reused_gate
 
-    class _BlockSecondPort(_FakePort):
+    class _BlockWritesPort(_FakePort):
         async def send_raw(self, payload: dict[str, Any]) -> None:
-            if payload.get("id") == 302:
-                write2_started.set()
-                await unblock_write2.wait()
+            if payload.get("id") == 12:
+                write12_started.set()
+                await unblock_write12.wait()
+            elif payload.get("id") == 11 and payload.get("result", {}).get("action") == "accept":
+                write11_reused_started.set()
+                await unblock_write11_reused.wait()
             await super().send_raw(payload)
 
-    port = _BlockSecondPort(handler=handler)
+    port = _BlockWritesPort(handler=handler)
     bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
-    await bridge.handle(_make_create(301))
-    await bridge.handle(_make_create(302))
+    await bridge.handle(_make_create(11))
+    await bridge.handle(_make_create(12))
 
     cancel_task = asyncio.create_task(bridge.cancel_all(reason="agent_gone"))
-    await asyncio.wait_for(write2_started.wait(), timeout=5)
-    # 301 finished writing, so reusing 301 is now legal; 302 is still blocked.
-    await bridge.handle(_make_create(301))
-    assert bridge.pending
+    await asyncio.wait_for(write12_started.wait(), timeout=5)
+    # 11 finished writing, so reusing 11 is legal; resolve reused 11 so it leaves _pending
+    # and blocks on its own wire write BEFORE the old cancel_task finishes.
+    await bridge.handle(_make_create(11))
+    reused_gate.set_result({"action": "accept", "content": {"choice": "fresh"}})
+    await asyncio.wait_for(write11_reused_started.wait(), timeout=5)
+    assert not bridge.pending
+
     cancel_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await cancel_task
 
-    # The new reservation for 301 must still guard against duplicates.
-    await bridge.handle(_make_create(301))
-    assert len(port.errors) == 1
-    assert port.errors[0][0] is None
-    assert port.errors[0][1] == -32600
-    assert port.errors[0][3] == {"reason": "duplicate_id", "requestId": 301}
-    bridge.abandon_all()
+    # Even though bridge.pending is False, the reused 11 wire reservation must survive.
+    await bridge.handle(_make_create(11))
+    assert port.errors == [
+        (
+            None,
+            -32600,
+            "Duplicate in-flight elicitation request id: 11",
+            {"reason": "duplicate_id", "requestId": 11},
+        )
+    ]
+    unblock_write11_reused.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert [m for m in port.sent if m.get("id") == 11] == [
+        {"jsonrpc": "2.0", "id": 11, "result": {"action": "cancel"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "result": {"action": "accept", "content": {"choice": "fresh"}},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stale_handler_after_id_reuse_cannot_settle_new_request() -> None:
+    """A withdrawn handler catching cancellation and finishing late cannot settle a reused id."""
+    old_result_release = asyncio.Event()
+    old_error_release = asyncio.Event()
+    new_gate_1: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    new_gate_2: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    started_old_1 = asyncio.Event()
+    started_old_2 = asyncio.Event()
+    invocation = 0
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        nonlocal invocation
+        invocation += 1
+        if invocation == 1:
+            started_old_1.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await old_result_release.wait()
+                return {"action": "accept", "content": {"choice": "stale"}}
+        if invocation == 2:
+            return await new_gate_1
+        if invocation == 3:
+            started_old_2.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await old_error_release.wait()
+                raise RuntimeError("stale boom") from None
+        return await new_gate_2
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    # Path 1: stale handler catches CancelledError and returns a late result.
+    await bridge.handle(_make_create(401))
+    await asyncio.wait_for(started_old_1.wait(), timeout=5)
+    await bridge.handle(
+        {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 401}}
+    )
+    await bridge.handle(_make_create(401))
+    old_result_release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert bridge.pending
+    assert port.sent == []
+    new_gate_1.set_result({"action": "accept", "content": {"choice": "fresh1"}})
+    await _drain_bridge(bridge)
+    assert port.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 401,
+            "result": {"action": "accept", "content": {"choice": "fresh1"}},
+        },
+    ]
+
+    # Path 2: stale handler catches CancelledError and raises a late error.
+    await bridge.handle(_make_create(402))
+    await asyncio.wait_for(started_old_2.wait(), timeout=5)
+    await bridge.handle(
+        {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 402}}
+    )
+    await bridge.handle(_make_create(402))
+    old_error_release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert bridge.pending
+    new_gate_2.set_result({"action": "accept", "content": {"choice": "fresh2"}})
+    await _drain_bridge(bridge)
+    assert port.sent[-1] == {
+        "jsonrpc": "2.0",
+        "id": 402,
+        "result": {"action": "accept", "content": {"choice": "fresh2"}},
+    }
+    assert port.errors == [
+        (401, -32800, "Request cancelled", None),
+        (402, -32800, "Request cancelled", None),
+    ]
