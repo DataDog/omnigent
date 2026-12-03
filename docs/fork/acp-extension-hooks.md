@@ -28,15 +28,16 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/runtime/harnesses/_scaffold.py` | 80 | 6 | `MessageEvent.to_create_request` private keys (`session-settings`), `AcpConfigOptionEvent` dispatch (`config-options`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 15 | 1 | `SessionReportJournal.has_bound_epoch` (`continuity`) |
 | `omnigent/runtime/inflight_text.py` | 35 | 7 | Route ACP vs legacy index-less deltas and replay ordered identity segments (`message-identity`) |
+| `omnigent/runtime/pending_elicitations.py` | 10 | 2 | `record_publish` ACP form elicitation opened/settled counters (`metrics`) |
 | `omnigent/runtime/workflow.py` | 10 | 1 | `_resolve_acp_spawn_env` (`spawn-env`) |
 | `omnigent/server/app.py` | 15 | 4 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`), ACP config options router mount (`config-options`) |
 | `omnigent/server/routes/_sessions/helpers.py` | 15 | 5 | Multipart metadata 400 mapping and atomic persistence forwarding (`session-settings`) |
-| `omnigent/server/routes/_sessions/orchestration.py` | 40 | 10 | Create validation/atomic persistence, runner private keys (`session-settings`), snapshot filter (`observation-projection`), index-less delta accumulation (`message-identity`) |
+| `omnigent/server/routes/_sessions/orchestration.py` | 40 | 13 | Create validation/atomic persistence, runner private keys (`session-settings`), snapshot filter (`observation-projection`), index-less delta accumulation (`message-identity`), B10 turn failure observer (`metrics`) |
 | `omnigent/server/routes/builtin_agents.py` | 15 | 2 | `AgentObject.acp_extensions` (`agent-object`) |
 | `omnigent/server/routes/host_tunnel.py` | 15 | 3 | Persist/update host-reported `acp_extensions` (`host-report`) |
 | `omnigent/server/routes/hosts.py` | 10 | 2 | Expose `acp_extensions` on `/v1/hosts` when present (`host-report`) |
 | `omnigent/server/routes/sessions/routes_core.py` | 15 | 4 | JSON/multipart create 400 validation mapping and atomic persistence (`session-settings`) |
-| `omnigent/server/routes/sessions/routes_events.py` | 25 | 2 | Root-only opted-namespace `session.acp_extension` SSE publication (`sse-event`), root `observation.patch` live `session.acp_config_options` SSE publish (`config-options`) |
+| `omnigent/server/routes/sessions/routes_events.py` | 25 | 2 | Root-only opted-namespace `observation.patch` SSE publication and metrics (`sse-event`), root `observation.patch` live `session.acp_config_options` SSE publish (`config-options`) |
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
 | `omnigent/server/schemas.py` | 100 | 15 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `SessionAcpExtensionEvent` (`sse-event`), `SessionAcpConfigOptionsEvent` (`config-options`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` + `SessionEventInput.reject_framework_blocks` (`prompt-meta`) |
 | `omnigent/stores/conversation_store/__init__.py` | 20 | 4 | `get_acp_session_settings`, `merge_acp_config_desired`, and atomic create `acp_session_settings` base hooks (`session-settings`, `config-options`) |
@@ -59,3 +60,4 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 - `omnigent/runtime/harnesses/report_barrier.py`
 - `omnigent/inner/acp_elicitation_bridge.py`
 - `omnigent/runner/acp_elicitation_ledger.py`
+- `omnigent/server/acp_extension_metrics.py`

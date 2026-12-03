@@ -649,17 +649,89 @@ def merge_extension_observation(current: dict[str, Any], incoming: object) -> li
     return applied
 
 
+class _ObservationPatchResult(list[str]):
+    """Applied extension keys with optional persisted relay-stats delta."""
+
+    def __init__(
+        self,
+        keys: Iterable[str] = (),
+        *,
+        relay_stats_delta: dict[str, int] | None = None,
+    ) -> None:
+        super().__init__(keys)
+        self.relay_stats_delta = relay_stats_delta
+
+
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def compute_relay_stats_delta(
+    prior_stats: object,
+    incoming_stats: object,
+) -> tuple[dict[str, int] | None, dict[str, int] | None]:
+    """Compute monotonic ``(stale, invalid_params)`` deltas from persisted totals."""
+    if not isinstance(incoming_stats, Mapping):
+        return None, None
+    stale_total = _non_negative_int(incoming_stats.get("stale"))
+    invalid_total = _non_negative_int(incoming_stats.get("invalid_params"))
+    if stale_total is None and invalid_total is None:
+        return None, None
+
+    prev_stale = (
+        _non_negative_int(prior_stats.get("stale")) if isinstance(prior_stats, Mapping) else None
+    ) or 0
+    prev_invalid = (
+        _non_negative_int(prior_stats.get("invalid_params"))
+        if isinstance(prior_stats, Mapping)
+        else None
+    ) or 0
+
+    stale_delta = 0
+    next_stale = prev_stale
+    if stale_total is not None:
+        stale_delta = stale_total - prev_stale if stale_total >= prev_stale else stale_total
+        next_stale = stale_total
+
+    invalid_delta = 0
+    next_invalid = prev_invalid
+    if invalid_total is not None:
+        invalid_delta = (
+            invalid_total - prev_invalid if invalid_total >= prev_invalid else invalid_total
+        )
+        next_invalid = invalid_total
+
+    return (
+        {"stale": stale_delta, "invalid_params": invalid_delta},
+        {"stale": next_stale, "invalid_params": next_invalid},
+    )
+
+
 def apply_observation_patch(
     current_observation: dict[str, Any], observation: Mapping[str, Any]
 ) -> list[str]:
     """Apply an ACP ``observation.patch`` without mutating *observation*."""
+    delta, next_stats = compute_relay_stats_delta(
+        current_observation.get("extension_relay_stats"),
+        observation.get("extension_relay_stats"),
+    )
     if "extensions" not in observation:
-        current_observation.update(observation)
-        return []
+        for key, value in observation.items():
+            if key != "extension_relay_stats":
+                current_observation[key] = value
+        if next_stats is not None:
+            current_observation["extension_relay_stats"] = next_stats
+        return _ObservationPatchResult(relay_stats_delta=delta) if delta is not None else []
     applied = merge_extension_observation(current_observation, observation["extensions"])
     for key, value in observation.items():
-        if key != "extensions":
+        if key not in ("extensions", "extension_relay_stats"):
             current_observation[key] = value
+    if next_stats is not None:
+        current_observation["extension_relay_stats"] = next_stats
+    if delta is not None:
+        return _ObservationPatchResult(applied, relay_stats_delta=delta)
     return applied
 
 
@@ -671,7 +743,10 @@ def acp_report_result(
     """Build ``apply_acp_session_report`` result, omitting empty ``extensions_applied``."""
     result: dict[str, Any] = {"duplicate": False, "association": association, "item": item}
     if extensions_applied:
-        result["extensions_applied"] = extensions_applied
+        result["extensions_applied"] = list(extensions_applied)
+    relay_stats_delta = getattr(extensions_applied, "relay_stats_delta", None)
+    if relay_stats_delta is not None:
+        result["extension_relay_stats_delta"] = relay_stats_delta
     return result
 
 
