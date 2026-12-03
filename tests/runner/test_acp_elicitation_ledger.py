@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -168,5 +169,92 @@ async def test_server_restart_republishes_pending_acp_elicitation() -> None:
         assert app.state.acp_elicitation_ledger.pending(session_id) == []
         await app.state.catch_up_scan()
         assert queue.empty()
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+def _find_stream_endpoint(app: Any) -> Any:
+    for route in app.routes:
+        if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream":
+            return route.endpoint
+    raise AssertionError("stream_session route not found")
+
+
+def _parse_sse_data(chunk: bytes) -> dict[str, Any] | None:
+    text = chunk.decode("utf-8").strip()
+    if not text.startswith("data: "):
+        return None
+    payload = text[len("data: ") :]
+    if payload == "[DONE]":
+        return None
+    return json.loads(payload)
+
+
+@pytest.mark.asyncio
+async def test_stream_disconnect_mid_replay_does_not_restore_resolved_acp_card() -> None:
+    """Closing stream_session at a replayed ACP card after settlement does not restore it."""
+    pending_elicitations.reset_for_tests()
+    session_id = "conv_stream_disconnect_acp_1"
+    card = _acp_card("elicit_acp_disconnect_001", req_id=99)
+    app = create_runner_app(
+        process_manager=None,  # type: ignore[arg-type]
+        server_client=_MinimalServerClient(),  # type: ignore[arg-type]
+    )
+    publish_event = _extract_publish_event(app)
+    stream_session = _find_stream_endpoint(app)
+
+    try:
+        # Open stream_session BEFORE publish to also verify pre-existing queue wrapping.
+        resp1 = await stream_session(session_id, accepts_inferred_status=True)
+        it1 = resp1.body_iterator
+        hb1 = _parse_sse_data(await anext(it1))
+        assert hb1 == {"type": "session.heartbeat"}
+
+        # 1. Publish original card and drain it through the stream.
+        publish_event(session_id, card)
+        ev1 = _parse_sse_data(await anext(it1))
+        assert ev1 == card
+        await it1.aclose()
+
+        # 2. Server restart + reconnect catch-up replays the still-open card.
+        pending_elicitations.reset_for_tests()
+        await app.state.catch_up_scan()
+
+        # 3. Drive a new stream_session iterator up to the replayed card yield.
+        resp2 = await stream_session(session_id, accepts_inferred_status=True)
+        it2 = resp2.body_iterator
+        assert _parse_sse_data(await anext(it2)) == {"type": "session.heartbeat"}
+        replayed = _parse_sse_data(await anext(it2))
+        assert replayed == card
+
+        # 4. Card settles while stream_session is paused at that yield, then stream closes.
+        resolved_event = {
+            "type": "response.elicitation_resolved",
+            "elicitation_id": "elicit_acp_disconnect_001",
+        }
+        publish_event(session_id, resolved_event)
+        await it2.aclose()
+
+        # 5. Reconnect stream and feed every delivered frame to pending_elicitations.
+        resp3 = await stream_session(session_id, accepts_inferred_status=True)
+        it3 = resp3.body_iterator
+        assert _parse_sse_data(await anext(it3)) == {"type": "session.heartbeat"}
+        delivered: list[dict[str, Any]] = []
+        # Put a sentinel marker after the queue tail so we read everything queued.
+        publish_event(session_id, {"type": "response.output_text.delta", "delta": "done"})
+        while True:
+            frame = _parse_sse_data(await anext(it3))
+            assert frame is not None
+            delivered.append(frame)
+            pending_elicitations.record_publish(session_id, frame)
+            if frame.get("type") == "response.output_text.delta":
+                break
+        await it3.aclose()
+
+        assert [ev["type"] for ev in delivered] == [
+            "response.elicitation_resolved",
+            "response.output_text.delta",
+        ]
+        assert pending_elicitations.snapshot_for(session_id) == []
     finally:
         pending_elicitations.reset_for_tests()

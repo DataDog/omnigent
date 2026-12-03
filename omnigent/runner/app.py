@@ -1606,7 +1606,6 @@ def create_runner_app(
     import omnigent.runner.acp_elicitation_ledger as _acp_ledger  # acp-ext: elicitation-ledger
 
     _acp_cfg: dict[str, dict[str, Any]] = {}
-    _acp_elicit = _acp_ledger.install(app)
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -1670,6 +1669,7 @@ def create_runner_app(
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
+    _acp_elicit = _acp_ledger.install(app, _session_event_queues)
     app.state.session_event_queues = _session_event_queues
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
