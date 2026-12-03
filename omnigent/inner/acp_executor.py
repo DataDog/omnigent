@@ -4004,6 +4004,7 @@ class AcpExecutor(Executor):
             if fallback_abort_task is not None and not fallback_abort_task.done():
                 with contextlib.suppress(Exception):
                     await asyncio.shield(fallback_abort_task)
+            drain_deadline = loop.time() + _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS
             try:
                 await asyncio.wait_for(
                     self._answer_queued_agent_requests(),
@@ -4016,7 +4017,21 @@ class AcpExecutor(Executor):
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
                 await self._abort_stuck_transport()
-            await self._on_turn_abnormal_exit()
+            bridge_timeout = (
+                max(0.0, drain_deadline - loop.time())
+                if self._proc is not None
+                else _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS
+            )
+            try:
+                await asyncio.wait_for(self._on_turn_abnormal_exit(), timeout=bridge_timeout)
+            except TimeoutError:
+                logger.warning(
+                    "acp[%s] abnormal-exit elicitation drain timed out after %.2fs; "
+                    "closing transport",
+                    self._config.name,
+                    _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
+                )
+                await self._abort_stuck_transport()
 
         def _cleanup_done(task: asyncio.Task[None]) -> None:
             self._abnormal_exit_tasks.discard(task)
