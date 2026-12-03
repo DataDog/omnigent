@@ -776,13 +776,30 @@ def test_acp_extension_turn_interrupt_sends_session_cancel_and_recovers(
                 )
                 assert interrupt_resp.status_code == 202, interrupt_resp.text
 
-                poll_until(cancel_marker.exists, timeout_s=20.0, interval_s=0.05)
-                assert cancel_marker.read_text(encoding="utf-8") == "cancelled"
+                poll_until(
+                    lambda: (
+                        cancel_marker.exists()
+                        and cancel_marker.read_text(encoding="utf-8") == "cancelled"
+                    ),
+                    timeout_s=20.0,
+                    interval_s=0.05,
+                )
 
                 sse.wait_for(
-                    lambda ev: ev.get("type") in {"session.interrupted", "response.incomplete"},
+                    lambda ev: (
+                        ev.get("type") == "session.interrupted"
+                        or (
+                            ev.get("type") == "response.incomplete"
+                            and (
+                                ((ev.get("response") or {}).get("incomplete_details") or {}).get(
+                                    "reason"
+                                )
+                                == "user_interrupt"
+                            )
+                        )
+                    ),
                     timeout_s=30.0,
-                    desc="turn 1 interrupted SSE event",
+                    desc="turn 1 user_interrupt SSE event",
                 )
                 _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
 
