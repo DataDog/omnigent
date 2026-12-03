@@ -11,6 +11,7 @@ delivered after their card has resolved or its turn has ended.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 from collections.abc import Callable, Mapping, MutableMapping
 from typing import Any
@@ -91,7 +92,10 @@ class AcpElicitationLedger:
 
         async def _guarded_get() -> Any:
             while True:
-                item = await orig_get()
+                try:
+                    item = await orig_get()
+                except asyncio.QueueEmpty:
+                    continue
                 if _is_stale(item):
                     continue
                 return item
@@ -100,6 +104,8 @@ class AcpElicitationLedger:
             while True:
                 item = orig_get_nowait()
                 if _is_stale(item):
+                    with contextlib.suppress(ValueError):
+                        queue.task_done()
                     continue
                 return item
 
