@@ -328,6 +328,20 @@
       "AgentDetailObject": {
         "description": "Agent summary with caller ownership for management actions.",
         "properties": {
+          "acp_extensions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acp Extensions"
+          },
           "builtin": {
             "default": false,
             "title": "Builtin",
@@ -579,6 +593,20 @@
       "AgentObject": {
         "description": "API representation of a registered agent.",
         "properties": {
+          "acp_extensions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acp Extensions"
+          },
           "builtin": {
             "default": false,
             "description": "Whether this is a server-*seeded* built-in agent (deterministic, name-derived id) as opposed to an operator/user-registered template (random id, e.g. via `omnigent server --agent`) or a session-scoped upload. The Web UI's new-session picker uses this to decide whether a same-named `omnigent run` upload may shadow the catalog entry: seeded built-ins are protected, while a user-registered template is superseded by a newer same-named upload. Always `False` for session-scoped agents.",
@@ -6785,6 +6813,12 @@
           "accounts_enabled": {
             "title": "Accounts Enabled",
             "type": "boolean"
+          },
+          "acp_extension_relay_version": {
+            "default": 0,
+            "format": "int64",
+            "title": "Acp Extension Relay Version",
+            "type": "integer"
           },
           "acp_session_reporting_version": {
             "default": 0,

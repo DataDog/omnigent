@@ -317,6 +317,9 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    # acp-ext: config
+    acp_extensions: tuple[str, ...] = ()
+    standard_subagents: bool = True
 
 
 class _AcpModelSwitchError(RuntimeError):
@@ -569,6 +572,11 @@ class AcpExecutor(Executor):
         self._native_epoch: str | None = None
         self._session_report_sink: SessionReportSink | None = None
         self._standard_subagents_enabled = False
+        self._observation_enabled = False  # acp-ext: sink-decouple
+        self._ext_policy: Any = None  # acp-ext: negotiation
+        self._extension_negotiation: dict[str, dict[str, Any]] | None = (
+            None  # acp-ext: negotiation
+        )
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._standard_associations: dict[str, _StandardSessionAssociation] = {}
@@ -640,6 +648,10 @@ class AcpExecutor(Executor):
         # from what session/new advertised. Empty means nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
 
+    @property  # acp-ext: sink-decouple
+    def _session_reports_enabled(self) -> bool:
+        return self._standard_subagents_enabled or self._observation_enabled
+
     def supports_session_reports(self) -> bool:
         """Whether this executor implements the trusted report-sink contract."""
         return True
@@ -661,6 +673,30 @@ class AcpExecutor(Executor):
         if not set(ACTION_FEATURES).issubset(action_features):
             raise RuntimeError("ACP action channel lacks required standard-session v2 features")
         self._standard_subagents_enabled = True
+
+    # acp-ext: negotiation
+    def enable_session_extensions(
+        self,
+        *,
+        requested: Sequence[str],
+        observed: bool,
+        report_features: Sequence[str] | None,
+    ) -> Any:
+        """Validate and enable per-session ACP extensions before initialization."""
+        from omnigent.inner.acp_negotiation import build_session_extension_policy
+
+        if self._initialized or self._session_id is not None:
+            raise RuntimeError("ACP session extensions must be enabled before initialization")
+        policy = build_session_extension_policy(
+            requested=requested,
+            allowed=self._config.acp_extensions,
+            observed=observed,
+            report_features=report_features,
+        )
+        self._ext_policy = policy
+        if policy.observed:
+            self._observation_enabled = True
+        return policy
 
     def bind_session_action_origin(
         self,
@@ -725,7 +761,7 @@ class AcpExecutor(Executor):
 
     def set_session_report_sink(self, sink: SessionReportSink) -> None:
         """Attach the trusted runtime journal before ACP session setup begins."""
-        if not self._standard_subagents_enabled:
+        if not self._session_reports_enabled:  # acp-ext: sink-decouple
             raise RuntimeError(
                 "standard ACP reports require negotiated report v3 and action v2 channels"
             )
@@ -745,7 +781,7 @@ class AcpExecutor(Executor):
 
     def session_report_status(self) -> SessionReportStatus | None:
         """Expose producer health without hiding reports already saved."""
-        if not self._standard_subagents_enabled:
+        if not self._session_reports_enabled:  # acp-ext: sink-decouple
             return None
         if self._report_failure is not None:
             return SessionReportStatus(
@@ -1256,7 +1292,7 @@ class AcpExecutor(Executor):
         root_session_id = self._session_id
         sink = self._session_report_sink
         if (
-            not self._standard_subagents_enabled
+            not self._session_reports_enabled  # acp-ext: sink-decouple
             or not self._session_reports_negotiated
             or native_epoch is None
             or root_session_id is None
@@ -1306,6 +1342,7 @@ class AcpExecutor(Executor):
         operation: _AcpJsonObject,
         *,
         action_origin: tuple[str, str | None, str, str] | None = None,
+        latch_on_failure: bool = True,  # acp-ext: port
     ) -> str:
         sink = self._session_report_sink
         if sink is None:
@@ -1337,16 +1374,17 @@ class AcpExecutor(Executor):
                 "agent": action_origin[1],
                 "generation": action_origin[2],
             }
-        await self._call_report_sink(
-            sink.append,
-            SessionReport(
-                native_epoch=identity.native_epoch,
-                ingress_sequence=ingress_sequence,
-                source_id=source_id,
-                kind=kind,
-                data=data,
-            ),
+        report = SessionReport(
+            native_epoch=identity.native_epoch,
+            ingress_sequence=ingress_sequence,
+            source_id=source_id,
+            kind=kind,
+            data=data,
         )
+        if latch_on_failure:  # acp-ext: port
+            await self._call_report_sink(sink.append, report)
+        else:
+            await asyncio.to_thread(sink.append, report)
         self._report_event_count += 1
         return source_id
 
@@ -1466,7 +1504,8 @@ class AcpExecutor(Executor):
         update: _AcpJsonObject,
     ) -> tuple[str, tuple[str, str | None, str, str], str] | None:
         """Persist one identity and response anchor before a root call can be routed."""
-        if not self._session_reports_negotiated:
+        # acp-ext: sink-decouple
+        if not self._standard_subagents_enabled or not self._session_reports_negotiated:
             return None
         update_type = update.get("sessionUpdate")
         if update_type not in {_UPDATE_TOOL_CALL, _UPDATE_TOOL_CALL_UPDATE}:
@@ -1531,7 +1570,8 @@ class AcpExecutor(Executor):
             value["response_id"] = response_id
 
     def _root_tool_call_scope_metadata(self, call_id: str) -> _AcpJsonObject | None:
-        if not self._session_reports_negotiated:
+        # acp-ext: sink-decouple
+        if not self._standard_subagents_enabled or not self._session_reports_negotiated:
             return None
         scope = self._root_tool_call_scopes.get(call_id)
         if scope is None:
@@ -2093,6 +2133,55 @@ class AcpExecutor(Executor):
             self._proc.stdin.write(encoded)
             await self._proc.stdin.drain()
 
+    # acp-ext: port
+    @property
+    def root_session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def native_epoch(self) -> str | None:
+        return self._native_epoch
+
+    def report_identity_ready(self) -> bool:
+        has_ctx = (
+            self._native_context_generation is not None
+            or self._active_session_action_origin is not None
+        )
+        return bool(
+            self._session_reports_enabled
+            and self._session_reports_negotiated
+            and self._native_epoch
+            and self._session_id
+            and self._session_report_sink is not None
+            and has_ctx
+        )
+
+    async def send_raw(self, msg: dict[str, Any]) -> None:
+        await self._send(msg)
+
+    async def reply_error(
+        self, request_id: Any, code: int, message: str, data: dict[str, Any] | None = None
+    ) -> None:
+        err: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            err["data"] = data
+        await self._send({"jsonrpc": "2.0", "id": request_id, "error": err})
+
+    async def append_root_observation(
+        self, observation: dict[str, Any], *, latch_on_failure: bool
+    ) -> None:
+        if self._session_id is None:
+            raise RuntimeError("ACP root session is not bound")
+        await self._append_standard_report(
+            self._report_identity(self._session_id, None),
+            "observation.patch",
+            {"observation": observation},
+            latch_on_failure=latch_on_failure,
+        )
+
+    def form_elicitation_handler(self) -> Any:
+        return self._elicitation_handler
+
     async def _rpc(
         self,
         method: str,
@@ -2171,7 +2260,9 @@ class AcpExecutor(Executor):
         """Perform the ``initialize`` handshake if not already done."""
         if self._initialized:
             return
-        if self._standard_subagents_enabled and self._session_report_sink is None:
+        if (
+            self._session_reports_enabled and self._session_report_sink is None
+        ):  # acp-ext: sink-decouple
             raise RuntimeError("standard ACP reporting requires the trusted private v3 channels")
         client_capabilities: _AcpJsonObject = {
             "fs": {
@@ -2182,6 +2273,10 @@ class AcpExecutor(Executor):
         }
         if self._standard_subagents_enabled:
             client_capabilities["subagents"] = {}
+        if self._ext_policy is not None:  # acp-ext: negotiation
+            from omnigent.inner.acp_negotiation import initialize_capability_additions
+
+            client_capabilities.update(initialize_capability_additions(self._ext_policy))
         try:
             resp = await self._rpc(
                 _AGENT_METHOD_INITIALIZE,
@@ -2214,7 +2309,11 @@ class AcpExecutor(Executor):
         # already authenticated via env/disk). ``_ensure_session`` reacts
         # only when ``session/new`` actually demands authentication.
         self._auth_advertisement = result if isinstance(result, dict) else {}
-        self._session_reports_negotiated = self._standard_subagents_enabled
+        if self._ext_policy is not None:  # acp-ext: negotiation
+            from omnigent.inner.acp_negotiation import check_ack
+
+            self._extension_negotiation = check_ack(result, self._ext_policy)
+        self._session_reports_negotiated = self._session_reports_enabled  # acp-ext: sink-decouple
         self._initialized = True
 
     async def _authenticate(self, method_id: str) -> None:
@@ -2268,6 +2367,10 @@ class AcpExecutor(Executor):
     ) -> tuple[_AcpJsonObject, str | None]:
         """Persist a fresh epoch before every native ``session/new`` attempt."""
         sink = self._session_report_sink
+        if self._ext_policy is not None:  # acp-ext: continuity
+            from omnigent.inner.acp_negotiation import require_session_continuity
+
+            await asyncio.to_thread(require_session_continuity, sink, self._ext_policy)
         native_epoch = secrets.token_urlsafe(24) if sink is not None else None
         if sink is not None and native_epoch is not None:
             await self._call_report_sink(sink.begin_native_epoch, native_epoch)
@@ -2337,6 +2440,10 @@ class AcpExecutor(Executor):
         self._standard_associations.clear()
         self._session_translation_contexts.clear()
         self._root_tool_call_scopes.clear()
+        # acp-ext: negotiation
+        from omnigent.inner.acp_negotiation import journal_extension_negotiation
+
+        await journal_extension_negotiation(self, self._ext_policy, self._extension_negotiation)
         if self._standard_subagents_enabled:
             self._standard_associations[session_id] = _StandardSessionAssociation(
                 parent_session_id=None,
@@ -3423,11 +3530,18 @@ class AcpExecutor(Executor):
         # to back the MCP relay. Storing them when the relay is disabled would
         # let stale data accidentally reach the session/prompt path (#4917).
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
+        from omnigent.inner.acp_negotiation import AcpExtensionError  # acp-ext: negotiation
+
         try:
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+        except AcpExtensionError as exc:  # acp-ext: negotiation
+            yield ExecutorError(
+                message=str(exc), code=exc.code, remediation=exc.remediation, retryable=False
+            )
+            return
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
@@ -3600,7 +3714,17 @@ class AcpExecutor(Executor):
                             self._active_prompt_request_id = None
                             self._active_prompt_response_received = False
                         await _stop_waiters()
-                        yield ExecutorError(message=error_msg, retryable=True)
+                        from omnigent.inner.acp_negotiation import (  # acp-ext: continuity
+                            should_preserve_opted_session,
+                        )
+
+                        yield ExecutorError(
+                            message=error_msg,
+                            retryable=True,
+                            preserve_session=should_preserve_opted_session(
+                                self._ext_policy, error_msg, self._proc, self._reader_task
+                            ),
+                        )
                         return
                     result = response.get("result", {}) if isinstance(response, dict) else {}
                     usage = (

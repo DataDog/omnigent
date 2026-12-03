@@ -1,0 +1,420 @@
+"""Generic ACP extension namespace grammar, filtering, and host-report helpers.
+
+Pure module shared across onboarding config, host frames, server validation,
+runner forwarding, and executor negotiation. Imports nothing from ``server/`` or
+``inner/``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from omnigent.onboarding.acp_auth import AcpAgentEntry
+
+_logger = logging.getLogger(__name__)
+
+NAMESPACE_ENTRY_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9-]+)+(/[a-z0-9_-]+)+@[1-9][0-9]{0,3}\Z")
+MAX_ENTRIES = 8
+RELAY_API_VERSION = 1
+RELAY_META_KEY = "ai.omnigent/extensionRelay"
+EXTENSION_RELAY_FEATURE = "acp-extension-relay-v1"
+RELAY_KILL_SWITCH_ENV = "OMNIGENT_ACP_EXTENSION_RELAY"
+ACP_SESSION_SETTINGS_HEADER = "X-Omnigent-Acp-Session-Settings"
+
+
+@dataclass(frozen=True)
+class NamespaceGrant:
+    """One granted ACP extension namespace and its allowed major versions."""
+
+    namespace: str
+    majors: tuple[int, ...]
+
+
+def parse_acp_extensions(raw: object) -> tuple[str, ...]:
+    """Validate an ``acp_extensions`` list into a tuple of ``ns@major`` strings.
+
+    :param raw: ``None`` or a list/tuple of ``<reverse-dns>/<path>@<major>`` strings.
+    :returns: Validated entries in input order, or ``()`` when ``raw`` is ``None``.
+    :raises ValueError: On non-list input, malformed entries, duplicates, or
+        more than :data:`MAX_ENTRIES` items.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple):
+        raise ValueError("acp_extensions must be a list of namespace@major strings")
+    if len(raw) > MAX_ENTRIES:
+        raise ValueError(f"acp_extensions may contain at most {MAX_ENTRIES} entries")
+    entries: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not NAMESPACE_ENTRY_RE.fullmatch(item):
+            raise ValueError(f"invalid acp_extensions entry: {item!r}")
+        if item in seen:
+            raise ValueError(f"duplicate acp_extensions entry: {item!r}")
+        seen.add(item)
+        entries.append(item)
+    return tuple(entries)
+
+
+def to_grants(entries: Iterable[str]) -> tuple[NamespaceGrant, ...]:
+    """Group validated ``ns@major`` entries into :class:`NamespaceGrant` tuples."""
+    validated = parse_acp_extensions(list(entries))
+    grouped: dict[str, list[int]] = {}
+    for entry in validated:
+        namespace, major_str = entry.rsplit("@", 1)
+        grouped.setdefault(namespace, []).append(int(major_str))
+    return tuple(
+        NamespaceGrant(namespace=namespace, majors=tuple(sorted(majors)))
+        for namespace, majors in grouped.items()
+    )
+
+
+def intersect(requested: Iterable[str], allowed: Iterable[str]) -> tuple[str, ...]:
+    """Return entries from *requested* that are present in *allowed*."""
+    allowed_set = set(allowed)
+    result: list[str] = []
+    for entry in requested:
+        if entry in allowed_set and entry not in result:
+            result.append(entry)
+    return tuple(result)
+
+
+def namespace_of_key(key: str, namespaces: Iterable[str]) -> str | None:
+    """Return the longest *ns* where ``key == ns`` or ``key.startswith(ns + "/")``."""
+    matched: str | None = None
+    for namespace in namespaces:
+        if key == namespace or key.startswith(namespace + "/"):
+            if matched is None or len(namespace) > len(matched):
+                matched = namespace
+    return matched
+
+
+def filter_meta(meta: object, namespaces: Iterable[str]) -> dict[str, Any] | None:
+    """Keep only ``_meta`` keys matching *namespaces*, preserving values verbatim."""
+    if not isinstance(meta, dict):
+        return None
+    ns_tuple = tuple(namespaces)
+    if not ns_tuple:
+        return None
+    filtered = {
+        key: value
+        for key, value in meta.items()
+        if isinstance(key, str) and namespace_of_key(key, ns_tuple) is not None
+    }
+    return filtered or None
+
+
+def merge_prompt_meta(
+    base: dict[str, Any], client_meta: object, namespaces: Iterable[str]
+) -> dict[str, Any]:
+    """Merge namespace-filtered *client_meta* under *base* (Omnigent keys win)."""
+    merged: dict[str, Any] = {}
+    filtered = filter_meta(client_meta, namespaces)
+    if filtered:
+        merged.update(filtered)
+    merged.update(base)
+    return merged
+
+
+def host_report(agents: Iterable[AcpAgentEntry]) -> dict[str, list[str]] | None:
+    """Build the sparse ``{harness: [ns@major, ...]}`` host report map.
+
+    Returns ``None`` when no configured agent declares any ``acp_extensions``,
+    so hosts without grants omit the key on the wire.
+    """
+    report: dict[str, list[str]] = {}
+    for agent in agents:
+        if agent.acp_extensions:
+            report[f"acp:{agent.slug}"] = list(agent.acp_extensions)
+    return report or None
+
+
+def parse_host_report(raw: object) -> dict[str, tuple[str, ...]] | None:
+    """Tolerantly parse a host-reported ``acp_extensions`` map.
+
+    Returns ``None`` (logging a warning on malformed input) so older or broken
+    frames fail closed without crashing the connection.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        _logger.warning("Ignoring malformed host acp_extensions report (expected mapping)")
+        return None
+    if not raw:
+        return None
+    parsed: dict[str, tuple[str, ...]] = {}
+    for harness, entries in raw.items():
+        if not isinstance(harness, str) or not harness.startswith("acp:") or len(harness) <= 4:
+            _logger.warning("Ignoring host acp_extensions report with invalid harness %r", harness)
+            return None
+        try:
+            validated = parse_acp_extensions(entries)
+        except ValueError as exc:
+            _logger.warning(
+                "Ignoring malformed host acp_extensions entries for %s: %s", harness, exc
+            )
+            return None
+        if not validated:
+            _logger.warning("Ignoring host acp_extensions report with empty list for %s", harness)
+            return None
+        parsed[harness] = validated
+    return parsed or None
+
+
+def host_allows(
+    report: Mapping[str, Sequence[str]] | None,
+    harness: str,
+    requested: Iterable[str],
+) -> bool:
+    """Return whether *report* authorizes every entry in *requested* for *harness*."""
+    if not report or not harness:
+        return False
+    allowed = report.get(harness)
+    if not allowed:
+        return False
+    req = tuple(requested)
+    if not req:
+        return False
+    allowed_set = set(allowed)
+    return all(entry in allowed_set for entry in req)
+
+
+def encode_host_report_field(
+    report: dict[str, list[str]] | None, *, as_json: bool = False
+) -> dict[str, Any]:
+    """Return ``{"acp_extensions": ...}`` when *report* is not ``None``, else ``{}``."""
+    if report is None:
+        return {}
+    return {"acp_extensions": json.dumps(report) if as_json else report}
+
+
+def parse_host_report_lists(
+    raw: object, *, allow_empty: bool = False
+) -> dict[str, list[str]] | None:
+    """Tolerantly parse a host report as ``dict[str, list[str]]`` (or ``None``).
+
+    When *allow_empty* is True (readiness refresh frames), an explicit empty
+    ``{}`` dict is preserved as ``{}`` so hosts can withdraw their final grant
+    while legacy frames that omit ``acp_extensions`` still decode to ``None``.
+    """
+    if allow_empty and isinstance(raw, dict) and not raw:
+        return {}
+    parsed = parse_host_report(raw)
+    return {harness: list(entries) for harness, entries in parsed.items()} if parsed else None
+
+
+def encode_host_readiness_db_values(
+    acp_extensions: dict[str, list[str]] | None,
+) -> dict[str, Any]:
+    """Return the DB column update dict for ``update_harness_readiness``.
+
+    ``None`` (omitted legacy frame) returns ``{}`` to preserve the stored column;
+    ``{}`` (explicit grant withdrawal) returns ``{"acp_extensions": None}``.
+    """
+    if acp_extensions is None:
+        return {}
+    return {"acp_extensions": json.dumps(acp_extensions) if acp_extensions else None}
+
+
+def parse_host_report_json(raw: str | None) -> dict[str, list[str]] | None:
+    """Parse a JSON-encoded host ``acp_extensions`` column tolerantly."""
+    if raw is None:
+        return None
+    try:
+        return parse_host_report_lists(json.loads(raw))
+    except json.JSONDecodeError:
+        _logger.warning("Ignoring malformed hosts.acp_extensions JSON value")
+        return None
+
+
+def probe_host_acp_extensions() -> dict[str, list[str]] | None:
+    """Read local ``acp.agents`` config and return the host report (never raises)."""
+    from omnigent.onboarding.acp_auth import acp_agents
+
+    try:
+        return host_report(acp_agents())
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Host acp_extensions probe failed: %s", exc)
+        return None
+
+
+def relay_enabled_by_env() -> bool:
+    """Return whether the ``OMNIGENT_ACP_EXTENSION_RELAY`` kill switch allows relay."""
+    return os.environ.get(RELAY_KILL_SWITCH_ENV, "1").strip() != "0"
+
+
+def parse_relay_support(report_support: bool | None, info: object) -> bool:
+    """Return whether ``/v1/info`` advertises ACP extension relay support."""
+    relay_ver = info.get("acp_extension_relay_version") if isinstance(info, dict) else 0
+    return bool(
+        report_support
+        and isinstance(relay_ver, int)
+        and not isinstance(relay_ver, bool)
+        and relay_ver >= 1
+    )
+
+
+def attach_runner_acp_report_features(
+    event_body: dict[str, Any],
+    reporter: Any,
+    action_subscriber: Any,
+    report_support: bool | None,
+    relay_support: bool | None,
+    action_origin_token: str | None,
+    action_generation: str | None,
+) -> None:
+    """Attach proven ACP report/action features under the unchanged report+action gate."""
+    if not (
+        report_support is True
+        and action_origin_token is not None
+        and reporter is not None
+        and reporter.is_ready
+        and action_subscriber is not None
+        and action_subscriber.generation == action_generation
+    ):
+        return
+    event_body["_omnigent_acp_report_features"] = filter_runner_report_features(
+        reporter.features, server_relay_supported=relay_support is True
+    )
+    event_body["_omnigent_acp_action_features"] = list(action_subscriber.features)
+
+
+def filter_runner_report_features(
+    features: Sequence[str], *, server_relay_supported: bool
+) -> list[str]:
+    """Strip ``acp-extension-relay-v1`` unless server relay support and env allow it."""
+    out = list(features)
+    if not (server_relay_supported and relay_enabled_by_env()):
+        return [feat for feat in out if feat != EXTENSION_RELAY_FEATURE]
+    return out
+
+
+def cache_runner_acp_settings(
+    cache: dict[str, dict[str, Any]], session_id: str, body: Mapping[str, Any]
+) -> None:
+    """Remember server-supplied private ACP session keys for recovery turns."""
+    saved: dict[str, Any] = {}
+    for key in ("_omnigent_acp_extensions", "_omnigent_acp_initial_config_options"):
+        if key in body:
+            saved[key] = body[key]
+    if saved:
+        cache[session_id] = saved
+
+
+RUNNER_PRIVATE_KEYS: tuple[str, ...] = (
+    "_omnigent_acp_extensions",
+    "_omnigent_acp_initial_config_options",
+)
+ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
+
+
+class AtomicCreateTx:
+    """Coordinate atomic conversation + metadata/ACP-settings creation.
+
+    - Single-DB (*same_engine* is True) with *acp_session_settings*: runs both
+      inserts inside one write transaction so no reader can observe the
+      conversation row before its ACP settings commit.
+    - Split-DB (*same_engine* is False) or no *acp_session_settings*: inserts
+      the conversation row first so duplicate IDs fail immediately with
+      ``ConversationAlreadyExistsError`` without overwriting or deleting an
+      existing session's metadata or conversation row; only a conversation row
+      inserted by this attempt can be discarded on a subsequent metadata error.
+    """
+
+    def __init__(self, store: Any, acp_session_settings: Any) -> None:
+        self._same_engine = store._conv_engine is store._engine
+        self._defer = acp_session_settings is not None and self._same_engine
+        self._row: Any = None
+        self._conv_fn: Any = None
+
+    def conv(self, maker: Any, op: str, fn: Any) -> Any:
+        from omnigent.db.utils import run_write_transaction
+
+        if not self._defer:
+            self._row = run_write_transaction(maker, op, fn)
+            return self._row
+        self._conv_fn = fn
+        return None
+
+    def meta(self, maker: Any, op: str, fn: Any) -> tuple[Any, Any]:
+        from omnigent.db.utils import run_write_transaction
+
+        if not self._defer:
+            return self._row, run_write_transaction(maker, op, fn)
+        conv_fn = self._conv_fn
+        return run_write_transaction(maker, f"{op}_atomic", lambda sess: (conv_fn(sess), fn(sess)))
+
+
+def decode_acp_settings(raw_session_state: str | None) -> dict[str, Any] | None:
+    """Extract private ACP session settings dict from a raw ``session_state`` JSON string."""
+    if not raw_session_state:
+        return None
+    try:
+        parsed = json.loads(raw_session_state)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    return dict(raw) if isinstance(raw, dict) else None
+
+
+def encode_acp_state(settings: Mapping[str, Any] | None) -> str | None:
+    """Serialize initial private ACP session settings for ``session_state``."""
+    if settings is None:
+        return None
+    return json.dumps({ACP_SESSION_SETTINGS_STATE_KEY: dict(settings)})
+
+
+def merge_acp_session_state(
+    new_state: Mapping[str, Any], old_state: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Merge public session_state updates while preserving private ACP settings."""
+    merged = {k: v for k, v in new_state.items() if k != ACP_SESSION_SETTINGS_STATE_KEY}
+    if ACP_SESSION_SETTINGS_STATE_KEY in old_state:
+        merged[ACP_SESSION_SETTINGS_STATE_KEY] = old_state[ACP_SESSION_SETTINGS_STATE_KEY]
+    return merged
+
+
+def sanitize_runner_acp_event(
+    headers: Mapping[str, str],
+    cache: dict[str, dict[str, Any]],
+    session_id: str,
+    body: dict[str, Any],
+) -> None:
+    """Strip untrusted private ACP keys from an event, or cache trusted server ones."""
+    if headers.get(ACP_SESSION_SETTINGS_HEADER) != "1":
+        body.pop("_omnigent_acp_extensions", None)
+        body.pop("_omnigent_acp_initial_config_options", None)
+    else:
+        cache_runner_acp_settings(cache, session_id, body)
+
+
+def merge_encoded_state(raw: str | None, state: Mapping[str, Any], dec: Any, enc: Any) -> str:
+    """Decode private state, merge public update preserving ACP settings, and re-encode."""
+    old, todos, origins = dec(raw)
+    return enc(merge_acp_session_state(state, old), todos, origins)
+
+
+def apply_runner_acp_settings(
+    target_body: dict[str, Any], cache: Mapping[str, dict[str, Any]], session_id: str
+) -> None:
+    """Re-attach cached private ACP session keys onto a runner recovery turn body."""
+    saved = cache.get(session_id)
+    if not saved:
+        return
+    for key, value in saved.items():
+        target_body.setdefault(key, value)
+
+
+OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
+apply_acp = apply_runner_acp_settings
+create_tx = AtomicCreateTx
+merge_state = merge_acp_session_state

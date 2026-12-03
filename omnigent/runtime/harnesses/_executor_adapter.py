@@ -236,6 +236,7 @@ class ExecutorAdapter(HarnessApp):
         self._session_report_conversation_id: str | None = None
         self._session_report_source_status: SessionReportStatus | None = None
         self._standard_subagents_negotiated = False
+        self._opted_epoch_seen = False  # acp-ext: continuity
         if session_report_protocol is None and any(
             value is not None
             for value in (
@@ -448,10 +449,16 @@ class ExecutorAdapter(HarnessApp):
         journal_id, epoch_ordinal = await asyncio.to_thread(
             journal.identity_for_epoch, native_epoch
         )
+        features = list(SESSION_REPORT_FEATURES)
+        # acp-ext: relay-feature
+        if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
+            from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+
+            features.append(EXTENSION_RELAY_FEATURE)
         return {
             "protocol": "acp-session-reports",
             "version": 3,
-            "features": list(SESSION_REPORT_FEATURES),
+            "features": features,
             "subscriber_generation": self._session_report_subscriber_generation,
             "journal_id": journal_id,
             "native_epoch": native_epoch,
@@ -510,6 +517,19 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
+        # acp-ext: continuity
+        if request._acp_extensions and (
+            self._executor is None or getattr(self._executor, "_session_id", None) is None
+        ):
+            journal = self._session_report_journal
+            if self._opted_epoch_seen or (
+                journal is not None and await asyncio.to_thread(journal.has_bound_epoch)
+            ):
+                raise InnerExecutorError(
+                    "ACP extension session ended and cannot start a fresh native epoch.",
+                    code="acp_extension_session_lost",
+                    remediation="Start a new session.",
+                )
         executor = self._ensure_executor()
         report_features = request._standard_acp_report_features
         action_features = request._standard_acp_action_features
@@ -535,6 +555,9 @@ class ExecutorAdapter(HarnessApp):
             self._session_report_journal is not None
             and report_features_proven
             and action_features_proven
+            and getattr(
+                getattr(executor, "_config", None), "standard_subagents", True
+            )  # acp-ext: sink-decouple
             # A session that started parent-only (e.g. a kickoff turn without an
             # action origin) never advertised subagents, so it stays parent-only.
             and not getattr(executor, "_initialized", False)
@@ -548,6 +571,25 @@ class ExecutorAdapter(HarnessApp):
             # runner. Attach durability before any code can send `initialize`.
             executor.set_session_report_sink(self._session_report_journal)
             self._standard_subagents_negotiated = True
+        # acp-ext: negotiation
+        if request._acp_extensions or request._acp_initial_config_options is not None:
+            from omnigent.inner.acp_negotiation import (
+                AcpExtensionError,
+                configure_adapter_acp_extensions,
+            )
+
+            try:
+                configure_adapter_acp_extensions(
+                    executor,
+                    requested=request._acp_extensions,
+                    observed=request._acp_initial_config_options is not None,
+                    report_features=report_features,
+                    journal=self._session_report_journal,
+                )
+            except AcpExtensionError as exc:
+                raise InnerExecutorError(
+                    str(exc), code=exc.code, remediation=exc.remediation
+                ) from exc
         action_origin_token = ctx._session_action_origin_token
         bind_action_origin = getattr(executor, "bind_session_action_origin", None)
         if callable(bind_action_origin):
@@ -954,6 +996,9 @@ class ExecutorAdapter(HarnessApp):
                 self._current_ctx = None
                 self._current_agent = None
                 self._current_client_tool_names = frozenset()
+            # acp-ext: continuity
+            if request._acp_extensions and getattr(executor, "_session_id", None) is not None:
+                self._opted_epoch_seen = True
             # Detach before background cleanup so a continuation cannot reuse this executor.
             if not clean_exit:
                 self._abandon_executor(executor)

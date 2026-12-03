@@ -2049,6 +2049,11 @@ def _build_acp_spawn_env(
         if agent.env_passthrough:
             # Names only; the harness reads each value from its own environment.
             env["HARNESS_ACP_ENV_PASSTHROUGH"] = ",".join(agent.env_passthrough)
+        # acp-ext: spawn-env
+        if not has_embedded and agent.acp_extensions:
+            env["HARNESS_ACP_EXTENSIONS"] = ",".join(agent.acp_extensions)
+        if not agent.standard_subagents:
+            env["HARNESS_ACP_STANDARD_SUBAGENTS"] = "0"
 
         model = _acp_launch_model(spec)
         validate_acp_model(spec, model)

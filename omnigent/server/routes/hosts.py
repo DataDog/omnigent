@@ -934,6 +934,8 @@ def create_hosts_router(
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
             }
+            if host.acp_extensions is not None:  # acp-ext: host-report
+                item["acp_extensions"] = host.acp_extensions
             if (
                 harness_setup_enabled
                 and conn is not None
@@ -996,6 +998,8 @@ def create_hosts_router(
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "runners": [],
         }
+        if host.acp_extensions is not None:  # acp-ext: host-report
+            result["acp_extensions"] = host.acp_extensions
         if (
             harness_setup_enabled
             and conn is not None

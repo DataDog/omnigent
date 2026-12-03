@@ -37,6 +37,7 @@ from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
 
+from omnigent import acp_extensions as _acp_ext  # acp-ext: session-settings
 from omnigent._wrapper_labels import (
     ACP_SUBAGENT_ID_LABEL_KEY,
     UI_MODE_LABEL_KEY,
@@ -287,6 +288,7 @@ def _decode_session_state(
     # The private records must never escape through public Conversation fields.
     # They are decoded strictly only by their dedicated storage operations.
     state.pop(_SESSION_ACTION_ORIGINS_KEY, None)
+    state.pop(_acp_ext.ACP_SESSION_SETTINGS_STATE_KEY, None)  # acp-ext: session-settings
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
@@ -573,6 +575,7 @@ def _new_session_metadata_row(
     project_id: str | None = None,
     host_id: str | None = None,
     inference_snapshot: str | None = None,
+    session_state: str | None = None,  # acp-ext: session-settings
 ) -> SqlConversationMetadata:
     """
     Build the Omnigent metadata row paired with a new session conversation.
@@ -605,6 +608,7 @@ def _new_session_metadata_row(
         terminal_launch_args=(
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         ),
+        session_state=session_state,  # acp-ext: session-settings
     )
 
 
@@ -1490,6 +1494,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1639,7 +1644,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _upsert_prepared_labels(ap_sess, new_id, prepared_labels, now)
                 return row
 
-            row = run_write_transaction(
+            _tx = _acp_ext.create_tx(self, acp_session_settings)  # acp-ext: session-settings
+            row = _tx.conv(
                 self._conv_session_immediate,
                 "insert_conversation",
                 insert_conversation,
@@ -1673,12 +1679,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     inference_snapshot=encoded_inference_snapshot,
                     project_id=project_id,
                     side_chat_parent_id=side_chat_parent_id,
+                    session_state=_acp_ext.encode_acp_state(acp_session_settings),
                 )
                 meta_sess.add(meta)
                 return meta
 
             try:
-                meta = run_write_transaction(
+                row, meta = _tx.meta(
                     self._session_immediate,
                     "insert_conversation_metadata",
                     insert_metadata,
@@ -2158,10 +2165,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q = q.with_for_update()
             meta = session.scalars(q).first()
             if meta is not None:
-                _, todos, origins = _decode_session_state_private(meta.session_state)
-                meta.session_state = _encode_session_state(state, todos, origins)
+                meta.session_state = _acp_ext.merge_encoded_state(
+                    meta.session_state, state, _decode_session_state_private, _encode_session_state
+                )
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
+
+    def get_acp_session_settings(self, conversation_id: str) -> dict[str, Any] | None:
+        meta = self._get_meta(conversation_id)  # acp-ext: session-settings
+        return _acp_ext.decode_acp_settings(meta.session_state) if meta else None
 
     def register_session_action_origin(
         self,
@@ -5726,6 +5738,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "mode",
                     "plan",
                     "transport",
+                    *_acp_ext.OBS_KEYS,  # acp-ext: observation-projection
                 )
                 if field_name in observation
             },
@@ -9647,6 +9660,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -9724,6 +9738,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             host_id=host_id,
             inference_snapshot=inference_snapshot,
             created_by=created_by,
+            acp_session_settings=acp_session_settings,  # acp-ext: session-settings
         )
 
     def _create_session_with_agent_with_id(
@@ -9747,6 +9762,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        acp_session_settings: dict[str, Any] | None = None,  # acp-ext: session-settings
     ) -> CreatedSession:
         """Body of :meth:`create_session_with_agent` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -9801,7 +9817,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _upsert_prepared_labels(ap_sess, conversation_id, prepared_labels, now)
             return conversation_row
 
-        conversation_row = run_write_transaction(
+        _tx = _acp_ext.create_tx(self, acp_session_settings)  # acp-ext: session-settings
+        conversation_row = _tx.conv(
             self._conv_session_immediate,
             "create_session_with_agent_conversation",
             insert_ap,
@@ -9829,13 +9846,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 terminal_launch_args=terminal_launch_args,
                 host_id=host_id,
                 inference_snapshot=encoded_inference_snapshot,
+                session_state=_acp_ext.encode_acp_state(acp_session_settings),
             )
             session.add(agent_row)
             session.add(meta_row)
             return meta_row, agent_row
 
         try:
-            meta_row, agent_row = run_write_transaction(
+            conversation_row, (meta_row, agent_row) = _tx.meta(
                 self._session_immediate,
                 "create_session_with_agent_metadata",
                 insert_metadata,

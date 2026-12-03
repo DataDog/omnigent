@@ -316,3 +316,22 @@ def test_openapi_json_numeric_schemas_declare_width_format() -> None:
     assert not formatless_integer, "formatless or non-int64 integer schemas: " + ", ".join(
         formatless_integer[:12]
     )
+
+
+def test_openapi_json_includes_i2_acp_extension_fields() -> None:
+    """Committed openapi.json carries the additive I2 ACP extension fields."""
+    spec = json.loads(_OPENAPI_JSON_PATH.read_text(encoding="utf-8"))
+    schemas = spec["components"]["schemas"]
+    assert "acp_extension_relay_version" in schemas["ServerInfoResponse"]["properties"]
+    assert "acp_extensions" in schemas["AgentObject"]["properties"]
+    assert "acp_extensions" in schemas["AgentDetailObject"]["properties"]
+    assert "AcpSessionObservation" in schemas
+    from omnigent.server.schemas import AcpSessionObservation
+
+    for field in (
+        "extensions",
+        "extension_negotiation",
+        "config_option_desired",
+        "config_option_results",
+    ):
+        assert field in AcpSessionObservation.model_fields

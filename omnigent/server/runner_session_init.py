@@ -335,6 +335,12 @@ class RunnerSessionInitializer:
                 recovery_id=recovery_id,
                 acp_report_connection_attempt_id=report_connection_attempt_id,
             )
+            if self._conversation_store is not None:  # acp-ext: session-settings
+                from omnigent.server.acp_session_settings import attach_runner_body_acp_settings
+
+                await attach_runner_body_acp_settings(
+                    payload, self._conversation_store, conversation.id
+                )
 
             async def post_session_init() -> httpx.Response:
                 if self._conversation_store is not None and self._file_store is not None:
