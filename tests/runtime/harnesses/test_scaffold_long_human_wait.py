@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import time as _time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -17,12 +19,14 @@ from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
 from omnigent.server.schemas import (
     CompletedEvent,
     CreateResponseRequest,
+    ElicitationRequestEvent,
     ElicitationRequestParams,
     ElicitationResolvedEvent,
     ElicitationResult,
     HeartbeatEvent,
     ResponseObject,
 )
+from tests._helpers.polling import poll_until_async
 
 
 def _response(status: str = "completed") -> ResponseObject:
@@ -48,53 +52,123 @@ def _heartbeat() -> HeartbeatEvent:
     )
 
 
-class _ElicitWaitHarness(HarnessApp):
-    """Parks on ctx.elicit while emitting heartbeats until answered or cancelled."""
+class _VirtualTimerHandle:
+    """Minimal asyncio.TimerHandle stand-in driven by _VirtualClock."""
 
-    def __init__(self, *, elicitation_id: str, hold_absolute: bool) -> None:
+    def __init__(
+        self,
+        when: float,
+        callback: Callable[..., Any],
+        args: tuple[Any, ...],
+        context: contextvars.Context | None,
+    ) -> None:
+        self.when = when
+        self.callback = callback
+        self.args = args
+        self.context = context
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+
+class _VirtualClock:
+    """Deterministic loop clock driving real asyncio.timeout watchdogs without sleeps."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._now = 1_000.0
+        self._timers: list[_VirtualTimerHandle] = []
+        monkeypatch.setattr(loop, "time", self.time)
+        monkeypatch.setattr(loop, "call_at", self.call_at)
+
+    def time(self) -> float:
+        return self._now
+
+    def call_at(
+        self,
+        when: float,
+        callback: Callable[..., Any],
+        *args: Any,
+        context: contextvars.Context | None = None,
+    ) -> _VirtualTimerHandle:
+        handle = _VirtualTimerHandle(when, callback, args, context)
+        self._timers.append(handle)
+        return handle
+
+    async def advance(self, seconds: float) -> None:
+        """Advance virtual time by *seconds* and fire due timers in order."""
+        target = self._now + seconds
+        while True:
+            due = [h for h in self._timers if not h.cancelled() and h.when <= target]
+            if not due:
+                break
+            due.sort(key=lambda h: h.when)
+            nxt = due[0]
+            self._timers.remove(nxt)
+            self._now = max(self._now, nxt.when)
+            if nxt.context is not None:
+                nxt.context.run(nxt.callback, *nxt.args)
+            else:
+                nxt.callback(*nxt.args)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        self._now = target
+        await asyncio.sleep(0)
+
+
+async def _yield_until(predicate: Callable[[], object], *, max_ticks: int = 50) -> None:
+    """Bounded zero-sleep yield loop for virtual-clock tests."""
+    for _ in range(max_ticks):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"condition not met within {max_ticks} loop ticks")
+
+
+class _SequenceElicitHarness(HarnessApp):
+    """Parks on a sequence of ctx.elicit calls so tests can drive heartbeats deterministically."""
+
+    def __init__(self, steps: list[tuple[str, bool]]) -> None:
         super().__init__()
-        self._elicitation_id = elicitation_id
-        self._hold_absolute = hold_absolute
-        self.parked = asyncio.Event()
-        self.result: ElicitationResult | None = None
+        self._steps = steps
+        self.results: list[ElicitationResult] = []
 
     async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
-        async def _pump_heartbeats() -> None:
-            while True:
-                await asyncio.sleep(0.005)
-                ctx.emit(_heartbeat())
-
-        hb_task = asyncio.create_task(_pump_heartbeats())
-        try:
-            elicit_task = asyncio.create_task(
-                ctx.elicit(
-                    self._elicitation_id,
-                    ElicitationRequestParams(mode="form", message="Please answer"),
-                    hold_absolute=self._hold_absolute,
-                )
+        for elicitation_id, hold_absolute in self._steps:
+            result = await ctx.elicit(
+                elicitation_id,
+                ElicitationRequestParams(mode="form", message="Please answer"),
+                hold_absolute=hold_absolute,
             )
-            while self._elicitation_id not in ctx._pending_elicitations:
-                await asyncio.sleep(0)
-            self.parked.set()
-            self.result = await elicit_task
-            ctx.emit(CompletedEvent(type="response.completed", response=_response()))
-        finally:
-            hb_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await hb_task
+            self.results.append(result)
+        ctx.emit(CompletedEvent(type="response.completed", response=_response()))
+
+    def _build_terminal_event(self, ctx: TurnContext) -> dict[str, Any]:
+        return {
+            "type": "response.completed",
+            "response": {"id": "resp_test", "status": "completed"},
+        }
 
 
 @pytest.fixture()
-def _tiny_budgets(monkeypatch: pytest.MonkeyPatch) -> Any:
-    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 0.15)
-    return _scaffold
+async def _controlled_watchdog(monkeypatch: pytest.MonkeyPatch) -> _VirtualClock:
+    """Install a deterministic loop clock with 10s idle and 30s absolute budgets."""
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+    return _VirtualClock(asyncio.get_running_loop(), monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_absolute_ceiling_held_for_long_wait(_tiny_budgets: Any) -> None:
-    """elicit(..., hold_absolute=True) holds the absolute ceiling open while parked."""
-    app = _ElicitWaitHarness(elicitation_id="elicit_acp_long", hold_absolute=True)
+async def test_absolute_ceiling_held_for_long_wait(
+    _controlled_watchdog: _VirtualClock,
+) -> None:
+    """hold_absolute=True keeps the turn alive past the absolute ceiling on heartbeats."""
+    clock = _controlled_watchdog
+    app = _SequenceElicitHarness([("elicit_acp_long", True)])
     ctx = TurnContext(
         "resp_long",
         asyncio.Queue(),
@@ -103,35 +177,105 @@ async def test_absolute_ceiling_held_for_long_wait(_tiny_budgets: Any) -> None:
     )
     app._in_flight["resp_long"] = ctx
     task = asyncio.create_task(app._guarded_run_turn(_request(), ctx))
-    await asyncio.wait_for(app.parked.wait(), timeout=1.0)
-    assert ctx._long_human_waits == 1
+    try:
+        await _yield_until(lambda: "elicit_acp_long" in ctx._pending_elicitations)
+        assert ctx._long_human_waits == 1
 
-    # Wait well past both the 0.05s idle window and the 0.15s absolute ceiling.
-    await asyncio.sleep(0.35)  # custom-lint: disable=sleep-then-assert -- outlast 0.15s cap
-    assert not task.done(), "hold_absolute=True must extend the absolute ceiling while parked"
+        # Step 9 x 5s = 45s (> 30s absolute ceiling and > 10s idle window) with heartbeats.
+        for _ in range(9):
+            await clock.advance(5.0)
+            ctx.emit(_heartbeat())
+        assert not task.done(), "hold_absolute=True must extend the absolute ceiling while parked"
 
-    resolved = ctx._complete_elicitation(
-        "elicit_acp_long", ElicitationResult(action="accept", content={"ok": True})
-    )
-    assert resolved
-    await asyncio.wait_for(task, timeout=2.0)
-    assert app.result == ElicitationResult(action="accept", content={"ok": True})
-    assert ctx._long_human_waits == 0
+        resolved = ctx._complete_elicitation(
+            "elicit_acp_long", ElicitationResult(action="accept", content={"ok": True})
+        )
+        assert resolved
+        await task
+        assert app.results == [ElicitationResult(action="accept", content={"ok": True})]
+        assert ctx._long_human_waits == 0
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
-async def test_absolute_ceiling_still_applies_without_hold(_tiny_budgets: Any) -> None:
-    """Default elicit (hold_absolute=False) still terminates at the absolute ceiling."""
-    app = _ElicitWaitHarness(elicitation_id="elicit_plain", hold_absolute=False)
+async def test_absolute_ceiling_still_applies_without_hold(
+    _controlled_watchdog: _VirtualClock,
+) -> None:
+    """Default hold_absolute=False keeps the absolute ceiling intact during heartbeats."""
+    clock = _controlled_watchdog
+    app = _SequenceElicitHarness([("elicit_plain", False)])
     ctx = TurnContext("resp_plain", asyncio.Queue(), asyncio.Event())
     app._in_flight["resp_plain"] = ctx
     task = asyncio.create_task(app._guarded_run_turn(_request(), ctx))
-    await asyncio.wait_for(app.parked.wait(), timeout=1.0)
-    assert ctx._long_human_waits == 0
+    try:
+        await _yield_until(lambda: "elicit_plain" in ctx._pending_elicitations)
+        assert ctx._long_human_waits == 0
 
-    with pytest.raises(RuntimeError, match="absolute watchdog"):
-        await asyncio.wait_for(task, timeout=2.0)
-    assert ctx._long_human_waits == 0
+        # Heartbeats hold the 10s idle window through t=25s, but not the 30s absolute cap.
+        for _ in range(5):
+            await clock.advance(5.0)
+            ctx.emit(_heartbeat())
+        assert not task.done()
+
+        await clock.advance(5.0)
+        with pytest.raises(RuntimeError, match="absolute watchdog"):
+            await task
+        assert ctx._long_human_waits == 0
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_early_held_wait_does_not_shorten_absolute_ceiling(
+    _controlled_watchdog: _VirtualClock,
+) -> None:
+    """A brief early hold_absolute=True wait must never shorten the original absolute ceiling."""
+    clock = _controlled_watchdog
+    app = _SequenceElicitHarness(
+        [
+            ("elicit_acp_brief", True),
+            ("elicit_plain_after", False),
+        ]
+    )
+    ctx = TurnContext(
+        "resp_transition",
+        asyncio.Queue(),
+        asyncio.Event(),
+        on_acp_elicitation_settled=app._record_settled_acp_elicitation,
+    )
+    app._in_flight["resp_transition"] = ctx
+    task = asyncio.create_task(app._guarded_run_turn(_request(), ctx))
+    try:
+        await _yield_until(lambda: "elicit_acp_brief" in ctx._pending_elicitations)
+        assert ctx._long_human_waits == 1
+
+        # At t=1s, now + idle_timeout = 11s < 30s original absolute deadline.
+        await clock.advance(1.0)
+        ctx.emit(_heartbeat())
+        assert ctx._complete_elicitation("elicit_acp_brief", ElicitationResult(action="accept"))
+
+        await _yield_until(lambda: "elicit_plain_after" in ctx._pending_elicitations)
+        assert ctx._long_human_waits == 0
+
+        # Advance past t=11s through t=26s with heartbeats: the turn must stay alive until t=30s.
+        for _ in range(5):
+            await clock.advance(5.0)
+            ctx.emit(_heartbeat())
+        assert not task.done(), "early held wait must not shorten the 30s absolute ceiling to 11s"
+
+        # Reaching t=30s trips the original absolute ceiling.
+        await clock.advance(4.0)
+        with pytest.raises(RuntimeError, match="absolute watchdog"):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def _drain_resolved_event(queue: asyncio.Queue[Any]) -> ElicitationResolvedEvent:
@@ -152,13 +296,20 @@ async def test_settle_reason_explicit_none_omits_reason_key() -> None:
     task = asyncio.create_task(
         ctx.elicit("elicit_acp_interrupt", ElicitationRequestParams(mode="form", message="q"))
     )
-    while "elicit_acp_interrupt" not in ctx._pending_elicitations:
-        await asyncio.sleep(0)
-
-    ctx.set_elicitation_settle_reason("elicit_acp_interrupt", None)
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    try:
+        await poll_until_async(
+            lambda: "elicit_acp_interrupt" in ctx._pending_elicitations,
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+        ctx.set_elicitation_settle_reason("elicit_acp_interrupt", None)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     resolved = _drain_resolved_event(queue)
     assert resolved.reason is None
@@ -174,13 +325,20 @@ async def test_settle_reason_explicit_values(expected_reason: str) -> None:
     ctx = TurnContext("resp_reason", queue, asyncio.Event())
     eid = f"elicit_acp_{expected_reason}"
     task = asyncio.create_task(ctx.elicit(eid, ElicitationRequestParams(mode="form", message="q")))
-    while eid not in ctx._pending_elicitations:
-        await asyncio.sleep(0)
-
-    ctx.set_elicitation_settle_reason(eid, expected_reason)
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    try:
+        await poll_until_async(
+            lambda: eid in ctx._pending_elicitations,
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+        ctx.set_elicitation_settle_reason(eid, expected_reason)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     resolved = _drain_resolved_event(queue)
     assert resolved.reason == expected_reason
@@ -196,12 +354,19 @@ async def test_settle_reason_default_unanswered() -> None:
     task = asyncio.create_task(
         ctx.elicit("elicit_default", ElicitationRequestParams(mode="form", message="q"))
     )
-    while "elicit_default" not in ctx._pending_elicitations:
-        await asyncio.sleep(0)
-
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    try:
+        await poll_until_async(
+            lambda: "elicit_default" in ctx._pending_elicitations,
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     resolved = _drain_resolved_event(queue)
     assert resolved.reason == "unanswered"
@@ -209,10 +374,46 @@ async def test_settle_reason_default_unanswered() -> None:
     assert wire["reason"] == "unanswered"
 
 
+def test_elicitation_request_params_omits_unset_acp() -> None:
+    """Legacy ElicitationRequestParams dumps omit acp when unset and include it when set."""
+    legacy = ElicitationRequestParams(
+        mode="form",
+        message="Approve tool?",
+        phase="pre_tool_use",
+        policy_name="approve_shell_commands",
+    )
+    dumped = legacy.model_dump()
+    assert "acp" not in dumped
+    assert "acp" not in json.loads(legacy.model_dump_json())
+
+    legacy_event = ElicitationRequestEvent(
+        type="response.elicitation_request",
+        elicitation_id="elicit_legacy_1",
+        params=legacy,
+    )
+    event_dumped = legacy_event.model_dump()
+    assert "acp" not in event_dumped["params"]
+    assert set(event_dumped["params"].keys()) == {
+        "mode",
+        "message",
+        "requestedSchema",
+        "url",
+        "phase",
+        "policy_name",
+        "content_preview",
+        "target_session_id",
+    }
+
+    acp_meta = {"diag": {"requestId": 7, "sessionId": "s1"}}
+    with_acp = ElicitationRequestParams(mode="form", message="Confirm", acp=acp_meta)
+    assert with_acp.model_dump()["acp"] == acp_meta
+    assert json.loads(with_acp.model_dump_json())["acp"] == acp_meta
+
+
 @pytest.mark.asyncio
 async def test_acp_tombstone_set_is_bounded_to_256() -> None:
     """_settled_acp_elicitations evicts the oldest tombstone once past 256 entries."""
-    app = _ElicitWaitHarness(elicitation_id="elicit_acp_0", hold_absolute=False)
+    app = _SequenceElicitHarness([])
     for idx in range(260):
         app._record_settled_acp_elicitation(f"elicit_acp_{idx}")
     assert len(app._settled_acp_elicitations) == 256
