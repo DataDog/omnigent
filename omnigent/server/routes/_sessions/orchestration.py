@@ -2908,6 +2908,13 @@ async def _resolve_elicitation(
         ):
             _parked.resolved_elsewhere.set()
 
+    acp_forwarded = (
+        not server_harness_owns_approval
+        and isinstance(elicitation_id, str)
+        and elicitation_id.startswith("elicit_acp_")
+    )
+    if acp_forwarded:
+        await _forward_approval_to_runner(owner_session_id, data, runner_router)
     # Fan-out for every other subscribed client (other tabs, REPL
     # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
     # finally / harness hook finally — those also publish for the id.
@@ -2944,7 +2951,7 @@ async def _resolve_elicitation(
         except Exception:  # noqa: BLE001
             # Approval delivery is authoritative; metrics are observational.
             pass
-    if not server_harness_owns_approval:
+    if not server_harness_owns_approval and not acp_forwarded:
         await _forward_approval_to_runner(owner_session_id, data, runner_router)
     return None
 
