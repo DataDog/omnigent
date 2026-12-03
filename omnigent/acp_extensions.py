@@ -851,4 +851,11 @@ blob_budget = acp_blob_write_budget
 max_blob_bytes = acp_payload_max_bytes
 opted_scope = opted_namespaces_scope
 patch_obs = apply_observation_patch
+
+
+def is_acp_elicitation(elicitation_id: object) -> bool:
+    """Return True when *elicitation_id* belongs to an ACP form elicitation."""
+    return str(elicitation_id or "").startswith("elicit_acp_")
+
+
 report_res = acp_report_result

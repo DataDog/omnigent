@@ -539,3 +539,11 @@ def raise_if_elicitation_already_resolved(resp: Any) -> None:
             message if isinstance(message, str) and message else "Elicitation already resolved.",
             code=ErrorCode.ELICITATION_ALREADY_RESOLVED,
         )
+
+
+def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
+    """Wrap-serializer dropping unset ``acp`` so legacy payloads stay byte-identical."""
+    data = handler(self)
+    if getattr(self, "acp", None) is None:
+        data.pop("acp", None)
+    return data
