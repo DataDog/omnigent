@@ -18,6 +18,7 @@ from omnigent.acp_extensions import (
     filter_meta,
     parse_acp_extensions,
 )
+from omnigent.inner.acp_elicitation_bridge import AcpElicitationBridge, to_elicitation_params
 from omnigent.inner.acp_extension_relay import ExtensionRelay, merge_extension_observation
 from omnigent.inner.acp_negotiation import (
     build_session_extension_policy,
@@ -101,8 +102,15 @@ class _GoldenPort:
     def fail_report_delivery(self, exc: BaseException) -> None:
         raise AssertionError(f"unexpected fatal error: {exc}")
 
+    @property
+    def native_epoch(self) -> str | None:
+        return "vitrine-ep-1"
+
     def form_elicitation_handler(self) -> Any:
-        return None
+        return getattr(self, "_handler", None)
+
+    def is_known_root_tool_call(self, tool_call_id: str) -> bool:
+        return tool_call_id in getattr(self, "known_tool_calls", set())
 
 
 @pytest.mark.asyncio
@@ -175,6 +183,99 @@ async def test_vitrine_root_namespace_golden_relay_cas_and_lookalike_rejection()
             "seq": 1,
             "value": {"markdown": "# Plan", "error": None},
         },
+    }
+
+
+@pytest.mark.asyncio
+async def test_prompt_meta_survives_elicitation_bridge() -> None:
+    """com.datadog.vitrine/root/prompt reaches the card byte-for-byte including null fields."""
+    prompt_meta = {
+        "v": 1,
+        "promptId": "p_7a21",
+        "gate": "intent-review",
+        "intentRevision": 1,
+        "humanOnly": None,
+        "actor": {"role": "lead", "agentId": "ch_lead_01"},
+    }
+    captured: list[tuple[str, Any]] = []
+
+    async def _handler(eid: str, params: Any) -> dict[str, Any]:
+        captured.append((eid, params))
+        return {"action": "accept", "content": {"decision": "approve"}}
+
+    port = _GoldenPort()
+    port._handler = _handler  # type: ignore[attr-defined]
+    port.known_tool_calls = {"tc_present_intent_1"}  # type: ignore[attr-defined]
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_VITRINE_ROOT_NS,), hold_absolute=True)
+
+    await bridge.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "vitrine-root-s1",
+                "toolCallId": "tc_present_intent_1",
+                "mode": "form",
+                "message": "Review the Intent",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"decision": {"type": "string"}},
+                    "required": ["decision"],
+                },
+                "_meta": {f"{_VITRINE_ROOT_NS}/prompt": prompt_meta},
+            },
+        }
+    )
+    # Drain the spawned elicitation task.
+    import asyncio
+
+    while bridge.pending:
+        await asyncio.sleep(0)
+
+    assert len(captured) == 1
+    eid, params = captured[0]
+    assert eid.startswith("elicit_acp_")
+    dumped = params.model_dump(mode="json", exclude_none=True)
+    assert dumped["acp"]["_meta"] == {f"{_VITRINE_ROOT_NS}/prompt": prompt_meta}
+    assert dumped["acp"]["diag"] == {
+        "requestId": 42,
+        "sessionId": "vitrine-root-s1",
+        "toolCallId": "tc_present_intent_1",
+    }
+    assert port.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {"action": "accept", "content": {"decision": "approve"}},
+        }
+    ]
+
+
+def test_lookalike_keys_dropped() -> None:
+    """Lookalike _meta keys outside the exact opted namespace boundary are dropped."""
+    params = to_elicitation_params(
+        {
+            "sessionId": "vitrine-root-s1",
+            "mode": "form",
+            "message": "Choose",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {
+                f"{_VITRINE_ROOT_NS}/prompt": {"v": 1, "gate": None},
+                "com.datadog.vitrine/rootkit": {"spoof": True},
+                "com.datadog.vitrine/rootkit/prompt": {"spoof": True},
+                "com.datadog.vitrine/prompt": {"spoof": True},
+                "com.datadog.other/root/prompt": {"spoof": True},
+            },
+        },
+        request_id=7,
+        tool_call_known=False,
+        meta_namespaces=(_VITRINE_ROOT_NS,),
+    )
+    dumped = params.model_dump(mode="json", exclude_none=True)
+    assert dumped["acp"] == {
+        "_meta": {f"{_VITRINE_ROOT_NS}/prompt": {"v": 1, "gate": None}},
+        "diag": {"requestId": 7, "sessionId": "vitrine-root-s1"},
     }
 
 

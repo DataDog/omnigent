@@ -83,8 +83,15 @@ class _FakePort:
     def fail_report_delivery(self, exc: BaseException) -> None:
         self.fatal_failures.append(exc)
 
+    @property
+    def native_epoch(self) -> str | None:
+        return "ep-1"
+
     def form_elicitation_handler(self) -> Any:
         return None
+
+    def is_known_root_tool_call(self, tool_call_id: str) -> bool:
+        return False
 
 
 def _make_req(
