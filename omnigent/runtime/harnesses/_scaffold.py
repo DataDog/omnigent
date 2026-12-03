@@ -1038,7 +1038,11 @@ class TurnContext:
                 ElicitationResolvedEvent(
                     type="response.elicitation_resolved",
                     elicitation_id=elicitation_id,
-                    action=result.action if result is not None else None,
+                    action=(
+                        result.action
+                        if result is not None
+                        else ("cancel" if raw_reason is None else None)
+                    ),
                     reason=reason,
                 )
             )

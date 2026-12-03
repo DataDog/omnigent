@@ -370,8 +370,10 @@ async def test_settle_reason_explicit_none_omits_reason_key() -> None:
             await asyncio.gather(task, return_exceptions=True)
 
     resolved = _drain_resolved_event(queue)
+    assert resolved.action == "cancel"
     assert resolved.reason is None
     wire = json.loads(resolved.model_dump_json(exclude_none=True))
+    assert wire["action"] == "cancel"
     assert "reason" not in wire
 
 
@@ -399,8 +401,10 @@ async def test_settle_reason_explicit_values(expected_reason: str) -> None:
             await asyncio.gather(task, return_exceptions=True)
 
     resolved = _drain_resolved_event(queue)
+    assert resolved.action is None
     assert resolved.reason == expected_reason
     wire = json.loads(resolved.model_dump_json(exclude_none=True))
+    assert "action" not in wire
     assert wire["reason"] == expected_reason
 
 
@@ -427,9 +431,89 @@ async def test_settle_reason_default_unanswered() -> None:
             await asyncio.gather(task, return_exceptions=True)
 
     resolved = _drain_resolved_event(queue)
+    assert resolved.action is None
     assert resolved.reason == "unanswered"
     wire = json.loads(resolved.model_dump_json(exclude_none=True))
+    assert "action" not in wire
     assert wire["reason"] == "unanswered"
+
+
+@pytest.mark.asyncio
+async def test_interrupt_runs_executor_before_cancelling_elicit() -> None:
+    """_handle_interrupt_event lets interrupt_session record None settle reason first."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_interrupt_order", queue, asyncio.Event())
+    eid = "elicit_acp_interrupt_order"
+    saw_pending_during_interrupt = False
+
+    class _RecordingInterruptExecutor:
+        async def interrupt_session(self, session_key: str) -> bool:
+            nonlocal saw_pending_during_interrupt
+            assert session_key == "sk_int"
+            saw_pending_during_interrupt = eid in ctx._pending_elicitations
+            ctx.set_elicitation_settle_reason(eid, None)
+            return True
+
+    executor = _RecordingInterruptExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk_int")
+    adapter._executor = executor  # type: ignore[assignment]
+    adapter._in_flight["resp_interrupt_order"] = ctx
+
+    elicit_task = asyncio.create_task(
+        ctx.elicit(eid, ElicitationRequestParams(mode="form", message="Confirm"))
+    )
+    try:
+        await poll_until_async(
+            lambda: eid in ctx._pending_elicitations,
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+        resp = await adapter._handle_interrupt_event()
+        assert resp.status_code == 204
+        assert saw_pending_during_interrupt
+        assert ctx.cancelled.is_set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(elicit_task, timeout=2.0)
+    finally:
+        if not elicit_task.done():
+            elicit_task.cancel()
+        await asyncio.gather(elicit_task, return_exceptions=True)
+
+    resolved = _drain_resolved_event(queue)
+    assert resolved.action == "cancel"
+    assert resolved.reason is None
+    wire = json.loads(resolved.model_dump_json(exclude_none=True))
+    assert wire["action"] == "cancel"
+    assert "reason" not in wire
+
+
+@pytest.mark.asyncio
+async def test_interrupt_still_cancels_on_executor_error_and_404s_when_idle() -> None:
+    """_handle_interrupt_event cancels the turn even if interrupt_session raises, and 404s idle."""
+    called: list[str] = []
+
+    class _FailingInterruptExecutor:
+        async def interrupt_session(self, session_key: str) -> bool:
+            called.append(session_key)
+            raise RuntimeError("boom")
+
+    executor = _FailingInterruptExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk_err")
+    adapter._executor = executor  # type: ignore[assignment]
+
+    # Idle (no in-flight turn): 404 without calling interrupt_session.
+    with pytest.raises(OmnigentError) as idle_exc:
+        await adapter._handle_interrupt_event()
+    assert idle_exc.value.code == ErrorCode.NOT_FOUND
+    assert called == []
+
+    # Active turn: interrupt_session raises, yet base interrupt still cancels the turn.
+    ctx = TurnContext("resp_err", asyncio.Queue(), asyncio.Event())
+    adapter._in_flight["resp_err"] = ctx
+    with pytest.raises(RuntimeError, match="boom"):
+        await adapter._handle_interrupt_event()
+    assert called == ["sk_err"]
+    assert ctx.cancelled.is_set()
 
 
 def test_elicitation_request_params_omits_unset_acp() -> None:
