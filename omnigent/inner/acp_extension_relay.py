@@ -15,7 +15,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.acp_extensions import (
     MAX_EXTENSION_SEQ,
@@ -298,7 +298,7 @@ class ExtensionRelay:
 
 
 class AgentRequestRouter:
-    """Reader-side dispatcher composing :class:`ExtensionRelay` and a reserved elicitation slot."""
+    """Reader-side dispatcher composing ExtensionRelay and AcpElicitationBridge."""
 
     def __init__(
         self,
@@ -311,6 +311,10 @@ class AgentRequestRouter:
 
     async def dispatch(self, msg: dict[str, Any]) -> bool:
         """Dispatch an inbound agent request or notification; return True if claimed."""
+        if self.elicitation_bridge is not None:
+            observe = getattr(self.elicitation_bridge, "observe_notification", None)
+            if callable(observe):
+                observe(msg)
         if self.relay is not None and self.relay.claims(msg):
             await self.relay.handle(msg)
             return True
@@ -323,6 +327,10 @@ class AgentRequestRouter:
         """Reset per-epoch state across installed handlers."""
         if self.relay is not None:
             self.relay.reset_epoch()
+        if self.elicitation_bridge is not None:
+            reset_bridge = getattr(self.elicitation_bridge, "reset_epoch", None)
+            if callable(reset_bridge):
+                reset_bridge()
 
 
 def build_agent_request_router(
@@ -332,7 +340,39 @@ def build_agent_request_router(
     """Build the reader-side router for opted sessions, or ``None`` for non-opted sessions."""
     if policy is None or not policy.grants:
         return None
-    return AgentRequestRouter(relay=ExtensionRelay(port, policy.grants), elicitation_bridge=None)
+    bridge: Any = None
+    if policy.form_elicitation:
+        from omnigent.inner.acp_elicitation_bridge import AcpElicitationBridge
+
+        bridge = AcpElicitationBridge(
+            port,
+            meta_namespaces=tuple(grant.namespace for grant in policy.grants),
+            hold_absolute=True,
+        )
+    return AgentRequestRouter(relay=ExtensionRelay(port, policy.grants), elicitation_bridge=bridge)
+
+
+def router_elicitation_bridge(router: AgentRequestRouter | None) -> Any:
+    """Return the elicitation bridge installed on *router*, or ``None``."""
+    return router.elicitation_bridge if router is not None else None
+
+
+async def cancel_router_elicitations(
+    router: AgentRequestRouter | None,
+    *,
+    reason: Literal["interrupted", "agent_gone"],
+) -> None:
+    """Cancel all pending elicitations on *router* when a bridge is installed."""
+    bridge = router_elicitation_bridge(router)
+    if bridge is not None:
+        await bridge.cancel_all(reason=reason)
+
+
+def abandon_router_elicitations(router: AgentRequestRouter | None) -> None:
+    """Abandon pending elicitations on *router* on EOF/close without wire replies."""
+    bridge = router_elicitation_bridge(router)
+    if bridge is not None:
+        bridge.abandon_all()
 
 
 def is_opted(policy: SessionExtensionPolicy | None) -> bool:
@@ -395,7 +435,9 @@ __all__ = [
     "SLOT_RE",
     "AgentRequestRouter",
     "ExtensionRelay",
+    "abandon_router_elicitations",
     "build_agent_request_router",
+    "cancel_router_elicitations",
     "delivery_error_code",
     "get_relay_journal_bytes_total",
     "is_opted",
@@ -404,5 +446,6 @@ __all__ = [
     "record_relay_journal_bytes",
     "report_failure_executor_error",
     "reset_router",
+    "router_elicitation_bridge",
     "store_key",
 ]
