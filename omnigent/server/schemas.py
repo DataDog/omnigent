@@ -22,6 +22,7 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    ValidationInfo,
     field_serializer,
     field_validator,
     model_serializer,
@@ -1529,8 +1530,14 @@ class SessionEventInput(BaseModel):
 
     @field_validator("data")
     @classmethod
-    def reject_framework_blocks(cls, data: dict[str, Any]) -> dict[str, Any]:
-        reject_authored_framework_notices(data)
+    def reject_framework_blocks(cls, data: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        # acp-ext: prompt-meta — opaque client acp_meta is namespace-filtered later.
+        checked = (
+            {k: v for k, v in data.items() if k != "acp_meta"}
+            if info.data.get("type") == "message" and data.get("role") == "user"
+            else data
+        )
+        reject_authored_framework_notices(checked)
         return data
 
 

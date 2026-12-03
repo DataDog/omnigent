@@ -8,6 +8,7 @@ import pytest
 
 from omnigent.acp_extensions import (
     MAX_PROMPT_ACP_META_BYTES,
+    MAX_PROMPT_ACP_META_DEPTH,
     NamespaceGrant,
     build_prompt_meta,
     filter_meta,
@@ -138,6 +139,21 @@ def test_validate_prompt_acp_meta_enforces_8kib_canonical_json() -> None:
         validate_prompt_acp_meta(["not-a-dict"])
     with pytest.raises(ValueError, match="valid JSON"):
         validate_prompt_acp_meta({"bad": float("nan")})
+
+    # Nesting at the exact depth limit succeeds; deeper nesting fails cleanly.
+    at_limit: object = 1
+    for _ in range(MAX_PROMPT_ACP_META_DEPTH - 1):
+        at_limit = [at_limit]
+    assert validate_prompt_acp_meta({"k": at_limit}) == {"k": at_limit}
+
+    with pytest.raises(ValueError, match="nesting depth"):
+        validate_prompt_acp_meta({"k": [at_limit]})
+
+    very_deep: object = 1
+    for _ in range(260):
+        very_deep = [very_deep]
+    with pytest.raises(ValueError, match="nesting depth"):
+        validate_prompt_acp_meta({"k": very_deep})
 
 
 def test_build_prompt_meta_reads_only_trailing_user_message() -> None:
