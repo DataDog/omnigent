@@ -260,6 +260,8 @@ for line in sys.stdin:
             })
             continue
         state[cid] = val
+        if mode == "staged-then-newer" and cid == "interaction_mode":
+            state["model"] = "newer"
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": options_list()}})
         if mode == "mid-turn" and pending_prompt_id is not None:
             send({"jsonrpc": "2.0", "id": pending_prompt_id, "result": {"stopReason": "end_turn"}})
@@ -291,6 +293,18 @@ for line in sys.stdin:
                     "update": {
                         "sessionUpdate": "config_option_update",
                         "configOptions": options_list(),
+                    },
+                },
+            })
+        if mode == "staged-then-newer":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"prompt_model={state['model']}"},
                     },
                 },
             })
@@ -1297,3 +1311,206 @@ async def test_ordered_rpc_cleans_pending_when_canceled_during_send(tmp_path: Pa
         assert ex._pending == {}
     finally:
         await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_abnormal_exit_and_stale_drain_skip_already_noted_config_option_update(
+    tmp_path: Path,
+) -> None:
+    """Cleanup and stale-queue drain must not roll back _active_model via an observed frame."""
+    cmd, record = _agent_cmd(tmp_path, "normal", label="cleanup_cache_guard")
+    journal = _make_journal(tmp_path, "conv_cleanup_cache_guard")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        assert ex.root_session_id == "cfg-s1"
+
+        # 1. Observed root config_option_update arrives (as in _read_stdout):
+        #    _dispatch_session_report applies/journals "older", returns False, and
+        #    the frame remains queued on ex._queue.
+        older_msg: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "cfg-s1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "older",
+                        }
+                    ],
+                },
+            },
+        }
+        assert await ex._dispatch_session_report(older_msg) is False
+        ex._queue.put_nowait(older_msg)
+        assert ex._active_model == "older"
+
+        # 2. A live request_config_option RPC confirms "newer" while older_msg is still queued.
+        ex.request_config_option("model", "newer")
+        live_tasks = list(state_of(ex).live_tasks)
+        assert len(live_tasks) == 1
+        await asyncio.wait_for(asyncio.gather(*live_tasks), timeout=5.0)
+        assert ex._active_model == "newer"
+
+        # 3. Abnormal-exit cleanup followed by stale-queue drain must preserve "newer".
+        await ex._answer_queued_agent_requests()
+        assert ex._active_model == "newer"
+        await ex._drain_stale_queue()
+        assert ex._active_model == "newer"
+        assert ex._noted_config_option_updates == []
+
+        # 4. Selecting "older" next via _apply_model_override must send exactly one RPC.
+        before_count = len(
+            [
+                m
+                for m in (json.loads(line) for line in record.read_text().splitlines())
+                if m.get("method") == "session/set_config_option"
+                and m.get("params", {}).get("configId") == "model"
+            ]
+        )
+        await ex._apply_model_override("cfg-s1", "older")
+        assert ex._active_model == "older"
+        model_calls = [
+            m["params"]
+            for m in (json.loads(line) for line in record.read_text().splitlines())
+            if m.get("method") == "session/set_config_option"
+            and m.get("params", {}).get("configId") == "model"
+        ]
+        assert len(model_calls) == before_count + 1
+        assert model_calls[-1] == {
+            "sessionId": "cfg-s1",
+            "configId": "model",
+            "value": "older",
+        }
+
+        # 5. Normal turn translation (_handle_session_update) also skips stale re-noting
+        #    and prunes _noted_config_option_updates so caches stay on the newer value.
+        older2_msg: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "cfg-s1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "older-normal",
+                        }
+                    ],
+                },
+            },
+        }
+        assert await ex._dispatch_session_report(older2_msg) is False
+        assert ex._active_model == "older-normal"
+        ex.request_config_option("model", "newer-normal")
+        await asyncio.wait_for(asyncio.gather(*list(state_of(ex).live_tasks)), timeout=5.0)
+        assert ex._active_model == "newer-normal"
+        assert ex._handle_session_update(older2_msg["params"]["update"]) == []
+        assert ex._active_model == "newer-normal"
+        assert ex._noted_config_option_updates == []
+    finally:
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_staged_config_option_update_does_not_roll_back_model_on_first_turn(
+    tmp_path: Path,
+) -> None:
+    """A staged update during session_new journaling must not roll back _active_model."""
+    cmd, record = _agent_cmd(tmp_path, "staged-then-newer", label="staged_guard")
+    journal = _make_journal(tmp_path, "conv_staged_guard")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    ex.set_desired_config_options({"interaction_mode": "supervised"})
+
+    orig_append = ex.append_root_observation
+    injected_during_session_new = False
+
+    async def _inject_staged_during_session_new(
+        patch: dict[str, Any], *, latch_on_failure: bool = True
+    ) -> None:
+        nonlocal injected_during_session_new
+        if patch.get("config_options_source") == "session_new":
+            assert state_of(ex).startup_ready is False
+            older_msg: dict[str, Any] = {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "cfg-s1",
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "older",
+                            },
+                            {
+                                "id": "interaction_mode",
+                                "category": "mode",
+                                "type": "select",
+                                "currentValue": "autonomous",
+                                "options": [
+                                    {"value": "supervised", "name": "Supervised"},
+                                    {"value": "autonomous", "name": "Autonomous"},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            }
+            assert await ex._dispatch_session_report(older_msg) is False
+            ex._queue.put_nowait(older_msg)
+            injected_during_session_new = True
+        await orig_append(patch, latch_on_failure=latch_on_failure)
+
+    ex.append_root_observation = _inject_staged_during_session_new  # type: ignore[method-assign]
+    try:
+        events = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "",
+                config=ExecutorConfig(model="older"),
+            )
+        ]
+        assert injected_during_session_new is True
+        complete = [ev for ev in events if isinstance(ev, TurnComplete)]
+        assert len(complete) == 1
+        assert complete[0].response == "prompt_model=older"
+        assert ex._active_model == "older"
+        assert ex._noted_config_option_updates == []
+    finally:
+        await ex.close()
+
+    wire = [json.loads(line) for line in record.read_text().splitlines()]
+    methods_and_params = [
+        (m["method"], m.get("params", {}))
+        for m in wire
+        if m["method"] in ("session/set_config_option", "session/prompt")
+    ]
+    assert [m for m, _ in methods_and_params] == [
+        "session/set_config_option",
+        "session/set_config_option",
+        "session/prompt",
+    ]
+    assert methods_and_params[0][1] == {
+        "sessionId": "cfg-s1",
+        "configId": "interaction_mode",
+        "value": "supervised",
+    }
+    assert methods_and_params[1][1] == {
+        "sessionId": "cfg-s1",
+        "configId": "model",
+        "value": "older",
+    }

@@ -65,7 +65,9 @@ class ConfigOptionState:
     options_seq: int = 0
     last_ordered_reply: tuple[int, int] | None = None
     startup_ready: bool = False
-    pending_startup_updates: list[list[dict[str, Any]]] = field(default_factory=list)
+    pending_startup_updates: list[tuple[list[dict[str, Any]], Mapping[str, Any]]] = field(
+        default_factory=list
+    )
     staged_startup_ids: set[int] = field(default_factory=set)
     live_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
@@ -496,7 +498,7 @@ async def handle_config_option_update(
         # negotiation journaling so ``after_session_new`` journals in causal order:
         # session_new -> pre-binding buffered updates -> staged live updates.
         copied = [dict(opt) if isinstance(opt, dict) else opt for opt in raw_options]
-        state.pending_startup_updates.append(copied)
+        state.pending_startup_updates.append((copied, message))
         state.staged_startup_ids.add(id(message))
         return True
     expected_epoch = state.session_epoch
@@ -564,11 +566,11 @@ def request_option(executor: Any, config_id: str, value: str) -> None:
 
 def _pop_buffered_config_updates(
     executor: Any, session_id: str, staged_ids: set[int]
-) -> list[list[Any]]:
+) -> tuple[list[list[Any]], set[int]]:
     """Synchronously remove pre-binding startup ``config_option_update`` frames."""
     queue = getattr(executor, "_queue", None)
     if not isinstance(queue, asyncio.Queue) or queue.empty():
-        return []
+        return [], set()
     buffered: list[Any] = []
     while not queue.empty():
         try:
@@ -576,6 +578,7 @@ def _pop_buffered_config_updates(
         except asyncio.QueueEmpty:
             break
     updates: list[list[Any]] = []
+    popped_staged_ids: set[int] = set()
     kept: list[Any] = []
     for item in buffered:
         if (
@@ -583,13 +586,15 @@ def _pop_buffered_config_updates(
             and item.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE
             and (raw_opts := _extract_root_config_update(session_id, item)) is not None
         ):
-            if id(item) not in staged_ids:
+            if id(item) in staged_ids:
+                popped_staged_ids.add(id(item))
+            else:
                 updates.append(raw_opts)
             continue
         kept.append(item)
     for item in kept:
         queue.put_nowait(item)
-    return updates
+    return updates, popped_staged_ids
 
 
 async def after_session_new(executor: Any, result: object) -> None:
@@ -606,8 +611,12 @@ async def after_session_new(executor: Any, result: object) -> None:
         _install_ordered_send_set(executor)
         staged_ids = set(state.staged_startup_ids)
         state.staged_startup_ids.clear()
+        popped_staged_ids: set[int] = set()
         if session_id is not None:
-            for raw_upd in _pop_buffered_config_updates(executor, session_id, staged_ids):
+            pre_binding_raw, popped_staged_ids = _pop_buffered_config_updates(
+                executor, session_id, staged_ids
+            )
+            for raw_upd in pre_binding_raw:
                 seq = state.next_wire_seq()
                 noted_upd = state.note_at(raw_upd, seq)
                 if noted_upd is not None:
@@ -643,12 +652,14 @@ async def after_session_new(executor: Any, result: object) -> None:
                 state.staged_startup_ids.clear()
                 if session_id is None or not _session_matches(executor, state, session_id, epoch):
                     break
-                for raw_upd in batch:
+                for raw_upd, staged_message in batch:
                     seq = state.next_wire_seq()
                     noted_upd = state.note_at(raw_upd, seq)
                     if noted_upd is None:
                         continue
                     executor._note_config_options(noted_upd)
+                    if id(staged_message) not in popped_staged_ids:
+                        _mark_noted(executor, staged_message)
                     if (
                         _session_matches(executor, state, session_id, epoch)
                         and executor.report_identity_ready()
@@ -708,14 +719,40 @@ async def after_model_override(executor: Any, session_id: str, result: object) -
             )
 
 
+def _mark_noted(executor: Any, message: Mapping[str, Any]) -> None:
+    """Record *message* as noted so abnormal-exit/stale drains do not roll back caches."""
+    noted_frames = getattr(executor, "_noted_config_option_updates", None)
+    if isinstance(noted_frames, list) and not any(prev is message for prev in noted_frames):
+        noted_frames.append(message)
+
+
+def consume_noted(executor: Any, update: Mapping[str, Any]) -> bool:
+    """Consume and return ``True`` when *update* belongs to an already-noted frame."""
+    noted_frames = getattr(executor, "_noted_config_option_updates", None)
+    if not isinstance(noted_frames, list) or not noted_frames:
+        return False
+    for idx, prev in enumerate(noted_frames):
+        params = prev.get("params") if isinstance(prev, Mapping) else None
+        prev_update = params.get("update") if isinstance(params, Mapping) else None
+        if prev_update is update:
+            del noted_frames[idx]
+            return True
+    return False
+
+
 async def on_update(executor: Any, message: Mapping[str, Any]) -> bool:
     """Executor hook for root ``config_option_update`` notifications."""
+
+    def _on_echo(options: object) -> None:
+        executor._note_config_options(options)
+        _mark_noted(executor, message)
+
     return await handle_config_option_update(
         executor,
         state_of(executor),
         executor.root_session_id,
         message,
-        on_echo=executor._note_config_options,
+        on_echo=_on_echo,
     )
 
 
