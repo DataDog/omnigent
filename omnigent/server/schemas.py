@@ -4607,6 +4607,16 @@ class SessionCreatedEvent(_SSEEventBase):
     parent_session_id: str | None = None
 
 
+class SessionAcpExtensionEvent(_SSEEventBase):  # acp-ext: sse-event
+    """Winning ACP extension state update for an opted namespace on a root session."""
+
+    type: Literal["session.acp_extension"] = "session.acp_extension"
+    conversation_id: str
+    key: str
+    seq: int = Field(ge=1)
+    value: dict[str, Any]
+
+
 # Why a session's work moved to another session (``session.superseded``).
 SupersessionReason = Literal["clear"]
 
@@ -5696,6 +5706,7 @@ ServerStreamEvent = Annotated[
     | SessionInterruptedEvent
     | SessionCreatedEvent
     | SessionSupersededEvent
+    | SessionAcpExtensionEvent  # acp-ext: sse-event
     | SessionBtwSidechatEvent
     | SessionPresenceEvent
     # ── Transient (SSE-only) — session resource lifecycle ─────

@@ -54,6 +54,7 @@ import math
 import os
 import secrets
 import shlex
+import threading  # acp-ext: relay
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -63,6 +64,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
+from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
@@ -585,6 +587,9 @@ class AcpExecutor(Executor):
         self._standard_subagents_enabled = False
         self._observation_enabled = False  # acp-ext: sink-decouple
         self._ext_policy: Any = None  # acp-ext: negotiation
+        self._agent_request_router: Any = None  # acp-ext: reader-dispatch
+        self._report_append_lock = threading.Lock()  # acp-ext: relay
+        self._extension_negotiation_committed: bool = False  # acp-ext: relay
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
@@ -710,6 +715,7 @@ class AcpExecutor(Executor):
         self._ext_policy = policy
         if policy.observed:
             self._observation_enabled = True
+        self._agent_request_router = _acp_relay.build_agent_request_router(self, policy)
         return policy
 
     def bind_session_action_origin(
@@ -1018,6 +1024,9 @@ class AcpExecutor(Executor):
                         and self._session_id is not None
                         and await self._dispatch_session_report(msg)
                     ):
+                        continue
+                    router = self._agent_request_router  # acp-ext: reader-dispatch
+                    if router is not None and await router.dispatch(msg):
                         continue
                     if (
                         isinstance(msg.get("method"), str)
@@ -1363,6 +1372,24 @@ class AcpExecutor(Executor):
         action_origin: tuple[str, str | None, str, str] | None = None,
         latch_on_failure: bool = True,  # acp-ext: port
     ) -> str:
+        def _locked() -> str:  # acp-ext: relay
+            with self._report_append_lock:
+                return self._append_standard_report_sync(
+                    identity, kind, operation, action_origin, latch_on_failure
+                )
+
+        if latch_on_failure:
+            return await self._call_report_sink(_locked)
+        return await asyncio.to_thread(_locked)
+
+    def _append_standard_report_sync(
+        self,
+        identity: AcpSessionReportIdentity,
+        kind: str,
+        operation: _AcpJsonObject,
+        action_origin: tuple[str, str | None, str, str] | None,
+        latch_on_failure: bool,
+    ) -> str:
         sink = self._session_report_sink
         if sink is None:
             raise RuntimeError("standard ACP report sink is unavailable")
@@ -1401,9 +1428,22 @@ class AcpExecutor(Executor):
             data=data,
         )
         if latch_on_failure:  # acp-ext: port
-            await self._call_report_sink(sink.append, report)
+            sink.append(report)
         else:
-            await asyncio.to_thread(sink.append, report)
+            from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+            try:
+                sink.append(report)
+            except SessionReportJournalBusy:
+                if self._next_ingress_sequence == ingress_sequence + 1:
+                    self._next_ingress_sequence = ingress_sequence
+                raise
+        if (  # acp-ext: relay
+            kind == "observation.patch"
+            and isinstance(operation.get("observation"), dict)
+            and "extension_negotiation" in operation["observation"]
+        ):
+            self._extension_negotiation_committed = True
         self._report_event_count += 1
         return source_id
 
@@ -2203,6 +2243,14 @@ class AcpExecutor(Executor):
             and has_ctx
         )
 
+    def extension_relay_ready(self) -> bool:  # acp-ext: relay
+        if not self.report_identity_ready():
+            return False
+        return (
+            not (self._ext_policy and self._ext_policy.grants)
+            or self._extension_negotiation_committed
+        )
+
     async def send_raw(self, msg: dict[str, Any]) -> None:
         await self._send(msg)
 
@@ -2225,6 +2273,9 @@ class AcpExecutor(Executor):
             {"observation": observation},
             latch_on_failure=latch_on_failure,
         )
+
+    def fail_report_delivery(self, exc: BaseException) -> None:
+        self._fail_report_delivery(exc)
 
     def form_elicitation_handler(self) -> Any:
         return self._elicitation_handler
@@ -2490,6 +2541,8 @@ class AcpExecutor(Executor):
         # acp-ext: negotiation
         from omnigent.inner.acp_negotiation import journal_extension_negotiation
 
+        self._extension_negotiation_committed = False
+        _acp_relay.reset_router(self._agent_request_router)
         await journal_extension_negotiation(self, self._ext_policy, self._extension_negotiation)
         if self._standard_subagents_enabled:
             self._standard_associations[session_id] = _StandardSessionAssociation(
@@ -3382,6 +3435,8 @@ class AcpExecutor(Executor):
         self._standard_associations.clear()
         self._session_translation_contexts.clear()
         self._root_tool_call_scopes.clear()
+        self._extension_negotiation_committed = False  # acp-ext: relay
+        _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
         self._initial_model = None
         self._system_prompt_sent = False
         self._tool_names.clear()
@@ -3776,6 +3831,9 @@ class AcpExecutor(Executor):
                     "ACP session reporting stopped after a durable delivery failure: "
                     f"{describe_exception(self._report_failure)}"
                 ),
+                code=_acp_relay.delivery_error_code(  # acp-ext: relay
+                    self._ext_policy, self._report_failure
+                ),
                 retryable=False,
             )
             return
@@ -4023,7 +4081,12 @@ class AcpExecutor(Executor):
                 logger.exception("ACP process response retrieval failed")
                 self._reset_session_state()
                 await _handle_abnormal_exit()
-                return ExecutorError(message=f"ACP process error: {exc}", retryable=True)
+                return _acp_relay.report_failure_executor_error(  # acp-ext: relay
+                    self._ext_policy,
+                    self._report_failure,
+                    default_message=f"ACP process error: {exc}",
+                    default_retryable=True,
+                )
             error_msg = response["error"].get("message", "Unknown ACP error")
             if "Session not found" in error_msg:
                 self._reset_session_state()
@@ -4080,6 +4143,13 @@ class AcpExecutor(Executor):
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
+                    err = _acp_relay.opted_fatal_error(  # acp-ext: relay
+                        self._ext_policy, self._report_failure
+                    )
+                    if err is not None:
+                        await _handle_abnormal_exit()
+                        yield err
+                        return
                     await _stop_waiters()
                     turn_finished_cleanly = True
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
@@ -4098,6 +4168,9 @@ class AcpExecutor(Executor):
                             message=(
                                 "ACP stdout reader failed: "
                                 f"{notification.get('message', 'unknown error')}"
+                            ),
+                            code=_acp_relay.delivery_error_code(  # acp-ext: relay
+                                self._ext_policy, self._report_failure
                             ),
                             retryable=False,
                         )

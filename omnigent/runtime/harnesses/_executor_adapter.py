@@ -840,6 +840,19 @@ class ExecutorAdapter(HarnessApp):
 
                                 record_llm_usage(agent_span, event.usage)
                     # --- End tracing ---
+                    if (
+                        isinstance(event, TurnComplete) and request._acp_extensions
+                    ):  # acp-ext: forward-barrier
+                        from omnigent.runtime.harnesses.report_barrier import (
+                            wait_turn_complete_barrier,
+                        )
+
+                        await wait_turn_complete_barrier(
+                            self._session_report_journal,
+                            subscriber_generation=self._session_report_subscriber_generation,
+                            opted=True,
+                            on_progress=ctx._reset_idle_watchdog,
+                        )
                     self._translate_event(event, ctx)
                     if isinstance(event, TurnComplete):
                         log_input_event(

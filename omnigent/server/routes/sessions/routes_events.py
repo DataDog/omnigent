@@ -4295,6 +4295,17 @@ def register_events_routes(
                     child_id,
                     _session_status_cache.get(child_id, "idle"),
                 )
+            if result.get("extensions_applied"):  # acp-ext: sse-event
+                from omnigent.server.acp_observation_events import publish_extension_events
+
+                await publish_extension_events(
+                    conversation_store,
+                    session_stream,
+                    root_id=root_id,
+                    child_id=child_id,
+                    operation_observation=operation_observation,
+                    applied_keys=result["extensions_applied"],
+                )
             return {
                 "queued": False,
                 "durable": True,
