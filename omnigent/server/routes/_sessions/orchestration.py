@@ -151,6 +151,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.acp_extension_metrics import TurnFailureObserver  # acp-ext: metrics
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -10068,6 +10069,7 @@ async def _relay_runner_stream_once(
     # default (5s); ``write``/``pool`` are not rate-limiting here.
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
+    _acp_ext_failures = TurnFailureObserver()  # acp-ext: metrics
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges are handled below; an older runner ignores the parameter.
@@ -10147,6 +10149,7 @@ async def _relay_runner_stream_once(
                         continue
 
                     _record_native_input_lifecycle(session_id, event)
+                    _acp_ext_failures.observe(event)  # acp-ext: metrics
 
                     # A pane-inferred reason only annotates a running turn. Publishing it
                     # without yielding keeps a hook's concurrent completion authoritative.
