@@ -15,9 +15,11 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -26,6 +28,7 @@ INVENTORY_REL_PATH = "docs/fork/acp-extension-hooks.md"
 INVENTORY_PATH = REPO_ROOT / INVENTORY_REL_PATH
 ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|")
 TAG_RE = re.compile(r"#\s*acp-ext:")
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 # Product-specific identifiers that must never appear in generic runtime code.
 _FORBIDDEN_RUNTIME_TERMS = ("vitrine", "com.datadog.vitrine")
@@ -41,10 +44,17 @@ DEFAULT_EXEMPT_REFS: tuple[str, ...] = (
 )
 
 
-def _git(root: Path, *args: str) -> str:
+def _git(
+    root: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+) -> str:
     return subprocess.run(
         ["git", *args],
         cwd=root,
+        env=env,
+        input=input_text,
         capture_output=True,
         text=True,
         check=True,
@@ -190,9 +200,19 @@ def _ancestors_in_range(
     return visited
 
 
-def _diff_numstat(root: Path, left: str, right: str) -> dict[str, int]:
+def _diff_numstat(
+    root: Path,
+    left: str,
+    right: str,
+    *,
+    env: dict[str, str] | None = None,
+    path: str | None = None,
+) -> dict[str, int]:
     totals: dict[str, int] = {}
-    _accumulate_numstat(totals, _git(root, "diff", "--numstat", f"{left}..{right}").splitlines())
+    args = ["diff", "--numstat", left, right]
+    if path is not None:
+        args.extend(["--", path])
+    _accumulate_numstat(totals, _git(root, *args, env=env).splitlines())
     return totals
 
 
@@ -206,6 +226,140 @@ def _subtract_totals(totals: dict[str, int], delta: dict[str, int]) -> None:
                 del totals[path]
 
 
+def _apply_zero_context_hunks(base_text: str, patch_text: str) -> str | None:
+    """Apply zero-context unified diff hunks to ``base_text`` when 3-way apply conflicts."""
+    lines = base_text.splitlines(keepends=True)
+    hunks: list[tuple[int, list[str], list[str]]] = []
+    cur_old_start: int | None = None
+    cur_old: list[str] = []
+    cur_new: list[str] = []
+    for raw_line in patch_text.splitlines(keepends=True):
+        header = HUNK_HEADER_RE.match(raw_line)
+        if header:
+            if cur_old_start is not None:
+                hunks.append((cur_old_start, cur_old, cur_new))
+            cur_old_start = int(header.group(1))
+            cur_old = []
+            cur_new = []
+            continue
+        if cur_old_start is None:
+            continue
+        if raw_line.startswith("-"):
+            cur_old.append(raw_line[1:])
+        elif raw_line.startswith("+"):
+            cur_new.append(raw_line[1:])
+        elif raw_line.startswith("\\"):
+            # No-newline-at-EOF marker: strip trailing newline from the previous line.
+            if cur_new:
+                cur_new[-1] = cur_new[-1].rstrip("\r\n")
+            elif cur_old:
+                cur_old[-1] = cur_old[-1].rstrip("\r\n")
+    if cur_old_start is not None:
+        hunks.append((cur_old_start, cur_old, cur_new))
+    if not hunks:
+        return None
+
+    delta = 0
+    for old_start, old_lines, new_lines in hunks:
+        if old_lines:
+            span_len = len(old_lines)
+            matches = [
+                idx
+                for idx in range(len(lines) - span_len + 1)
+                if lines[idx : idx + span_len] == old_lines
+            ]
+            if not matches:
+                return None
+            target_idx = max(0, old_start - 1 + delta)
+            best_idx = min(matches, key=lambda idx: abs(idx - target_idx))
+            lines[best_idx : best_idx + span_len] = new_lines
+        else:
+            insert_idx = min(max(0, old_start + delta), len(lines))
+            lines[insert_idx:insert_idx] = new_lines
+        delta += len(new_lines) - len(old_lines)
+    return "".join(lines)
+
+
+def _apply_exempt_span_to_index(
+    root: Path,
+    env: dict[str, str],
+    left: str,
+    right: str,
+    fallback_subtractions: dict[str, int],
+) -> None:
+    """Apply ``left..right`` onto the scratch index, falling back per-file on hard conflicts."""
+    patch = _git(root, "diff", "--full-index", "--binary", left, right)
+    if not patch.strip():
+        return
+    pre_tree = _git(root, "write-tree", env=env).strip()
+    res = subprocess.run(
+        ["git", "apply", "--cached", "--3way"],
+        cwd=root,
+        env=env,
+        input=patch,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        return
+
+    # Reset scratch index and apply per file so a conflict in one file never blocks others.
+    _git(root, "read-tree", pre_tree, env=env)
+    paths = _git(root, "diff", "--name-only", left, right).splitlines()
+    for path in paths:
+        if not path:
+            continue
+        cur_tree = _git(root, "write-tree", env=env).strip()
+        file_patch = _git(root, "diff", "--full-index", "--binary", left, right, "--", path)
+        file_res = subprocess.run(
+            ["git", "apply", "--cached", "--3way"],
+            cwd=root,
+            env=env,
+            input=file_patch,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if file_res.returncode == 0:
+            continue
+
+        # Reset any unmerged conflict stages and try zero-context hunk application on the blob.
+        _git(root, "read-tree", cur_tree, env=env)
+        stage_line = _git(root, "ls-files", "--stage", "--", path, env=env).strip()
+        if stage_line:
+            mode, blob_sha = stage_line.split()[:2]
+            zero_patch = _git(root, "diff", "--unified=0", left, right, "--", path)
+            base_blob = _git(root, "cat-file", "-p", blob_sha, env=env)
+            patched = _apply_zero_context_hunks(base_blob, zero_patch)
+            if patched is not None:
+                new_blob = _git(
+                    root, "hash-object", "-w", "--stdin", env=env, input_text=patched
+                ).strip()
+                _git(root, "update-index", "--cacheinfo", f"{mode},{new_blob},{path}", env=env)
+                continue
+
+        for rel, count in _diff_numstat(root, left, right, path=path).items():
+            fallback_subtractions[rel] = fallback_subtractions.get(rel, 0) + count
+
+
+def _make_scratch_git_env(root: Path, tmp_dir: Path) -> dict[str, str]:
+    """Create an isolated git env so scratch index/objects never touch the real repo."""
+    real_objects = (root / _git(root, "rev-parse", "--git-path", "objects").strip()).resolve()
+    scratch_objects = tmp_dir / "objects"
+    scratch_objects.mkdir(parents=True, exist_ok=True)
+    alt_dirs = str(real_objects)
+    existing_alt = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    if existing_alt:
+        alt_dirs = f"{alt_dirs}{os.pathsep}{existing_alt}"
+    return {
+        **os.environ,
+        "GIT_INDEX_FILE": str(tmp_dir / "index"),
+        "GIT_OBJECT_DIRECTORY": str(scratch_objects),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": alt_dirs,
+    }
+
+
 def changed_lines_by_file(
     root: Path,
     base: str,
@@ -216,10 +370,10 @@ def changed_lines_by_file(
     """Return per-file (added + removed) lines from ``base..head`` excluding exempt commits.
 
     Excludes commits whose subject contains ``[upstream-fix]`` as well as commits
-    reachable from any ref in ``exempt_refs``. Advances the effective diff baseline
-    past any purely-excluded ancestry prefix (including clean merges of exempt
-    branches) so merge-commit DAGs never double-count merged branches or lose
-    conflict-resolution edits made in non-exempt merges.
+    reachable from any ref in ``exempt_refs``. Advances the effective baseline past
+    any purely-excluded ancestry prefix, applies any remaining exempt spans onto a
+    scratch index tree (without touching the real index, working tree, or object
+    store), and computes a single net ``git diff --numstat`` against ``head``.
     """
     merge_base = _git(root, "merge-base", base, head).strip()
     log_lines = _git(
@@ -291,10 +445,9 @@ def changed_lines_by_file(
     else:
         tip_ancestors = {}
 
-    totals = _diff_numstat(root, effective_base, head)
-
-    # Subtract any additional independent pure-prefix tips without double-subtracting
-    # commits already covered by effective_base or an earlier tip.
+    # Collect remaining exempt spans (other disjoint pure-prefix tips and mid-branch
+    # [upstream-fix] chains) to apply onto the effective baseline tree.
+    exempt_spans: list[tuple[str, str]] = []
     for tip in prefix_tips[1:]:
         unaccounted = tip_ancestors[tip] - accounted
         if not unaccounted:
@@ -306,15 +459,13 @@ def changed_lines_by_file(
             if parent not in unaccounted
         }
         if len(boundary) == 1:
-            _subtract_totals(totals, _diff_numstat(root, next(iter(boundary)), tip))
+            exempt_spans.append((next(iter(boundary)), tip))
         else:
             for sha in ordered_commits:
                 if sha in unaccounted and len(parents_by_sha[sha]) == 1:
-                    _subtract_totals(totals, _diff_numstat(root, parents_by_sha[sha][0], sha))
+                    exempt_spans.append((parents_by_sha[sha][0], sha))
         accounted.update(unaccounted)
 
-    # Subtract remaining excluded commits (e.g. mid-branch [upstream-fix] commits),
-    # collapsing linear chains so consecutive excluded commits do not double-subtract.
     remaining = {sha for sha in excluded if sha not in accounted}
     if remaining:
         single_parent_remaining = {sha for sha in remaining if len(parents_by_sha[sha]) == 1}
@@ -340,8 +491,22 @@ def changed_lines_by_file(
                     break
                 span_end = nxt
                 visited_remaining.add(nxt)
-            _subtract_totals(totals, _diff_numstat(root, span_start_parent, span_end))
+            exempt_spans.append((span_start_parent, span_end))
 
+    if not exempt_spans:
+        return _diff_numstat(root, effective_base, head)
+
+    fallback_subtractions: dict[str, int] = {}
+    with tempfile.TemporaryDirectory(prefix="acp-ext-hooks-") as tmp_str:
+        env = _make_scratch_git_env(root, Path(tmp_str))
+        _git(root, "read-tree", effective_base, env=env)
+        for left, right in exempt_spans:
+            _apply_exempt_span_to_index(root, env, left, right, fallback_subtractions)
+        baseline_tree = _git(root, "write-tree", env=env).strip()
+        totals = _diff_numstat(root, baseline_tree, head, env=env)
+
+    if fallback_subtractions:
+        _subtract_totals(totals, fallback_subtractions)
     return totals
 
 
