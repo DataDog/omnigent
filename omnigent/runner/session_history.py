@@ -239,15 +239,16 @@ def build_session_history(
             ):
                 _skipped_types.append(str(item_type))
             if item_type == "message":
-                msg_item: _JsonObject = {
-                    "type": "message",
-                    "role": item.get("role", "user"),
-                    "content": item.get("content", []),
-                    "id": item.get("id"),
-                }
+                result.append(
+                    {
+                        "type": "message",
+                        "role": item.get("role", "user"),
+                        "content": item.get("content", []),
+                        "id": item.get("id"),
+                    }
+                )
                 if isinstance(item.get("acp_meta"), dict):  # acp-ext: prompt-meta
-                    msg_item["acp_meta"] = item["acp_meta"]
-                result.append(msg_item)
+                    result[-1]["acp_meta"] = item["acp_meta"]
             elif item_type == "function_call":
                 result.append(
                     {
