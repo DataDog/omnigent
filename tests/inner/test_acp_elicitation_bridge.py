@@ -1,0 +1,910 @@
+"""Tests for the generic ACP form-elicitation bridge and AcpExecutor wiring."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shlex
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+from omnigent.inner import acp_executor as acp_executor_module
+from omnigent.inner.acp_elicitation_bridge import (
+    ELICITATION_ID_PREFIX,
+    MAX_PENDING_ELICITATIONS,
+    AcpElicitationBridge,
+    to_elicitation_params,
+)
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete
+from omnigent.runtime.harnesses._scaffold import TurnContext, _format_sse_event
+from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+from omnigent.server.schemas import (
+    ElicitationRequestEvent,
+    ElicitationRequestParams,
+    ElicitationResolvedEvent,
+    ElicitationResult,
+)
+
+_NS = "com.example/demo"
+_ENTRY = "com.example/demo@1"
+
+_SCRIPTED_AGENT = r"""
+import json, sys, time
+
+LOG, SCEN = sys.argv[1], sys.argv[2]
+T0 = time.monotonic()
+log = open(LOG, "a", encoding="utf-8")
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def chunk(sid, text):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+
+
+def req(rid, method, params):
+    send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+
+
+def elicit(rid, sid, msg, extra=None):
+    params = {
+        "sessionId": sid,
+        "mode": "form",
+        "message": msg,
+        "requestedSchema": {
+            "type": "object",
+            "properties": {"choice": {"type": "string"}},
+            "required": ["choice"],
+        },
+    }
+    if extra:
+        params.update(extra)
+    req(rid, "elicitation/create", params)
+
+
+def done(reason="end_turn"):
+    send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": reason}})
+
+
+waiting = set()
+prompt_id = None
+sid = None
+got_cancel = False
+for line in sys.stdin:
+    raw = line.rstrip("\n")
+    if not raw.strip():
+        continue
+    log.write(json.dumps({"t": round(time.monotonic() - T0, 3), "raw": raw}) + "\n")
+    log.flush()
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        caps = {"promptCapabilities": {"image": False}}
+        cc = (msg.get("params") or {}).get("clientCapabilities") or {}
+        if "ai.omnigent/extensionRelay" in (cc.get("_meta") or {}):
+            caps["_meta"] = {"com.example/demo": {"version": 1, "features": ["forms"]}}
+        res = {"protocolVersion": 1, "agentCapabilities": caps}
+        send({"jsonrpc": "2.0", "id": mid, "result": res})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-s1"}})
+    elif method == "session/prompt":
+        prompt_id, sid = mid, msg["params"]["sessionId"]
+        if SCEN == "two":
+            elicit(201, sid, "first")
+            elicit(202, sid, "second")
+            chunk(sid, "B ")
+            waiting = {201, 202}
+        elif SCEN == "agent_cancel":
+            elicit(301, sid, "will be withdrawn")
+            req(
+                302,
+                "_com.example/demo/run_state",
+                {"sessionId": sid, "seq": 1, "state": {"phase": "ask"}},
+            )
+            waiting = {301, 302}
+        elif SCEN == "interrupt":
+            elicit(401, sid, "pending at interrupt")
+            chunk(sid, "B ")
+            waiting = {401}
+        elif SCEN == "silent":
+            elicit(501, sid, "slow human")
+            waiting = {501}
+        elif SCEN == "hang_pending":
+            elicit(601, sid, "will be abandoned on timeout")
+            waiting = {601}
+        elif SCEN == "eof_pending":
+            elicit(701, sid, "agent dies immediately")
+            time.sleep(0.1)
+            sys.exit(0)
+        elif SCEN == "non_opted":
+            chunk(sid, "A ")
+            elicit(801, sid, "should fail -32601")
+            waiting = {801}
+        elif SCEN == "non_root":
+            elicit(901, "child-session-99", "wrong session")
+            waiting = {901}
+        elif SCEN == "tool_call_known":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc_root_1",
+                        "title": "Ask",
+                    },
+                },
+            })
+            elicit(951, sid, "with known toolCallId", {"toolCallId": "tc_root_1"})
+            elicit(952, sid, "with unknown toolCallId", {"toolCallId": "tc_unknown_2"})
+            waiting = {951, 952}
+    elif method == "session/cancel":
+        got_cancel = True
+        if not waiting:
+            done("cancelled")
+    elif mid is not None and method is None and mid in waiting:
+        waiting.discard(mid)
+        if mid == 302:
+            send({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 301}})
+            send({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 99999}})
+        if mid in (201, 202, 401, 501, 801, 901, 951, 952):
+            chunk(sid, "C%s:%s " % (mid, json.dumps(msg.get("result", msg.get("error")))))
+        if SCEN == "hang_pending":
+            continue
+        if not waiting:
+            done("cancelled" if got_cancel or SCEN == "interrupt" else "end_turn")
+"""
+
+
+class _FakePort:
+    """Minimal AcpClientPort fake for fast unit coverage of AcpElicitationBridge."""
+
+    def __init__(
+        self,
+        *,
+        root_session_id: str | None = "root-s1",
+        handler: Any = None,
+        known_tool_calls: set[str] | None = None,
+    ) -> None:
+        self._root_session_id = root_session_id
+        self._handler = handler
+        self._known_tool_calls = set(known_tool_calls or ())
+        self.sent: list[dict[str, Any]] = []
+        self.errors: list[tuple[Any, int, str, dict[str, Any] | None]] = []
+        self.settle_reasons: list[tuple[str, str | None]] = []
+        self.activity_notes = 0
+
+    @property
+    def root_session_id(self) -> str | None:
+        return self._root_session_id
+
+    @property
+    def native_epoch(self) -> str | None:
+        return "ep-1"
+
+    def report_identity_ready(self) -> bool:
+        return True
+
+    async def send_raw(self, payload: dict[str, Any]) -> None:
+        self.sent.append(payload)
+
+    async def reply_error(
+        self, req_id: Any, code: int, message: str, data: dict[str, Any] | None = None
+    ) -> None:
+        self.errors.append((req_id, code, message, data))
+
+    async def append_root_observation(
+        self, observation: dict[str, Any], *, latch_on_failure: bool = True
+    ) -> None:
+        return None
+
+    def note_agent_activity(self) -> None:
+        self.activity_notes += 1
+
+    def fail_report_delivery(self, exc: BaseException) -> None:
+        raise AssertionError(f"unexpected fatal error: {exc}")
+
+    def form_elicitation_handler(self) -> Any:
+        return self._handler
+
+    def is_known_root_tool_call(self, tool_call_id: str) -> bool:
+        return tool_call_id in self._known_tool_calls
+
+    def set_elicitation_settle_reason(self, elicitation_id: str, reason: str | None) -> None:
+        self.settle_reasons.append((elicitation_id, reason))
+
+
+def _make_create(
+    req_id: Any = 1,
+    *,
+    session_id: Any = "root-s1",
+    mode: Any = "form",
+    message: Any = "Choose an option",
+    schema: Any = None,
+    meta: Any = None,
+    tool_call_id: Any = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "sessionId": session_id,
+        "mode": mode,
+        "message": message,
+        "requestedSchema": (
+            {"type": "object", "properties": {"choice": {"type": "string"}}}
+            if schema is None
+            else schema
+        ),
+    }
+    if meta is not None:
+        params["_meta"] = meta
+    if tool_call_id is not None:
+        params["toolCallId"] = tool_call_id
+    return {"jsonrpc": "2.0", "id": req_id, "method": "elicitation/create", "params": params}
+
+
+def _setup_executor(
+    tmp_path: Path, scenario: str, *, opted: bool = True
+) -> tuple[AcpExecutor, Path]:
+    agent = tmp_path / "agent.py"
+    agent.write_text(_SCRIPTED_AGENT, encoding="utf-8")
+    log = tmp_path / "recv.jsonl"
+    cmd = shlex.join([sys.executable, str(agent), str(log), scenario])
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=cmd,
+            name="ElicitTest",
+            omnigent_mcp=False,
+            acp_extensions=(_ENTRY,) if opted else (),
+            standard_subagents=False,
+        ),
+        cwd=str(tmp_path),
+    )
+    if opted:
+        journal = SessionReportJournal(
+            f"conv_{scenario}",
+            server_identity="srv-1",
+            subscriber_generation="sub-1",
+            root=tmp_path / f"journal_{scenario}",
+        )
+        journal.acquire_owner()
+        ex.enable_session_extensions(
+            requested=(_ENTRY,),
+            observed=True,
+            report_features=(EXTENSION_RELAY_FEATURE,),
+        )
+        ex.set_session_report_sink(journal)
+        ex.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1", response_id="resp-1")
+    return ex, log
+
+
+def _received(log: Path) -> list[dict[str, Any]]:
+    if not log.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        rec = json.loads(line)
+        out.append({"t": rec["t"], **json.loads(rec["raw"])})
+    return out
+
+
+def _responses(log: Path) -> dict[Any, dict[str, Any]]:
+    return {m["id"]: m for m in _received(log) if "method" not in m and m.get("id") is not None}
+
+
+async def _drive(ex: AcpExecutor, on_event: Any = None) -> list[Any]:
+    events: list[Any] = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "go"}], [], ""):
+            events.append(ev)
+            if on_event is not None:
+                await on_event(ev)
+    finally:
+        await ex.close()
+    return events
+
+
+async def _drain_bridge(bridge: AcpElicitationBridge) -> None:
+    for _ in range(50):
+        if not bridge.pending:
+            break
+        await asyncio.sleep(0)
+
+
+# ── Subprocess / executor integration scenarios (promoted from spike Q2/Q3) ──
+
+
+@pytest.mark.asyncio
+async def test_q2_two_concurrent_elicitations(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "two", opted=True)
+    gates: dict[Any, asyncio.Future[dict[str, Any]]] = {}
+    both = asyncio.Event()
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        assert eid.startswith(ELICITATION_ID_PREFIX)
+        req_id = params.model_dump()["acp"]["diag"]["requestId"]
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        gates[req_id] = fut
+        if len(gates) == 2:
+            both.set()
+        return await fut
+
+    ex._form_elicitation_handler = handler
+
+    async def on_event(ev: Any) -> None:
+        if isinstance(ev, TextChunk) and ev.text == "B ":
+            await asyncio.wait_for(both.wait(), 5)
+            # Answer out of order; decline must strip extraneous content.
+            gates[202].set_result({"action": "decline", "content": {"ignored": "yes"}})
+            await asyncio.sleep(0.05)
+            gates[201].set_result({"action": "accept", "content": {"choice": "x"}})
+
+    events = await asyncio.wait_for(_drive(ex, on_event), timeout=15)
+    resp = _responses(log)
+    assert resp[202]["result"] == {"action": "decline"}
+    assert resp[201]["result"] == {"action": "accept", "content": {"choice": "x"}}
+    order = [m["id"] for m in _received(log) if m.get("id") in (201, 202)]
+    assert order == [202, 201]
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_q2_agent_cancel_request_yields_32800(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "agent_cancel", opted=True)
+    cancelled = asyncio.Event()
+    recorded_reasons: list[tuple[str, str | None]] = []
+
+    class _RecordingHandler:
+        def set_elicitation_settle_reason(self, eid: str, reason: str | None) -> None:
+            recorded_reasons.append((eid, reason))
+
+        async def __call__(self, eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"action": "cancel"}
+
+    ex._form_elicitation_handler = _RecordingHandler()
+    events = await asyncio.wait_for(_drive(ex), timeout=15)
+    resp = _responses(log)
+    assert resp[301]["error"] == {"code": -32800, "message": "Request cancelled"}
+    assert 99999 not in resp
+    assert cancelled.is_set()
+    assert len(recorded_reasons) == 1
+    assert recorded_reasons[0][0].startswith(ELICITATION_ID_PREFIX)
+    assert recorded_reasons[0][1] == "withdrawn"
+    assert not ex._agent_request_router.elicitation_bridge.pending
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_q2_client_interrupt_cancels_pending_elicitation(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "interrupt", opted=True)
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        await asyncio.Event().wait()
+        return {"action": "cancel"}
+
+    ex._form_elicitation_handler = handler
+
+    async def on_event(ev: Any) -> None:
+        if isinstance(ev, TextChunk) and ev.text == "B ":
+            assert ex._agent_request_router.elicitation_bridge.pending
+            assert await ex.interrupt_session("k") is True
+
+    events = await asyncio.wait_for(_drive(ex, on_event), timeout=15)
+    recv = _received(log)
+    resp = _responses(log)
+    assert resp[401]["result"] == {"action": "cancel"}
+    names = [m.get("method") or m.get("id") for m in recv]
+    assert names.index(401) < names.index("session/cancel")
+    assert isinstance(events[-1], TurnComplete)
+    assert not [e for e in events if isinstance(e, ExecutorError)]
+
+
+@pytest.mark.asyncio
+async def test_q3_idle_deadline_with_pending_elicitation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 0.6)
+    ex, log = _setup_executor(tmp_path, "silent", opted=True)
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        await asyncio.sleep(1.5)
+        return {"action": "accept", "content": {"choice": "late"}}
+
+    ex._form_elicitation_handler = handler
+    t0 = time.monotonic()
+    events = await asyncio.wait_for(_drive(ex), timeout=15)
+    dt = time.monotonic() - t0
+    assert isinstance(events[-1], TurnComplete)
+    assert dt >= 1.4
+    assert _responses(log)[501]["result"] == {"action": "accept", "content": {"choice": "late"}}
+
+
+@pytest.mark.asyncio
+async def test_timeout_with_pending_answers_cancel_agent_gone(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "hang_pending", opted=True)
+    parked = asyncio.Event()
+    cancelled = asyncio.Event()
+    recorded_reasons: list[tuple[str, str | None]] = []
+
+    class _RecordingHandler:
+        def set_elicitation_settle_reason(self, eid: str, reason: str | None) -> None:
+            recorded_reasons.append((eid, reason))
+
+        async def __call__(self, eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+            parked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"action": "cancel"}
+
+    ex._form_elicitation_handler = _RecordingHandler()
+    gen = ex.run_turn([{"role": "user", "content": "go"}], [], "")
+
+    async def _consume() -> None:
+        async for _ in gen:
+            pass
+
+    turn_task = asyncio.create_task(_consume())
+    try:
+        await asyncio.wait_for(parked.wait(), timeout=10)
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+    finally:
+        await gen.aclose()
+        await ex.close()
+
+    assert cancelled.is_set()
+    assert len(recorded_reasons) == 1
+    assert recorded_reasons[0][1] == "agent_gone"
+    assert _responses(log)[601]["result"] == {"action": "cancel"}
+
+
+@pytest.mark.asyncio
+async def test_eof_marks_cards_agent_gone(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "eof_pending", opted=True)
+    cancelled = asyncio.Event()
+    recorded_reasons: list[tuple[str, str | None]] = []
+
+    class _RecordingHandler:
+        def set_elicitation_settle_reason(self, eid: str, reason: str | None) -> None:
+            recorded_reasons.append((eid, reason))
+
+        async def __call__(self, eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"action": "cancel"}
+
+    ex._form_elicitation_handler = _RecordingHandler()
+    events = await asyncio.wait_for(_drive(ex), timeout=15)
+    assert isinstance(events[-1], ExecutorError)
+    assert cancelled.is_set()
+    assert len(recorded_reasons) == 1
+    assert recorded_reasons[0][1] == "agent_gone"
+    assert 701 not in _responses(log)
+
+
+@pytest.mark.asyncio
+async def test_non_opted_elicitation_create_gets_32601(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "non_opted", opted=False)
+    assert ex._agent_request_router is None
+    assert ex._elicitation_bridge is None
+    events = await asyncio.wait_for(_drive(ex), timeout=15)
+    recv = _received(log)
+    assert "elicitation" not in recv[0]["params"]["clientCapabilities"]
+    assert _responses(log)[801]["error"]["code"] == -32601
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_non_root_session_via_executor_reader_gets_32602(tmp_path: Path) -> None:
+    ex, log = _setup_executor(tmp_path, "non_root", opted=True)
+    called = False
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return {"action": "accept"}
+
+    ex._form_elicitation_handler = handler
+    events = await asyncio.wait_for(_drive(ex), timeout=15)
+    assert not called
+    err = _responses(log)[901]["error"]
+    assert err["code"] == -32602
+    assert err["data"] == {"reason": "bad_session"}
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_tool_call_id_passed_only_if_known_in_executor(tmp_path: Path) -> None:
+    ex, _log = _setup_executor(tmp_path, "tool_call_known", opted=True)
+    seen_diags: dict[Any, dict[str, Any]] = {}
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        diag = params.model_dump()["acp"]["diag"]
+        seen_diags[diag["requestId"]] = diag
+        return {"action": "accept", "content": {"choice": "ok"}}
+
+    ex._form_elicitation_handler = handler
+    events = await asyncio.wait_for(_drive(ex), timeout=15)
+    assert isinstance(events[-1], TurnComplete)
+    assert seen_diags[951] == {
+        "requestId": 951,
+        "sessionId": "acp-s1",
+        "toolCallId": "tc_root_1",
+    }
+    assert seen_diags[952] == {
+        "requestId": 952,
+        "sessionId": "acp-s1",
+    }
+
+
+# ── Unit coverage for AcpElicitationBridge & to_elicitation_params ───────────
+
+
+@pytest.mark.asyncio
+async def test_duplicate_request_id_32600() -> None:
+    gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        return await gate
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(10))
+    await bridge.handle(_make_create(10))
+    assert len(port.errors) == 1
+    assert port.errors[0][0] == 10
+    assert port.errors[0][1] == -32600
+    assert port.errors[0][3] == {"reason": "duplicate_id"}
+    assert bridge.pending
+    gate.set_result({"action": "accept", "content": {"choice": "a"}})
+    await _drain_bridge(bridge)
+    assert port.sent == [
+        {"jsonrpc": "2.0", "id": 10, "result": {"action": "accept", "content": {"choice": "a"}}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_url_mode_32602_mode_not_supported() -> None:
+    port = _FakePort()
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(11, mode="url"))
+    assert len(port.errors) == 1
+    req_id, code, _msg, data = port.errors[0]
+    assert req_id == 11
+    assert code == -32602
+    assert data == {"reason": "mode_not_supported"}
+
+
+@pytest.mark.asyncio
+async def test_non_object_schema_32602() -> None:
+    port = _FakePort()
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    for idx, bad_schema in enumerate([{"type": "string"}, "not-a-dict", []], start=1):
+        await bridge.handle(_make_create(idx, schema=bad_schema))
+    # Also missing requestedSchema entirely.
+    await bridge.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "elicitation/create",
+            "params": {"sessionId": "root-s1", "mode": "form", "message": "Hi"},
+        }
+    )
+    assert len(port.errors) == 4
+    for _req_id, code, _msg, data in port.errors:
+        assert code == -32602
+        assert data == {"reason": "bad_schema"}
+
+
+@pytest.mark.asyncio
+async def test_non_root_session_32602() -> None:
+    port = _FakePort(root_session_id="root-s1")
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(12, session_id="child-s2"))
+    assert len(port.errors) == 1
+    assert port.errors[0][1] == -32602
+    assert port.errors[0][3] == {"reason": "bad_session"}
+
+
+@pytest.mark.asyncio
+async def test_max_pending_limit_32603_bridge_failed() -> None:
+    gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        return await gate
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    for i in range(MAX_PENDING_ELICITATIONS):
+        await bridge.handle(_make_create(i))
+    await bridge.handle(_make_create(MAX_PENDING_ELICITATIONS))
+    assert len(port.errors) == 1
+    assert port.errors[0][0] == MAX_PENDING_ELICITATIONS
+    assert port.errors[0][1] == -32603
+    assert port.errors[0][3] == {"reason": "bridge_failed"}
+    bridge.abandon_all()
+
+
+@pytest.mark.asyncio
+async def test_handler_exception_replies_32603_bridge_failed() -> None:
+    async def boom(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        raise ValueError("exploded")
+
+    port = _FakePort(handler=boom)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(20))
+    await _drain_bridge(bridge)
+    assert len(port.errors) == 1
+    assert port.errors[0][0] == 20
+    assert port.errors[0][1] == -32603
+    assert port.errors[0][3] == {"reason": "bridge_failed"}
+
+
+def test_meta_filtered_to_opted_namespaces() -> None:
+    params = to_elicitation_params(
+        {
+            "sessionId": "root-s1",
+            "mode": "form",
+            "message": "Pick",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {
+                f"{_NS}/prompt": {"v": 1, "gate": None},
+                f"{_NS}kit/spoof": {"bad": True},
+                "com.other/ns/prompt": {"bad": True},
+            },
+        },
+        request_id=5,
+        tool_call_known=False,
+        meta_namespaces=(_NS,),
+    )
+    dumped = params.model_dump(mode="json", exclude_none=True)
+    assert dumped["acp"]["_meta"] == {f"{_NS}/prompt": {"v": 1, "gate": None}}
+
+    no_meta = to_elicitation_params(
+        {
+            "sessionId": "root-s1",
+            "mode": "form",
+            "message": "Pick",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"com.other/ns/prompt": {"bad": True}},
+        },
+        request_id=6,
+        tool_call_known=False,
+        meta_namespaces=(_NS,),
+    )
+    assert "_meta" not in no_meta.model_dump(mode="json", exclude_none=True)["acp"]
+
+
+def test_tool_call_id_passed_only_if_known() -> None:
+    known = to_elicitation_params(
+        {
+            "sessionId": "root-s1",
+            "toolCallId": "tc_1",
+            "mode": "form",
+            "message": "Pick",
+            "requestedSchema": {"type": "object", "properties": {}},
+        },
+        request_id=1,
+        tool_call_known=True,
+        meta_namespaces=(_NS,),
+    )
+    unknown = to_elicitation_params(
+        {
+            "sessionId": "root-s1",
+            "toolCallId": "tc_unknown",
+            "mode": "form",
+            "message": "Pick",
+            "requestedSchema": {"type": "object", "properties": {}},
+        },
+        request_id=2,
+        tool_call_known=False,
+        meta_namespaces=(_NS,),
+    )
+    assert known.model_dump()["acp"]["diag"]["toolCallId"] == "tc_1"
+    assert "toolCallId" not in unknown.model_dump()["acp"]["diag"]
+
+
+@pytest.mark.asyncio
+async def test_elicitation_id_unguessable_and_unique_across_epochs() -> None:
+    seen_ids: list[str] = []
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        seen_ids.append(eid)
+        return {"action": "decline"}
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(42))
+    await _drain_bridge(bridge)
+    bridge.reset_epoch()
+    await bridge.handle(_make_create(42))
+    await _drain_bridge(bridge)
+    assert len(seen_ids) == 2
+    assert seen_ids[0] != seen_ids[1]
+    for eid in seen_ids:
+        assert re.fullmatch(r"elicit_acp_[0-9a-f]{32}", eid)
+        assert eid != "elicit_acp_42"
+
+
+@pytest.mark.asyncio
+async def test_handler_missing_between_turns_replies_cancel() -> None:
+    port = _FakePort(handler=None)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(77))
+    assert port.sent == [{"jsonrpc": "2.0", "id": 77, "result": {"action": "cancel"}}]
+    assert not bridge.pending
+    assert bridge.settle_epoch == 1
+
+
+@pytest.mark.asyncio
+async def test_first_terminal_wins() -> None:
+    gate: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    started = asyncio.Event()
+
+    async def handler(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        started.set()
+        return await gate
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(55))
+    await started.wait()
+
+    # Resolve future AND send $/cancel_request in the same turn.
+    gate.set_result({"action": "accept", "content": {"choice": "yes"}})
+    await bridge.handle(
+        {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 55}}
+    )
+    await _drain_bridge(bridge)
+    total_wire_replies = len(port.sent) + len(port.errors)
+    assert total_wire_replies == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupt_settles_cancel_without_reason() -> None:
+    """CCR-7: interrupt settles with action=cancel and NO reason key in serialized SSE."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_int", queue, asyncio.Event(), session_id="conv_int")
+    recorded_reasons: list[tuple[str, str | None]] = []
+    ctx.set_elicitation_settle_reason = lambda eid, reason: recorded_reasons.append(  # type: ignore[attr-defined]
+        (eid, reason)
+    )
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext:
+            return self._current_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    port = _FakePort(handler=adapter._stable_form_elicitation_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    await bridge.handle(_make_create(88))
+    # Wait for TurnContext.elicit to emit the request event.
+    req_event = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(req_event, ElicitationRequestEvent)
+
+    await bridge.cancel_all(reason="interrupted")
+    resolved_event = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(resolved_event, ElicitationResolvedEvent)
+    assert resolved_event.action == "cancel"
+    assert resolved_event.reason is None
+
+    sse_bytes = _format_sse_event(resolved_event).decode("utf-8")
+    data_line = next(line for line in sse_bytes.splitlines() if line.startswith("data: "))
+    payload = json.loads(data_line.removeprefix("data: "))
+    assert payload["action"] == "cancel"
+    assert "reason" not in payload
+    assert recorded_reasons == [(req_event.elicitation_id, None)]
+    assert port.sent == [{"jsonrpc": "2.0", "id": 88, "result": {"action": "cancel"}}]
+
+
+def test_params_acp_shape() -> None:
+    """CCR-6: params.acp carries only _meta (when non-empty) and diag."""
+    with_meta = to_elicitation_params(
+        {
+            "sessionId": "root-s1",
+            "toolCallId": "tc_1",
+            "mode": "form",
+            "message": "Review",
+            "requestedSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            "_meta": {f"{_NS}/prompt": {"v": 1}},
+        },
+        request_id="req-str-1",
+        tool_call_known=True,
+        meta_namespaces=(_NS,),
+    )
+    acp = with_meta.model_dump(mode="json", exclude_none=True)["acp"]
+    assert set(acp.keys()) == {"_meta", "diag"}
+    assert acp["diag"] == {
+        "requestId": "req-str-1",
+        "sessionId": "root-s1",
+        "toolCallId": "tc_1",
+    }
+
+    without_meta_or_tc = to_elicitation_params(
+        {
+            "sessionId": "root-s1",
+            "toolCallId": "tc_unknown",
+            "mode": "form",
+            "message": "Review",
+            "requestedSchema": {"type": "object", "properties": {}},
+        },
+        request_id=0,
+        tool_call_known=False,
+        meta_namespaces=(_NS,),
+    )
+    acp2 = without_meta_or_tc.model_dump(mode="json", exclude_none=True)["acp"]
+    assert set(acp2.keys()) == {"diag"}
+    assert acp2["diag"] == {"requestId": 0, "sessionId": "root-s1"}
+
+
+@pytest.mark.asyncio
+async def test_hold_absolute_forwarded_when_handler_accepts_it() -> None:
+    seen_hold: list[bool] = []
+
+    async def kw_handler(
+        eid: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
+    ) -> dict[str, Any]:
+        seen_hold.append(hold_absolute)
+        return {"action": "accept", "content": {"choice": "ok"}}
+
+    port = _FakePort(handler=kw_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(100))
+    await _drain_bridge(bridge)
+    assert seen_hold == [True]
+
+
+def test_executor_exposes_form_elicitation_handler_slot_for_adapter_wiring(
+    tmp_path: Path,
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="true", omnigent_mcp=False), cwd=str(tmp_path))
+    assert hasattr(ex, "_form_elicitation_handler")
+    assert ex._form_elicitation_handler is None
+    assert ex.form_elicitation_handler() is None
+
+    async def _stub(eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+        return {"action": "cancel"}
+
+    ex._form_elicitation_handler = _stub
+    assert ex.form_elicitation_handler() is _stub
