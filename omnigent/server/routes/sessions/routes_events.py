@@ -4305,6 +4305,7 @@ def register_events_routes(
                     native_epoch=native_epoch,
                     operation_observation=operation_observation,
                     applied_keys=result.get("extensions_applied"),
+                    relay_stats_delta=result.get("extension_relay_stats_delta"),
                 )
             return {
                 "queued": False,
