@@ -174,7 +174,7 @@ class AcpElicitationBridge:
         self._pending: dict[Any, _PendingEntry] = {}
         # Maps each in-flight request id to its unique reservation token until reply finishes.
         self._in_flight_wire_ids: dict[Any, object] = {}
-        self._expire_tasks: set[asyncio.Task[None]] = set()
+        self._expire_tasks: dict[asyncio.Task[None], tuple[Any, object]] = {}
         self._settle_epoch: int = 0
         self._seen_tool_calls: set[str] = set()
 
@@ -269,6 +269,12 @@ class AcpElicitationBridge:
 
     def abandon_all(self) -> None:
         """Abandon all pending elicitations on EOF/close without writing any wire reply."""
+        expire_items = list(self._expire_tasks.items())
+        self._expire_tasks.clear()
+        for expire_task, (req_id, wire_token) in expire_items:
+            self._release_wire_id(req_id, wire_token)
+            if not expire_task.done():
+                expire_task.cancel()
         items = list(self._pending.items())
         if not items:
             return
@@ -408,8 +414,14 @@ class AcpElicitationBridge:
             self._finish_expired_reply(req_id, wire_token),
             name=f"acp-elicitation-expire:{entry.elicitation_id}",
         )
-        self._expire_tasks.add(reply_task)
-        reply_task.add_done_callback(self._expire_tasks.discard)
+        self._expire_tasks[reply_task] = (req_id, wire_token)
+        reply_task.add_done_callback(self._on_expire_task_done)
+
+    def _on_expire_task_done(self, task: asyncio.Task[None]) -> None:
+        info = self._expire_tasks.pop(task, None)
+        if info is not None:
+            req_id, wire_token = info
+            self._release_wire_id(req_id, wire_token)
 
     async def _finish_expired_reply(self, req_id: Any, wire_token: object) -> None:
         try:
