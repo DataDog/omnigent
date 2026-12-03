@@ -493,3 +493,20 @@ async def enrich_acp_observation(
         return None
     raw = await _load_acp_session_settings(conversation_store, conversation_id)
     return filter_observation_extensions(observation, AcpSessionSettings.from_dict(raw))
+
+
+def raise_if_elicitation_already_resolved(resp: Any) -> None:
+    """Map a harness/runner 409 ``elicitation_already_resolved`` response to ``OmnigentError``."""
+    if getattr(resp, "status_code", None) != 409:
+        return
+    try:
+        payload = resp.json()
+    except (ValueError, TypeError, AttributeError):
+        return
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if isinstance(error, Mapping) and error.get("code") == ErrorCode.ELICITATION_ALREADY_RESOLVED:
+        message = error.get("message")
+        raise OmnigentError(
+            message if isinstance(message, str) and message else "Elicitation already resolved.",
+            code=ErrorCode.ELICITATION_ALREADY_RESOLVED,
+        )
