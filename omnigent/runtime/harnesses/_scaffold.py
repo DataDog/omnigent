@@ -74,6 +74,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.runtime.harnesses import _acp_elicitation_scaffold as _acp_elicit
 from omnigent.runtime.harnesses.session_reports import (
     SessionReportJournalBusy,
     SessionReportJournalCapacity,
@@ -189,7 +190,6 @@ _TURN_ABSOLUTE_TIMEOUT_S = float(os.environ.get("HARNESS_TURN_ABSOLUTE_TIMEOUT_S
 # Retry only pre-output wedges after confirmed teardown. Replaying a turn
 # with progress can duplicate tool effects; retries never extend the hard cap.
 _WEDGED_TURN_RECOVERY_RETRIES = 1
-_DEFAULT_SETTLE_REASON = object()
 
 # Set by the harness subprocess entrypoint. Executors import their SDKs lazily
 # on the first turn, so that graph is only static once a turn has completed.
@@ -703,8 +703,7 @@ class TurnContext:
         # Future[ElicitationResult]. Populated by ``elicit``;
         # resolved by the ``approval`` /events handler.
         self._pending_elicitations: dict[str, asyncio.Future[ElicitationResult]] = {}
-        self._elicitation_settle_reasons: dict[str, str | None] = {}
-        self._on_acp_elicitation_settled = on_acp_elicitation_settled
+        _acp_elicit.init_turn_state(self, on_acp_elicitation_settled)
         # Human-approval waits in flight (elicitation replies, policy
         # verdicts, client-tool call results). While > 0 heartbeats hold
         # the idle window open so an unanswered wait isn't failed as a
@@ -950,7 +949,7 @@ class TurnContext:
                 self._pending_human_waits -= 1
 
     def set_elicitation_settle_reason(self, elicitation_id: str, reason: str | None) -> None:
-        self._elicitation_settle_reasons[elicitation_id] = reason
+        _acp_elicit.set_settle_reason(self, elicitation_id, reason)
 
     async def elicit(
         self, elicitation_id: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
@@ -977,8 +976,7 @@ class TurnContext:
         future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
         self._pending_elicitations[elicitation_id] = future
         self._pending_human_waits += 1
-        if hold_absolute:
-            self._long_human_waits += 1
+        _acp_elicit.enter_elicit(self, hold_absolute)
         if self._session_action_handler is not None:
             try:
                 response = await self._send_session_action(
@@ -997,8 +995,7 @@ class TurnContext:
             finally:
                 self._pending_elicitations.pop(elicitation_id, None)
                 self._pending_human_waits -= 1
-                if hold_absolute:
-                    self._long_human_waits -= 1
+                _acp_elicit.leave_elicit(self, hold_absolute)
         self.emit(
             ElicitationRequestEvent(
                 type="response.elicitation_request",
@@ -1013,27 +1010,12 @@ class TurnContext:
         finally:
             self._pending_elicitations.pop(elicitation_id, None)
             self._pending_human_waits -= 1
-            if hold_absolute:
-                self._long_human_waits -= 1
-            if self._on_acp_elicitation_settled is not None:
-                self._on_acp_elicitation_settled(elicitation_id)
-            raw_reason: Any = self._elicitation_settle_reasons.pop(
-                elicitation_id, _DEFAULT_SETTLE_REASON
-            )
-            reason: Any = (
-                ("unanswered" if result is None else None)
-                if raw_reason is _DEFAULT_SETTLE_REASON
-                else raw_reason
-            )
+            action, reason = _acp_elicit.settle_elicit(self, elicitation_id, result, hold_absolute)
             self.emit(
                 ElicitationResolvedEvent(
                     type="response.elicitation_resolved",
                     elicitation_id=elicitation_id,
-                    action=(
-                        result.action
-                        if result is not None
-                        else ("cancel" if raw_reason is None else None)
-                    ),
+                    action=action,
                     reason=reason,
                 )
             )
@@ -2782,20 +2764,7 @@ class HarnessApp:
                             # ceiling too — the question is persisted
                             # server-side and the answer may arrive hours
                             # later, after a client disconnect/reconnect.
-                            ctx_durable = getattr(ctx, "_durable_human_waits", 0) + getattr(
-                                ctx, "_long_human_waits", 0
-                            )
-                            now = loop.time()
-                            if not idle_wd.expired():
-                                idle_wd.reschedule(now + idle_timeout)
-                            absolute_deadline = absolute_wd.when()
-                            if (
-                                ctx_durable > 0
-                                and not absolute_wd.expired()
-                                and absolute_deadline is not None
-                                and absolute_deadline < now + idle_timeout
-                            ):
-                                absolute_wd.reschedule(now + idle_timeout)
+                            _acp_elicit.hold_idle(ctx, loop, idle_wd, absolute_wd, idle_timeout)
 
                         ctx._reset_idle_watchdog = _reset
                         ctx._hold_idle_watchdog = _hold_idle
@@ -3124,23 +3093,14 @@ class HarnessApp:
             if ctx._complete_elicitation(elicitation_id, body):
                 self._record_settled_acp_elicitation(elicitation_id)
                 return Response(status_code=status.HTTP_204_NO_CONTENT)
-        if elicitation_id in self._settled_acp_elicitations:
-            raise OmnigentError(
-                f"elicitation {elicitation_id!r} was already resolved",
-                code=ErrorCode.ELICITATION_ALREADY_RESOLVED,
-            )
+        _acp_elicit.raise_if_settled(self._settled_acp_elicitations, elicitation_id)
         raise OmnigentError(
             f"no outstanding elicitation {elicitation_id!r}",
             code=ErrorCode.NOT_FOUND,
         )
 
     def _record_settled_acp_elicitation(self, elicitation_id: str) -> None:
-        if not elicitation_id.startswith("elicit_acp_"):
-            return
-        self._settled_acp_elicitations.pop(elicitation_id, None)
-        self._settled_acp_elicitations[elicitation_id] = None
-        if len(self._settled_acp_elicitations) > 256:
-            self._settled_acp_elicitations.popitem(last=False)
+        _acp_elicit.record_settled(self._settled_acp_elicitations, elicitation_id)
 
 
 def _format_sse_event(event: HarnessStreamEvent) -> bytes:
