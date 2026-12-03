@@ -32,7 +32,6 @@ from tests.acp_fakes.scripted_agent import write_scripted_agent_spec
 
 _NS = "com.example/demo"
 _NS_V1 = f"{_NS}@1"
-_EXTRA_NS_V1 = "com.example/extra@1"
 _RUN_STATE_KEY = f"{_NS}/run_state"
 _RUN_STATE_METHOD = f"_{_NS}/run_state"
 
@@ -118,8 +117,9 @@ class _SseCollector:
         self._session_id = session_id
         self._lock = threading.Lock()
         self._events: list[dict[str, Any]] = []
-        self._connected = threading.Event()
+        self._ready = threading.Event()
         self._stop = threading.Event()
+        self._error: BaseException | None = None
         self._client = httpx.Client(base_url=base_url, timeout=None, trust_env=False)
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -127,30 +127,39 @@ class _SseCollector:
         try:
             with self._client.stream("GET", f"/v1/sessions/{self._session_id}/stream") as resp:
                 resp.raise_for_status()
-                self._connected.set()
                 for line in resp.iter_lines():
                     if self._stop.is_set():
                         return
                     if not line.startswith("data:"):
                         continue
                     raw = line[len("data:") :].strip()
-                    if not raw:
+                    if not raw or raw == "[DONE]":
                         continue
                     try:
                         parsed = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
                     if isinstance(parsed, dict):
+                        if parsed.get("type") == "session.heartbeat":
+                            self._ready.set()
                         with self._lock:
                             self._events.append(parsed)
-        except Exception:
-            self._connected.set()
+        except BaseException as exc:
+            if not self._stop.is_set():
+                self._error = exc
+            self._ready.set()
 
-    def start(self, *, timeout_s: float = 10.0) -> None:
+    def _raise_if_error(self) -> None:
+        if self._error is not None:
+            raise AssertionError(f"SSE reader failed: {self._error!r}") from self._error
+
+    def start(self, *, timeout_s: float = 15.0) -> None:
         self._thread.start()
-        assert self._connected.wait(timeout=timeout_s), "SSE stream did not connect"
+        assert self._ready.wait(timeout=timeout_s), "SSE stream did not receive session.heartbeat"
+        self._raise_if_error()
 
     def events(self) -> list[dict[str, Any]]:
+        self._raise_if_error()
         with self._lock:
             return list(self._events)
 
@@ -160,6 +169,7 @@ class _SseCollector:
         found: list[dict[str, Any]] = []
 
         def _check() -> bool:
+            self._raise_if_error()
             for ev in self.events():
                 if predicate(ev):
                     found.append(ev)
@@ -233,7 +243,9 @@ def _wait_pid_exit(pid: int, *, timeout_s: float = 10.0) -> None:
 
 
 def test_host_acp_extensions_and_restart_refresh(acp_e2e_server: str, tmp_path: Path) -> None:
-    """Host reports ``acp_extensions`` on ``GET /v1/hosts`` and refreshes after restart."""
+    """Host reports acp_extensions on GET /v1/hosts and enforces removal after restart."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     files = write_scripted_agent_spec(
         tmp_path / "agent",
         name="demo",
@@ -247,6 +259,13 @@ def test_host_acp_extensions_and_restart_refresh(acp_e2e_server: str, tmp_path: 
             client, name=f"demo-restart-{host_id[:8]}", harness="acp:demo"
         )
         assert agent_id
+
+        create_payload = {
+            "agent_id": agent_id,
+            "host_id": host_id,
+            "workspace": str(workspace),
+            "acp_extensions": [_NS_V1],
+        }
 
         initial_config = {
             "acp": {
@@ -275,13 +294,15 @@ def test_host_acp_extensions_and_restart_refresh(acp_e2e_server: str, tmp_path: 
             assert detail1.status_code == 200, detail1.text
             assert detail1.json().get("acp_extensions") == {"acp:demo": [_NS_V1]}
 
-        updated_config = {
+            allowed = client.post("/v1/sessions", json=create_payload)
+            assert allowed.status_code == 201, allowed.text
+
+        revoked_config = {
             "acp": {
                 "agents": [
                     {
                         "name": "Demo",
                         "command": files.command,
-                        "acp_extensions": [_NS_V1, _EXTRA_NS_V1],
                         "standard_subagents": False,
                         "omnigent_mcp": False,
                     }
@@ -291,22 +312,23 @@ def test_host_acp_extensions_and_restart_refresh(acp_e2e_server: str, tmp_path: 
         with isolated_host(
             tmp_path / "host-2",
             acp_e2e_server,
-            config=updated_config,
+            config=revoked_config,
             host_id=host_id,
             name=host_name,
         ) as host2:
             host2.wait_online(client, timeout=30.0, poll_interval=0.2)
             poll_until(
-                lambda: (
-                    client.get(f"/v1/hosts/{host_id}").json().get("acp_extensions")
-                    == {"acp:demo": [_NS_V1, _EXTRA_NS_V1]}
-                ),
+                lambda: not client.get(f"/v1/hosts/{host_id}").json().get("acp_extensions"),
                 timeout_s=15.0,
                 interval_s=0.1,
             )
             listed = client.get("/v1/hosts").json()["hosts"]
             by_id = {row["host_id"]: row for row in listed}
-            assert by_id[host_id]["acp_extensions"] == {"acp:demo": [_NS_V1, _EXTRA_NS_V1]}
+            assert not by_id[host_id].get("acp_extensions")
+
+            denied = client.post("/v1/sessions", json=create_payload)
+            assert denied.status_code == 400, denied.text
+            assert denied.json()["error"]["code"] == "acp_extension_not_allowed"
 
 
 def test_acp_extension_relay_in_turn_between_turn_and_config_options(
@@ -396,14 +418,59 @@ def test_acp_extension_relay_in_turn_between_turn_and_config_options(
             with _collect_sse(acp_e2e_server, session_id) as sse:
                 send_user_text(client, session_id=session_id, text="run turn 1")
 
-                # 1. In-turn run_state (CCR-4 barrier): durable reply precedes done.
-                ext1 = sse.wait_for(
-                    lambda ev: ev.get("type") == "session.acp_extension" and ev.get("seq") == 1,
+                # 1. In-turn run_state (CCR-4 barrier): durable reply and SSE event
+                # precede response.completed, and the snapshot has run_state immediately.
+                sse.wait_for(
+                    lambda ev: ev.get("type") == "response.completed",
                     timeout_s=45.0,
-                    desc="in-turn session.acp_extension seq=1",
+                    desc="turn 1 response.completed",
                 )
+
+                # Read snapshot immediately on response.completed with no polling.
+                snap1_resp = client.get(f"/v1/sessions/{session_id}", timeout=10.0)
+                snap1_resp.raise_for_status()
+                snap1 = snap1_resp.json()
+                obs1 = snap1.get("acp_session_observation") or {}
+                assert obs1.get("extension_negotiation") == {
+                    _NS: {"offered": [1], "acked": 1, "features": []}
+                }
+                assert obs1.get("extensions", {}).get(_RUN_STATE_KEY) == {
+                    "seq": 1,
+                    "value": {"phase": "planning", "step": 1},
+                }
+
+                events1 = sse.events()
+                ext1_idx = next(
+                    (
+                        i
+                        for i, ev in enumerate(events1)
+                        if ev.get("type") == "session.acp_extension" and ev.get("seq") == 1
+                    ),
+                    None,
+                )
+                completed_idx = next(
+                    (i for i, ev in enumerate(events1) if ev.get("type") == "response.completed"),
+                    None,
+                )
+                assert ext1_idx is not None, f"Missing session.acp_extension seq=1: {events1!r}"
+                assert completed_idx is not None
+                assert ext1_idx < completed_idx, (
+                    f"session.acp_extension ({ext1_idx}) did not precede "
+                    f"response.completed ({completed_idx})"
+                )
+                ext1 = events1[ext1_idx]
                 assert ext1["key"] == _RUN_STATE_KEY
                 assert ext1["value"] == {"phase": "planning", "step": 1}
+
+                # Verify initialize wire frame: relay offer present, subagents suppressed.
+                init_reqs = files.wire_log.requests_by_method("initialize")
+                assert len(init_reqs) == 1
+                client_caps = init_reqs[0]["params"]["clientCapabilities"]
+                assert client_caps["_meta"]["ai.omnigent/extensionRelay"] == {
+                    "v": 1,
+                    "namespaces": {_NS: [1]},
+                }
+                assert "subagents" not in client_caps
 
                 cfg_init = sse.wait_for(
                     lambda ev: (
@@ -415,20 +482,11 @@ def test_acp_extension_relay_in_turn_between_turn_and_config_options(
                 )
                 assert cfg_init["config_options"][0]["currentValue"] == "supervised"
 
-                snap1 = _wait_session_status(client, session_id, {"idle"}, timeout_s=45.0)
+                _wait_session_status(client, session_id, {"idle"}, timeout_s=45.0)
                 assert any(
                     'relay-ack={"persistedSeq": 1}' in t
                     for t in _assistant_texts(client, session_id)
                 )
-
-                obs1 = snap1.get("acp_session_observation") or {}
-                assert obs1.get("extension_negotiation") == {
-                    _NS: {"offered": [1], "acked": 1, "features": []}
-                }
-                assert obs1.get("extensions", {}).get(_RUN_STATE_KEY) == {
-                    "seq": 1,
-                    "value": {"phase": "planning", "step": 1},
-                }
 
                 # 2. Between-turn run_state (10-M1): agent writes while session is idle.
                 trigger_file.write_text("fire", encoding="utf-8")
