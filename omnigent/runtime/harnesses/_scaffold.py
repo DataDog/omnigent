@@ -2805,10 +2805,8 @@ class HarnessApp:
                             if (
                                 ctx_durable > 0
                                 and not absolute_wd.expired()
-                                and (
-                                    absolute_deadline is None
-                                    or absolute_deadline < now + idle_timeout
-                                )
+                                and absolute_deadline is not None
+                                and absolute_deadline < now + idle_timeout
                             ):
                                 absolute_wd.reschedule(now + idle_timeout)
 
