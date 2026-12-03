@@ -23,6 +23,7 @@ from omnigent.acp_extensions import (
     to_grants,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.acp_extension_metrics import record_negotiation_outcome
 
 if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
@@ -179,6 +180,7 @@ def validate_create(
         try:
             parsed_extensions = parse_acp_extensions(acp_extensions)
         except ValueError as exc:
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 f"Invalid acp_extensions: {exc}",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
@@ -186,26 +188,31 @@ def validate_create(
 
     if parsed_extensions:
         if not relay_enabled_by_env():
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 "ACP extension relay is disabled on this server",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
             )
         if is_multipart:
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 "acp_extensions is accepted on JSON session creates only",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
             )
         if parent_session_id is not None:
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 "acp_extensions is not allowed on child sessions",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
             )
         if host_type == "managed":
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 "acp_extensions is not supported on managed-sandbox sessions",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
             )
         if not isinstance(agent_harness, str) or not agent_harness.startswith("acp:"):
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 "acp_extensions requires an ACP agent harness",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
@@ -213,6 +220,7 @@ def validate_create(
         if host_id is not None or launch_host is not None:
             report = launch_host.acp_extensions if launch_host is not None else None
             if not host_allows(report, agent_harness, parsed_extensions):
+                record_negotiation_outcome("rejected")
                 raise OmnigentError(
                     "Requested acp_extensions are not granted on the selected host "
                     "(restart `omnigent host` after registering the agent)",
@@ -221,6 +229,7 @@ def validate_create(
         else:
             fallback_report = _local_config_report_for_harness(agent_harness)
             if not host_allows(fallback_report, agent_harness, parsed_extensions):
+                record_negotiation_outcome("rejected")
                 raise OmnigentError(
                     "Requested acp_extensions are not granted for this ACP agent",
                     code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
@@ -445,6 +454,7 @@ def raise_if_acp_field_validation_error(exc: Exception) -> None:
             continue
         field = loc[0]
         if field == "acp_extensions":
+            record_negotiation_outcome("rejected")
             raise OmnigentError(
                 f"Invalid acp_extensions: {err.get('msg', 'invalid value')}",
                 code=ErrorCode.ACP_EXTENSION_NOT_ALLOWED,
