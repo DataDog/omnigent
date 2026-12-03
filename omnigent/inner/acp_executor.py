@@ -3598,7 +3598,8 @@ class AcpExecutor(Executor):
                 self._context_window = size
 
         elif update_type == _UPDATE_CONFIG_OPTION:
-            self._note_config_options(update.get("configOptions"))
+            if not _acp_cfg.consume_noted(self, update):  # acp-ext: config-options
+                self._note_config_options(update.get("configOptions"))
 
         return events
 
