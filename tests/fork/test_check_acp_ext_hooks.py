@@ -86,6 +86,56 @@ def test_linear_branch_excludes_upstream_fix_commits(tmp_path: Path) -> None:
     assert diffs["omnigent/target.py"] == 6
 
 
+def test_edit_then_trim_across_upstream_fix_counts_only_net_diff(tmp_path: Path) -> None:
+    checker = _load_checker()
+    _init_repo(tmp_path)
+    _git(tmp_path, "checkout", "-b", "feature")
+
+    target = tmp_path / "omnigent" / "target.py"
+    other = tmp_path / "omnigent" / "other.py"
+    base_target = target.read_text(encoding="utf-8").splitlines()
+    base_other = other.read_text(encoding="utf-8").splitlines()
+
+    # Commit 1: add 14 lines to target.py and 10 lines to other.py.
+    target.write_text(
+        "\n".join([*base_target, *[f"draft_{i} = {i}" for i in range(14)]]) + "\n",
+        encoding="utf-8",
+    )
+    other.write_text(
+        "\n".join([*base_other, *[f"other_draft_{i} = {i}" for i in range(10)]]) + "\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "commit", "-am", "feat: initial large draft")
+
+    # Commit 2: [upstream-fix] commit in range adding 5 lines to target.py.
+    after_c1 = target.read_text(encoding="utf-8").splitlines()
+    target.write_text(
+        "\n".join([*[f"upfix_{i} = {i}" for i in range(5)], *after_c1]) + "\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "commit", "-am", "fix: upstream prep [upstream-fix]")
+
+    # Commit 3: trim target.py down to 4 net feature lines and revert other.py completely.
+    target.write_text(
+        "\n".join(
+            [
+                *[f"upfix_{i} = {i}" for i in range(5)],
+                *base_target,
+                *[f"draft_{i} = {i}" for i in range(4)],
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    other.write_text("\n".join(base_other) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "refactor: trim draft back down")
+
+    diffs = checker.changed_lines_by_file(tmp_path, "main")
+    # Must measure net remaining change (4 and 0), not churn (14 + 10 = 24 and 10 + 10 = 20).
+    assert diffs["omnigent/target.py"] == 4
+    assert diffs.get("omnigent/other.py", 0) == 0
+
+
 def test_exempt_ref_excluded_across_merge_while_conflict_edits_counted(tmp_path: Path) -> None:
     checker = _load_checker()
     _init_repo(tmp_path)
