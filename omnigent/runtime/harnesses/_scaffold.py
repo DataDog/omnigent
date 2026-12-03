@@ -189,6 +189,7 @@ _TURN_ABSOLUTE_TIMEOUT_S = float(os.environ.get("HARNESS_TURN_ABSOLUTE_TIMEOUT_S
 # Retry only pre-output wedges after confirmed teardown. Replaying a turn
 # with progress can duplicate tool effects; retries never extend the hard cap.
 _WEDGED_TURN_RECOVERY_RETRIES = 1
+_DEFAULT_SETTLE_REASON = object()
 
 # Set by the harness subprocess entrypoint. Executors import their SDKs lazily
 # on the first turn, so that graph is only static once a turn has completed.
@@ -696,6 +697,7 @@ class TurnContext:
         session_action_origin_token: str | None = None,
         session_action_origin_generation: str | None = None,
         session_action_context_generation: str | None = None,
+        on_acp_elicitation_settled: Callable[[str], None] | None = None,
     ) -> None:
         self.session_id = session_id
         self.response_id = response_id
@@ -710,6 +712,8 @@ class TurnContext:
         # Future[ElicitationResult]. Populated by ``elicit``;
         # resolved by the ``approval`` /events handler.
         self._pending_elicitations: dict[str, asyncio.Future[ElicitationResult]] = {}
+        self._elicitation_settle_reasons: dict[str, str | None] = {}
+        self._on_acp_elicitation_settled = on_acp_elicitation_settled
         # Human-approval waits in flight (elicitation replies, policy
         # verdicts, client-tool call results). While > 0 heartbeats hold
         # the idle window open so an unanswered wait isn't failed as a
@@ -720,6 +724,7 @@ class TurnContext:
         # while > 0: the question is persisted server-side and the human
         # may answer hours later, after a disconnect/reconnect.
         self._durable_human_waits = 0
+        self._long_human_waits = 0
         # Layer 3 per-policy-evaluation state:
         # ``evaluation_id`` → Future[PolicyVerdictPayload].
         # Populated by ``evaluate_policy``; resolved by the
@@ -953,8 +958,11 @@ class TurnContext:
             if client_owned:
                 self._pending_human_waits -= 1
 
+    def set_elicitation_settle_reason(self, elicitation_id: str, reason: str | None) -> None:
+        self._elicitation_settle_reasons[elicitation_id] = reason
+
     async def elicit(
-        self, elicitation_id: str, params: ElicitationRequestParams
+        self, elicitation_id: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
     ) -> ElicitationResult:
         """
         Emit an elicitation request and park until the reply.
@@ -978,6 +986,8 @@ class TurnContext:
         future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
         self._pending_elicitations[elicitation_id] = future
         self._pending_human_waits += 1
+        if hold_absolute:
+            self._long_human_waits += 1
         if self._session_action_handler is not None:
             try:
                 response = await self._send_session_action(
@@ -996,6 +1006,8 @@ class TurnContext:
             finally:
                 self._pending_elicitations.pop(elicitation_id, None)
                 self._pending_human_waits -= 1
+                if hold_absolute:
+                    self._long_human_waits -= 1
         self.emit(
             ElicitationRequestEvent(
                 type="response.elicitation_request",
@@ -1010,12 +1022,28 @@ class TurnContext:
         finally:
             self._pending_elicitations.pop(elicitation_id, None)
             self._pending_human_waits -= 1
+            if hold_absolute:
+                self._long_human_waits -= 1
+            if self._on_acp_elicitation_settled is not None:
+                self._on_acp_elicitation_settled(elicitation_id)
+            raw_reason: Any = self._elicitation_settle_reasons.pop(
+                elicitation_id, _DEFAULT_SETTLE_REASON
+            )
+            reason: Any = (
+                ("unanswered" if result is None else None)
+                if raw_reason is _DEFAULT_SETTLE_REASON
+                else raw_reason
+            )
             self.emit(
                 ElicitationResolvedEvent(
                     type="response.elicitation_resolved",
                     elicitation_id=elicitation_id,
-                    action=result.action if result is not None else None,
-                    reason="unanswered" if result is None else None,
+                    action=(
+                        result.action
+                        if result is not None
+                        else ("cancel" if raw_reason is None else None)
+                    ),
+                    reason=reason,
                 )
             )
 
@@ -1358,6 +1386,7 @@ class HarnessApp:
         self._session_action_changed = asyncio.Event()
         self._session_action_pollers = 0
         self._bound_conversation_id: str | None = None
+        self._settled_acp_elicitations: OrderedDict[str, None] = OrderedDict()
         # Set by graceful-shutdown signal handlers; checked by the
         # ``message`` /events handler to refuse new turns once
         # shutdown started.
@@ -2502,6 +2531,7 @@ class HarnessApp:
                 session_action_origin_token=request._session_action_origin_token,
                 session_action_origin_generation=request._session_action_origin_generation,
                 session_action_context_generation=request._session_action_context_generation,
+                on_acp_elicitation_settled=self._record_settled_acp_elicitation,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
@@ -2769,11 +2799,20 @@ class HarnessApp:
                             # ceiling too — the question is persisted
                             # server-side and the answer may arrive hours
                             # later, after a client disconnect/reconnect.
-                            ctx_durable = getattr(ctx, "_durable_human_waits", 0)
+                            ctx_durable = getattr(ctx, "_durable_human_waits", 0) + getattr(
+                                ctx, "_long_human_waits", 0
+                            )
+                            now = loop.time()
                             if not idle_wd.expired():
-                                idle_wd.reschedule(loop.time() + idle_timeout)
-                            if ctx_durable > 0 and not absolute_wd.expired():
-                                absolute_wd.reschedule(loop.time() + idle_timeout)
+                                idle_wd.reschedule(now + idle_timeout)
+                            absolute_deadline = absolute_wd.when()
+                            if (
+                                ctx_durable > 0
+                                and not absolute_wd.expired()
+                                and absolute_deadline is not None
+                                and absolute_deadline < now + idle_timeout
+                            ):
+                                absolute_wd.reschedule(now + idle_timeout)
 
                         ctx._reset_idle_watchdog = _reset
                         ctx._hold_idle_watchdog = _hold_idle
@@ -3100,11 +3139,25 @@ class HarnessApp:
         """
         for ctx in self._in_flight.values():
             if ctx._complete_elicitation(elicitation_id, body):
+                self._record_settled_acp_elicitation(elicitation_id)
                 return Response(status_code=status.HTTP_204_NO_CONTENT)
+        if elicitation_id in self._settled_acp_elicitations:
+            raise OmnigentError(
+                f"elicitation {elicitation_id!r} was already resolved",
+                code=ErrorCode.ELICITATION_ALREADY_RESOLVED,
+            )
         raise OmnigentError(
             f"no outstanding elicitation {elicitation_id!r}",
             code=ErrorCode.NOT_FOUND,
         )
+
+    def _record_settled_acp_elicitation(self, elicitation_id: str) -> None:
+        if not elicitation_id.startswith("elicit_acp_"):
+            return
+        self._settled_acp_elicitations.pop(elicitation_id, None)
+        self._settled_acp_elicitations[elicitation_id] = None
+        if len(self._settled_acp_elicitations) > 256:
+            self._settled_acp_elicitations.popitem(last=False)
 
 
 def _format_sse_event(event: HarnessStreamEvent) -> bytes:

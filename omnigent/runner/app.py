@@ -10550,12 +10550,14 @@ def create_runner_app(
                 )
                 _background_tasks.add(_recovery_task)
                 _recovery_task.add_done_callback(_background_tasks.discard)
-            # Ordinary Pi dialog rejection is an answer, not a tool denial.
-            pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            # Pi/ACP form rejections are answers, not tool denials.
+            form_dialog = str(_data.get("elicitation_id", "")).startswith(
+                ("elicit_pi_", "elicit_acp_")
+            )
             if (
                 _elicit_action == "decline"
                 and not _data.get("durable")
-                and (runner_owned_approval or not pi_dialog)
+                and (runner_owned_approval or not form_dialog)
             ):
                 try:
                     _int_client = await process_manager.get_client(conversation_id, "any")
