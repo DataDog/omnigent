@@ -38,7 +38,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/server/routes/sessions/routes_core.py` | 15 | 4 | JSON/multipart create 400 validation mapping and atomic persistence (`session-settings`) |
 | `omnigent/server/routes/sessions/routes_events.py` | 25 | 0 | (reserved for I3/I5) |
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
-| `omnigent/server/schemas.py` | 100 | 10 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` (`prompt-meta`) |
+| `omnigent/server/schemas.py` | 100 | 11 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` + `SessionEventInput.reject_framework_blocks` (`prompt-meta`) |
 | `omnigent/stores/conversation_store/__init__.py` | 20 | 3 | `get_acp_session_settings` and atomic create `acp_session_settings` base hooks (`session-settings`) |
 | `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 12 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |

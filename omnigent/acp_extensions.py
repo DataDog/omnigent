@@ -26,6 +26,7 @@ RELAY_API_VERSION = 1
 RELAY_META_KEY = "ai.omnigent/extensionRelay"
 EXTENSION_RELAY_FEATURE = "acp-extension-relay-v1"
 MAX_PROMPT_ACP_META_BYTES = 8 * 1024
+MAX_PROMPT_ACP_META_DEPTH = 32
 RESERVED_OMNIGENT_NAMESPACE = "ai.omnigent"
 RELAY_KILL_SWITCH_ENV = "OMNIGENT_ACP_EXTENSION_RELAY"
 ACP_SESSION_SETTINGS_HEADER = "X-Omnigent-Acp-Session-Settings"
@@ -117,14 +118,32 @@ def _is_reserved_omnigent_key(key: str) -> bool:
     return key == RESERVED_OMNIGENT_NAMESPACE or key.startswith(RESERVED_OMNIGENT_NAMESPACE + "/")
 
 
+def _check_json_depth(root: object, max_depth: int) -> None:
+    """Iteratively reject container nesting deeper than *max_depth*."""
+    stack: list[tuple[object, int]] = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"acp_meta exceeds maximum nesting depth of {max_depth}")
+        if isinstance(node, dict):
+            for value in node.values():
+                if isinstance(value, dict | list | tuple):
+                    stack.append((value, depth + 1))
+        elif isinstance(node, list | tuple):
+            for value in node:
+                if isinstance(value, dict | list | tuple):
+                    stack.append((value, depth + 1))
+
+
 def validate_prompt_acp_meta(raw: object) -> dict[str, Any] | None:
-    """Validate optional user-message ``acp_meta`` against the 8 KiB canonical JSON cap."""
+    """Validate optional user-message ``acp_meta`` against size and nesting caps."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
         raise ValueError("acp_meta must be a JSON object")
     if not all(isinstance(key, str) for key in raw):
         raise ValueError("acp_meta keys must be strings")
+    _check_json_depth(raw, MAX_PROMPT_ACP_META_DEPTH)
     try:
         encoded = json.dumps(
             raw, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
