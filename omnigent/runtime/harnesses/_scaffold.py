@@ -2781,10 +2781,19 @@ class HarnessApp:
                             ctx_durable = getattr(ctx, "_durable_human_waits", 0) + getattr(
                                 ctx, "_long_human_waits", 0
                             )
+                            now = loop.time()
                             if not idle_wd.expired():
-                                idle_wd.reschedule(loop.time() + idle_timeout)
-                            if ctx_durable > 0 and not absolute_wd.expired():
-                                absolute_wd.reschedule(loop.time() + idle_timeout)
+                                idle_wd.reschedule(now + idle_timeout)
+                            absolute_deadline = absolute_wd.when()
+                            if (
+                                ctx_durable > 0
+                                and not absolute_wd.expired()
+                                and (
+                                    absolute_deadline is None
+                                    or absolute_deadline < now + idle_timeout
+                                )
+                            ):
+                                absolute_wd.reschedule(now + idle_timeout)
 
                         ctx._reset_idle_watchdog = _reset
                         ctx._hold_idle_watchdog = _hold_idle

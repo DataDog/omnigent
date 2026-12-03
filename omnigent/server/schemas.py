@@ -5057,6 +5057,14 @@ class ElicitationRequestParams(BaseModel):
     # preserves any fields the MCP server added.
     model_config = ConfigDict(extra="allow")
 
+    @model_serializer(mode="wrap")
+    def _omit_unset_acp(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Drop ``acp`` when unset so legacy elicitation payloads stay byte-identical."""
+        data = handler(self)
+        if self.acp is None:
+            data.pop("acp", None)
+        return data
+
 
 class ElicitationRequestEvent(_SSEEventBase):
     """
