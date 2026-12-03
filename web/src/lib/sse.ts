@@ -1210,15 +1210,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (typeof elicitationId !== "string" || !elicitationId) return null;
     const action = data.action;
     const hasVerdict = action === "accept" || action === "decline" || action === "cancel";
+    const reason =
+      data.reason === "unanswered" || data.reason === "withdrawn" || data.reason === "agent_gone"
+        ? data.reason
+        : undefined;
     return {
       type: "elicitation_resolved",
       elicitationId,
       // Keep the verdict when present so the card can show it instead
       // of the ambiguous "Resolved elsewhere" pill.
       ...(hasVerdict ? { action } : {}),
-      // Only a verdict-less clear may say why: "unanswered" means the
-      // prompt expired, so the card can tell the user what to do next.
-      ...(!hasVerdict && data.reason === "unanswered" ? { reason: data.reason } : {}),
+      // Only a verdict-less clear may say why the prompt disappeared.
+      ...(!hasVerdict && reason ? { reason } : {}),
     } satisfies ElicitationResolved;
   }
 
