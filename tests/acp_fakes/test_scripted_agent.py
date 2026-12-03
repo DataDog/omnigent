@@ -7,7 +7,7 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO, cast
 
 from tests._helpers.live_server import terminate_process
 from tests._helpers.polling import poll_until
@@ -15,7 +15,7 @@ from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 from tests.acp_fakes.scripted_agent import ScriptedAgentSpecFiles, write_scripted_agent_spec
 
 _NEUTRAL_NS = "com.example/demo"
-_RELAY_META_KEY = "ai.omnigent/acpExtensionRelay"
+_RELAY_META_KEY = "ai.omnigent/extensionRelay"
 
 
 @contextmanager
@@ -38,14 +38,24 @@ def _spawn_scripted(
         terminate_process(proc)
 
 
+def _write(proc: subprocess.Popen[str], payload: dict[str, Any]) -> None:
+    assert proc.stdin is not None
+    write_json_line(cast(TextIO, proc.stdin), payload)
+
+
+def _read(proc: subprocess.Popen[str], *, timeout_s: float = 5.0) -> dict[str, Any]:
+    assert proc.stdout is not None
+    return cast(dict[str, Any], read_json_line(cast(TextIO, proc.stdout), timeout_s=timeout_s))
+
+
 def _init_and_new(
     proc: subprocess.Popen[str],
     *,
     client_capabilities: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     assert proc.stdin is not None and proc.stdout is not None
-    write_json_line(
-        proc.stdin,
+    _write(
+        proc,
         {
             "jsonrpc": "2.0",
             "id": 1,
@@ -56,12 +66,12 @@ def _init_and_new(
             },
         },
     )
-    init_resp = read_json_line(proc.stdout, timeout_s=5.0)
-    write_json_line(
-        proc.stdin,
+    init_resp = _read(proc)
+    _write(
+        proc,
         {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/tmp"}},
     )
-    new_resp = read_json_line(proc.stdout, timeout_s=5.0)
+    new_resp = _read(proc)
     return init_resp, new_resp
 
 
@@ -154,8 +164,8 @@ def test_config_options_session_new_set_update_and_reject(tmp_path: Path) -> Non
         assert new_resp["result"]["sessionId"] == "cfg-session-1"
         assert new_resp["result"]["configOptions"][0]["currentValue"] == "supervised"
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -167,12 +177,12 @@ def test_config_options_session_new_set_update_and_reject(tmp_path: Path) -> Non
                 },
             },
         )
-        set_ok = read_json_line(proc.stdout, timeout_s=5.0)
+        set_ok = _read(proc)
         assert set_ok["id"] == 3
         assert set_ok["result"]["configOptions"][0]["currentValue"] == "autonomous"
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -184,12 +194,12 @@ def test_config_options_session_new_set_update_and_reject(tmp_path: Path) -> Non
                 },
             },
         )
-        set_err = read_json_line(proc.stdout, timeout_s=5.0)
+        set_err = _read(proc)
         assert set_err["id"] == 4
         assert set_err["error"] == {"code": -32602, "message": "mode locked"}
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -200,11 +210,11 @@ def test_config_options_session_new_set_update_and_reject(tmp_path: Path) -> Non
                 },
             },
         )
-        upd = read_json_line(proc.stdout, timeout_s=5.0)
+        upd = _read(proc)
         assert upd["method"] == "session/update"
         assert upd["params"]["update"]["sessionUpdate"] == "config_option_update"
         assert upd["params"]["update"]["configOptions"][0]["currentValue"] == "supervised"
-        done = read_json_line(proc.stdout, timeout_s=5.0)
+        done = _read(proc)
         assert done == {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}}
 
 
@@ -239,8 +249,8 @@ def test_prompt_chunks_extension_request_and_bidirectional_wire_log(tmp_path: Pa
         _init_and_new(proc)
         assert files.read_pid() == proc.pid
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -251,7 +261,7 @@ def test_prompt_chunks_extension_request_and_bidirectional_wire_log(tmp_path: Pa
                 },
             },
         )
-        chunk = read_json_line(proc.stdout, timeout_s=5.0)
+        chunk = _read(proc)
         assert chunk["params"]["update"] == {
             "sessionUpdate": "agent_message_chunk",
             "messageId": "msg-1",
@@ -259,7 +269,7 @@ def test_prompt_chunks_extension_request_and_bidirectional_wire_log(tmp_path: Pa
             "_meta": {f"{_NEUTRAL_NS}/actor": "lead"},
         }
 
-        ext_req = read_json_line(proc.stdout, timeout_s=5.0)
+        ext_req = _read(proc)
         assert ext_req == {
             "jsonrpc": "2.0",
             "id": 101,
@@ -272,10 +282,10 @@ def test_prompt_chunks_extension_request_and_bidirectional_wire_log(tmp_path: Pa
             },
         }
 
-        write_json_line(proc.stdin, {"jsonrpc": "2.0", "id": 101, "result": {"persistedSeq": 1}})
-        echo = read_json_line(proc.stdout, timeout_s=5.0)
+        _write(proc, {"jsonrpc": "2.0", "id": 101, "result": {"persistedSeq": 1}})
+        echo = _read(proc)
         assert echo["params"]["update"]["content"]["text"] == 'ack={"persistedSeq": 1}'
-        done = read_json_line(proc.stdout, timeout_s=5.0)
+        done = _read(proc)
         assert done == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
 
         by_id = files.wire_log.wait_for_response_ids_sync({101}, timeout=2.0)
@@ -323,8 +333,8 @@ def test_between_turns_extension_request_triggered_by_file(tmp_path: Path) -> No
         assert proc.stdin is not None and proc.stdout is not None
         _init_and_new(proc)
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -335,13 +345,13 @@ def test_between_turns_extension_request_triggered_by_file(tmp_path: Path) -> No
                 },
             },
         )
-        _ = read_json_line(proc.stdout, timeout_s=5.0)
-        done = read_json_line(proc.stdout, timeout_s=5.0)
+        _ = _read(proc)
+        done = _read(proc)
         assert done["id"] == 3
         assert not done_file.exists()
 
         trigger_file.write_text("go", encoding="utf-8")
-        between_req = read_json_line(proc.stdout, timeout_s=5.0)
+        between_req = _read(proc)
         assert between_req == {
             "jsonrpc": "2.0",
             "id": 501,
@@ -352,7 +362,7 @@ def test_between_turns_extension_request_triggered_by_file(tmp_path: Path) -> No
                 "state": {"phase": "idle_update"},
             },
         }
-        write_json_line(proc.stdin, {"jsonrpc": "2.0", "id": 501, "result": {"persistedSeq": 2}})
+        _write(proc, {"jsonrpc": "2.0", "id": 501, "result": {"persistedSeq": 2}})
         poll_until(done_file.exists, timeout_s=5.0)
         assert files.wire_log.responses_by_id()[501][0]["result"] == {"persistedSeq": 2}
 
@@ -384,8 +394,8 @@ def test_elicitation_cancel_request_and_session_cancel(tmp_path: Path) -> None:
         assert proc.stdin is not None and proc.stdout is not None
         _init_and_new(proc)
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -396,7 +406,7 @@ def test_elicitation_cancel_request_and_session_cancel(tmp_path: Path) -> None:
                 },
             },
         )
-        elicit_req = read_json_line(proc.stdout, timeout_s=5.0)
+        elicit_req = _read(proc)
         assert elicit_req == {
             "jsonrpc": "2.0",
             "id": 201,
@@ -412,22 +422,22 @@ def test_elicitation_cancel_request_and_session_cancel(tmp_path: Path) -> None:
                 "_meta": {f"{_NEUTRAL_NS}/prompt": "p-1"},
             },
         }
-        cancel_notif = read_json_line(proc.stdout, timeout_s=5.0)
+        cancel_notif = _read(proc)
         assert cancel_notif == {
             "jsonrpc": "2.0",
             "method": "$/cancel_request",
             "params": {"requestId": 201},
         }
 
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "method": "session/cancel",
                 "params": {"sessionId": "elicit-session-1"},
             },
         )
-        cancelled = read_json_line(proc.stdout, timeout_s=5.0)
+        cancelled = _read(proc)
         assert cancelled == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}}
         assert len(files.wire_log.requests_by_method("session/cancel")) == 1
 
@@ -443,8 +453,8 @@ def test_deliberate_exit_flushes_and_exits_with_code(tmp_path: Path) -> None:
     with _spawn_scripted(tmp_path, "exit", spec) as (proc, _files):
         assert proc.stdin is not None and proc.stdout is not None
         _init_and_new(proc)
-        write_json_line(
-            proc.stdin,
+        _write(
+            proc,
             {
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -455,7 +465,7 @@ def test_deliberate_exit_flushes_and_exits_with_code(tmp_path: Path) -> None:
                 },
             },
         )
-        chunk = read_json_line(proc.stdout, timeout_s=5.0)
+        chunk = _read(proc)
         assert chunk["params"]["update"]["content"]["text"] == "dying"
         exit_code = proc.wait(timeout=5.0)
         assert exit_code == 42
