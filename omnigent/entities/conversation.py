@@ -454,6 +454,16 @@ class MessageData(BaseModel):
     startup_options: StartupInputOptions | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    acp_meta: dict[str, Any] | None = Field(  # acp-ext: prompt-meta
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("acp_meta")  # acp-ext: prompt-meta
+    @classmethod
+    def check_acp_meta(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        from omnigent.acp_extensions import validate_prompt_acp_meta
+
+        return validate_prompt_acp_meta(value)
 
     @field_validator("content")
     @classmethod

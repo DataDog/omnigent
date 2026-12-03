@@ -27,6 +27,9 @@ MAX_ENTRIES = 8
 RELAY_API_VERSION = 1
 RELAY_META_KEY = "ai.omnigent/extensionRelay"
 EXTENSION_RELAY_FEATURE = "acp-extension-relay-v1"
+MAX_PROMPT_ACP_META_BYTES = 8 * 1024
+MAX_PROMPT_ACP_META_DEPTH = 32
+RESERVED_OMNIGENT_NAMESPACE = "ai.omnigent"
 RELAY_KILL_SWITCH_ENV = "OMNIGENT_ACP_EXTENSION_RELAY"
 ACP_SESSION_SETTINGS_HEADER = "X-Omnigent-Acp-Session-Settings"
 
@@ -113,16 +116,71 @@ def filter_meta(meta: object, namespaces: Iterable[str]) -> dict[str, Any] | Non
     return filtered or None
 
 
+def _is_reserved_omnigent_key(key: str) -> bool:
+    return key == RESERVED_OMNIGENT_NAMESPACE or key.startswith(RESERVED_OMNIGENT_NAMESPACE + "/")
+
+
+def _check_json_depth(root: object, max_depth: int) -> None:
+    """Iteratively reject container nesting deeper than *max_depth*."""
+    stack: list[tuple[object, int]] = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"acp_meta exceeds maximum nesting depth of {max_depth}")
+        if isinstance(node, dict):
+            for value in node.values():
+                if isinstance(value, dict | list | tuple):
+                    stack.append((value, depth + 1))
+        elif isinstance(node, list | tuple):
+            for value in node:
+                if isinstance(value, dict | list | tuple):
+                    stack.append((value, depth + 1))
+
+
+def validate_prompt_acp_meta(raw: object) -> dict[str, Any] | None:
+    """Validate optional user-message ``acp_meta`` against size and nesting caps."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("acp_meta must be a JSON object")
+    if not all(isinstance(key, str) for key in raw):
+        raise ValueError("acp_meta keys must be strings")
+    _check_json_depth(raw, MAX_PROMPT_ACP_META_DEPTH)
+    try:
+        encoded = json.dumps(
+            raw, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"acp_meta must be valid JSON: {exc}") from exc
+    if len(encoded) > MAX_PROMPT_ACP_META_BYTES:
+        raise ValueError(f"acp_meta exceeds {MAX_PROMPT_ACP_META_BYTES} bytes of canonical JSON")
+    return raw
+
+
 def merge_prompt_meta(
     base: dict[str, Any], client_meta: object, namespaces: Iterable[str]
 ) -> dict[str, Any]:
     """Merge namespace-filtered *client_meta* under *base* (Omnigent keys win)."""
-    merged: dict[str, Any] = {}
+    merged: dict[str, Any] = dict(base)
     filtered = filter_meta(client_meta, namespaces)
     if filtered:
-        merged.update(filtered)
-    merged.update(base)
+        for key, value in filtered.items():
+            if not _is_reserved_omnigent_key(key) and key not in base:
+                merged[key] = value
     return merged
+
+
+def build_prompt_meta(
+    base: dict[str, Any],
+    messages: Sequence[Any],
+    grants: Iterable[NamespaceGrant],
+) -> dict[str, Any]:
+    """Build opted-session ``session/prompt`` ``_meta`` from the initiating user message."""
+    last = messages[-1] if messages else None
+    client_meta = (
+        last.get("acp_meta") if isinstance(last, Mapping) and last.get("role") == "user" else None
+    )
+    return merge_prompt_meta(base, client_meta, (grant.namespace for grant in grants))
 
 
 def host_report(agents: Iterable[AcpAgentEntry]) -> dict[str, list[str]] | None:
