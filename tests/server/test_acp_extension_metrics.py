@@ -18,6 +18,7 @@ from omnigent.acp_extensions import NamespaceGrant, apply_observation_patch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_extension_relay import ExtensionRelay
 from omnigent.inner.acp_standard_subagents import acp_standard_report_source_id
+from omnigent.runner.acp_elicitation_ledger import AcpElicitationLedger
 from omnigent.runtime import pending_elicitations
 from omnigent.server.acp_extension_metrics import (
     B10_TURN_FAILURE_CODES,
@@ -635,6 +636,40 @@ def test_elicitation_opened_and_settled_counters_and_dedup(
     )
     assert metrics_harness.count(ELICITATION_OPENED_COUNTER_NAME) == 9
     assert metrics_harness.count(ELICITATION_RESOLVED_COUNTER_NAME, outcome="accept") == 1
+
+
+def test_elicitation_reconnect_ledger_republish_does_not_double_count(
+    metrics_harness: _MetricsHarness,
+) -> None:
+    conv_id = "conv_elicit_reconnect"
+    ledger = AcpElicitationLedger()
+    req_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_acp_reconnect_1",
+        "params": {"mode": "form", "message": "Approve?"},
+    }
+
+    # Initial runner publish populates both ledger and server pending index.
+    ledger.observe(conv_id, req_event)
+    pending_elicitations.record_publish(conv_id, req_event)
+    assert metrics_harness.count(ELICITATION_OPENED_COUNTER_NAME) == 1
+
+    # Tunnel reconnect replays pending cards verbatim; opened must not double-count.
+    republished = ledger.republish(pending_elicitations.record_publish)
+    assert republished == 1
+    assert metrics_harness.count(ELICITATION_OPENED_COUNTER_NAME) == 1
+
+    # 24h max-wait expiration settles with reason="unanswered" once and clears the ledger.
+    resolved_event = {
+        "type": "response.elicitation_resolved",
+        "elicitation_id": "elicit_acp_reconnect_1",
+        "action": "cancel",
+        "reason": "unanswered",
+    }
+    ledger.observe(conv_id, resolved_event)
+    pending_elicitations.record_publish(conv_id, resolved_event)
+    assert ledger.pending(conv_id) == []
+    assert metrics_harness.count(ELICITATION_RESOLVED_COUNTER_NAME, outcome="unanswered") == 1
 
 
 @pytest.mark.asyncio
