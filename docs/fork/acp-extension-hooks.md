@@ -14,15 +14,17 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | File | Budget | Tags | Anchors / Features |
 |---|---:|---:|---|
 | `omnigent/db/db_models.py` | 10 | 1 | `SqlHost.acp_extensions` (`host-report`) |
+| `omnigent/entities/conversation.py` | 15 | 2 | `MessageData.acp_meta` + 8 KiB canonical JSON validator (`prompt-meta`) |
 | `omnigent/errors.py` | 25 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 25 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 320 | 27 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), root text delta identity (`message-identity`) |
+| `omnigent/inner/acp_executor.py` | 320 | 28 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/inner/executor.py` | 10 | 2 | `TextChunk.message_id` and `TextChunk.meta` additive defaults (`message-identity`) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
-| `omnigent/runner/app.py` | 60 | 13 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery (`session-settings`) |
-| `omnigent/runtime/harnesses/_executor_adapter.py` | 100 | 8 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), `OutputTextDeltaEvent` identity passthrough (`message-identity`) |
+| `omnigent/runner/app.py` | 60 | 14 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery (`session-settings`), `_history_message_from_body` `acp_meta` passthrough (`prompt-meta`) |
+| `omnigent/runner/session_history.py` | 15 | 1 | `_convert_raw_items_to_input` `acp_meta` passthrough on reload/retry (`prompt-meta`) |
+| `omnigent/runtime/harnesses/_executor_adapter.py` | 100 | 9 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), `OutputTextDeltaEvent` identity passthrough (`message-identity`), initiating user `acp_meta` passthrough (`prompt-meta`) |
 | `omnigent/runtime/harnesses/_scaffold.py` | 80 | 2 | `MessageEvent.to_create_request` private keys (`session-settings`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 15 | 1 | `SessionReportJournal.has_bound_epoch` (`continuity`) |
 | `omnigent/runtime/inflight_text.py` | 35 | 7 | Route ACP vs legacy index-less deltas and replay ordered identity segments (`message-identity`) |
@@ -36,7 +38,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/server/routes/sessions/routes_core.py` | 15 | 4 | JSON/multipart create 400 validation mapping and atomic persistence (`session-settings`) |
 | `omnigent/server/routes/sessions/routes_events.py` | 25 | 0 | (reserved for I3/I5) |
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
-| `omnigent/server/schemas.py` | 100 | 9 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `OutputTextDeltaEvent.acp_meta` (`message-identity`) |
+| `omnigent/server/schemas.py` | 100 | 10 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` (`prompt-meta`) |
 | `omnigent/stores/conversation_store/__init__.py` | 20 | 3 | `get_acp_session_settings` and atomic create `acp_session_settings` base hooks (`session-settings`) |
 | `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 12 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |
