@@ -218,6 +218,34 @@ def _error_items(client: httpx.Client, session_id: str) -> list[dict[str, Any]]:
     return [item for item in resp.json().get("data", []) if item.get("type") == "error"]
 
 
+def _wait_for_error_code(
+    client: httpx.Client,
+    session_id: str,
+    expected_code: str,
+    *,
+    baseline_count: int = 0,
+    timeout_s: float = 45.0,
+) -> list[dict[str, Any]]:
+    """Wait for an error item matching *expected_code*, failing fast on unexpected errors."""
+    matched: list[dict[str, Any]] = []
+
+    def _check() -> bool:
+        errors = _error_items(client, session_id)
+        new_errors = errors[baseline_count:]
+        if not new_errors:
+            return False
+        if any(err.get("code") == expected_code for err in new_errors):
+            matched.extend(new_errors)
+            return True
+        raise AssertionError(
+            f"Expected error code {expected_code!r} for session {session_id}, "
+            f"got unexpected error item(s): {new_errors!r}"
+        )
+
+    poll_until(_check, timeout_s=timeout_s, interval_s=0.1)
+    return matched
+
+
 def _assistant_texts(client: httpx.Client, session_id: str) -> list[str]:
     resp = client.get(f"/v1/sessions/{session_id}/items", timeout=10.0)
     resp.raise_for_status()
@@ -689,14 +717,14 @@ def test_acp_extension_killed_agent_fails_next_turn_with_session_lost(
             os.kill(agent_pid, signal.SIGKILL)
             _wait_pid_exit(agent_pid, timeout_s=10.0)
 
+            baseline_errors = len(_error_items(client, session_id))
             send_user_text(client, session_id=session_id, text="turn 2 after kill")
-            poll_until(
-                lambda: any(
-                    err.get("code") == "acp_extension_session_lost"
-                    for err in _error_items(client, session_id)
-                ),
+            _wait_for_error_code(
+                client,
+                session_id,
+                "acp_extension_session_lost",
+                baseline_count=baseline_errors,
                 timeout_s=45.0,
-                interval_s=0.1,
             )
             assert len(files.wire_log.requests_by_method("session/new")) == 1
 
