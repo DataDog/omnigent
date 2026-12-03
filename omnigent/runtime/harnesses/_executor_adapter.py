@@ -1055,14 +1055,22 @@ class ExecutorAdapter(HarnessApp):
         Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
         generation stops even when the run loop is blocked awaiting the first token.
         """
-        if self._in_flight and self._executor is not None:
-            try:
-                await self._executor.interrupt_session(self._session_key)
-            except Exception:
-                if self._in_flight:
-                    await super()._handle_interrupt_event()
-                raise
-        return await super()._handle_interrupt_event()
+        if not self._in_flight or self._executor is None:
+            return await super()._handle_interrupt_event()
+        targets = tuple(self._in_flight.items())
+        target_ctxs = {ctx for _, ctx in targets}
+        try:
+            await self._executor.interrupt_session(self._session_key)
+        finally:
+            for response_id, ctx in targets:
+                if self._in_flight.get(response_id) is ctx:
+                    ctx.cancelled.set()
+                    ctx._cancel_pending()
+            if self._active_turn_ctx in target_ctxs:
+                async with self._lock:
+                    if self._active_turn_ctx in target_ctxs:
+                        self._active_turn_ctx = None
+        return Response(status_code=204)
 
     async def _prepare_turn_retry(self) -> bool:
         """Wait for confirmed teardown without cancelling the background reap."""
