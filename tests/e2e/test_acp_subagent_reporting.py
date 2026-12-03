@@ -1075,7 +1075,7 @@ def test_unanswered_child_approval_uses_trusted_timeout_without_interrupting_par
     (probe / "hold-parent-response").touch()
     (probe / "hostile-approval-timeout").touch()
     config_home = tmp_path / "runner-config"
-    acp_name = _write_acp_config(config_home, probe)
+    acp_name = _write_acp_config(config_home, probe, runner_idle_timeout_s=60.0)
     env = {"OMNIGENT_AUTH_PROVIDER": "header", "OMNIGENT_AUTH_ENABLED": "0"}
     with server_runner(
         tmp_path / "stack",
