@@ -5064,6 +5064,9 @@ class ElicitationRequestParams(BaseModel):
         this elicitation, e.g. ``"conv_child123"``. Present when a
         child/sub-agent prompt is mirrored into an ancestor stream;
         ``None`` means resolve against the current session.
+    :param acp: Optional ACP-originated elicitation metadata carrying
+        filtered extension ``_meta`` entries and diagnostic routing
+        fields (``diag``). Present only on ACP form elicitations.
     """
 
     mode: Literal["form", "url"] = "form"
@@ -5077,6 +5080,7 @@ class ElicitationRequestParams(BaseModel):
     policy_name: str | None = None
     content_preview: str | None = None
     target_session_id: str | None = None
+    acp: dict[str, Any] | None = None
 
     # MCP's ElicitRequestParams uses ``extra="allow"``; mirror
     # that here so MCP-shaped passthrough (an MCP server's
@@ -5188,17 +5192,17 @@ class ElicitationResolvedEvent(_SSEEventBase):
         that predates verdict carriage — so consumers can say "no
         verdict was recorded" rather than guessing one.
     :param reason: Why a verdict-less resolution happened, when
-        known. ``"unanswered"``: the hook stopped waiting (a severed
-        poll never re-parked, the ask timed out) before anyone
-        answered, so the prompt is gone rather than decided and the
-        UI can say so instead of implying it was resolved elsewhere.
-        ``None`` when a verdict is present or the reason is unknown.
+        known. ``"unanswered"``: the hook stopped waiting before
+        anyone answered; ``"withdrawn"``: the agent cancelled its
+        pending request; ``"agent_gone"``: the turn aborted or the
+        agent process exited. ``None`` when a verdict is present or
+        the reason is omitted (e.g. an interrupt).
     """
 
     type: Literal["response.elicitation_resolved"]
     elicitation_id: str
     action: Literal["accept", "decline", "cancel"] | None = None
-    reason: Literal["unanswered"] | None = None
+    reason: Literal["unanswered", "withdrawn", "agent_gone"] | None = None
 
 
 class PolicyDeniedEvent(_SSEEventBase):

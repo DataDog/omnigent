@@ -1562,6 +1562,8 @@ class ExecutorAdapter(HarnessApp):
         self,
         elicitation_id: str,
         params: ElicitationRequestParams,
+        *,
+        hold_absolute: bool = False,
     ) -> ElicitationResult:
         """Forward a form without treating a decline as turn cancellation."""
         ctx = self._callback_context()
@@ -1571,6 +1573,8 @@ class ExecutorAdapter(HarnessApp):
             )
             return ElicitationResult(action="cancel")
 
+        if hold_absolute:
+            return await ctx.elicit(elicitation_id, params, hold_absolute=True)
         return await ctx.elicit(elicitation_id, params)
 
     async def _stable_ask_question_handler(
