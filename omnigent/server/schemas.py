@@ -46,6 +46,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import AcpSessionMessage, StartupInputOptions
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.acp_session_settings import omit_unset_acp_field
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -5064,9 +5065,7 @@ class ElicitationRequestParams(BaseModel):
         this elicitation, e.g. ``"conv_child123"``. Present when a
         child/sub-agent prompt is mirrored into an ancestor stream;
         ``None`` means resolve against the current session.
-    :param acp: Optional ACP-originated elicitation metadata carrying
-        filtered extension ``_meta`` entries and diagnostic routing
-        fields (``diag``). Present only on ACP form elicitations.
+    :param acp: Optional ACP-originated elicitation metadata.
     """
 
     mode: Literal["form", "url"] = "form"
@@ -5088,13 +5087,7 @@ class ElicitationRequestParams(BaseModel):
     # preserves any fields the MCP server added.
     model_config = ConfigDict(extra="allow")
 
-    @model_serializer(mode="wrap")
-    def _omit_unset_acp(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Drop ``acp`` when unset so legacy elicitation payloads stay byte-identical."""
-        data = handler(self)
-        if self.acp is None:
-            data.pop("acp", None)
-        return data
+    _omit_unset_acp = model_serializer(mode="wrap")(omit_unset_acp_field)
 
 
 class ElicitationRequestEvent(_SSEEventBase):

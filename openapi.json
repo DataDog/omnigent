@@ -2449,22 +2449,22 @@
               }
             ],
             "default": null,
-            "description": "Optional ACP-originated elicitation metadata carrying filtered extension `_meta` entries and diagnostic routing fields (`diag`). Present only on ACP form elicitations.",
+            "description": "Optional ACP-originated elicitation metadata.",
             "title": "Acp"
           },
           "content_preview": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Truncated preview of the underlying request payload (\u22641024 chars in current AP), for the consumer's renderer.",
-            "title": "Content Preview"
-          },
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Truncated preview of the underlying request payload (\u22641024 chars in current AP), for the consumer's renderer.",
+          "title": "Content Preview"
+        },
           "message": {
             "description": "Human-readable prompt the consumer renders, e.g. `\"Approve running 'rm -rf /tmp/cache'?\"`.",
             "title": "Message",
