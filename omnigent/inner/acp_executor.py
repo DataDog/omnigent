@@ -64,6 +64,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
+from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
@@ -512,6 +513,8 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
 
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
+
+    set_desired_config_options, request_config_option = _acp_cfg.METHODS  # acp-ext: config-options
 
     def __init__(
         self,
@@ -1246,6 +1249,8 @@ class AcpExecutor(Executor):
             )
             return True
 
+        if self._observation_enabled and await _acp_cfg.on_update(self, message):
+            return False  # acp-ext: config-options
         if not self._standard_subagents_enabled:
             return False
         self._require_standard_report_channel()
@@ -2558,6 +2563,7 @@ class AcpExecutor(Executor):
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
+        await _acp_cfg.after_session_new(self, result)  # acp-ext: config-options
         self._initial_model = self._active_model
         return self._session_id
 
@@ -3443,6 +3449,7 @@ class AcpExecutor(Executor):
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
         self._noted_config_option_updates.clear()
+        _acp_cfg.reset(self)  # acp-ext: config-options
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
@@ -3626,6 +3633,19 @@ class AcpExecutor(Executor):
         self._active_model = current
         return current
 
+    async def _send_set_config_option(
+        self, session_id: str, config_id: str, value: str
+    ) -> _AcpJsonObject:
+        """Send an ACP ``session/set_config_option`` RPC and return the raw response."""
+        return await self._rpc(
+            _AGENT_METHOD_SET_CONFIG_OPTION,
+            {
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": value,
+            },
+        )
+
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
@@ -3682,13 +3702,10 @@ class AcpExecutor(Executor):
             )
             return
 
-        response = await self._rpc(
-            _AGENT_METHOD_SET_CONFIG_OPTION,
-            {
-                "sessionId": session_id,
-                "configId": self._model_config_option_id or _CONFIG_OPTION_MODEL,
-                "value": model,
-            },
+        response = await self._send_set_config_option(
+            session_id,
+            self._model_config_option_id or _CONFIG_OPTION_MODEL,
+            model,
         )
         if "error" in response:
             if available:
@@ -3716,6 +3733,7 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else None
         )
+        await _acp_cfg.after_model_override(self, session_id, result)  # acp-ext: config-options
         if echoed_model is None:
             self._active_model = model
         elif available and echoed_model != model:

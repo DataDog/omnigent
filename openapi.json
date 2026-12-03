@@ -1,6 +1,18 @@
 {
   "components": {
     "schemas": {
+      "AcpConfigOptionUpdateResponse": {
+        "description": "Acknowledgement for a queued ACP session config option change.",
+        "properties": {
+          "queued": {
+            "default": true,
+            "title": "Queued",
+            "type": "boolean"
+          }
+        },
+        "title": "AcpConfigOptionUpdateResponse",
+        "type": "object"
+      },
       "AcpSessionMessage": {
         "description": "Structured ACP session-message direction and validated conversation links.\n\nACP session ids and message ids are native protocol identifiers. The\nconversation ids are added only after the server resolves a participant\nthrough its validated association registry.",
         "properties": {
@@ -7197,6 +7209,7 @@
             "response.reasoning_text.delta": "#/components/schemas/ReasoningTextDeltaEvent",
             "response.retry": "#/components/schemas/RetryEvent",
             "session.acp_extension": "#/components/schemas/SessionAcpExtensionEvent",
+            "session.acp_config_options": "#/components/schemas/SessionAcpConfigOptionsEvent",
             "session.agent_changed": "#/components/schemas/SessionAgentChangedEvent",
             "session.background_tasks": "#/components/schemas/SessionBackgroundTasksEvent",
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
@@ -7278,6 +7291,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionModelOptionsEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionAcpConfigOptionsEvent"
           },
           {
             "$ref": "#/components/schemas/SessionInputConsumedEvent"
@@ -7462,6 +7478,80 @@
           "value"
         ],
         "title": "SessionAcpExtensionEvent",
+        "type": "object"
+      },
+      "SessionAcpConfigOptionsEvent": {
+        "description": "Live ACP session config options update for ACP-observed sessions.\n\nCategory: **transient** (SSE-only, not client-postable).",
+        "properties": {
+          "config_options": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Config Options",
+            "type": "array"
+          },
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "results": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "enum": [
+                    "applied",
+                    "already_set",
+                    "unknown_option",
+                    "unknown_value",
+                    "rejected"
+                  ],
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Results"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "source": {
+            "enum": [
+              "session_new",
+              "set_config_option",
+              "agent_update"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.acp_config_options",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "source",
+          "config_options"
+        ],
+        "title": "SessionAcpConfigOptionsEvent",
         "type": "object"
       },
       "SessionAgentChangedEvent": {
@@ -18271,6 +18361,75 @@
           }
         },
         "summary": "Update Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/acp/config_options": {
+      "post": {
+        "description": "Queue an ACP session config option change for an observed session.",
+        "operationId": "set_acp_config_option_v1_sessions__session_id__acp_config_options_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "Request payload for updating one ACP session config option.",
+                "properties": {
+                  "config_id": {
+                    "title": "Config Id",
+                    "type": "string"
+                  },
+                  "value": {
+                    "title": "Value",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "config_id",
+                  "value"
+                ],
+                "title": "AcpConfigOptionUpdateRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcpConfigOptionUpdateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Acp Config Option",
         "tags": [
           "sessions"
         ]
