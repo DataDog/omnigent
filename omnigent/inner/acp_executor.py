@@ -64,8 +64,8 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
-from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
+from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
