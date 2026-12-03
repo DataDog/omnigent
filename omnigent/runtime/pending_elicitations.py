@@ -156,9 +156,14 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             return
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
+            is_new = elicitation_id not in ids
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             count = len(ids)
+        if is_new and elicitation_id.startswith("elicit_acp_"):  # acp-ext: metrics
+            from omnigent.server.acp_extension_metrics import record_elicitation_opened
+
+            record_elicitation_opened(elicitation_id)
         _notify_count_hook(conversation_id, count)
         _notify_observer(conversation_id, event)
         return
@@ -177,6 +182,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
                     "unanswered" if event.get("reason") == "unanswered" else "confirmed"
                 )
         resolve(conversation_id, elicitation_id)
+        if pending and elicitation_id.startswith("elicit_acp_"):  # acp-ext: metrics
+            from omnigent.server.acp_extension_metrics import record_elicitation_settled
+
+            record_elicitation_settled(elicitation_id, event)
         _notify_observer(conversation_id, event)
 
 
