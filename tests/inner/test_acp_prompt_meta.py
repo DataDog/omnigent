@@ -16,7 +16,11 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 import omnigent.server.routes.sessions.routes_events as routes_events_mod
-from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE, MAX_PROMPT_ACP_META_BYTES
+from omnigent.acp_extensions import (
+    EXTENSION_RELAY_FEATURE,
+    MAX_PROMPT_ACP_META_BYTES,
+    MAX_PROMPT_ACP_META_DEPTH,
+)
 from omnigent.entities import NewConversationItem
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
@@ -29,39 +33,20 @@ from omnigent.runtime.harnesses._executor_adapter import _extract_role_keyed_mes
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.inner.test_acp_extension_offer import _SCRIPTED_AGENT
 
-_SCRIPTED_PROMPT_RECORDING_AGENT = r"""
-import json, sys
-
-record_path = sys.argv[1]
-for line in sys.stdin:
-    with open(record_path, "a", encoding="utf-8") as handle:
-        handle.write(line)
-    msg = json.loads(line)
-    method = msg.get("method")
-    def send(payload):
-        print(json.dumps(payload), flush=True)
-    if method == "initialize":
-        caps = {"_meta": {"com.example/demo": {"version": 1, "features": []}}}
-        send(
-            {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "result": {"protocolVersion": 1, "agentCapabilities": caps},
-            }
-        )
-    elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s-prompt-meta"}})
-    elif method == "session/prompt":
-        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
-"""
+_EXPECTED_NON_OPTED_I6_PROMPT_LINE = (
+    '{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": '
+    '{"sessionId": "ext-s1", "prompt": [{"type": "text", "text": "hello"}], '
+    '"_meta": {"ai.omnigent/inputItemId": "item_plain"}}}'
+)
 
 
-def _agent_cmd(tmp_path: Path, tag: str) -> tuple[str, Path]:
+def _agent_cmd(tmp_path: Path, tag: str, *, mode: str = "ack") -> tuple[str, Path]:
     script = tmp_path / f"agent_{tag}.py"
-    script.write_text(_SCRIPTED_PROMPT_RECORDING_AGENT, encoding="utf-8")
+    script.write_text(_SCRIPTED_AGENT, encoding="utf-8")
     record = tmp_path / f"wire_{tag}.ndjson"
-    return shlex.join([sys.executable, str(script), str(record)]), record
+    return shlex.join([sys.executable, str(script), str(record), mode]), record
 
 
 def _prompt_wire_lines(record: Path) -> list[str]:
@@ -199,9 +184,10 @@ async def test_non_opted_session_prompt_frame_is_byte_identical(tmp_path: Path) 
         opted=(),
     )
 
+    assert baseline_line == _EXPECTED_NON_OPTED_I6_PROMPT_LINE
     assert baseline_frame["params"]["_meta"] == {"ai.omnigent/inputItemId": "item_plain"}
-    assert ignored_line == baseline_line
-    assert host_allowed_unopted_line == baseline_line
+    assert ignored_line == _EXPECTED_NON_OPTED_I6_PROMPT_LINE
+    assert host_allowed_unopted_line == _EXPECTED_NON_OPTED_I6_PROMPT_LINE
 
 
 def test_adapter_attaches_acp_meta_only_to_initiating_user_message() -> None:
@@ -399,3 +385,129 @@ def test_events_route_persists_valid_acp_meta_and_rejects_oversized_with_400(
     assert stored_items[0].data.acp_meta == valid_meta
     assert len(forwarded_bodies) == 1
     assert forwarded_bodies[0]["acp_meta"] == valid_meta
+
+
+def _nested_lists(levels: int) -> Any:
+    value: Any = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_events_route_enforces_depth_limit_and_preserves_history_and_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Over-deep acp_meta returns 400; at-limit acp_meta survives POST, GET items, and retry."""
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'depth_route.db'}")
+    conv = store.create_conversation(title="depth route test")
+    forwarded_bodies: list[dict[str, Any]] = []
+
+    def _capture_runner(request: httpx.Request) -> httpx.Response:
+        forwarded_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"queued": True})
+
+    runner_client = httpx.AsyncClient(
+        base_url="http://runner",
+        transport=httpx.MockTransport(_capture_runner),
+    )
+    monkeypatch.setattr(
+        routes_events_mod, "_get_runner_client", AsyncMock(return_value=runner_client)
+    )
+    monkeypatch.setattr(
+        routes_events_mod, "_ensure_runner_relay_ready", AsyncMock(return_value=None)
+    )
+    client = _make_events_client(store)
+
+    # Over-depth payloads (both 260 levels and limit + 1) fail with 400 INVALID_INPUT.
+    for bad_levels in (MAX_PROMPT_ACP_META_DEPTH, 260):
+        bad_resp = client.post(
+            f"/sessions/{conv.id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [],
+                    "acp_meta": {"com.example/demo/deep": _nested_lists(bad_levels)},
+                },
+            },
+        )
+        assert bad_resp.status_code == 400
+        assert bad_resp.json()["error"]["code"] == ErrorCode.INVALID_INPUT
+    assert store.list_items(conv.id).data == []
+
+    # Payload at exact MAX_PROMPT_ACP_META_DEPTH succeeds on POST, GET items, and retry.
+    at_limit_meta = {"com.example/demo/deep": _nested_lists(MAX_PROMPT_ACP_META_DEPTH - 1)}
+    payload = {
+        "type": "message",
+        "data": {
+            "role": "user",
+            "content": [],
+            "stable_id": "a" * 32,
+            "acp_meta": at_limit_meta,
+        },
+    }
+    post_resp = client.post(f"/sessions/{conv.id}/events", json=payload)
+    assert post_resp.status_code == 202
+    assert post_resp.json()["item_id"] == "a" * 32
+
+    items_resp = client.get(f"/sessions/{conv.id}/items")
+    assert items_resp.status_code == 200
+    items_data = items_resp.json()["data"]
+    assert len(items_data) == 1
+    assert items_data[0]["id"] == "a" * 32
+    assert items_data[0]["acp_meta"] == at_limit_meta
+
+    retry_resp = client.post(f"/sessions/{conv.id}/events", json=payload)
+    assert retry_resp.status_code == 202
+    assert retry_resp.json()["item_id"] == "a" * 32
+    assert len(store.list_items(conv.id).data) == 1
+    assert len(forwarded_bodies) == 2
+
+
+def test_events_route_allows_opaque_framework_notice_shape_in_acp_meta_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opaque acp_meta may contain _omnigent_framework_notice; message content still rejects it."""
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'notice_route.db'}")
+    conv = store.create_conversation(title="notice route test")
+    runner_client = httpx.AsyncClient(
+        base_url="http://runner",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"queued": True})),
+    )
+    monkeypatch.setattr(
+        routes_events_mod, "_get_runner_client", AsyncMock(return_value=runner_client)
+    )
+    monkeypatch.setattr(
+        routes_events_mod, "_ensure_runner_relay_ready", AsyncMock(return_value=None)
+    )
+    client = _make_events_client(store)
+
+    # Opaque value inside user acp_meta is accepted (202) and persisted verbatim.
+    opaque_meta = {"com.example/demo/key": {"type": "_omnigent_framework_notice"}}
+    ok_resp = client.post(
+        f"/sessions/{conv.id}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [], "acp_meta": opaque_meta},
+        },
+    )
+    assert ok_resp.status_code == 202
+    stored = store.list_items(conv.id).data
+    assert len(stored) == 1
+    assert isinstance(stored[0].data, MessageData)
+    assert stored[0].data.acp_meta == opaque_meta
+
+    # The same block inside message content is still rejected (422).
+    bad_content_resp = client.post(
+        f"/sessions/{conv.id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "_omnigent_framework_notice"}],
+            },
+        },
+    )
+    assert bad_content_resp.status_code == 422
