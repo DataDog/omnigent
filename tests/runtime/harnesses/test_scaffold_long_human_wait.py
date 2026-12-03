@@ -191,13 +191,15 @@ async def test_absolute_ceiling_held_for_long_wait(
             "elicit_acp_long", ElicitationResult(action="accept", content={"ok": True})
         )
         assert resolved
+        await _yield_until(task.done)
+        assert task.done()
         await task
         assert app.results == [ElicitationResult(action="accept", content={"ok": True})]
         assert ctx._long_human_waits == 0
     finally:
         if not task.done():
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -221,13 +223,15 @@ async def test_absolute_ceiling_still_applies_without_hold(
         assert not task.done()
 
         await clock.advance(5.0)
+        await _yield_until(task.done)
+        assert task.done()
         with pytest.raises(RuntimeError, match="absolute watchdog"):
             await task
         assert ctx._long_human_waits == 0
     finally:
         if not task.done():
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -270,12 +274,66 @@ async def test_early_held_wait_does_not_shorten_absolute_ceiling(
 
         # Reaching t=30s trips the original absolute ceiling.
         await clock.advance(4.0)
+        await _yield_until(task.done)
+        assert task.done()
         with pytest.raises(RuntimeError, match="absolute watchdog"):
             await task
     finally:
         if not task.done():
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_disabled_absolute_watchdog_stays_disabled_after_held_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With _TURN_ABSOLUTE_TIMEOUT_S=0, a held wait must not arm the disabled absolute cap."""
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+    clock = _VirtualClock(asyncio.get_running_loop(), monkeypatch)
+    app = _SequenceElicitHarness(
+        [
+            ("elicit_acp_brief", True),
+            ("elicit_plain_after", False),
+        ]
+    )
+    ctx = TurnContext(
+        "resp_disabled_cap",
+        asyncio.Queue(),
+        asyncio.Event(),
+        on_acp_elicitation_settled=app._record_settled_acp_elicitation,
+    )
+    app._in_flight["resp_disabled_cap"] = ctx
+    task = asyncio.create_task(app._guarded_run_turn(_request(), ctx))
+    try:
+        await _yield_until(lambda: "elicit_acp_brief" in ctx._pending_elicitations)
+        await clock.advance(1.0)
+        ctx.emit(_heartbeat())
+        assert ctx._complete_elicitation("elicit_acp_brief", ElicitationResult(action="accept"))
+
+        await _yield_until(lambda: "elicit_plain_after" in ctx._pending_elicitations)
+        assert ctx._long_human_waits == 0
+
+        # Advance 50s (far past idle=10s) with heartbeats: disabled absolute cap must not fire.
+        for _ in range(10):
+            await clock.advance(5.0)
+            ctx.emit(_heartbeat())
+        assert not task.done(), "held wait must not re-arm a disabled absolute watchdog"
+
+        assert ctx._complete_elicitation("elicit_plain_after", ElicitationResult(action="accept"))
+        await _yield_until(task.done)
+        assert task.done()
+        await task
+        assert app.results == [
+            ElicitationResult(action="accept"),
+            ElicitationResult(action="accept"),
+        ]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _drain_resolved_event(queue: asyncio.Queue[Any]) -> ElicitationResolvedEvent:
