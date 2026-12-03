@@ -776,13 +776,30 @@ def test_acp_extension_turn_interrupt_sends_session_cancel_and_recovers(
                 )
                 assert interrupt_resp.status_code == 202, interrupt_resp.text
 
-                poll_until(cancel_marker.exists, timeout_s=20.0, interval_s=0.05)
-                assert cancel_marker.read_text(encoding="utf-8") == "cancelled"
+                poll_until(
+                    lambda: (
+                        cancel_marker.exists()
+                        and cancel_marker.read_text(encoding="utf-8") == "cancelled"
+                    ),
+                    timeout_s=20.0,
+                    interval_s=0.05,
+                )
 
                 sse.wait_for(
-                    lambda ev: ev.get("type") in {"session.interrupted", "response.incomplete"},
+                    lambda ev: (
+                        ev.get("type") == "session.interrupted"
+                        or (
+                            ev.get("type") == "response.incomplete"
+                            and (
+                                ((ev.get("response") or {}).get("incomplete_details") or {}).get(
+                                    "reason"
+                                )
+                                == "user_interrupt"
+                            )
+                        )
+                    ),
                     timeout_s=30.0,
-                    desc="turn 1 interrupted SSE event",
+                    desc="turn 1 user_interrupt SSE event",
                 )
                 _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
 
@@ -816,4 +833,311 @@ def test_acp_extension_turn_interrupt_sends_session_cancel_and_recovers(
                 )
                 _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
                 assert any("recovered-turn-2" in t for t in _assistant_texts(client, session_id))
+                assert len(files.wire_log.requests_by_method("session/new")) == 1
+
+
+def test_acp_extension_elicitation_card_resolve_and_duplicate_409(
+    acp_e2e_server: str, tmp_path: Path
+) -> None:
+    """Form elicitation surfaces filtered _meta card, delivers answer on wire, and 409s repeats."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    prompt_meta_key = f"{_NS}/prompt"
+    prompt_meta_val = {"v": 1, "promptId": "p_401", "gate": "plan"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "decision": {
+                "type": "string",
+                "oneOf": [
+                    {"const": "approve", "title": "Approve"},
+                    {"const": "revise", "title": "Revise"},
+                ],
+            }
+        },
+        "required": ["decision"],
+    }
+
+    files = write_scripted_agent_spec(
+        tmp_path / "agent",
+        name="elicit",
+        spec={
+            "session_id": "acp-elicit-e2e-1",
+            "initialize": {"auto_ack_extensions": True},
+            "turns": [
+                [
+                    {
+                        "op": "elicitation",
+                        "id": 401,
+                        "message": "Approve the proposed change?",
+                        "requested_schema": schema,
+                        "meta": {
+                            prompt_meta_key: prompt_meta_val,
+                            "com.other/foreign/key": {"drop": True},
+                        },
+                    },
+                    {"op": "wait_replies", "ids": [401]},
+                    {"op": "echo_reply", "id": 401, "prefix": "elicit-answer="},
+                    {"op": "done", "stop_reason": "end_turn"},
+                ]
+            ],
+        },
+    )
+    host_config = {
+        "acp": {
+            "agents": [
+                {
+                    "name": "Elicit",
+                    "command": files.command,
+                    "acp_extensions": [_NS_V1],
+                    "standard_subagents": False,
+                    "omnigent_mcp": False,
+                }
+            ]
+        }
+    }
+
+    with httpx.Client(base_url=acp_e2e_server, timeout=30.0, trust_env=False) as client:
+        agent_id = _install_user_acp_agent(
+            client, name=f"elicit-{uuid.uuid4().hex[:8]}", harness="acp:elicit"
+        )
+        with isolated_host(tmp_path / "host", acp_e2e_server, config=host_config) as host:
+            host.wait_online(client, timeout=30.0, poll_interval=0.2)
+            session_id = _create_host_session(
+                client,
+                agent_id=agent_id,
+                host_id=host.host_id,
+                workspace=workspace,
+                acp_extensions=[_NS_V1],
+            )
+            with _collect_sse(acp_e2e_server, session_id) as sse:
+                send_user_text(client, session_id=session_id, text="ask me")
+
+                req_ev = sse.wait_for(
+                    lambda ev: ev.get("type") == "response.elicitation_request",
+                    timeout_s=45.0,
+                    desc="response.elicitation_request for id=401",
+                )
+                elicitation_id = req_ev["elicitation_id"]
+                assert elicitation_id.startswith("elicit_acp_")
+                params = req_ev["params"]
+                assert params["mode"] == "form"
+                assert params["message"] == "Approve the proposed change?"
+                assert params["requestedSchema"] == schema
+                assert params["acp"]["_meta"] == {prompt_meta_key: prompt_meta_val}
+                assert params["acp"]["diag"]["requestId"] == 401
+
+                snap_pending = client.get(f"/v1/sessions/{session_id}", timeout=10.0).json()
+                pending_cards = snap_pending.get("pending_elicitations") or []
+                assert len(pending_cards) == 1
+                assert pending_cards[0]["elicitation_id"] == elicitation_id
+                assert pending_cards[0]["params"]["acp"]["_meta"] == {
+                    prompt_meta_key: prompt_meta_val
+                }
+
+                resolve_resp = client.post(
+                    f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+                    json={"action": "accept", "content": {"decision": "approve"}},
+                )
+                assert resolve_resp.status_code == 202, resolve_resp.text
+
+                sse.wait_for(
+                    lambda ev: ev.get("type") == "response.completed",
+                    timeout_s=45.0,
+                    desc="turn response.completed after elicitation resolve",
+                )
+                _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
+
+                by_id = files.wire_log.wait_for_response_ids_sync({401}, timeout=10.0)
+                assert by_id[401][0]["result"] == {
+                    "action": "accept",
+                    "content": {"decision": "approve"},
+                }
+                assert any(
+                    'elicit-answer={"action": "accept", "content": {"decision": "approve"}}' in t
+                    for t in _assistant_texts(client, session_id)
+                )
+                snap_after = client.get(f"/v1/sessions/{session_id}", timeout=10.0).json()
+                assert snap_after.get("pending_elicitations") == []
+
+                # Duplicate resolve hits the 409 tombstone.
+                dup_resp = client.post(
+                    f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+                    json={"action": "decline"},
+                )
+                assert dup_resp.status_code == 409, dup_resp.text
+                assert dup_resp.json()["error"]["code"] == "elicitation_already_resolved"
+
+
+def test_acp_extension_interrupt_c9_cancels_pending_elicitation_before_session_cancel(
+    acp_e2e_server: str, tmp_path: Path
+) -> None:
+    """C9: interrupting a turn with a pending elicitation settles it as cancel with no
+    leaked reason before session/cancel, ends as user_interrupt, and recovers on turn 2."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cancel_marker = tmp_path / "c9_cancel_ran.flag"
+
+    files = write_scripted_agent_spec(
+        tmp_path / "agent",
+        name="elicit-c9",
+        spec={
+            "session_id": "acp-c9-e2e-1",
+            "initialize": {"auto_ack_extensions": True},
+            "turns": [
+                [
+                    {
+                        "op": "elicitation",
+                        "id": 501,
+                        "message": "Hold for C9 interrupt",
+                        "requested_schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                        },
+                        "meta": {f"{_NS}/prompt": {"v": 1, "promptId": "p_501"}},
+                    },
+                    {"op": "wait_notification", "method": "session/cancel"},
+                ],
+                [
+                    {"op": "chunk", "text": "c9-recovered-turn-2"},
+                    {"op": "done", "stop_reason": "end_turn"},
+                ],
+            ],
+            "on_cancel": [
+                {"op": "touch_file", "path": str(cancel_marker), "content": "cancelled"},
+                {"op": "done", "stop_reason": "cancelled"},
+            ],
+        },
+    )
+    host_config = {
+        "acp": {
+            "agents": [
+                {
+                    "name": "Elicit C9",
+                    "command": files.command,
+                    "acp_extensions": [_NS_V1],
+                    "standard_subagents": False,
+                    "omnigent_mcp": False,
+                }
+            ]
+        }
+    }
+
+    with httpx.Client(base_url=acp_e2e_server, timeout=30.0, trust_env=False) as client:
+        agent_id = _install_user_acp_agent(
+            client, name=f"elicit-c9-{uuid.uuid4().hex[:8]}", harness="acp:elicit-c9"
+        )
+        with isolated_host(tmp_path / "host", acp_e2e_server, config=host_config) as host:
+            host.wait_online(client, timeout=30.0, poll_interval=0.2)
+            session_id = _create_host_session(
+                client,
+                agent_id=agent_id,
+                host_id=host.host_id,
+                workspace=workspace,
+                acp_extensions=[_NS_V1],
+            )
+            with _collect_sse(acp_e2e_server, session_id) as sse:
+                send_user_text(client, session_id=session_id, text="turn 1 hold on card")
+                req_ev = sse.wait_for(
+                    lambda ev: ev.get("type") == "response.elicitation_request",
+                    timeout_s=45.0,
+                    desc="response.elicitation_request for id=501",
+                )
+                elicitation_id = req_ev["elicitation_id"]
+                assert elicitation_id.startswith("elicit_acp_")
+
+                interrupt_resp = client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "interrupt"},
+                )
+                assert interrupt_resp.status_code == 202, interrupt_resp.text
+
+                poll_until(
+                    lambda: (
+                        cancel_marker.exists()
+                        and cancel_marker.read_text(encoding="utf-8") == "cancelled"
+                    ),
+                    timeout_s=20.0,
+                    interval_s=0.05,
+                )
+
+                resolved_ev = sse.wait_for(
+                    lambda ev: (
+                        ev.get("type") == "response.elicitation_resolved"
+                        and ev.get("elicitation_id") == elicitation_id
+                    ),
+                    timeout_s=30.0,
+                    desc="response.elicitation_resolved on interrupt",
+                )
+                assert resolved_ev.get("action") == "cancel"
+                assert resolved_ev.get("reason") is None
+
+                sse.wait_for(
+                    lambda ev: (
+                        ev.get("type") == "session.interrupted"
+                        or (
+                            ev.get("type") == "response.incomplete"
+                            and (
+                                ((ev.get("response") or {}).get("incomplete_details") or {}).get(
+                                    "reason"
+                                )
+                                == "user_interrupt"
+                            )
+                        )
+                    ),
+                    timeout_s=30.0,
+                    desc="turn 1 user_interrupt SSE event",
+                )
+                _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
+                snap_idle = client.get(f"/v1/sessions/{session_id}", timeout=10.0).json()
+                assert snap_idle.get("pending_elicitations") == []
+
+                # Verify C9 wire ordering: elicitation/create -> cancel reply ->
+                # session/cancel -> cancelled prompt response.
+                transcript = files.wire_log.transcript()
+                prompt1_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "in" and row.get("method") == "session/prompt"
+                )
+                prompt1_id = transcript[prompt1_idx]["id"]
+                elicit_req_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "out"
+                    and row.get("method") == "elicitation/create"
+                    and row.get("id") == 501
+                )
+                elicit_reply_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "in" and row.get("id") == 501
+                )
+                cancel_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "in" and row.get("method") == "session/cancel"
+                )
+                prompt1_resp_idx = next(
+                    i
+                    for i, row in enumerate(transcript)
+                    if row.get("_dir") == "out" and row.get("id") == prompt1_id
+                )
+                assert (
+                    prompt1_idx < elicit_req_idx < elicit_reply_idx < cancel_idx < prompt1_resp_idx
+                )
+                assert transcript[elicit_reply_idx]["result"] == {"action": "cancel"}
+                assert transcript[prompt1_resp_idx]["result"] == {"stopReason": "cancelled"}
+
+                # Session recovers cleanly on a subsequent turn in the same ACP epoch.
+                send_user_text(client, session_id=session_id, text="turn 2 after c9 interrupt")
+                sse.wait_for(
+                    lambda ev: ev.get("type") == "response.completed",
+                    timeout_s=45.0,
+                    desc="turn 2 response.completed after C9 interrupt",
+                )
+                _wait_session_status(client, session_id, {"idle"}, timeout_s=30.0)
+                assert any(
+                    "c9-recovered-turn-2" in t for t in _assistant_texts(client, session_id)
+                )
                 assert len(files.wire_log.requests_by_method("session/new")) == 1
