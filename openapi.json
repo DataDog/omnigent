@@ -2437,7 +2437,7 @@
               }
             ],
             "default": null,
-            "description": "Optional ACP-originated elicitation metadata carrying filtered extension `_meta` entries and diagnostic routing fields (`diag`). Present only on ACP form elicitations.",
+            "description": "Optional ACP-originated elicitation metadata.",
             "title": "Acp"
           },
           "content_preview": {
@@ -2582,7 +2582,7 @@
               }
             ],
             "default": null,
-            "description": "Why a verdict-less resolution happened, when known. `\"unanswered\"`: the hook stopped waiting before anyone answered; `\"withdrawn\"`: the agent cancelled its pending request; `\"agent_gone\"`: the turn aborted or the agent process exited. `None` when a verdict is present or the reason is omitted (e.g. an interrupt).",
+            "description": "Why a verdict-less resolution happened, when known. `\"unanswered\"`: the hook stopped waiting (a severed poll never re-parked, the ask timed out) before anyone answered, so the prompt is gone rather than decided and the UI can say so instead of implying it was resolved elsewhere. `None` when a verdict is present or the reason is unknown.",
             "title": "Reason"
           },
           "sequence_number": {
