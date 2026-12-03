@@ -325,14 +325,19 @@ class AcpElicitationBridge:
             return False
         return bool(completer(elicitation_id, ElicitationResult(action="cancel")))
 
-    def _claim_terminal(self, req_id: Any) -> _PendingEntry | None:
-        entry = self._pending.pop(req_id, None)
-        if entry is None:
+    def _claim_terminal(
+        self, req_id: Any, *, expected_wire_token: object | None = None
+    ) -> _PendingEntry | None:
+        entry = self._pending.get(req_id)
+        if entry is None or (
+            expected_wire_token is not None and entry.wire_token is not expected_wire_token
+        ):
             _logger.debug(
                 "acp elicitation request_id=%r already settled; dropping late transition",
                 req_id,
             )
             return None
+        del self._pending[req_id]
         self._settle_epoch += 1
         self._port.note_agent_activity()
         return entry
@@ -341,11 +346,12 @@ class AcpElicitationBridge:
         self,
         req_id: Any,
         *,
+        wire_token: object,
         result: dict[str, Any] | None = None,
         error: tuple[int, str, dict[str, Any] | None] | None = None,
     ) -> bool:
         """Atomically transition *req_id* to terminal and write the sole wire reply."""
-        entry = self._claim_terminal(req_id)
+        entry = self._claim_terminal(req_id, expected_wire_token=wire_token)
         if entry is None:
             return False
         try:
@@ -392,7 +398,7 @@ class AcpElicitationBridge:
         existing = self._pending.get(target_id)
         if existing is None or self._is_entry_resolved(existing):
             return
-        entry = self._claim_terminal(target_id)
+        entry = self._claim_terminal(target_id, expected_wire_token=existing.wire_token)
         if entry is None:
             return
         self._record_settle_reason(entry.elicitation_id, "withdrawn")
@@ -502,7 +508,7 @@ class AcpElicitationBridge:
 
         elicitation_id = f"{ELICITATION_ID_PREFIX}{secrets.token_hex(16)}"
         task = asyncio.create_task(
-            self._run_elicitation(req_id, elicitation_id, handler, card_params),
+            self._run_elicitation(req_id, elicitation_id, wire_token, handler, card_params),
             name=f"acp-elicitation:{elicitation_id}",
         )
         self._pending[req_id] = _PendingEntry(
@@ -524,6 +530,7 @@ class AcpElicitationBridge:
         self,
         req_id: Any,
         elicitation_id: str,
+        wire_token: object,
         handler: FormElicitationHandler,
         params: ElicitationRequestParams,
     ) -> None:
@@ -540,12 +547,13 @@ class AcpElicitationBridge:
             )
             await self._settle(
                 req_id,
+                wire_token=wire_token,
                 error=(-32603, f"Elicitation bridge failed: {exc}", {"reason": "bridge_failed"}),
             )
             return
 
         reply = _format_handler_result(result)
-        await self._settle(req_id, result=reply)
+        await self._settle(req_id, wire_token=wire_token, result=reply)
 
 
 def _format_handler_result(result: Any) -> dict[str, Any]:
