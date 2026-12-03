@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -165,6 +166,80 @@ def test_feature_replacing_upstream_fix_line_is_not_undercounted(
     # Relative to (base + helper=1), HEAD adds feature=1 (+1) and replaces helper=1->2 (+1/-1) = 3.
     diffs = checker.changed_lines_by_file(tmp_path, "main")
     assert diffs["omnigent/target.py"] == 3
+
+
+def test_unreplayable_exempt_overlap_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checker = _load_checker()
+    _init_repo(tmp_path)
+    target = tmp_path / "omnigent" / "target.py"
+    target.write_text("name = 1\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "reset target to minimal base")
+    _git(tmp_path, "checkout", "-b", "feature")
+
+    # Feature replaces base with text absent from effective_base.
+    target.write_text("helper = 0\nfeature = 1  # acp-ext: demo\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: rewrite target")
+
+    # Mid-branch [upstream-fix] edits the feature-invented line (unreplayable onto base).
+    target.write_text("helper = 1\nfeature = 1  # acp-ext: demo\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "fix: bump helper [upstream-fix]")
+
+    # Later feature commit edits that same line again.
+    target.write_text("helper = 2\nfeature = 1  # acp-ext: demo\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: customize helper")
+
+    with pytest.raises(checker.ExemptReplayError, match=r"omnigent/target\.py"):
+        checker.changed_lines_by_file(tmp_path, "main")
+
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(checker, "INVENTORY_PATH", tmp_path / checker.INVENTORY_REL_PATH)
+    rc = checker.main(["--base", "main", "--no-default-exempt-refs"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "omnigent/target.py" in captured.err
+    assert "cannot replay exempt span" in captured.err
+
+
+def test_exempt_replay_does_not_mutate_git_objects_or_index(tmp_path: Path) -> None:
+    checker = _load_checker()
+    _init_repo(tmp_path)
+    _git(tmp_path, "checkout", "-b", "feature")
+
+    target = tmp_path / "omnigent" / "target.py"
+    base_lines = target.read_text(encoding="utf-8").splitlines()
+    c1 = ["feature = 1", *base_lines]
+    target.write_text("\n".join(c1) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: add feature line")
+
+    c2 = [*c1, "helper = 1"]
+    target.write_text("\n".join(c2) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "fix: add helper [upstream-fix]")
+
+    c3 = [*c1, "helper = 2"]
+    target.write_text("\n".join(c3) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: update helper")
+
+    # Set old mtimes on all loose objects and .git/index so any freshening is observable.
+    git_dir = tmp_path / ".git"
+    objects_dir = git_dir / "objects"
+    tracked = [git_dir / "index", *(p for p in objects_dir.rglob("*") if p.is_file())]
+    old_ns = 1_600_000_000_000_000_000
+    for path in tracked:
+        os.utime(path, ns=(old_ns, old_ns))
+    before_mtimes = {path: path.stat().st_mtime_ns for path in tracked}
+    before_files = set(objects_dir.rglob("*"))
+
+    diffs = checker.changed_lines_by_file(tmp_path, "main")
+    assert diffs["omnigent/target.py"] == 3
+
+    after_files = set(objects_dir.rglob("*"))
+    assert after_files == before_files
+    for path, before_mtime in before_mtimes.items():
+        assert path.stat().st_mtime_ns == before_mtime
 
 
 def test_exempt_ref_excluded_across_merge_while_conflict_edits_counted(tmp_path: Path) -> None:
