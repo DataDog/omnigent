@@ -4182,7 +4182,6 @@ class AcpExecutor(Executor):
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
-                    await _stop_waiters()
                     err = _acp_relay.opted_fatal_error(  # acp-ext: relay
                         self._ext_policy, self._report_failure
                     )
@@ -4190,6 +4189,7 @@ class AcpExecutor(Executor):
                         await _handle_abnormal_exit()
                         yield err
                         return
+                    await _stop_waiters()
                     turn_finished_cleanly = True
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
