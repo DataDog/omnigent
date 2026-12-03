@@ -4295,16 +4295,16 @@ def register_events_routes(
                     child_id,
                     _session_status_cache.get(child_id, "idle"),
                 )
-            if result.get("extensions_applied"):  # acp-ext: sse-event
-                from omnigent.server.acp_observation_events import publish_extension_events
+            if kind == "observation.patch" and child_id == root_id:  # acp-ext: sse-event
+                from omnigent.server.acp_observation_events import handle_root_observation_patch
 
-                await publish_extension_events(
+                await handle_root_observation_patch(
                     conversation_store,
                     session_stream,
                     root_id=root_id,
-                    child_id=child_id,
+                    native_epoch=native_epoch,
                     operation_observation=operation_observation,
-                    applied_keys=result["extensions_applied"],
+                    applied_keys=result.get("extensions_applied"),
                 )
             return {
                 "queued": False,
