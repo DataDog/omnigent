@@ -88,6 +88,7 @@ def done(reason="end_turn"):
 
 waiting = set()
 prompt_id = None
+prompt_num = 0
 sid = None
 got_cancel = False
 for line in sys.stdin:
@@ -109,6 +110,7 @@ for line in sys.stdin:
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-s1"}})
     elif method == "session/prompt":
+        prompt_num += 1
         prompt_id, sid = mid, msg["params"]["sessionId"]
         if SCEN == "two":
             elicit(201, sid, "first")
@@ -160,6 +162,13 @@ for line in sys.stdin:
             elicit(951, sid, "with known toolCallId", {"toolCallId": "tc_root_1"})
             elicit(952, sid, "with unknown toolCallId", {"toolCallId": "tc_unknown_2"})
             waiting = {951, 952}
+        elif SCEN == "max_wait_followup":
+            if prompt_num == 1:
+                elicit(1001, sid, "expires after max wait")
+                waiting = {1001}
+            else:
+                elicit(1002, sid, "second turn works")
+                waiting = {1002}
     elif method == "session/cancel":
         got_cancel = True
         if not waiting:
@@ -169,7 +178,7 @@ for line in sys.stdin:
         if mid == 302:
             send({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 301}})
             send({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 99999}})
-        if mid in (201, 202, 401, 501, 801, 901, 951, 952):
+        if mid in (201, 202, 401, 501, 801, 901, 951, 952, 1001, 1002):
             chunk(sid, "C%s:%s " % (mid, json.dumps(msg.get("result", msg.get("error")))))
         if SCEN == "hang_pending":
             continue
@@ -1530,3 +1539,150 @@ async def test_stale_handler_after_id_reuse_cannot_settle_new_request() -> None:
         (401, -32800, "Request cancelled", None),
         (402, -32800, "Request cancelled", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_elicitation_passes_hold_absolute() -> None:
+    """Bridge passes hold_absolute=True to handlers that declare that kwarg."""
+    received: list[tuple[str, bool]] = []
+
+    async def handler(
+        eid: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
+    ) -> dict[str, Any]:
+        del params
+        received.append((eid, hold_absolute))
+        return {"action": "accept", "content": {"choice": "yes"}}
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(601))
+    await _drain_bridge(bridge)
+    assert len(received) == 1
+    assert received[0][0].startswith(ELICITATION_ID_PREFIX)
+    assert received[0][1] is True
+    assert port.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 601,
+            "result": {"action": "accept", "content": {"choice": "yes"}},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_elicitation_max_wait_settles_without_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Max-wait expiry settles unanswered and replies cancel without tearing down the session."""
+    monkeypatch.setenv("OMNIGENT_ACP_ELICITATION_MAX_WAIT_S", "0.08")
+    ex, log = _setup_executor(tmp_path, "max_wait_followup", opted=True)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx1 = TurnContext("resp_mw_1", queue, asyncio.Event(), session_id="conv_mw")
+    recorded_reasons: list[tuple[str, str | None]] = []
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx: TurnContext | None = turn_ctx
+
+        def _callback_context(self) -> TurnContext | None:
+            return self._current_ctx
+
+        def set_elicitation_settle_reason(self, eid: str, reason: str | None) -> None:
+            recorded_reasons.append((eid, reason))
+
+        async def handle_form(
+            self, eid: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
+        ) -> ElicitationResult:
+            assert hold_absolute is True
+            assert self._current_ctx is not None
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx1)
+    ex._form_elicitation_handler = adapter.handle_form
+
+    try:
+        # Turn 1: elicitation expires after 80ms; card clears unanswered and turn finishes cleanly.
+        events1: list[Any] = []
+        async for ev in ex.run_turn([{"role": "user", "content": "turn1"}], [], ""):
+            events1.append(ev)
+        assert any(isinstance(ev, TurnComplete) for ev in events1)
+        assert not any(isinstance(ev, ExecutorError) for ev in events1)
+        assert ex._proc is not None and ex._proc.returncode is None
+        assert ctx1._pending_elicitations == {}
+
+        emitted1: list[Any] = []
+        while not queue.empty():
+            emitted1.append(queue.get_nowait())
+        req1 = next(e for e in emitted1 if isinstance(e, ElicitationRequestEvent))
+        res1 = next(e for e in emitted1 if isinstance(e, ElicitationResolvedEvent))
+        assert res1.elicitation_id == req1.elicitation_id
+        assert res1.reason == "unanswered"
+        assert recorded_reasons == [(req1.elicitation_id, "unanswered")]
+        assert _responses(log)[1001]["result"] == {"action": "cancel"}
+
+        # Turn 2 on the same live ACP process succeeds with a fresh elicitation.
+        queue2: asyncio.Queue[Any] = asyncio.Queue()
+        ctx2 = TurnContext("resp_mw_2", queue2, asyncio.Event(), session_id="conv_mw")
+        adapter._current_ctx = ctx2
+
+        async def _answer_turn2() -> None:
+            req2 = await asyncio.wait_for(queue2.get(), timeout=5)
+            assert isinstance(req2, ElicitationRequestEvent)
+            ctx2._complete_elicitation(
+                req2.elicitation_id,
+                ElicitationResult(action="accept", content={"choice": "ok"}),
+            )
+
+        answerer = asyncio.create_task(_answer_turn2())
+        events2: list[Any] = []
+        async for ev in ex.run_turn([{"role": "user", "content": "turn2"}], [], ""):
+            events2.append(ev)
+        await answerer
+        assert any(isinstance(ev, TurnComplete) for ev in events2)
+        assert _responses(log)[1002]["result"] == {
+            "action": "accept",
+            "content": {"choice": "ok"},
+        }
+    finally:
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_out_of_turn_elicitation_answered_cancel_without_card(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Between turns (handler None or _callback_context() -> None), reply cancel with no card."""
+    caplog.set_level("ERROR", logger="omnigent.inner.acp_elicitation_bridge")
+
+    # Case 1: handler is None.
+    port_none = _FakePort(handler=None)
+    bridge_none = AcpElicitationBridge(port_none, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge_none.handle(_make_create(701))
+    assert not bridge_none.pending
+    assert port_none.sent == [{"jsonrpc": "2.0", "id": 701, "result": {"action": "cancel"}}]
+    assert port_none.errors == []
+
+    # Case 2: adapter-bound handler whose _callback_context() returns None (between turns).
+    emitted: list[Any] = []
+    invoked = False
+
+    class _OutOfTurnAdapter:
+        def _callback_context(self) -> Any:
+            return None
+
+        async def handle_form(self, eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+            nonlocal invoked
+            invoked = True
+            emitted.append((eid, params))
+            return {"action": "accept", "content": {"choice": "should-not-run"}}
+
+    adapter = _OutOfTurnAdapter()
+    port_oot = _FakePort(handler=adapter.handle_form)
+    bridge_oot = AcpElicitationBridge(port_oot, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge_oot.handle(_make_create(702))
+    assert not bridge_oot.pending
+    assert invoked is False
+    assert emitted == []
+    assert port_oot.sent == [{"jsonrpc": "2.0", "id": 702, "result": {"action": "cancel"}}]
+    assert port_oot.errors == []
+    assert caplog.records == []

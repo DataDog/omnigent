@@ -1,0 +1,172 @@
+"""Tests for the runner-side ACP elicitation reconnect ledger."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.runner.acp_elicitation_ledger import AcpElicitationLedger
+from omnigent.runner.app import create_runner_app
+from omnigent.runtime import pending_elicitations
+
+
+def _acp_card(elicitation_id: str = "elicit_acp_abc123", req_id: int = 10) -> dict[str, Any]:
+    return {
+        "type": "response.elicitation_request",
+        "elicitation_id": elicitation_id,
+        "params": {
+            "mode": "form",
+            "message": "Confirm deployment?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {"choice": {"type": "string"}},
+                "required": ["choice"],
+            },
+            "acp": {
+                "_meta": {"com.example/demo/prompt": {"v": 1, "promptId": "p_1"}},
+                "diag": {"requestId": req_id, "sessionId": "acp-root-1"},
+            },
+        },
+    }
+
+
+def test_ledger_tracks_only_acp_ids() -> None:
+    """Only elicit_acp_* requests are tracked; policy/MCP/Pi cards are ignored."""
+    ledger = AcpElicitationLedger()
+    ledger.observe("s1", _acp_card("elicit_acp_1", req_id=1))
+    ledger.observe("s1", _acp_card("elicit_policy_1", req_id=2))
+    ledger.observe("s1", _acp_card("elicit_mcp_1", req_id=3))
+    ledger.observe("s1", _acp_card("elicit_pi_1", req_id=4))
+    ledger.observe("s1", {"type": "response.output_text.delta", "delta": "hi"})
+
+    pending = ledger.pending()
+    assert len(pending) == 1
+    assert pending[0][0] == "s1"
+    assert pending[0][1]["elicitation_id"] == "elicit_acp_1"
+
+
+@pytest.mark.parametrize(
+    "terminal_type",
+    [
+        "response.completed",
+        "response.failed",
+        "response.incomplete",
+        "response.cancelled",
+    ],
+)
+def test_ledger_drops_on_resolved_and_turn_end(terminal_type: str) -> None:
+    """Resolved events drop one id; turn-terminal events drop all cards for that session."""
+    ledger = AcpElicitationLedger()
+    card1 = _acp_card("elicit_acp_one", req_id=1)
+    card2 = _acp_card("elicit_acp_two", req_id=2)
+    other = _acp_card("elicit_acp_other", req_id=3)
+
+    ledger.observe("s1", card1)
+    ledger.observe("s1", card1)  # idempotent re-observe
+    ledger.observe("s1", card2)
+    ledger.observe("s2", other)
+    assert [ev["elicitation_id"] for _, ev in ledger.pending("s1")] == [
+        "elicit_acp_one",
+        "elicit_acp_two",
+    ]
+
+    ledger.observe(
+        "s1", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_acp_one"}
+    )
+    assert [ev["elicitation_id"] for _, ev in ledger.pending("s1")] == ["elicit_acp_two"]
+
+    ledger.observe("s1", {"type": terminal_type})
+    assert ledger.pending("s1") == []
+    assert [ev["elicitation_id"] for _, ev in ledger.pending("s2")] == ["elicit_acp_other"]
+
+
+def test_republish_is_verbatim() -> None:
+    """republish emits deep copies with identical elicitation_id and params.acp."""
+    ledger = AcpElicitationLedger()
+    original = _acp_card("elicit_acp_verbatim", req_id=77)
+    ledger.observe("s1", original)
+    # Mutating the source event after observe must not affect stored state.
+    original["params"]["acp"]["diag"]["requestId"] = 999
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    count = ledger.republish(lambda sid, ev: published.append((sid, dict(ev))))
+    assert count == 1
+    assert published == [("s1", _acp_card("elicit_acp_verbatim", req_id=77))]
+
+    # Mutating a pending() copy must not corrupt subsequent republishes.
+    snap = ledger.pending("s1")
+    snap[0][1]["params"]["acp"]["_meta"]["injected"] = True
+    assert ledger.pending("s1")[0][1] == _acp_card("elicit_acp_verbatim", req_id=77)
+
+
+def _extract_publish_event(app: Any) -> Callable[[str, Mapping[str, object]], None]:
+    catch_up = app.state.catch_up_scan
+    freevars = catch_up.__code__.co_freevars
+    closure = catch_up.__closure__ or ()
+    for name, cell in zip(freevars, closure, strict=True):
+        if name == "_publish_event":
+            return cell.cell_contents
+    raise AssertionError("_publish_event closure not found on catch_up_scan")
+
+
+class _MinimalServerClient:
+    """Minimal stub answering runner catch-up HTTP calls without network."""
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        del kwargs
+        return httpx.Response(200, json={"data": []}, request=httpx.Request("GET", url))
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        del kwargs
+        return httpx.Response(202, request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+async def test_server_restart_republishes_pending_acp_elicitation() -> None:
+    """Reconnect catch-up republishes open elicit_acp_* cards and restores server snapshot."""
+    pending_elicitations.reset_for_tests()
+    session_id = "conv_restart_acp_1"
+    card = _acp_card("elicit_acp_restart_001", req_id=88)
+    app = create_runner_app(
+        process_manager=None,  # type: ignore[arg-type]
+        server_client=_MinimalServerClient(),  # type: ignore[arg-type]
+    )
+    publish_event = _extract_publish_event(app)
+
+    try:
+        # 1. Runner publishes an open ACP elicitation card; server records it.
+        publish_event(session_id, card)
+        queue = app.state.session_event_queues[session_id]
+        first_event = queue.get_nowait()
+        pending_elicitations.record_publish(session_id, first_event)
+        assert len(pending_elicitations.snapshot_for(session_id)) == 1
+
+        # 2. Simulate server restart clearing in-memory pending_elicitations.
+        pending_elicitations.reset_for_tests()
+        assert pending_elicitations.snapshot_for(session_id) == []
+
+        # 3. Runner reconnects and runs _catch_up_scan; card is republished verbatim.
+        await app.state.catch_up_scan()
+        republished = queue.get_nowait()
+        assert republished == card
+        pending_elicitations.record_publish(session_id, republished)
+
+        restored = pending_elicitations.snapshot_for(session_id)
+        assert len(restored) == 1
+        assert restored[0]["elicitation_id"] == "elicit_acp_restart_001"
+        assert restored[0]["params"]["acp"] == card["params"]["acp"]
+
+        # 4. Once resolved, subsequent reconnect does not republish the card.
+        publish_event(
+            session_id,
+            {"type": "response.elicitation_resolved", "elicitation_id": "elicit_acp_restart_001"},
+        )
+        _ = queue.get_nowait()
+        assert app.state.acp_elicitation_ledger.pending(session_id) == []
+        await app.state.catch_up_scan()
+        assert queue.empty()
+    finally:
+        pending_elicitations.reset_for_tests()
