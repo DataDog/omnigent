@@ -4898,6 +4898,18 @@
             "description": "`\"unknown\"` when ACP supplies no child model identity. This is explicit provenance, not an inferred parent model.",
             "title": "Acp Agent Identity"
           },
+          "acp_meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acp Meta"
+          },
           "acp_session_message": {
             "anyOf": [
               {
@@ -9499,6 +9511,18 @@
             ],
             "description": "`\"unknown\"` when ACP supplied no child model identity; omitted otherwise.",
             "title": "Acp Agent Identity"
+          },
+          "acp_meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acp Meta"
           },
           "acp_session_message": {
             "anyOf": [

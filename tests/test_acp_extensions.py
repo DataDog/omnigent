@@ -7,7 +7,9 @@ from dataclasses import dataclass
 import pytest
 
 from omnigent.acp_extensions import (
+    MAX_PROMPT_ACP_META_BYTES,
     NamespaceGrant,
+    build_prompt_meta,
     filter_meta,
     host_allows,
     host_report,
@@ -18,6 +20,7 @@ from omnigent.acp_extensions import (
     parse_host_report,
     relay_enabled_by_env,
     to_grants,
+    validate_prompt_acp_meta,
 )
 
 
@@ -98,13 +101,62 @@ def test_namespace_of_key_and_filter_meta_respect_segment_boundary() -> None:
 def test_merge_prompt_meta_preserves_reserved_keys() -> None:
     merged = merge_prompt_meta(
         {"ai.omnigent/inputItemId": "item_1"},
-        {"com.example/demo/hint": {"k": 1}, "ai.omnigent/inputItemId": "evil", "other/k": 2},
-        ("com.example/demo",),
+        {
+            "com.example/demo/hint": {"k": 1},
+            "ai.omnigent/inputItemId": "evil",
+            "ai.omnigent/other": True,
+            "ai.omnigent": "root",
+            "other/k": 2,
+        },
+        ("com.example/demo", "ai.omnigent"),
     )
     assert merged == {
         "ai.omnigent/inputItemId": "item_1",
         "com.example/demo/hint": {"k": 1},
     }
+
+
+def test_validate_prompt_acp_meta_enforces_8kib_canonical_json() -> None:
+    assert validate_prompt_acp_meta(None) is None
+    small = {"com.example/demo/control": {"v": 1, "action": "reissue"}}
+    assert validate_prompt_acp_meta(small) == small
+
+    overhead = len('{"k":""}')
+    exact = {"k": "a" * (MAX_PROMPT_ACP_META_BYTES - overhead)}
+    assert validate_prompt_acp_meta(exact) == exact
+
+    too_big = {"k": "a" * (MAX_PROMPT_ACP_META_BYTES - overhead + 1)}
+    with pytest.raises(ValueError, match="8192"):
+        validate_prompt_acp_meta(too_big)
+
+    # Multi-byte UTF-8 characters are counted in UTF-8 bytes, not code points.
+    multibyte_over = {"k": "\u2603" * ((MAX_PROMPT_ACP_META_BYTES // 3) + 1)}
+    with pytest.raises(ValueError, match="8192"):
+        validate_prompt_acp_meta(multibyte_over)
+
+    with pytest.raises(ValueError, match="JSON object"):
+        validate_prompt_acp_meta(["not-a-dict"])
+    with pytest.raises(ValueError, match="valid JSON"):
+        validate_prompt_acp_meta({"bad": float("nan")})
+
+
+def test_build_prompt_meta_reads_only_trailing_user_message() -> None:
+    grants = to_grants(["com.example/demo@1"])
+    base = {"ai.omnigent/inputItemId": "msg_1"}
+    assert build_prompt_meta(base, [], grants) == base
+    assert (
+        build_prompt_meta(
+            base,
+            [{"role": "assistant", "content": "hi", "acp_meta": {"com.example/demo/x": 1}}],
+            grants,
+        )
+        == base
+    )
+    assert build_prompt_meta(
+        base,
+        [{"role": "user", "content": "", "acp_meta": {"com.example/demo/x": 1}}],
+        grants,
+    ) == {"ai.omnigent/inputItemId": "msg_1", "com.example/demo/x": 1}
 
 
 def test_host_report_parse_and_allows() -> None:
