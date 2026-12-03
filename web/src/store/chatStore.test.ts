@@ -23531,3 +23531,70 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     await retry;
   });
 });
+
+describe("chatStore — ACP messageId without index", () => {
+  it("messageId without index groups correctly", async () => {
+    seedSession("conv_acp_noidx", []);
+    await useChatStore.getState().switchTo("conv_acp_noidx");
+    const sink = pushableStream();
+    const pump = pumpStreamEvents(
+      "conv_acp_noidx",
+      sink.stream,
+      new AbortController(),
+      useChatStore.setState,
+      useChatStore.getState,
+    );
+    try {
+      sink.push(
+        sse("response.output_text.delta", {
+          delta: "Hello ",
+          message_id: "m1",
+          acp_meta: { "com.example/demo/speaker": "lead" },
+        }),
+      );
+      sink.push(
+        sse("response.output_text.delta", {
+          delta: "world",
+          message_id: "m1",
+        }),
+      );
+      sink.push(
+        sse("response.output_text.delta", {
+          delta: "Second",
+          message_id: "m2",
+          acp_meta: { "com.example/demo/speaker": "worker" },
+        }),
+      );
+      sink.push(
+        sse("response.output_text.delta", {
+          delta: "!",
+          message_id: "m1",
+          acp_meta: { "com.example/demo/speaker": "lead" },
+        }),
+      );
+      await tick();
+    } finally {
+      sink.push("data: [DONE]\n\n");
+      sink.close();
+      await pump;
+    }
+
+    const blocks = useChatStore.getState().blocks;
+    expect(
+      blocks.map((b) => ({
+        itemId: b.ctx.itemId,
+        type: b.type,
+        fullText: b.type === "text_done" ? b.fullText : undefined,
+        previewInterrupted: b.type === "text_done" ? b.previewInterrupted : undefined,
+      })),
+    ).toEqual([
+      {
+        itemId: "live:m1",
+        type: "text_done",
+        fullText: "Hello world!",
+        previewInterrupted: undefined,
+      },
+      { itemId: "live:m2", type: "text_done", fullText: "Second", previewInterrupted: undefined },
+    ]);
+  });
+});
