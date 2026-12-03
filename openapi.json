@@ -7252,8 +7252,8 @@
             "response.reasoning_summary_text.delta": "#/components/schemas/ReasoningSummaryTextDeltaEvent",
             "response.reasoning_text.delta": "#/components/schemas/ReasoningTextDeltaEvent",
             "response.retry": "#/components/schemas/RetryEvent",
-            "session.acp_extension": "#/components/schemas/SessionAcpExtensionEvent",
             "session.acp_config_options": "#/components/schemas/SessionAcpConfigOptionsEvent",
+            "session.acp_extension": "#/components/schemas/SessionAcpExtensionEvent",
             "session.agent_changed": "#/components/schemas/SessionAgentChangedEvent",
             "session.background_tasks": "#/components/schemas/SessionBackgroundTasksEvent",
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
@@ -7473,57 +7473,6 @@
           }
         ]
       },
-      "SessionAcpExtensionEvent": {
-        "description": "Winning ACP extension state update for an opted namespace on a root session.",
-        "properties": {
-          "conversation_id": {
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "key": {
-            "title": "Key",
-            "type": "string"
-          },
-          "seq": {
-            "format": "int64",
-            "minimum": 1,
-            "title": "Seq",
-            "type": "integer"
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "type": {
-            "const": "session.acp_extension",
-            "default": "session.acp_extension",
-            "title": "Type",
-            "type": "string"
-          },
-          "value": {
-            "additionalProperties": true,
-            "title": "Value",
-            "type": "object"
-          }
-        },
-        "required": [
-          "conversation_id",
-          "key",
-          "seq",
-          "value"
-        ],
-        "title": "SessionAcpExtensionEvent",
-        "type": "object"
-      },
       "SessionAcpConfigOptionsEvent": {
         "description": "Live ACP session config options update for ACP-observed sessions.\n\nCategory: **transient** (SSE-only, not client-postable).",
         "properties": {
@@ -7596,6 +7545,57 @@
           "config_options"
         ],
         "title": "SessionAcpConfigOptionsEvent",
+        "type": "object"
+      },
+      "SessionAcpExtensionEvent": {
+        "description": "Winning ACP extension state update for an opted namespace on a root session.",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 1,
+            "title": "Seq",
+            "type": "integer"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.acp_extension",
+            "default": "session.acp_extension",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "additionalProperties": true,
+            "title": "Value",
+            "type": "object"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "key",
+          "seq",
+          "value"
+        ],
+        "title": "SessionAcpExtensionEvent",
         "type": "object"
       },
       "SessionAgentChangedEvent": {
