@@ -52,6 +52,7 @@ class _BadElicitation(ValueError):
 class _PendingEntry:
     elicitation_id: str
     task: asyncio.Task[None]
+    wire_token: object
 
 
 def _is_valid_request_id(request_id: Any) -> bool:
@@ -143,8 +144,8 @@ class AcpElicitationBridge:
         self._meta_namespaces = tuple(meta_namespaces)
         self._hold_absolute = bool(hold_absolute)
         self._pending: dict[Any, _PendingEntry] = {}
-        # Keeps request ids guarded against duplicates until their wire reply finishes.
-        self._in_flight_wire_ids: set[Any] = set()
+        # Maps each in-flight request id to its unique reservation token until reply finishes.
+        self._in_flight_wire_ids: dict[Any, object] = {}
         self._settle_epoch: int = 0
         self._seen_tool_calls: set[str] = set()
 
@@ -222,16 +223,16 @@ class AcpElicitationBridge:
                 entry.task.cancel()
 
         try:
-            for req_id, _entry in items:
+            for req_id, entry in items:
                 try:
                     await self._send_result_best_effort(req_id, {"action": "cancel"})
                 finally:
-                    self._in_flight_wire_ids.discard(req_id)
+                    self._release_wire_id(req_id, entry.wire_token)
             if completed_tasks:
                 await asyncio.gather(*completed_tasks, return_exceptions=True)
         finally:
-            for req_id, _entry in items:
-                self._in_flight_wire_ids.discard(req_id)
+            for req_id, entry in items:
+                self._release_wire_id(req_id, entry.wire_token)
             for task in completed_tasks:
                 if not task.done():
                     task.cancel()
@@ -245,7 +246,7 @@ class AcpElicitationBridge:
         self._settle_epoch += len(items)
         self._port.note_agent_activity()
         for req_id, entry in items:
-            self._in_flight_wire_ids.discard(req_id)
+            self._release_wire_id(req_id, entry.wire_token)
             self._record_settle_reason(entry.elicitation_id, "agent_gone")
             self._cancel_elicitation_future(entry.elicitation_id)
             entry.task.cancel()
@@ -288,18 +289,21 @@ class AcpElicitationBridge:
                 setter(elicitation_id, reason)
                 return
 
+    def _release_wire_id(self, req_id: Any, token: object) -> None:
+        if self._in_flight_wire_ids.get(req_id) is token:
+            self._in_flight_wire_ids.pop(req_id, None)
+
     def _is_entry_resolved(self, entry: _PendingEntry) -> bool:
         if entry.task.done():
             return True
         ctx = self._active_turn_context()
-        if ctx is not None:
-            pending = getattr(ctx, "_pending_elicitations", None)
-            if isinstance(pending, Mapping):
-                fut = pending.get(entry.elicitation_id)
-                if fut is not None and fut.done() and not fut.cancelled():
-                    return True
-        waiter = getattr(entry.task, "_fut_waiter", None)
-        return isinstance(waiter, asyncio.Future) and waiter.done() and not waiter.cancelled()
+        if ctx is None:
+            return False
+        pending = getattr(ctx, "_pending_elicitations", None)
+        if not isinstance(pending, Mapping):
+            return False
+        fut = pending.get(entry.elicitation_id)
+        return fut is not None and fut.done() and not fut.cancelled()
 
     def _cancel_elicitation_future(self, elicitation_id: str) -> None:
         ctx = self._active_turn_context()
@@ -351,7 +355,7 @@ class AcpElicitationBridge:
             elif result is not None:
                 await self._send_result_best_effort(req_id, result)
         finally:
-            self._in_flight_wire_ids.discard(req_id)
+            self._release_wire_id(req_id, entry.wire_token)
         return True
 
     async def _send_result_best_effort(self, req_id: Any, result: dict[str, Any]) -> None:
@@ -399,7 +403,7 @@ class AcpElicitationBridge:
                 target_id, _ACP_REQUEST_CANCELLED_CODE, "Request cancelled"
             )
         finally:
-            self._in_flight_wire_ids.discard(target_id)
+            self._release_wire_id(target_id, entry.wire_token)
 
     async def _handle_elicitation_create(self, msg: Mapping[str, Any]) -> None:
         req_id = msg.get("id")
@@ -421,7 +425,8 @@ class AcpElicitationBridge:
             )
             return
 
-        self._in_flight_wire_ids.add(req_id)
+        wire_token = object()
+        self._in_flight_wire_ids[req_id] = wire_token
         raw_params = msg.get("params")
         if not isinstance(raw_params, dict):
             try:
@@ -432,7 +437,7 @@ class AcpElicitationBridge:
                     {"reason": "bad_schema"},
                 )
             finally:
-                self._in_flight_wire_ids.discard(req_id)
+                self._release_wire_id(req_id, wire_token)
             return
 
         session_id = raw_params.get("sessionId")
@@ -451,7 +456,7 @@ class AcpElicitationBridge:
                     {"reason": "bad_session"},
                 )
             finally:
-                self._in_flight_wire_ids.discard(req_id)
+                self._release_wire_id(req_id, wire_token)
             return
 
         try:
@@ -470,7 +475,7 @@ class AcpElicitationBridge:
                     {"reason": exc.reason},
                 )
             finally:
-                self._in_flight_wire_ids.discard(req_id)
+                self._release_wire_id(req_id, wire_token)
             return
 
         if len(self._pending) >= MAX_PENDING_ELICITATIONS:
@@ -482,7 +487,7 @@ class AcpElicitationBridge:
                     {"reason": "bridge_failed"},
                 )
             finally:
-                self._in_flight_wire_ids.discard(req_id)
+                self._release_wire_id(req_id, wire_token)
             return
 
         handler = self._port.form_elicitation_handler()
@@ -492,7 +497,7 @@ class AcpElicitationBridge:
             try:
                 await self._send_result_best_effort(req_id, {"action": "cancel"})
             finally:
-                self._in_flight_wire_ids.discard(req_id)
+                self._release_wire_id(req_id, wire_token)
             return
 
         elicitation_id = f"{ELICITATION_ID_PREFIX}{secrets.token_hex(16)}"
@@ -500,7 +505,9 @@ class AcpElicitationBridge:
             self._run_elicitation(req_id, elicitation_id, handler, card_params),
             name=f"acp-elicitation:{elicitation_id}",
         )
-        self._pending[req_id] = _PendingEntry(elicitation_id=elicitation_id, task=task)
+        self._pending[req_id] = _PendingEntry(
+            elicitation_id=elicitation_id, task=task, wire_token=wire_token
+        )
         self._port.note_agent_activity()
 
     async def _call_handler(

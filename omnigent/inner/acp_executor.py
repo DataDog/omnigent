@@ -4016,6 +4016,7 @@ class AcpExecutor(Executor):
                     self._config.name,
                     _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS,
                 )
+                _acp_relay.abandon_router_elicitations(self._agent_request_router)
                 await self._abort_stuck_transport()
             if self._proc is not None and drain_deadline <= loop.time():
                 _acp_relay.abandon_router_elicitations(self._agent_request_router)
