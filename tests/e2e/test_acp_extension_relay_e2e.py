@@ -226,7 +226,7 @@ def _wait_for_error_code(
     baseline_count: int = 0,
     timeout_s: float = 45.0,
 ) -> list[dict[str, Any]]:
-    """Wait for an error item matching *expected_code*, failing fast on unexpected errors."""
+    """Wait for the first new error item to match *expected_code*, failing fast otherwise."""
     matched: list[dict[str, Any]] = []
 
     def _check() -> bool:
@@ -234,16 +234,65 @@ def _wait_for_error_code(
         new_errors = errors[baseline_count:]
         if not new_errors:
             return False
-        if any(err.get("code") == expected_code for err in new_errors):
+        if new_errors[0].get("code") == expected_code:
             matched.extend(new_errors)
             return True
         raise AssertionError(
-            f"Expected error code {expected_code!r} for session {session_id}, "
+            f"Expected first new error code {expected_code!r} for session {session_id}, "
             f"got unexpected error item(s): {new_errors!r}"
         )
 
     poll_until(_check, timeout_s=timeout_s, interval_s=0.1)
     return matched
+
+
+def test_wait_for_error_code_checks_first_new_error() -> None:
+    """_wait_for_error_code rejects an unexpected first error even if the expected one follows."""
+
+    def _make_client(items: list[dict[str, Any]], counter: list[int]) -> httpx.Client:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            counter[0] += 1
+            return httpx.Response(200, json={"data": items}, request=request)
+
+        return httpx.Client(
+            base_url="http://example.test", transport=httpx.MockTransport(_handler)
+        )
+
+    calls_mixed = [0]
+    with _make_client(
+        [
+            {"type": "error", "code": "runner_error"},
+            {"type": "error", "code": "acp_extension_session_lost"},
+        ],
+        calls_mixed,
+    ) as client:
+        with pytest.raises(AssertionError, match="runner_error"):
+            _wait_for_error_code(client, "sess_1", "acp_extension_session_lost", timeout_s=1.0)
+    assert calls_mixed[0] == 1
+
+    calls_single = [0]
+    with _make_client([{"type": "error", "code": "runner_error"}], calls_single) as client:
+        with pytest.raises(AssertionError, match="runner_error"):
+            _wait_for_error_code(client, "sess_1", "acp_extension_session_lost", timeout_s=1.0)
+    assert calls_single[0] == 1
+
+    calls_ok = [0]
+    with _make_client(
+        [
+            {"type": "error", "code": "prior_error"},
+            {"type": "error", "code": "acp_extension_session_lost"},
+        ],
+        calls_ok,
+    ) as client:
+        matched = _wait_for_error_code(
+            client,
+            "sess_1",
+            "acp_extension_session_lost",
+            baseline_count=1,
+            timeout_s=1.0,
+        )
+    assert calls_ok[0] == 1
+    assert matched == [{"type": "error", "code": "acp_extension_session_lost"}]
 
 
 def _assistant_texts(client: httpx.Client, session_id: str) -> list[str]:
