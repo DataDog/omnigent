@@ -203,8 +203,10 @@ class AcpElicitationBridge:
         self._settle_epoch += len(items)
         self._port.note_agent_activity()
 
+        # Settle/cancel every card synchronously before awaiting wire writes so a
+        # blocked or cancelled write can never orphan remaining cards.
         completed_tasks: list[asyncio.Task[None]] = []
-        for req_id, entry in items:
+        for _req_id, entry in items:
             if reason == "interrupted":
                 # Interrupt settles with action="cancel" and no serialized reason.
                 self._record_settle_reason(entry.elicitation_id, None)
@@ -215,10 +217,16 @@ class AcpElicitationBridge:
             else:
                 self._record_settle_reason(entry.elicitation_id, "agent_gone")
                 entry.task.cancel()
-            await self._send_result_best_effort(req_id, {"action": "cancel"})
 
-        if completed_tasks:
-            await asyncio.gather(*completed_tasks, return_exceptions=True)
+        try:
+            for req_id, _entry in items:
+                await self._send_result_best_effort(req_id, {"action": "cancel"})
+            if completed_tasks:
+                await asyncio.gather(*completed_tasks, return_exceptions=True)
+        finally:
+            for task in completed_tasks:
+                if not task.done():
+                    task.cancel()
 
     def abandon_all(self) -> None:
         """Abandon all pending elicitations on EOF/close without writing any wire reply."""
@@ -269,6 +277,16 @@ class AcpElicitationBridge:
             if callable(setter):
                 setter(elicitation_id, reason)
                 return
+
+    def _is_elicitation_resolved(self, elicitation_id: str) -> bool:
+        ctx = self._active_turn_context()
+        if ctx is None:
+            return False
+        pending = getattr(ctx, "_pending_elicitations", None)
+        if not isinstance(pending, Mapping):
+            return False
+        fut = pending.get(elicitation_id)
+        return fut is not None and fut.done()
 
     def _complete_cancel(self, elicitation_id: str) -> bool:
         ctx = self._active_turn_context()
@@ -340,6 +358,21 @@ class AcpElicitationBridge:
         target_id = params.get("requestId") if isinstance(params, Mapping) else None
         if not _is_valid_request_id(target_id):
             return
+        original_entry = self._pending.get(target_id)
+        if original_entry is None:
+            return
+        if original_entry.task.done() or self._is_elicitation_resolved(
+            original_entry.elicitation_id
+        ):
+            return
+        # Let an already-resolved handler/future resume and claim terminal first.
+        await asyncio.sleep(0)
+        if self._pending.get(target_id) is not original_entry:
+            return
+        if original_entry.task.done() or self._is_elicitation_resolved(
+            original_entry.elicitation_id
+        ):
+            return
         entry = self._claim_terminal(target_id)
         if entry is None:
             return
@@ -353,18 +386,19 @@ class AcpElicitationBridge:
         req_id = msg.get("id")
         if not _is_valid_request_id(req_id):
             await self._reply_error_best_effort(
-                req_id,
+                None,
                 -32600,
                 "Invalid elicitation request id",
             )
             return
 
         if req_id in self._pending:
+            # Use id=None (JSON-RPC Invalid Request) so no correlated id gets two replies.
             await self._reply_error_best_effort(
-                req_id,
+                None,
                 -32600,
                 f"Duplicate in-flight elicitation request id: {req_id!r}",
-                {"reason": "duplicate_id"},
+                {"reason": "duplicate_id", "requestId": req_id},
             )
             return
 
