@@ -136,6 +136,37 @@ def test_edit_then_trim_across_upstream_fix_counts_only_net_diff(tmp_path: Path)
     assert diffs.get("omnigent/other.py", 0) == 0
 
 
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_feature_replacing_upstream_fix_line_is_not_undercounted(
+    tmp_path: Path, adjacent: bool
+) -> None:
+    checker = _load_checker()
+    _init_repo(tmp_path)
+    _git(tmp_path, "checkout", "-b", "feature")
+
+    target = tmp_path / "omnigent" / "target.py"
+    base_lines = target.read_text(encoding="utf-8").splitlines()
+
+    # Commit 1 (feature): add 1 line.
+    c1_lines = [*base_lines, "feature = 1"] if adjacent else ["feature = 1", *base_lines]
+    target.write_text("\n".join(c1_lines) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: add feature line")
+
+    # Commit 2 ([upstream-fix]): add 1 helper line.
+    c2_lines = [*c1_lines, "helper = 1"]
+    target.write_text("\n".join(c2_lines) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "fix: add helper [upstream-fix]")
+
+    # Commit 3 (feature): replace helper = 1 with helper = 2 (+1/-1 against exempt baseline).
+    c3_lines = [*c1_lines, "helper = 2"]
+    target.write_text("\n".join(c3_lines) + "\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-am", "feat: customize helper")
+
+    # Relative to (base + helper=1), HEAD adds feature=1 (+1) and replaces helper=1->2 (+1/-1) = 3.
+    diffs = checker.changed_lines_by_file(tmp_path, "main")
+    assert diffs["omnigent/target.py"] == 3
+
+
 def test_exempt_ref_excluded_across_merge_while_conflict_edits_counted(tmp_path: Path) -> None:
     checker = _load_checker()
     _init_repo(tmp_path)
