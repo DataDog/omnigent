@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -169,4 +171,152 @@ async def test_server_restart_republishes_pending_acp_elicitation() -> None:
         await app.state.catch_up_scan()
         assert queue.empty()
     finally:
+        pending_elicitations.reset_for_tests()
+
+
+def _find_stream_endpoint(app: Any) -> Any:
+    for route in app.routes:
+        if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream":
+            return route.endpoint
+    raise AssertionError("stream_session route not found")
+
+
+def _parse_sse_data(chunk: bytes) -> dict[str, Any] | None:
+    text = chunk.decode("utf-8").strip()
+    if not text.startswith("data: "):
+        return None
+    payload = text[len("data: ") :]
+    if payload == "[DONE]":
+        return None
+    return json.loads(payload)
+
+
+@pytest.mark.asyncio
+async def test_stream_disconnect_mid_replay_does_not_restore_resolved_acp_card() -> None:
+    """Closing stream_session at a replayed ACP card after settlement does not restore it."""
+    pending_elicitations.reset_for_tests()
+    session_id = "conv_stream_disconnect_acp_1"
+    card = _acp_card("elicit_acp_disconnect_001", req_id=99)
+    app = create_runner_app(
+        process_manager=None,  # type: ignore[arg-type]
+        server_client=_MinimalServerClient(),  # type: ignore[arg-type]
+    )
+    publish_event = _extract_publish_event(app)
+    stream_session = _find_stream_endpoint(app)
+
+    try:
+        # Open stream_session BEFORE publish to also verify pre-existing queue wrapping.
+        resp1 = await stream_session(session_id, accepts_inferred_status=True)
+        it1 = resp1.body_iterator
+        hb1 = _parse_sse_data(await anext(it1))
+        assert hb1 == {"type": "session.heartbeat"}
+
+        # 1. Publish original card and drain it through the stream.
+        publish_event(session_id, card)
+        ev1 = _parse_sse_data(await anext(it1))
+        assert ev1 == card
+        await it1.aclose()
+
+        # 2. Server restart + reconnect catch-up replays the still-open card.
+        pending_elicitations.reset_for_tests()
+        await app.state.catch_up_scan()
+
+        # 3. Drive a new stream_session iterator up to the replayed card yield.
+        resp2 = await stream_session(session_id, accepts_inferred_status=True)
+        it2 = resp2.body_iterator
+        assert _parse_sse_data(await anext(it2)) == {"type": "session.heartbeat"}
+        replayed = _parse_sse_data(await anext(it2))
+        assert replayed == card
+
+        # 4. Card settles while stream_session is paused at that yield, then stream closes.
+        resolved_event = {
+            "type": "response.elicitation_resolved",
+            "elicitation_id": "elicit_acp_disconnect_001",
+        }
+        publish_event(session_id, resolved_event)
+        await it2.aclose()
+
+        # 5. Reconnect stream and feed every delivered frame to pending_elicitations.
+        resp3 = await stream_session(session_id, accepts_inferred_status=True)
+        it3 = resp3.body_iterator
+        assert _parse_sse_data(await anext(it3)) == {"type": "session.heartbeat"}
+        delivered: list[dict[str, Any]] = []
+        # Put a sentinel marker after the queue tail so we read everything queued.
+        publish_event(session_id, {"type": "response.output_text.delta", "delta": "done"})
+        while True:
+            frame = _parse_sse_data(await anext(it3))
+            assert frame is not None
+            delivered.append(frame)
+            pending_elicitations.record_publish(session_id, frame)
+            if frame.get("type") == "response.output_text.delta":
+                break
+        await it3.aclose()
+
+        assert [ev["type"] for ev in delivered] == [
+            "response.elicitation_resolved",
+            "response.output_text.delta",
+        ]
+        assert pending_elicitations.snapshot_for(session_id) == []
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_reused_session_queue_across_runner_apps_delivers_fresh_acp_card() -> None:
+    """Reusing a session queue in a second runner app rebinds filtering to the active ledger."""
+    pending_elicitations.reset_for_tests()
+    session_id = "conv_reused_queue_acp_1"
+    card_a = _acp_card("elicit_acp_a", req_id=101)
+    card_b = _acp_card("elicit_acp_b", req_id=102)
+    control_card = _acp_card("elicit_policy_ctrl", req_id=103)
+
+    app_a = create_runner_app(
+        process_manager=None,  # type: ignore[arg-type]
+        server_client=_MinimalServerClient(),  # type: ignore[arg-type]
+    )
+    publish_a = _extract_publish_event(app_a)
+
+    try:
+        # 1. Runner app A publishes elicit_acp_a and leaves it undelivered in the shared queue.
+        publish_a(session_id, card_a)
+        shared_queue = app_a.state.session_event_queues[session_id]
+        assert shared_queue.qsize() == 1
+
+        # 2. Runner app B starts in the same process reusing the same non-empty session queue.
+        app_b = create_runner_app(
+            process_manager=None,  # type: ignore[arg-type]
+            server_client=_MinimalServerClient(),  # type: ignore[arg-type]
+        )
+        assert app_b.state.session_event_queues[session_id] is shared_queue
+        publish_b = _extract_publish_event(app_b)
+        stream_b = _find_stream_endpoint(app_b)
+
+        # 3. Start stream B BEFORE publishing elicit_acp_b: stream must drop the stale app-A
+        # card without raising QueueEmpty, wait cleanly, then deliver card_b and control_card.
+        resp1 = await stream_b(session_id, accepts_inferred_status=True)
+        it1 = resp1.body_iterator
+        assert _parse_sse_data(await anext(it1)) == {"type": "session.heartbeat"}
+        next_event_task = asyncio.create_task(anext(it1))
+        await asyncio.sleep(0)
+        assert not next_event_task.done()
+        publish_b(session_id, card_b)
+        publish_b(session_id, control_card)
+        assert _parse_sse_data(await asyncio.wait_for(next_event_task, timeout=5)) == card_b
+        assert _parse_sse_data(await anext(it1)) == control_card
+        await it1.aclose()
+        # Closing at the non-ACP control card preserves it on the queue unchanged.
+        assert shared_queue.get_nowait() == control_card
+        assert shared_queue.empty()
+
+        # 4. Run app B catch-up replay and verify elicit_acp_b is re-delivered via stream B.
+        await app_b.state.catch_up_scan()
+        publish_b(session_id, control_card)
+        resp2 = await stream_b(session_id, accepts_inferred_status=True)
+        it2 = resp2.body_iterator
+        assert _parse_sse_data(await anext(it2)) == {"type": "session.heartbeat"}
+        assert _parse_sse_data(await anext(it2)) == card_b
+        assert _parse_sse_data(await anext(it2)) == control_card
+        await it2.aclose()
+    finally:
+        app_a.state.session_event_queues.pop(session_id, None)
         pending_elicitations.reset_for_tests()
