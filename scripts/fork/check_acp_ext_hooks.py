@@ -15,12 +15,11 @@ Checks:
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,19 +43,44 @@ DEFAULT_EXEMPT_REFS: tuple[str, ...] = (
 )
 
 
-def _git(
-    root: Path,
-    *args: str,
-    env: dict[str, str] | None = None,
-    input_text: str | None = None,
-) -> str:
+class ExemptReplayError(RuntimeError):
+    """Raised when a non-prefix exempt commit cannot cleanly replay onto the effective baseline."""
+
+    def __init__(self, path: str, left: str, right: str, reason: str) -> None:
+        self.path = path
+        self.left = left
+        self.right = right
+        self.reason = reason
+        super().__init__(
+            f"{path}: cannot replay exempt span {left[:10]}..{right[:10]} onto effective "
+            f"baseline ({reason})"
+        )
+
+
+def _git(root: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args],
         cwd=root,
-        env=env,
-        input=input_text,
         capture_output=True,
         text=True,
+        check=True,
+    ).stdout
+
+
+def _read_blob(root: Path, ref: str, path: str) -> bytes | None:
+    """Read raw blob bytes at ``ref:path`` without mutating the repository."""
+    exists = subprocess.run(
+        ["git", "cat-file", "-e", f"{ref}:{path}"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        return None
+    return subprocess.run(
+        ["git", "show", f"{ref}:{path}"],
+        cwd=root,
+        capture_output=True,
         check=True,
     ).stdout
 
@@ -200,34 +224,17 @@ def _ancestors_in_range(
     return visited
 
 
-def _diff_numstat(
-    root: Path,
-    left: str,
-    right: str,
-    *,
-    env: dict[str, str] | None = None,
-    path: str | None = None,
-) -> dict[str, int]:
+def _diff_numstat(root: Path, left: str, right: str) -> dict[str, int]:
     totals: dict[str, int] = {}
-    args = ["diff", "--numstat", left, right]
-    if path is not None:
-        args.extend(["--", path])
-    _accumulate_numstat(totals, _git(root, *args, env=env).splitlines())
+    _accumulate_numstat(
+        totals,
+        _git(root, "diff", "--no-renames", "--numstat", left, right).splitlines(),
+    )
     return totals
 
 
-def _subtract_totals(totals: dict[str, int], delta: dict[str, int]) -> None:
-    for path, count in delta.items():
-        if path in totals:
-            remaining = totals[path] - count
-            if remaining > 0:
-                totals[path] = remaining
-            else:
-                del totals[path]
-
-
 def _apply_zero_context_hunks(base_text: str, patch_text: str) -> str | None:
-    """Apply zero-context unified diff hunks to ``base_text`` when 3-way apply conflicts."""
+    """Apply zero-context unified diff hunks when merge-file conflicts on adjacent context."""
     lines = base_text.splitlines(keepends=True)
     hunks: list[tuple[int, list[str], list[str]]] = []
     cur_old_start: int | None = None
@@ -280,84 +287,91 @@ def _apply_zero_context_hunks(base_text: str, patch_text: str) -> str | None:
     return "".join(lines)
 
 
-def _apply_exempt_span_to_index(
+def _replay_file_change(
     root: Path,
-    env: dict[str, str],
+    tmp_dir: Path,
+    path: str,
     left: str,
     right: str,
-    fallback_subtractions: dict[str, int],
-) -> None:
-    """Apply ``left..right`` onto the scratch index, falling back per-file on hard conflicts."""
-    patch = _git(root, "diff", "--full-index", "--binary", left, right)
-    if not patch.strip():
-        return
-    pre_tree = _git(root, "write-tree", env=env).strip()
+    current: bytes | None,
+    before: bytes | None,
+    after: bytes | None,
+) -> bytes | None:
+    """Replay ``before -> after`` onto ``current`` outside ``.git``, failing closed on conflict."""
+    if before == after:
+        return current
+    if before is None and after is not None:
+        if current is None or current == after:
+            return after
+        raise ExemptReplayError(path, left, right, "exempt span creates an existing file")
+    if before is not None and after is None:
+        if current is None or current == before:
+            return None
+        raise ExemptReplayError(path, left, right, "exempt span deletes a modified file")
+    assert before is not None and after is not None
+    if current is None:
+        raise ExemptReplayError(path, left, right, "exempt span modifies a missing baseline file")
+    if current == before:
+        return after
+    if current == after:
+        return current
+
+    cur_file = tmp_dir / "current"
+    before_file = tmp_dir / "before"
+    after_file = tmp_dir / "after"
+    cur_file.write_bytes(current)
+    before_file.write_bytes(before)
+    after_file.write_bytes(after)
+    merged = subprocess.run(
+        ["git", "merge-file", "-p", str(cur_file), str(before_file), str(after_file)],
+        cwd=tmp_dir,
+        capture_output=True,
+        check=False,
+    )
+    if merged.returncode == 0:
+        return merged.stdout
+
+    # Retry with zero-context hunks for adjacent pure insertions or relocated context;
+    # any hunk whose removed lines are absent from the baseline still fails closed.
+    try:
+        base_text = current.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ExemptReplayError(path, left, right, "binary conflict during replay") from exc
+    zero_patch = _git(root, "diff", "--no-renames", "--unified=0", left, right, "--", path)
+    patched = _apply_zero_context_hunks(base_text, zero_patch)
+    if patched is not None:
+        return patched.encode("utf-8")
+    raise ExemptReplayError(
+        path,
+        left,
+        right,
+        "exempt change overlaps feature text absent from effective baseline",
+    )
+
+
+def _diff_blobs_numstat(tmp_dir: Path, left_bytes: bytes | None, right_bytes: bytes | None) -> int:
+    """Compute added + removed lines between two blobs outside ``.git`` via ``--no-index``."""
+    if left_bytes == right_bytes:
+        return 0
+    left_file = tmp_dir / "diff_left"
+    right_file = tmp_dir / "diff_right"
+    left_file.write_bytes(left_bytes or b"")
+    right_file.write_bytes(right_bytes or b"")
     res = subprocess.run(
-        ["git", "apply", "--cached", "--3way"],
-        cwd=root,
-        env=env,
-        input=patch,
+        ["git", "diff", "--no-index", "--numstat", "--", str(left_file), str(right_file)],
+        cwd=tmp_dir,
         capture_output=True,
         text=True,
         check=False,
     )
-    if res.returncode == 0:
-        return
-
-    # Reset scratch index and apply per file so a conflict in one file never blocks others.
-    _git(root, "read-tree", pre_tree, env=env)
-    paths = _git(root, "diff", "--name-only", left, right).splitlines()
-    for path in paths:
-        if not path:
-            continue
-        cur_tree = _git(root, "write-tree", env=env).strip()
-        file_patch = _git(root, "diff", "--full-index", "--binary", left, right, "--", path)
-        file_res = subprocess.run(
-            ["git", "apply", "--cached", "--3way"],
-            cwd=root,
-            env=env,
-            input=file_patch,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if file_res.returncode == 0:
-            continue
-
-        # Reset any unmerged conflict stages and try zero-context hunk application on the blob.
-        _git(root, "read-tree", cur_tree, env=env)
-        stage_line = _git(root, "ls-files", "--stage", "--", path, env=env).strip()
-        if stage_line:
-            mode, blob_sha = stage_line.split()[:2]
-            zero_patch = _git(root, "diff", "--unified=0", left, right, "--", path)
-            base_blob = _git(root, "cat-file", "-p", blob_sha, env=env)
-            patched = _apply_zero_context_hunks(base_blob, zero_patch)
-            if patched is not None:
-                new_blob = _git(
-                    root, "hash-object", "-w", "--stdin", env=env, input_text=patched
-                ).strip()
-                _git(root, "update-index", "--cacheinfo", f"{mode},{new_blob},{path}", env=env)
-                continue
-
-        for rel, count in _diff_numstat(root, left, right, path=path).items():
-            fallback_subtractions[rel] = fallback_subtractions.get(rel, 0) + count
-
-
-def _make_scratch_git_env(root: Path, tmp_dir: Path) -> dict[str, str]:
-    """Create an isolated git env so scratch index/objects never touch the real repo."""
-    real_objects = (root / _git(root, "rev-parse", "--git-path", "objects").strip()).resolve()
-    scratch_objects = tmp_dir / "objects"
-    scratch_objects.mkdir(parents=True, exist_ok=True)
-    alt_dirs = str(real_objects)
-    existing_alt = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-    if existing_alt:
-        alt_dirs = f"{alt_dirs}{os.pathsep}{existing_alt}"
-    return {
-        **os.environ,
-        "GIT_INDEX_FILE": str(tmp_dir / "index"),
-        "GIT_OBJECT_DIRECTORY": str(scratch_objects),
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES": alt_dirs,
-    }
+    if res.returncode not in (0, 1):
+        raise RuntimeError(f"git diff --no-index failed ({res.returncode}): {res.stderr.strip()}")
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3 or parts[0] == "-" or parts[1] == "-":
+            return 0
+        return int(parts[0]) + int(parts[1])
+    return 0
 
 
 def changed_lines_by_file(
@@ -366,14 +380,15 @@ def changed_lines_by_file(
     *,
     head: str = "HEAD",
     exempt_refs: Sequence[str] = (),
+    replay_paths: Collection[str] | None = None,
 ) -> dict[str, int]:
     """Return per-file (added + removed) lines from ``base..head`` excluding exempt commits.
 
     Excludes commits whose subject contains ``[upstream-fix]`` as well as commits
     reachable from any ref in ``exempt_refs``. Advances the effective baseline past
-    any purely-excluded ancestry prefix, applies any remaining exempt spans onto a
-    scratch index tree (without touching the real index, working tree, or object
-    store), and computes a single net ``git diff --numstat`` against ``head``.
+    any purely-excluded ancestry prefix, replays remaining exempt spans onto plain
+    temp files outside ``.git`` via ``git merge-file``, and computes exact net diffs
+    against ``head`` without mutating the repository or silently undercounting overlaps.
     """
     merge_base = _git(root, "merge-base", base, head).strip()
     log_lines = _git(
@@ -446,7 +461,7 @@ def changed_lines_by_file(
         tip_ancestors = {}
 
     # Collect remaining exempt spans (other disjoint pure-prefix tips and mid-branch
-    # [upstream-fix] chains) to apply onto the effective baseline tree.
+    # [upstream-fix] chains) to replay onto plain files outside .git.
     exempt_spans: list[tuple[str, str]] = []
     for tip in prefix_tips[1:]:
         unaccounted = tip_ancestors[tip] - accounted
@@ -493,20 +508,33 @@ def changed_lines_by_file(
                 visited_remaining.add(nxt)
             exempt_spans.append((span_start_parent, span_end))
 
+    totals = _diff_numstat(root, effective_base, head)
     if not exempt_spans:
-        return _diff_numstat(root, effective_base, head)
+        return totals
 
-    fallback_subtractions: dict[str, int] = {}
+    replayed_baselines: dict[str, bytes | None] = {}
     with tempfile.TemporaryDirectory(prefix="acp-ext-hooks-") as tmp_str:
-        env = _make_scratch_git_env(root, Path(tmp_str))
-        _git(root, "read-tree", effective_base, env=env)
+        tmp_dir = Path(tmp_str)
         for left, right in exempt_spans:
-            _apply_exempt_span_to_index(root, env, left, right, fallback_subtractions)
-        baseline_tree = _git(root, "write-tree", env=env).strip()
-        totals = _diff_numstat(root, baseline_tree, head, env=env)
+            touched = _git(root, "diff", "--no-renames", "--name-only", left, right).splitlines()
+            for path in touched:
+                if not path or (replay_paths is not None and path not in replay_paths):
+                    continue
+                if path not in replayed_baselines:
+                    replayed_baselines[path] = _read_blob(root, effective_base, path)
+                before = _read_blob(root, left, path)
+                after = _read_blob(root, right, path)
+                replayed_baselines[path] = _replay_file_change(
+                    root, tmp_dir, path, left, right, replayed_baselines[path], before, after
+                )
+        for path, baseline_bytes in replayed_baselines.items():
+            head_bytes = _read_blob(root, head, path)
+            count = _diff_blobs_numstat(tmp_dir, baseline_bytes, head_bytes)
+            if count > 0:
+                totals[path] = count
+            else:
+                totals.pop(path, None)
 
-    if fallback_subtractions:
-        _subtract_totals(totals, fallback_subtractions)
     return totals
 
 
@@ -554,7 +582,17 @@ def main(argv: list[str] | None = None) -> int:
         args.exempt_ref,
         use_defaults=not args.no_default_exempt_refs,
     )
-    diffs = changed_lines_by_file(REPO_ROOT, base, head=head_ref, exempt_refs=exempt_refs)
+    try:
+        diffs = changed_lines_by_file(
+            REPO_ROOT,
+            base,
+            head=head_ref,
+            exempt_refs=exempt_refs,
+            replay_paths=set(inventory),
+        )
+    except ExemptReplayError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     actual_tags, neutrality_errors = scan_runtime_tags(REPO_ROOT, set(diffs), head=args.head)
     errors: list[str] = list(neutrality_errors)
 
