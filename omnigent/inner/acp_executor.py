@@ -653,6 +653,7 @@ class AcpExecutor(Executor):
         self._policy_evaluator: _PolicyEvaluator | None = None
         self._elicitation_handler: _ElicitationHandler | None = None
         self._elicitation_choice_handler: _ElicitationChoiceHandler | None = None
+        self._form_elicitation_handler: Callable[..., Awaitable[Any]] | None = None
         self._elicitation_bridge: _TurnAbnormalExitBridge | None = None
         # Adapter-injected tool-execution bridge (the same ``_tool_executor``
         # attribute the SDK harnesses use); backs the Omnigent MCP relay.
@@ -716,6 +717,7 @@ class AcpExecutor(Executor):
         if policy.observed:
             self._observation_enabled = True
         self._agent_request_router = _acp_relay.build_agent_request_router(self, policy)
+        self._elicitation_bridge = _acp_relay.router_elicitation_bridge(self._agent_request_router)
         return policy
 
     def bind_session_action_origin(
@@ -967,6 +969,7 @@ class AcpExecutor(Executor):
                 if not raw_line:
                     # EOF — the subprocess exited. Wake in-flight futures so
                     # run_turn fails fast instead of blocking until idle timeout.
+                    _acp_relay.abandon_router_elicitations(self._agent_request_router)
                     if self._session_reports_negotiated:
                         await self._record_transport_diagnostic("disconnected", "stdout_eof")
                         self._fail_report_delivery(
@@ -1040,6 +1043,7 @@ class AcpExecutor(Executor):
             pass
         except Exception as exc:
             logger.exception("acp[%s] stdout reader error: %s", self._config.name, exc)
+            _acp_relay.abandon_router_elicitations(self._agent_request_router)
             if self._session_reports_negotiated:
                 await self._record_transport_diagnostic("unconfirmed", "stdout_reader_error")
                 self._fail_report_delivery(exc)
@@ -2278,7 +2282,10 @@ class AcpExecutor(Executor):
         self._fail_report_delivery(exc)
 
     def form_elicitation_handler(self) -> Any:
-        return self._elicitation_handler
+        return self._form_elicitation_handler
+
+    def is_known_root_tool_call(self, tool_call_id: str) -> bool:
+        return tool_call_id in self._tool_names
 
     async def _rpc(
         self,
@@ -4127,6 +4134,10 @@ class AcpExecutor(Executor):
             self._turn_activity_event = activity_event
             getter = asyncio.ensure_future(self._queue.get())
             activity_waiter = asyncio.create_task(activity_event.wait())
+            elicitation_bridge = _acp_relay.router_elicitation_bridge(self._agent_request_router)
+            seen_elicitation_epoch = (
+                elicitation_bridge.settle_epoch if elicitation_bridge is not None else 0
+            )
 
             while True:
                 # Complete only once the future is resolved AND the queue is drained,
@@ -4269,6 +4280,12 @@ class AcpExecutor(Executor):
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
                     continue
 
+                if elicitation_bridge is not None and (
+                    elicitation_bridge.pending
+                    or elicitation_bridge.settle_epoch != seen_elicitation_epoch
+                ):
+                    seen_elicitation_epoch = elicitation_bridge.settle_epoch
+                    deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     await _handle_abnormal_exit()
@@ -4296,6 +4313,9 @@ class AcpExecutor(Executor):
         if self._proc is None or self._proc.returncode is not None or self._session_id is None:
             return False
         try:
+            await _acp_relay.cancel_router_elicitations(
+                self._agent_request_router, reason="interrupted"
+            )
             await self._send(
                 {
                     "jsonrpc": "2.0",
@@ -4338,6 +4358,7 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
         await self._await_abnormal_exit_tasks()
+        _acp_relay.abandon_router_elicitations(self._agent_request_router)
         self._cancel_detached_request_tasks()
         detached = tuple(self._detached_request_tasks)
         if detached:
