@@ -708,14 +708,40 @@ async def after_model_override(executor: Any, session_id: str, result: object) -
             )
 
 
+def _mark_noted(executor: Any, message: Mapping[str, Any]) -> None:
+    """Record *message* as noted so abnormal-exit/stale drains do not roll back caches."""
+    noted_frames = getattr(executor, "_noted_config_option_updates", None)
+    if isinstance(noted_frames, list) and not any(prev is message for prev in noted_frames):
+        noted_frames.append(message)
+
+
+def consume_noted(executor: Any, update: Mapping[str, Any]) -> bool:
+    """Consume and return ``True`` when *update* belongs to an already-noted frame."""
+    noted_frames = getattr(executor, "_noted_config_option_updates", None)
+    if not isinstance(noted_frames, list) or not noted_frames:
+        return False
+    for idx, prev in enumerate(noted_frames):
+        params = prev.get("params") if isinstance(prev, Mapping) else None
+        prev_update = params.get("update") if isinstance(params, Mapping) else None
+        if prev_update is update:
+            del noted_frames[idx]
+            return True
+    return False
+
+
 async def on_update(executor: Any, message: Mapping[str, Any]) -> bool:
     """Executor hook for root ``config_option_update`` notifications."""
+
+    def _on_echo(options: object) -> None:
+        executor._note_config_options(options)
+        _mark_noted(executor, message)
+
     return await handle_config_option_update(
         executor,
         state_of(executor),
         executor.root_session_id,
         message,
-        on_echo=executor._note_config_options,
+        on_echo=_on_echo,
     )
 
 

@@ -1297,3 +1297,111 @@ async def test_ordered_rpc_cleans_pending_when_canceled_during_send(tmp_path: Pa
         assert ex._pending == {}
     finally:
         await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_abnormal_exit_and_stale_drain_skip_already_noted_config_option_update(
+    tmp_path: Path,
+) -> None:
+    """Cleanup and stale-queue drain must not roll back _active_model via an observed frame."""
+    cmd, record = _agent_cmd(tmp_path, "normal", label="cleanup_cache_guard")
+    journal = _make_journal(tmp_path, "conv_cleanup_cache_guard")
+    ex = _make_observed_executor(tmp_path, cmd, journal)
+    try:
+        events = [ev async for ev in ex.run_turn([{"role": "user", "content": "t1"}], [], "")]
+        assert any(isinstance(ev, TurnComplete) for ev in events)
+        assert ex.root_session_id == "cfg-s1"
+
+        # 1. Observed root config_option_update arrives (as in _read_stdout):
+        #    _dispatch_session_report applies/journals "older", returns False, and
+        #    the frame remains queued on ex._queue.
+        older_msg: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "cfg-s1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "older",
+                        }
+                    ],
+                },
+            },
+        }
+        assert await ex._dispatch_session_report(older_msg) is False
+        ex._queue.put_nowait(older_msg)
+        assert ex._active_model == "older"
+
+        # 2. A live request_config_option RPC confirms "newer" while older_msg is still queued.
+        ex.request_config_option("model", "newer")
+        live_tasks = list(state_of(ex).live_tasks)
+        assert len(live_tasks) == 1
+        await asyncio.wait_for(asyncio.gather(*live_tasks), timeout=5.0)
+        assert ex._active_model == "newer"
+
+        # 3. Abnormal-exit cleanup followed by stale-queue drain must preserve "newer".
+        await ex._answer_queued_agent_requests()
+        assert ex._active_model == "newer"
+        await ex._drain_stale_queue()
+        assert ex._active_model == "newer"
+        assert ex._noted_config_option_updates == []
+
+        # 4. Selecting "older" next via _apply_model_override must send exactly one RPC.
+        before_count = len(
+            [
+                m
+                for m in (json.loads(line) for line in record.read_text().splitlines())
+                if m.get("method") == "session/set_config_option"
+                and m.get("params", {}).get("configId") == "model"
+            ]
+        )
+        await ex._apply_model_override("cfg-s1", "older")
+        assert ex._active_model == "older"
+        model_calls = [
+            m["params"]
+            for m in (json.loads(line) for line in record.read_text().splitlines())
+            if m.get("method") == "session/set_config_option"
+            and m.get("params", {}).get("configId") == "model"
+        ]
+        assert len(model_calls) == before_count + 1
+        assert model_calls[-1] == {
+            "sessionId": "cfg-s1",
+            "configId": "model",
+            "value": "older",
+        }
+
+        # 5. Normal turn translation (_handle_session_update) also skips stale re-noting
+        #    and prunes _noted_config_option_updates so caches stay on the newer value.
+        older2_msg: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "cfg-s1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "older-normal",
+                        }
+                    ],
+                },
+            },
+        }
+        assert await ex._dispatch_session_report(older2_msg) is False
+        assert ex._active_model == "older-normal"
+        ex.request_config_option("model", "newer-normal")
+        await asyncio.wait_for(asyncio.gather(*list(state_of(ex).live_tasks)), timeout=5.0)
+        assert ex._active_model == "newer-normal"
+        assert ex._handle_session_update(older2_msg["params"]["update"]) == []
+        assert ex._active_model == "newer-normal"
+        assert ex._noted_config_option_updates == []
+    finally:
+        await ex.close()
