@@ -442,6 +442,70 @@ def test_elicitation_cancel_request_and_session_cancel(tmp_path: Path) -> None:
         assert len(files.wire_log.requests_by_method("session/cancel")) == 1
 
 
+def test_on_cancel_request_and_wait_replies_does_not_deadlock(tmp_path: Path) -> None:
+    """on_cancel runs off the stdin reader so emitting a request + wait_replies succeeds."""
+    spec = {
+        "initialize": {"auto_ack_extensions": True},
+        "prompt_steps": [
+            {"op": "chunk", "text": "working"},
+            {"op": "wait_notification", "method": "session/cancel"},
+        ],
+        "on_cancel": [
+            {
+                "op": "elicitation",
+                "id": 801,
+                "message": "Confirm cancel cleanup?",
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            },
+            {"op": "wait_replies", "ids": [801]},
+            {"op": "echo_reply", "id": 801, "prefix": "cancel-reply="},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    }
+    with _spawn_scripted(tmp_path, "cancel-wait-reply", spec) as (proc, _files):
+        _init_and_new(proc)
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "fake-session-1",
+                    "prompt": [{"type": "text", "text": "x"}],
+                },
+            },
+        )
+        chunk = _read(proc)
+        assert chunk["params"]["update"]["content"]["text"] == "working"
+
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": "fake-session-1"},
+            },
+        )
+        elicit_req = _read(proc)
+        assert elicit_req["id"] == 801
+        assert elicit_req["method"] == "elicitation/create"
+
+        # Client replies to the cancel-hook request while stdin stays actively drained.
+        _write(
+            proc,
+            {"jsonrpc": "2.0", "id": 801, "result": {"action": "accept", "content": {"ok": True}}},
+        )
+        echo = _read(proc)
+        assert (
+            echo["params"]["update"]["content"]["text"]
+            == 'cancel-reply={"action": "accept", "content": {"ok": true}}'
+        )
+        cancelled = _read(proc)
+        assert cancelled["id"] == 3
+        assert cancelled["result"] == {"stopReason": "cancelled"}
+
+
 def test_deliberate_exit_flushes_and_exits_with_code(tmp_path: Path) -> None:
     """The exit step flushes prior output and terminates with the configured exit code."""
     spec = {

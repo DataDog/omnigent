@@ -608,6 +608,7 @@ class _ScriptedAgentRuntime:
                     on_cancel_steps: list[dict[str, Any]] | None = None
                     cancel_prompt_id: Any = None
                     cancel_sid = self._session_id
+                    cancel_baseline: dict[str, int] = {}
                     with self._state_cond:
                         self._received_notifications.add(method)
                         self._notification_counts[method] = (
@@ -622,24 +623,39 @@ class _ScriptedAgentRuntime:
                             on_cancel_steps = list(self._spec["on_cancel"])
                             cancel_prompt_id = self._active_prompt_id
                             cancel_sid = self._active_sid
+                            cancel_baseline = dict(self._notification_counts)
                         self._state_cond.notify_all()
                     if on_cancel_steps:
-                        with self._state_lock:
-                            baseline = dict(self._notification_counts)
-                        for step in on_cancel_steps:
-                            self._run_step(
-                                step,
-                                cancel_prompt_id,
-                                cancel_sid,
-                                turn_num=None,
-                                notif_baseline=baseline,
-                            )
+                        # Run cancel hooks off the stdin reader loop so wait_replies
+                        # can receive client responses without deadlocking stdin.
+                        def _run_cancel(
+                            _steps: list[dict[str, Any]] = on_cancel_steps,
+                            _pid: Any = cancel_prompt_id,
+                            _sid: str = cancel_sid,
+                            _baseline: dict[str, int] = cancel_baseline,
+                        ) -> None:
+                            for step in _steps:
+                                if self._shutdown:
+                                    return
+                                self._run_step(
+                                    step,
+                                    _pid,
+                                    _sid,
+                                    turn_num=None,
+                                    notif_baseline=_baseline,
+                                )
+
+                        cancel_thread = threading.Thread(target=_run_cancel, daemon=True)
+                        self._bg_threads.append(cancel_thread)
+                        cancel_thread.start()
         finally:
             with self._state_cond:
                 self._shutdown = True
                 self._state_cond.notify_all()
             self._turn_queue.put(None)
             self._worker.join(timeout=1.0)
+            for thread in self._bg_threads:
+                thread.join(timeout=1.0)
 
 
 def run_scripted_agent_cli(argv: list[str] | None = None) -> int:
