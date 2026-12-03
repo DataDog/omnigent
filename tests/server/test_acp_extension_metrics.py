@@ -16,10 +16,12 @@ from pydantic import BaseModel, ValidationError
 
 from omnigent.acp_extensions import NamespaceGrant, apply_observation_patch
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner.acp_extension_relay import ExtensionRelay
+from omnigent.inner.acp_extension_relay import ExtensionRelay, report_failure_executor_error
+from omnigent.inner.acp_negotiation import SessionExtensionPolicy
 from omnigent.inner.acp_standard_subagents import acp_standard_report_source_id
 from omnigent.runner.acp_elicitation_ledger import AcpElicitationLedger
 from omnigent.runtime import pending_elicitations
+from omnigent.runtime.harnesses.session_reports import SessionReportJournalError
 from omnigent.server.acp_extension_metrics import (
     B10_TURN_FAILURE_CODES,
     ELICITATION_OPENED_COUNTER_NAME,
@@ -37,10 +39,7 @@ from omnigent.server.acp_extension_metrics import (
     reset_acp_extension_metrics_for_testing,
     set_acp_extension_metrics_recorder_for_testing,
 )
-from omnigent.server.acp_observation_events import (
-    handle_root_observation_patch,
-    reset_relay_stats_cache_for_tests,
-)
+from omnigent.server.acp_observation_events import handle_root_observation_patch
 from omnigent.server.acp_session_settings import (
     raise_if_acp_field_validation_error,
     validate_create,
@@ -121,14 +120,12 @@ class _MetricsHarness:
 
 @pytest.fixture
 def metrics_harness() -> Iterator[_MetricsHarness]:
-    reset_relay_stats_cache_for_tests()
     pending_elicitations.reset_for_tests()
     harness = _MetricsHarness()
     try:
         yield harness
     finally:
         harness.close()
-        reset_relay_stats_cache_for_tests()
         pending_elicitations.reset_for_tests()
 
 
@@ -370,13 +367,16 @@ async def test_root_observation_patch_emits_acked_and_relay_write_deltas(
     await relay.handle(_make_relay_req(6, seq=3, state={"phase": "b"}))
     assert port.appends[1]["extension_relay_stats"] == {"stale": 2, "invalid_params": 2}
 
+    epoch1_obs: dict[str, Any] = {}
+    res1 = apply_observation_patch(epoch1_obs, port.appends[1])
     pub1 = await handle_root_observation_patch(
         store,  # type: ignore[arg-type]
         stream,
         root_id="conv_opted",
         native_epoch="epoch-1",
         operation_observation=port.appends[1],
-        applied_keys=[f"{_NS}/run_state"],
+        applied_keys=res1,
+        relay_stats_delta=getattr(res1, "relay_stats_delta", None),
     )
     assert pub1 == 1
 
@@ -386,6 +386,7 @@ async def test_root_observation_patch_emits_acked_and_relay_write_deltas(
     assert port.appends[2]["extension_relay_stats"] == {"stale": 3, "invalid_params": 2}
 
     # Also include one store-side CAS stale key and one invalid store entry in the same patch.
+    epoch1_obs.setdefault("extensions", {})[f"{_NS}/cas_stale"] = {"seq": 5, "value": {"k": "v"}}
     obs2 = {
         **port.appends[2],
         "extensions": {
@@ -394,29 +395,34 @@ async def test_root_observation_patch_emits_acked_and_relay_write_deltas(
             f"{_NS}/bad_entry": {"seq": "not-an-int", "value": {}},
         },
     }
+    res2 = apply_observation_patch(epoch1_obs, obs2)
     pub2 = await handle_root_observation_patch(
         store,  # type: ignore[arg-type]
         stream,
         root_id="conv_opted",
         native_epoch="epoch-1",
         operation_observation=obs2,
-        applied_keys=[f"{_NS}/run_state"],
+        applied_keys=res2,
+        relay_stats_delta=getattr(res2, "relay_stats_delta", None),
     )
     assert pub2 == 1
 
-    # Reset epoch -> runner stats reset to 0 and delta computes cleanly on epoch-2.
+    # Reset epoch -> fresh epoch observation computes delta cleanly on epoch-2.
     relay.reset_epoch()
     await relay.handle(_make_relay_req(9, seq=1, state={"phase": "e2"}))
     await relay.handle(_make_relay_req(10, seq=1, state={"phase": "e2-dup"}))
     await relay.handle(_make_relay_req(11, seq=2, state={"phase": "e2-next"}))
     assert port.appends[4]["extension_relay_stats"] == {"stale": 1, "invalid_params": 0}
+    epoch2_obs: dict[str, Any] = {}
+    res4 = apply_observation_patch(epoch2_obs, port.appends[4])
     await handle_root_observation_patch(
         store,  # type: ignore[arg-type]
         stream,
         root_id="conv_opted",
         native_epoch="epoch-2",
         operation_observation=port.appends[4],
-        applied_keys=[f"{_NS}/run_state"],
+        applied_keys=res4,
+        relay_stats_delta=getattr(res4, "relay_stats_delta", None),
     )
 
     # Totals: applied=4, stale=2 (runner) + 1 (runner delta) + 1 (store CAS) + 1 (epoch-2) = 5,
@@ -500,6 +506,159 @@ def test_relay_stats_never_exposed_in_client_observation_snapshot(tmp_path: Path
     assert "extension_relay_stats" not in validated.model_dump()
 
 
+@pytest.mark.asyncio
+async def test_relay_stats_delta_survives_cold_cache_replica_boundary(
+    tmp_path: Path,
+    metrics_harness: _MetricsHarness,
+) -> None:
+    db_url = f"sqlite:///{tmp_path / 'replica_stats.db'}"
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    store_a = SqlAlchemyConversationStore(db_url, artifact_store=artifacts)
+    root = store_a.create_conversation(
+        agent_id="ag_0123456789abcdef0123456789abcdef",
+        runner_id="runner-1",
+        acp_session_settings={"extensions": [_GRANT]},
+    )
+    conn_id = hashlib.sha256(f"conn:{root.id}".encode()).hexdigest()[:32]
+    attempt_id = store_a.prepare_acp_report_connection_attempt(
+        root.id, "runner-1", "owner@example.test", conn_id
+    )
+    store_a.admit_acp_report_connection(
+        attempt_id,
+        SimpleNamespace(
+            runner_id="runner-1",
+            owner="owner@example.test",
+            server_connection_id=conn_id,
+            superseded=False,
+        ),
+    )
+    journal_id = hashlib.sha256(f"j:{root.id}".encode()).hexdigest()[:32]
+    store_a.admit_acp_report_owner(root.id, attempt_id, 1, journal_id)
+    store_a.activate_acp_report_epoch(root.id, attempt_id, 1, journal_id, "epoch-1", 1)
+    stream = _FakeSessionStream()
+
+    def _send_report(
+        store: SqlAlchemyConversationStore,
+        seq: int,
+        obs: dict[str, Any],
+    ) -> dict[str, Any]:
+        operation = {"observation": obs}
+        payload_hash = hashlib.sha256(
+            json.dumps({"sequence": seq, "operation": operation}, sort_keys=True).encode()
+        ).hexdigest()
+        return store.apply_acp_session_report(
+            root_conversation_id=root.id,
+            connection_admission_id=attempt_id,
+            runtime_incarnation=1,
+            journal_id=journal_id,
+            journal_sequence=seq,
+            epoch_ordinal=1,
+            native_epoch="epoch-1",
+            ingress_sequence=seq,
+            source_id=acp_standard_report_source_id("srv-1", root.id, "epoch-1", seq),
+            payload_hash=payload_hash,
+            context_generation="ctx-1",
+            root_native_session_id="native-root",
+            target_session_id="native-root",
+            parent_session_id=None,
+            conversation_id=root.id,
+            kind="observation.patch",
+            operation=operation,
+        )
+
+    # Replica A ingests cumulative stale=3, invalid_params=1.
+    obs1 = {
+        "extensions": {f"{_NS}/run_state": {"seq": 1, "value": {"step": 1}}},
+        "extension_relay_stats": {"stale": 3, "invalid_params": 1},
+    }
+    res1 = _send_report(store_a, 1, obs1)
+    await handle_root_observation_patch(
+        store_a,
+        stream,
+        root_id=root.id,
+        native_epoch="epoch-1",
+        operation_observation=obs1,
+        applied_keys=res1.get("extensions_applied"),
+        relay_stats_delta=res1.get("extension_relay_stats_delta"),
+    )
+    assert metrics_harness.count(RELAY_WRITES_COUNTER_NAME, applied="false", result="ok") == 3
+
+    # Replica B (fresh store instance, cold process) ingests cumulative stale=4, invalid_params=1.
+    store_b = SqlAlchemyConversationStore(db_url, artifact_store=artifacts)
+    obs2 = {
+        "extensions": {f"{_NS}/run_state": {"seq": 2, "value": {"step": 2}}},
+        "extension_relay_stats": {"stale": 4, "invalid_params": 1},
+    }
+    res2 = _send_report(store_b, 2, obs2)
+    assert res2.get("extension_relay_stats_delta") == {"stale": 1, "invalid_params": 0}
+    await handle_root_observation_patch(
+        store_b,
+        stream,
+        root_id=root.id,
+        native_epoch="epoch-1",
+        operation_observation=obs2,
+        applied_keys=res2.get("extensions_applied"),
+        relay_stats_delta=res2.get("extension_relay_stats_delta"),
+    )
+    # Total emitted across both replicas is 4 (3 + 1), not 7.
+    assert metrics_harness.count(RELAY_WRITES_COUNTER_NAME, applied="false", result="ok") == 4
+    assert (
+        metrics_harness.count(RELAY_WRITES_COUNTER_NAME, applied="false", result="invalid_params")
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_metrics_only_settings_lookup_failure_is_fail_open(
+    metrics_harness: _MetricsHarness,
+) -> None:
+    class _BrokenSettingsStore:
+        def get_acp_session_settings(self, session_id: str) -> dict[str, Any] | None:
+            del session_id
+            raise RuntimeError("transient db read error")
+
+    store = _BrokenSettingsStore()
+    stream = _FakeSessionStream()
+
+    # Negotiation-only patch (no applied extension keys) fails open without raising.
+    pub_neg = await handle_root_observation_patch(
+        store,  # type: ignore[arg-type]
+        stream,
+        root_id="conv_opted",
+        native_epoch="epoch-1",
+        operation_observation={
+            "extension_negotiation": {_NS: {"offered": [1], "acked": 1, "features": []}}
+        },
+        applied_keys=None,
+    )
+    assert pub_neg == 0
+
+    # Stale-only extension patch (applied_keys empty) also fails open.
+    pub_stale = await handle_root_observation_patch(
+        store,  # type: ignore[arg-type]
+        stream,
+        root_id="conv_opted",
+        native_epoch="epoch-1",
+        operation_observation={"extensions": {f"{_NS}/run_state": {"seq": 1, "value": {}}}},
+        applied_keys=[],
+    )
+    assert pub_stale == 0
+    assert metrics_harness.snapshot() == {}
+
+    # SSE-publishing patch (applied_keys non-empty) preserves existing error propagation.
+    with pytest.raises(RuntimeError, match="transient db read error"):
+        await handle_root_observation_patch(
+            store,  # type: ignore[arg-type]
+            stream,
+            root_id="conv_opted",
+            native_epoch="epoch-1",
+            operation_observation={
+                "extensions": {f"{_NS}/run_state": {"seq": 2, "value": {"a": 1}}}
+            },
+            applied_keys=[f"{_NS}/run_state"],
+        )
+
+
 def test_turn_failure_observer_all_b10_codes_dedup_and_reset(
     metrics_harness: _MetricsHarness,
 ) -> None:
@@ -556,10 +715,17 @@ def test_turn_failure_observer_all_b10_codes_dedup_and_reset(
         }
     )
 
+    # acp_extension_delivery_failed normalizes to canonical acp_extension_relay_failed:
+    # loop hit both codes once + extra delivery_failed turn -> relay_failed=3, delivery_failed=0.
     for code in B10_TURN_FAILURE_CODES:
-        expected = (
-            2 if code in {"acp_extension_not_acknowledged", "acp_extension_delivery_failed"} else 1
-        )
+        if code == "acp_extension_delivery_failed":
+            expected = 0
+        elif code == "acp_extension_relay_failed":
+            expected = 3
+        elif code == "acp_extension_not_acknowledged":
+            expected = 2
+        else:
+            expected = 1
         assert metrics_harness.count(TURN_FAILURES_COUNTER_NAME, code=code) == expected
 
     # Negotiation outcome derivation from B10 codes:
@@ -567,6 +733,43 @@ def test_turn_failure_observer_all_b10_codes_dedup_and_reset(
     # rejected: acp_extension_not_permitted (x1) + acp_extension_relay_unavailable (x1) = 2
     assert metrics_harness.count(NEGOTIATIONS_COUNTER_NAME, outcome="not_acked") == 3
     assert metrics_harness.count(NEGOTIATIONS_COUNTER_NAME, outcome="rejected") == 2
+
+
+def test_journal_error_emits_acp_extension_relay_failed_counter(
+    metrics_harness: _MetricsHarness,
+) -> None:
+    opted_policy = SessionExtensionPolicy(grants=(NamespaceGrant(namespace=_NS, majors=(1,)),))
+    err = report_failure_executor_error(
+        opted_policy,
+        SessionReportJournalError("journal capacity exceeded"),
+        default_message="fallback",
+        default_retryable=True,
+    )
+    # Wire error code remains unchanged (no behavior change).
+    assert err.code == "acp_extension_delivery_failed"
+
+    observer = TurnFailureObserver()
+    observer.observe({"type": "response.in_progress", "response": {"id": "resp_j1"}})
+    observer.observe(
+        {
+            "type": "response.failed",
+            "response": {"error": {"code": err.code, "message": err.message}},
+        }
+    )
+    observer.observe(
+        {
+            "type": "session.status",
+            "status": "failed",
+            "error": {"code": err.code, "message": err.message},
+        }
+    )
+    assert (
+        metrics_harness.count(TURN_FAILURES_COUNTER_NAME, code="acp_extension_relay_failed") == 1
+    )
+    assert (
+        metrics_harness.count(TURN_FAILURES_COUNTER_NAME, code="acp_extension_delivery_failed")
+        == 0
+    )
 
 
 def test_elicitation_opened_and_settled_counters_and_dedup(
@@ -655,7 +858,9 @@ def test_elicitation_reconnect_ledger_republish_does_not_double_count(
     assert metrics_harness.count(ELICITATION_OPENED_COUNTER_NAME) == 1
 
     # Tunnel reconnect replays pending cards verbatim; opened must not double-count.
-    republished = ledger.republish(pending_elicitations.record_publish)
+    republished = ledger.republish(
+        lambda sid, ev: pending_elicitations.record_publish(sid, dict(ev))
+    )
     assert republished == 1
     assert metrics_harness.count(ELICITATION_OPENED_COUNTER_NAME) == 1
 
@@ -670,6 +875,45 @@ def test_elicitation_reconnect_ledger_republish_does_not_double_count(
     pending_elicitations.record_publish(conv_id, resolved_event)
     assert ledger.pending(conv_id) == []
     assert metrics_harness.count(ELICITATION_RESOLVED_COUNTER_NAME, outcome="unanswered") == 1
+
+
+def test_elicitation_dedup_across_server_verdict_then_reconnect_republish_then_runner_settle(
+    metrics_harness: _MetricsHarness,
+) -> None:
+    conv_id = "conv_elicit_verdict_race"
+    ledger = AcpElicitationLedger()
+    req_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_acp_race_1",
+        "params": {"mode": "form", "message": "Confirm?"},
+    }
+    verdict_event = {
+        "type": "response.elicitation_resolved",
+        "elicitation_id": "elicit_acp_race_1",
+        "action": "accept",
+    }
+
+    # 1. Initial request observed on runner ledger and server pending index.
+    ledger.observe(conv_id, req_event)
+    pending_elicitations.record_publish(conv_id, req_event)
+
+    # 2. Server publishes verdict first (removes from _pending before runner sees it).
+    pending_elicitations.record_publish(conv_id, verdict_event)
+    assert pending_elicitations.lookup("elicit_acp_race_1", conversation_id=conv_id) is None
+
+    # 3. Tunnel reconnect replays the card from the runner ledger (not in _pending anymore).
+    republished = ledger.republish(
+        lambda sid, ev: pending_elicitations.record_publish(sid, dict(ev))
+    )
+    assert republished == 1
+
+    # 4. Runner finishes settling and publishes its own resolved event.
+    ledger.observe(conv_id, verdict_event)
+    pending_elicitations.record_publish(conv_id, verdict_event)
+
+    # Neither opened nor resolved double-counts.
+    assert metrics_harness.count(ELICITATION_OPENED_COUNTER_NAME) == 1
+    assert metrics_harness.count(ELICITATION_RESOLVED_COUNTER_NAME, outcome="accept") == 1
 
 
 @pytest.mark.asyncio

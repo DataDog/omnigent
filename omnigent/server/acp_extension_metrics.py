@@ -13,8 +13,11 @@ from collections.abc import Mapping
 from threading import Lock
 from typing import Any, Protocol
 
+from cachetools import LRUCache
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.util.types import Attributes
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 
 _OTEL_METER_NAME = "omnigent.server.acp_extension"
 
@@ -40,12 +43,23 @@ B10_TURN_FAILURE_CODES = frozenset(
     }
 )
 
+_METRIC_CODE_BY_B10_CODE: dict[str, str] = {
+    "acp_extension_delivery_failed": "acp_extension_relay_failed",
+}
+
 _NEGOTIATION_OUTCOME_BY_B10_CODE: dict[str, str] = {
     "acp_extension_not_acknowledged": "not_acked",
     "acp_extension_not_acked": "not_acked",
     "acp_extension_not_permitted": "rejected",
     "acp_extension_relay_unavailable": "rejected",
 }
+
+_ELICITATION_DEDUP_MAXSIZE = 4096
+
+
+def _normalize_turn_failure_code(code: str) -> str:
+    return _METRIC_CODE_BY_B10_CODE.get(code, code)
+
 
 ELICITATION_RESOLVED_OUTCOMES = frozenset(
     {
@@ -107,6 +121,19 @@ class AcpExtensionMetricsRecorder:
         self._turn_failures: CounterInstrument = _NoopCounter()
         self._elicitation_opened: CounterInstrument = _NoopCounter()
         self._elicitation_resolved: CounterInstrument = _NoopCounter()
+        self._elicitation_seen_lock = Lock()
+        self._seen_opened_elicitations: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+            lambda: LRUCache(maxsize=_ELICITATION_DEDUP_MAXSIZE)
+        )
+        self._seen_resolved_elicitations: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+            lambda: LRUCache(maxsize=_ELICITATION_DEDUP_MAXSIZE)
+        )
+
+    def clear_dedup_state(self) -> None:
+        """Clear bounded seen-elicitation dedup caches (for tests)."""
+        with self._elicitation_seen_lock:
+            self._seen_opened_elicitations.clear()
+            self._seen_resolved_elicitations.clear()
 
     def _ensure_instruments(self) -> None:
         if self._initialized:
@@ -207,32 +234,43 @@ class AcpExtensionMetricsRecorder:
     def record_turn_failure(self, code: str | None) -> bool:
         """Record a B10 turn failure (and matching negotiation outcome, if any).
 
-        Returns ``True`` iff *code* is a recognized B10 failure code.
+        Returns ``True`` iff *code* is a recognized B10 failure code. Journal
+        delivery errors (``acp_extension_delivery_failed``) emit under the
+        canonical ``acp_extension_relay_failed`` metric code.
         """
         if not isinstance(code, str) or code not in B10_TURN_FAILURE_CODES:
             return False
+        metric_code = _normalize_turn_failure_code(code)
         self._ensure_instruments()
-        self._safe_add(self._turn_failures, 1, {"code": code})
+        self._safe_add(self._turn_failures, 1, {"code": metric_code})
         negotiation_outcome = _NEGOTIATION_OUTCOME_BY_B10_CODE.get(code)
         if negotiation_outcome is not None:
             self._safe_add(self._negotiations, 1, {"outcome": negotiation_outcome})
         return True
 
     def record_elicitation_opened(self, elicitation_id: str) -> None:
-        """Record one opened ACP form elicitation; ignores non-ACP IDs."""
+        """Record one opened ACP form elicitation; ignores non-ACP IDs and repeats."""
         if not isinstance(elicitation_id, str) or not elicitation_id.startswith(
             ACP_ELICITATION_ID_PREFIX
         ):
             return
+        with self._elicitation_seen_lock:
+            if elicitation_id in self._seen_opened_elicitations:
+                return
+            self._seen_opened_elicitations[elicitation_id] = True
         self._ensure_instruments()
         self._safe_add(self._elicitation_opened, 1)
 
     def record_elicitation_settled(self, elicitation_id: str, event: Mapping[str, Any]) -> None:
-        """Record one settled ACP form elicitation by bounded outcome; ignores non-ACP IDs."""
+        """Record one settled ACP form elicitation by bounded outcome; ignores repeats."""
         if not isinstance(elicitation_id, str) or not elicitation_id.startswith(
             ACP_ELICITATION_ID_PREFIX
         ):
             return
+        with self._elicitation_seen_lock:
+            if elicitation_id in self._seen_resolved_elicitations:
+                return
+            self._seen_resolved_elicitations[elicitation_id] = True
         raw_outcome = event.get("reason") if isinstance(event, Mapping) else None
         if not isinstance(raw_outcome, str) or not raw_outcome:
             raw_outcome = event.get("action") if isinstance(event, Mapping) else None
@@ -363,18 +401,19 @@ class TurnFailureObserver:
         code = _extract_error_code(event, evt_type)
         if code is None or code not in B10_TURN_FAILURE_CODES:
             return
+        metric_code = _normalize_turn_failure_code(code)
         if evt_type == "session.status":
-            if self._recorded_turn_code == code:
+            if self._recorded_turn_code == metric_code:
                 self._recorded_turn_code = None
                 return
             self._recorded_turn_code = None
             record_turn_failure(code)
             return
 
-        if self._recorded_turn_code == code:
+        if self._recorded_turn_code == metric_code:
             return
         if record_turn_failure(code):
-            self._recorded_turn_code = code
+            self._recorded_turn_code = metric_code
 
 
 __all__ = [
