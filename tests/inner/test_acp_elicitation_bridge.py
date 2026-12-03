@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shlex
@@ -88,6 +89,7 @@ def done(reason="end_turn"):
 
 waiting = set()
 prompt_id = None
+prompt_num = 0
 sid = None
 got_cancel = False
 for line in sys.stdin:
@@ -100,7 +102,7 @@ for line in sys.stdin:
     mid = msg.get("id")
     method = msg.get("method")
     if method == "initialize":
-        caps = {"promptCapabilities": {"image": False}}
+        caps = {"promptCapabilities": {"image": False}, "loadSession": True}
         cc = (msg.get("params") or {}).get("clientCapabilities") or {}
         if "ai.omnigent/extensionRelay" in (cc.get("_meta") or {}):
             caps["_meta"] = {"com.example/demo": {"version": 1, "features": ["forms"]}}
@@ -108,7 +110,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": res})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-s1"}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt":
+        prompt_num += 1
         prompt_id, sid = mid, msg["params"]["sessionId"]
         if SCEN == "two":
             elicit(201, sid, "first")
@@ -160,6 +165,16 @@ for line in sys.stdin:
             elicit(951, sid, "with known toolCallId", {"toolCallId": "tc_root_1"})
             elicit(952, sid, "with unknown toolCallId", {"toolCallId": "tc_unknown_2"})
             waiting = {951, 952}
+        elif SCEN == "max_wait_followup":
+            if prompt_num == 1:
+                elicit(1001, sid, "expires after max wait")
+                waiting = {1001}
+            else:
+                elicit(1002, sid, "second turn works")
+                waiting = {1002}
+        elif SCEN == "max_wait_blocked_write":
+            elicit(1011, sid, "expires while write lock is held")
+            waiting = {1011}
     elif method == "session/cancel":
         got_cancel = True
         if not waiting:
@@ -169,7 +184,7 @@ for line in sys.stdin:
         if mid == 302:
             send({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 301}})
             send({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 99999}})
-        if mid in (201, 202, 401, 501, 801, 901, 951, 952):
+        if mid in (201, 202, 401, 501, 801, 901, 951, 952, 1001, 1002, 1011):
             chunk(sid, "C%s:%s " % (mid, json.dumps(msg.get("result", msg.get("error")))))
         if SCEN == "hang_pending":
             continue
@@ -1530,3 +1545,235 @@ async def test_stale_handler_after_id_reuse_cannot_settle_new_request() -> None:
         (401, -32800, "Request cancelled", None),
         (402, -32800, "Request cancelled", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_elicitation_passes_hold_absolute() -> None:
+    """Bridge passes hold_absolute=True to handlers that declare that kwarg."""
+    received: list[tuple[str, bool]] = []
+
+    async def handler(
+        eid: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
+    ) -> dict[str, Any]:
+        del params
+        received.append((eid, hold_absolute))
+        return {"action": "accept", "content": {"choice": "yes"}}
+
+    port = _FakePort(handler=handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge.handle(_make_create(601))
+    await _drain_bridge(bridge)
+    assert len(received) == 1
+    assert received[0][0].startswith(ELICITATION_ID_PREFIX)
+    assert received[0][1] is True
+    assert port.sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 601,
+            "result": {"action": "accept", "content": {"choice": "yes"}},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_elicitation_max_wait_settles_without_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Max-wait expiry settles unanswered and replies cancel without tearing down the session."""
+    monkeypatch.setenv("OMNIGENT_ACP_ELICITATION_MAX_WAIT_S", "0.08")
+    ex, log = _setup_executor(tmp_path, "max_wait_followup", opted=True)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx1 = TurnContext("resp_mw_1", queue, asyncio.Event(), session_id="conv_mw")
+    recorded_reasons: list[tuple[str, str | None]] = []
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._current_ctx: TurnContext | None = turn_ctx
+
+        def _callback_context(self) -> TurnContext | None:
+            return self._current_ctx
+
+        def set_elicitation_settle_reason(self, eid: str, reason: str | None) -> None:
+            recorded_reasons.append((eid, reason))
+
+        async def handle_form(
+            self, eid: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
+        ) -> ElicitationResult:
+            assert hold_absolute is True
+            assert self._current_ctx is not None
+            return await self._current_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx1)
+    ex._form_elicitation_handler = adapter.handle_form
+
+    try:
+        # Turn 1: elicitation expires after 80ms; card clears unanswered and turn finishes cleanly.
+        events1: list[Any] = []
+        async for ev in ex.run_turn([{"role": "user", "content": "turn1"}], [], ""):
+            events1.append(ev)
+        assert any(isinstance(ev, TurnComplete) for ev in events1)
+        assert not any(isinstance(ev, ExecutorError) for ev in events1)
+        assert ex._proc is not None and ex._proc.returncode is None
+        assert ctx1._pending_elicitations == {}
+
+        emitted1: list[Any] = []
+        while not queue.empty():
+            emitted1.append(queue.get_nowait())
+        req1 = next(e for e in emitted1 if isinstance(e, ElicitationRequestEvent))
+        res1 = next(e for e in emitted1 if isinstance(e, ElicitationResolvedEvent))
+        assert res1.elicitation_id == req1.elicitation_id
+        assert res1.reason == "unanswered"
+        assert recorded_reasons == [(req1.elicitation_id, "unanswered")]
+        assert _responses(log)[1001]["result"] == {"action": "cancel"}
+
+        # Turn 2 on the same live ACP process succeeds with a fresh elicitation.
+        queue2: asyncio.Queue[Any] = asyncio.Queue()
+        ctx2 = TurnContext("resp_mw_2", queue2, asyncio.Event(), session_id="conv_mw")
+        adapter._current_ctx = ctx2
+
+        async def _answer_turn2() -> None:
+            req2 = await asyncio.wait_for(queue2.get(), timeout=5)
+            assert isinstance(req2, ElicitationRequestEvent)
+            ctx2._complete_elicitation(
+                req2.elicitation_id,
+                ElicitationResult(action="accept", content={"choice": "ok"}),
+            )
+
+        answerer = asyncio.create_task(_answer_turn2())
+        events2: list[Any] = []
+        async for ev in ex.run_turn([{"role": "user", "content": "turn2"}], [], ""):
+            events2.append(ev)
+        await answerer
+        assert any(isinstance(ev, TurnComplete) for ev in events2)
+        assert _responses(log)[1002]["result"] == {
+            "action": "accept",
+            "content": {"choice": "ok"},
+        }
+    finally:
+        await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_out_of_turn_elicitation_answered_cancel_without_card(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Between turns (handler None or _callback_context() -> None), reply cancel with no card."""
+    caplog.set_level("ERROR", logger="omnigent.inner.acp_elicitation_bridge")
+
+    # Case 1: handler is None.
+    port_none = _FakePort(handler=None)
+    bridge_none = AcpElicitationBridge(port_none, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge_none.handle(_make_create(701))
+    assert not bridge_none.pending
+    assert port_none.sent == [{"jsonrpc": "2.0", "id": 701, "result": {"action": "cancel"}}]
+    assert port_none.errors == []
+
+    # Case 2: adapter-bound handler whose _callback_context() returns None (between turns).
+    emitted: list[Any] = []
+    invoked = False
+
+    class _OutOfTurnAdapter:
+        def _callback_context(self) -> Any:
+            return None
+
+        async def handle_form(self, eid: str, params: ElicitationRequestParams) -> dict[str, Any]:
+            nonlocal invoked
+            invoked = True
+            emitted.append((eid, params))
+            return {"action": "accept", "content": {"choice": "should-not-run"}}
+
+    adapter = _OutOfTurnAdapter()
+    port_oot = _FakePort(handler=adapter.handle_form)
+    bridge_oot = AcpElicitationBridge(port_oot, meta_namespaces=(_NS,), hold_absolute=True)
+    await bridge_oot.handle(_make_create(702))
+    assert not bridge_oot.pending
+    assert invoked is False
+    assert emitted == []
+    assert port_oot.sent == [{"jsonrpc": "2.0", "id": 702, "result": {"action": "cancel"}}]
+    assert port_oot.errors == []
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_max_wait_expiry_blocked_on_write_lock_cancelled_on_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A blocked expiry reply is cancelled on close and never writes to a replacement child."""
+    monkeypatch.setenv("OMNIGENT_ACP_ELICITATION_MAX_WAIT_S", "0.05")
+    ex, log1 = _setup_executor(tmp_path, "max_wait_blocked_write", opted=True)
+    card_opened = asyncio.Event()
+    never: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
+
+    async def handler(
+        eid: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
+    ) -> ElicitationResult:
+        del eid, params, hold_absolute
+        card_opened.set()
+        return await never
+
+    ex._form_elicitation_handler = handler
+
+    async def _consume() -> None:
+        async for _ev in ex.run_turn([{"role": "user", "content": "turn1"}], [], ""):
+            pass
+
+    turn_task = asyncio.create_task(_consume())
+    try:
+        await asyncio.wait_for(card_opened.wait(), timeout=5)
+        router = ex._agent_request_router
+        assert router is not None
+        bridge = router.elicitation_bridge
+        assert bridge is not None
+
+        # Hold _write_lock while the short max-wait timer expires.
+        await ex._write_lock.acquire()
+        try:
+            for _ in range(100):
+                if not bridge.pending and bridge._expire_tasks:
+                    break
+                await asyncio.sleep(0.01)
+            assert not bridge.pending
+            assert bridge._expire_tasks
+            assert 1011 in bridge._in_flight_wire_ids
+
+            # Let the expiry task start and block on _write_lock.acquire().
+            await asyncio.sleep(0.02)
+            expire_tasks = list(bridge._expire_tasks)
+
+            # Close the executor while the expiry task is blocked on _write_lock.
+            turn_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await turn_task
+            await ex.close()
+
+            # abandon_all() cancelled the blocked expiry task and cleared its reservation.
+            assert bridge._expire_tasks == {}
+            assert bridge._in_flight_wire_ids == {}
+            assert all(t.cancelling() > 0 or t.cancelled() or t.done() for t in expire_tasks)
+
+            # Spawn a replacement child attached to ex._proc BEFORE releasing _write_lock:
+            # without cancellation on abandon_all(), the blocked expiry task would now
+            # write a stale cancel for id 1011 straight to the replacement child stdin.
+            before_replacement = len(_received(log1))
+            await ex._start_process()
+            assert ex._proc is not None and ex._proc.returncode is None
+        finally:
+            ex._write_lock.release()
+
+        # Deterministically await the cancelled expiry tasks finishing after lock release.
+        await asyncio.gather(*expire_tasks, return_exceptions=True)
+
+        # Send an initialize probe so the replacement child stdin/log pipeline is proven live.
+        await ex._rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        replacement_msgs = _received(log1)[before_replacement:]
+        assert any(m.get("method") == "initialize" for m in replacement_msgs)
+        assert not any(m.get("id") == 1011 for m in replacement_msgs)
+        assert 1011 not in _responses(log1)
+        assert bridge._expire_tasks == {}
+        assert bridge._in_flight_wire_ids == {}
+    finally:
+        if not turn_task.done():
+            turn_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await turn_task
+        await ex.close()

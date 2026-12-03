@@ -14,6 +14,8 @@ import asyncio
 import copy
 import inspect
 import logging
+import math
+import os
 import secrets
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -29,6 +31,8 @@ ELICITATION_CREATE_METHOD = "elicitation/create"
 CANCEL_REQUEST_METHOD = "$/cancel_request"
 ELICITATION_ID_PREFIX = "elicit_acp_"
 MAX_PENDING_ELICITATIONS = 32
+DEFAULT_MAX_WAIT_SECONDS = 86400.0
+_MAX_WAIT_ENV_VAR = "OMNIGENT_ACP_ELICITATION_MAX_WAIT_S"
 _ACP_REQUEST_CANCELLED_CODE = -32800
 _TRANSPORT_CLOSED_ERRORS = (
     BrokenPipeError,
@@ -53,6 +57,28 @@ class _PendingEntry:
     elicitation_id: str
     task: asyncio.Task[None]
     wire_token: object
+    timer: asyncio.TimerHandle | None = None
+
+
+def _resolve_max_wait_seconds(explicit: float | None) -> float:
+    if explicit is not None:
+        return float(explicit)
+    raw = os.environ.get(_MAX_WAIT_ENV_VAR)
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_WAIT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        _logger.warning(
+            "Invalid %s=%r; falling back to %.1fs",
+            _MAX_WAIT_ENV_VAR,
+            raw,
+            DEFAULT_MAX_WAIT_SECONDS,
+        )
+        return DEFAULT_MAX_WAIT_SECONDS
+    if math.isnan(value) or math.isinf(value):
+        return DEFAULT_MAX_WAIT_SECONDS
+    return value
 
 
 def _is_valid_request_id(request_id: Any) -> bool:
@@ -139,13 +165,16 @@ class AcpElicitationBridge:
         *,
         meta_namespaces: tuple[str, ...],
         hold_absolute: bool = True,
+        max_wait_seconds: float | None = None,
     ) -> None:
         self._port = port
         self._meta_namespaces = tuple(meta_namespaces)
         self._hold_absolute = bool(hold_absolute)
+        self._max_wait_seconds: float = _resolve_max_wait_seconds(max_wait_seconds)
         self._pending: dict[Any, _PendingEntry] = {}
         # Maps each in-flight request id to its unique reservation token until reply finishes.
         self._in_flight_wire_ids: dict[Any, object] = {}
+        self._expire_tasks: dict[asyncio.Task[None], tuple[Any, object]] = {}
         self._settle_epoch: int = 0
         self._seen_tool_calls: set[str] = set()
 
@@ -210,6 +239,7 @@ class AcpElicitationBridge:
         # blocked or cancelled write can never orphan remaining cards.
         completed_tasks: list[asyncio.Task[None]] = []
         for _req_id, entry in items:
+            self._cancel_entry_timer(entry)
             if reason == "interrupted":
                 # Interrupt settles with action="cancel" and no serialized reason.
                 self._record_settle_reason(entry.elicitation_id, None)
@@ -239,6 +269,12 @@ class AcpElicitationBridge:
 
     def abandon_all(self) -> None:
         """Abandon all pending elicitations on EOF/close without writing any wire reply."""
+        expire_items = list(self._expire_tasks.items())
+        self._expire_tasks.clear()
+        for expire_task, (req_id, wire_token) in expire_items:
+            self._release_wire_id(req_id, wire_token)
+            if not expire_task.done():
+                expire_task.cancel()
         items = list(self._pending.items())
         if not items:
             return
@@ -246,6 +282,7 @@ class AcpElicitationBridge:
         self._settle_epoch += len(items)
         self._port.note_agent_activity()
         for req_id, entry in items:
+            self._cancel_entry_timer(entry)
             self._release_wire_id(req_id, entry.wire_token)
             self._record_settle_reason(entry.elicitation_id, "agent_gone")
             self._cancel_elicitation_future(entry.elicitation_id)
@@ -338,9 +375,59 @@ class AcpElicitationBridge:
             )
             return None
         del self._pending[req_id]
+        self._cancel_entry_timer(entry)
         self._settle_epoch += 1
         self._port.note_agent_activity()
         return entry
+
+    @staticmethod
+    def _cancel_entry_timer(entry: _PendingEntry) -> None:
+        if entry.timer is not None:
+            entry.timer.cancel()
+            entry.timer = None
+
+    @staticmethod
+    def _is_out_of_turn_handler(handler: FormElicitationHandler | None) -> bool:
+        if handler is None:
+            return True
+        owner = getattr(handler, "__self__", None)
+        if owner is None:
+            return False
+        get_ctx = getattr(owner, "_callback_context", None)
+        return callable(get_ctx) and get_ctx() is None
+
+    def _on_max_wait_expired(self, req_id: Any, wire_token: object) -> None:
+        existing = self._pending.get(req_id)
+        if (
+            existing is None
+            or existing.wire_token is not wire_token
+            or self._is_entry_resolved(existing)
+        ):
+            return
+        entry = self._claim_terminal(req_id, expected_wire_token=wire_token)
+        if entry is None:
+            return
+        self._record_settle_reason(entry.elicitation_id, "unanswered")
+        self._cancel_elicitation_future(entry.elicitation_id)
+        entry.task.cancel()
+        reply_task = asyncio.create_task(
+            self._finish_expired_reply(req_id, wire_token),
+            name=f"acp-elicitation-expire:{entry.elicitation_id}",
+        )
+        self._expire_tasks[reply_task] = (req_id, wire_token)
+        reply_task.add_done_callback(self._on_expire_task_done)
+
+    def _on_expire_task_done(self, task: asyncio.Task[None]) -> None:
+        info = self._expire_tasks.pop(task, None)
+        if info is not None:
+            req_id, wire_token = info
+            self._release_wire_id(req_id, wire_token)
+
+    async def _finish_expired_reply(self, req_id: Any, wire_token: object) -> None:
+        try:
+            await self._send_result_best_effort(req_id, {"action": "cancel"})
+        finally:
+            self._release_wire_id(req_id, wire_token)
 
     async def _settle(
         self,
@@ -497,7 +584,7 @@ class AcpElicitationBridge:
             return
 
         handler = self._port.form_elicitation_handler()
-        if handler is None:
+        if self._is_out_of_turn_handler(handler):
             self._settle_epoch += 1
             self._port.note_agent_activity()
             try:
@@ -505,14 +592,26 @@ class AcpElicitationBridge:
             finally:
                 self._release_wire_id(req_id, wire_token)
             return
+        assert handler is not None
 
         elicitation_id = f"{ELICITATION_ID_PREFIX}{secrets.token_hex(16)}"
         task = asyncio.create_task(
             self._run_elicitation(req_id, elicitation_id, wire_token, handler, card_params),
             name=f"acp-elicitation:{elicitation_id}",
         )
+        timer: asyncio.TimerHandle | None = None
+        if self._max_wait_seconds > 0:
+            timer = asyncio.get_running_loop().call_later(
+                self._max_wait_seconds,
+                self._on_max_wait_expired,
+                req_id,
+                wire_token,
+            )
         self._pending[req_id] = _PendingEntry(
-            elicitation_id=elicitation_id, task=task, wire_token=wire_token
+            elicitation_id=elicitation_id,
+            task=task,
+            wire_token=wire_token,
+            timer=timer,
         )
         self._port.note_agent_activity()
 
@@ -573,6 +672,7 @@ def _format_handler_result(result: Any) -> dict[str, Any]:
 
 __all__ = [
     "CANCEL_REQUEST_METHOD",
+    "DEFAULT_MAX_WAIT_SECONDS",
     "ELICITATION_CREATE_METHOD",
     "ELICITATION_ID_PREFIX",
     "MAX_PENDING_ELICITATIONS",
