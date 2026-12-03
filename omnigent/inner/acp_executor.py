@@ -4201,6 +4201,7 @@ class AcpExecutor(Executor):
                         self._ext_policy, self._report_failure
                     )
                     if err is not None:
+                        await _handle_abnormal_exit()
                         yield err
                         return
                     turn_finished_cleanly = True
