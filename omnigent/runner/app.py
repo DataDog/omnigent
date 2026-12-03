@@ -804,12 +804,15 @@ _GATED_COMPOSED_INSTRUCTION_HARNESSES = frozenset({"opencode-native", "hermes"})
 
 def _history_message_from_body(body: _JsonObject) -> _JsonObject:
     """Preserve the persisted initiating item when recording an incoming message."""
-    return {
+    item: _JsonObject = {
         "type": "message",
         "role": body.get("role", "user"),
         "content": body.get("content", []),
         "id": body.get("persisted_item_id"),
     }
+    if isinstance(body.get("acp_meta"), dict):  # acp-ext: prompt-meta
+        item["acp_meta"] = body["acp_meta"]
+    return item
 
 
 def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:

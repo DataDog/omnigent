@@ -3596,6 +3596,7 @@ class SessionMessageItem(_SessionItemCommon):
     acp_session_message: AcpSessionMessage | None = None
     acp_agent_identity: Literal["unknown"] | None = None
     startup_options: StartupInputOptions | None = None
+    acp_meta: dict[str, Any] | None = None  # acp-ext: prompt-meta
 
     @field_serializer("acp_session_message")
     def preserve_explicit_acp_participants(
