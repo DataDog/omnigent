@@ -1066,6 +1066,9 @@ class Usage(BaseModel):
         this is absent and ``total_tokens`` serves the same purpose.
         The toolbar context ring and ``/context`` command use this
         field when present, falling back to ``total_tokens``.
+    :param context_window: Explicit context window size in tokens
+        reported directly by the harness (e.g. ACP ``usage_update``
+        ``size``), preferred over model-catalog lookup when present.
     :param cache_read_input_tokens: Prompt tokens served from a
         provider prompt cache (cache hit), billed at a reduced rate.
         Reported by Anthropic-style providers as a count *separate*
@@ -1096,6 +1099,7 @@ class Usage(BaseModel):
     output_tokens_details: UsageDetails = Field(default_factory=UsageDetails)
     total_tokens: int = 0
     context_tokens: int | None = None
+    context_window: int | None = None
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     model: str | None = None
@@ -4068,11 +4072,17 @@ class SessionUsageEvent(_SSEEventBase):
         ``{"claude-sonnet-4-6": ModelUsage(input_tokens=12000, ...)}``.
         ``None`` (stripped by ``exclude_none``) on a broadcast that carries
         no per-model change, so the client keeps its cached map.
+    :param token_usage: Flat token totals over the same subtree usage,
+        independent of model attribution and pricing. Populated even when
+        ``usage_by_model`` and ``total_cost_usd`` are absent (e.g. generic
+        ACP agents that report tokens without a model). ``None`` (stripped
+        by ``exclude_none``) when no tokens were recorded.
 
     Category: **transient** (SSE-only). On reconnect, clients seed
     the ring from the session snapshot's ``last_total_tokens`` and
     ``context_window``, the cost indicator from ``total_cost_usd``,
-    and the per-model token breakdown from ``usage_by_model``.
+    the per-model token breakdown from ``usage_by_model``, and flat
+    subtree token totals from ``token_usage``.
     """
 
     type: Literal["session.usage"]
@@ -4081,6 +4091,7 @@ class SessionUsageEvent(_SSEEventBase):
     context_window: int | None = None
     total_cost_usd: float | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
+    token_usage: ModelUsage | None = None
 
 
 class SessionModelEvent(_SSEEventBase):

@@ -154,6 +154,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_model_metadata,
 )
+from omnigent.server.routes._sessions._token_usage import _token_usage_for_display
 
 # Shared constants, state, and small dataclasses live in the _sessions.common
 # leaf module; import them here so this module and its re-exporters see the same
@@ -2457,38 +2458,6 @@ def _add_model_usage_delta(
         bucket[key] = bucket.get(key, 0) + delta
     if cost_delta is not None:
         bucket["total_cost_usd"] = bucket.get("total_cost_usd", 0.0) + cost_delta
-
-
-def _token_usage_for_display(usage: dict[str, Any]) -> ModelUsage | None:
-    """
-    Project the flat (model-independent) usage counters into :class:`ModelUsage`.
-
-    The per-model view (:func:`_usage_by_model_for_display`) only exists when
-    a turn's model is known, and ``total_cost_usd`` only when it was priced.
-    Harnesses that report token counts without a model (generic ACP agents
-    such as ``acp:vit``) would otherwise have recorded tokens with no way to
-    read them back. This exposes the flat subtree totals regardless of model.
-
-    :param usage: A subtree-summed usage dict, e.g.
-        ``{"input_tokens": 1200, "output_tokens": 340, "total_tokens": 1540}``.
-    :returns: The flat totals (``total_cost_usd`` only when priced), or
-        ``None`` when no token counter was recorded.
-    """
-    fields: dict[str, Any] = {}
-    for key in _MODEL_TOKEN_KEYS:
-        value = usage.get(key)
-        if value is None:
-            continue
-        try:
-            fields[key] = int(value)
-        except (TypeError, ValueError):
-            continue
-    if not any(fields.values()):
-        return None
-    cost = _priced_cost_for_display(usage)
-    if cost is not None:
-        fields["total_cost_usd"] = cost
-    return ModelUsage(**fields)
 
 
 def _usage_by_model_for_display(usage: dict[str, Any]) -> dict[str, ModelUsage] | None:

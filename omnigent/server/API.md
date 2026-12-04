@@ -792,11 +792,11 @@ Contract" below.
 
   include_usage (query param, boolean, default `true`)
     When `false`, skip the session/sub-agent usage tree read. The response
-    sets `usage_included=false`, `total_cost_usd=null`, and
-    `usage_by_model=null`: usage is unknown, not zero or the parent's own
-    spend. Runner metadata reads use this option. The web chat also opts
-    out and loads display usage separately, so a slow usage store does not
-    block opening the session. Budget enforcement is unchanged.
+    sets `usage_included=false`, `total_cost_usd=null`,
+    `usage_by_model=null`, and `token_usage=null`: usage is unknown, not zero
+    or the parent's own spend. Runner metadata reads use this option. The web
+    chat also opts out and loads display usage separately, so a slow usage
+    store does not block opening the session. Budget enforcement is unchanged.
 
   include_live_status (query param, boolean, default `true`)
     When `false`, skip the live-status probe of the session's bound runner
@@ -830,20 +830,31 @@ GET /v1/sessions/{session_id}?include_usage=true&include_items=false&include_liv
 
 After opting out of usage on the initial snapshot, display clients can make a
 second GET on the same endpoint with the flags above. It returns the session's
-complete subtree cost and per-model usage, including archived sub-agents,
-without reloading transcript items or liveness. It still builds normal session
-metadata: `refresh_state=false` avoids forced cache invalidation, but cache
-misses can still require runner/model work. Unpriced cost and unrecorded model
-usage remain `null`. The response is `Cache-Control: no-store`; read failures
-return an error, never a zero total.
+complete subtree cost, per-model usage, and flat `token_usage` totals, including
+archived sub-agents, without reloading transcript items or liveness. It still
+builds normal session metadata: `refresh_state=false` avoids forced cache
+invalidation, but cache misses can still require runner/model work. Unpriced
+cost, unrecorded model usage, and unrecorded flat token totals remain `null`.
+The response is `Cache-Control: no-store`; read failures return an error, never a
+zero total.
+
+`token_usage` (`ModelUsage | null`) exposes cumulative flat token totals across
+the session subtree (`input_tokens`, `output_tokens`, `total_tokens`,
+`cache_read_input_tokens`, `cache_creation_input_tokens` in integer tokens, plus
+`total_cost_usd` in USD only when priced), independent of model attribution or
+pricing. Harnesses that report token counts without a model (such as generic ACP
+agents) populate `token_usage` even when `usage_by_model` and `total_cost_usd`
+remain `null`. Live `session.usage` SSE events carry the same cumulative
+`token_usage` field (`null` or omitted when no tokens have been recorded), along
+with `context_tokens`, `context_window`, `total_cost_usd`, and `usage_by_model`.
 
 This request runs independently of initial snapshot and transcript loading.
-Display clients consume only `total_cost_usd` and `usage_by_model` from its
-response, keep usage unknown until it arrives, and must not overwrite newer
-streamed usage with an older in-flight response. Keep this fetch outside the
-shared session-metadata query/cache so it cannot delay metadata reads or
-replace newer metadata. The request performs its own authorization; the initial
-snapshot does not start a detached usage worker.
+Display clients consume only `total_cost_usd`, `usage_by_model`, and
+`token_usage` from its response, keep usage unknown until it arrives, and must
+not overwrite newer streamed usage with an older in-flight response. Keep this
+fetch outside the shared session-metadata query/cache so it cannot delay
+metadata reads or replace newer metadata. The request performs its own
+authorization; the initial snapshot does not start a detached usage worker.
 Older servers omit `usage_included` and ignore `include_usage`; their snapshot
 already includes usage, so clients should not issue the separate request.
 
@@ -1122,10 +1133,13 @@ Request body matches `SessionEventInput`:
                                   / `cumulative_output_tokens` / `model`). The
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
-                                  spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
-                                  on the session snapshot as `total_cost_usd`
-                                  (`null` when unpriced).
+                                  spend, USD) when the session is priced and
+                                  `token_usage` (cumulative flat subtree token
+                                  totals) when tokens were recorded; both are
+                                  omitted when absent. The same values are
+                                  seeded on the session snapshot as
+                                  `total_cost_usd` and `token_usage` (`null`
+                                  when absent).
       - "external_reasoning_effort_change"
                                 — internal terminal-observed thinking-level
                                   update from a native forwarder. Persists

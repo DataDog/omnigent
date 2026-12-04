@@ -63,7 +63,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
-from omnigent.inner import _proc
+from omnigent.inner import _acp_usage, _proc
 from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
@@ -653,6 +653,7 @@ class AcpExecutor(Executor):
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
         self._context_window: int | None = None
+        self._usage_tracker = _acp_usage.AcpUsageTracker()
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -3411,9 +3412,7 @@ class AcpExecutor(Executor):
         :returns: The usage dict (with ``model`` when known), or ``None``.
         """
         usage = self._usage_from_result(result)
-        if usage is not None and self._active_model and "model" not in usage:
-            usage["model"] = self._active_model
-        return usage
+        return self._usage_tracker.finalize_turn_usage(result, usage, self._active_model)
 
     def _is_bridge_tool_call(self, name: str, update: _AcpJsonObject) -> bool:
         """True when this tool call reaches Omnigent through the MCP bridge.
@@ -3461,6 +3460,8 @@ class AcpExecutor(Executor):
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
         self._noted_config_option_updates.clear()
+        self._usage_tracker.reset()
+        self._context_window = None
         _acp_cfg.reset(self)  # acp-ext: config-options
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
@@ -3603,6 +3604,7 @@ class AcpExecutor(Executor):
         elif update_type == _UPDATE_SESSION_INFO:
             events.append(TurnLiveness())
         elif update_type == _UPDATE_USAGE:
+            self._usage_tracker.observe_usage_update(update)
             size = update.get("size")
             if isinstance(size, int) and size > 0:
                 self._context_window = size

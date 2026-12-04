@@ -1119,6 +1119,109 @@ def test_usage_update_sets_context_window() -> None:
     assert ex.max_context_tokens() == 200000
 
 
+def test_usage_update_context_and_cumulative_usd_cost_deltas() -> None:
+    """``usage_update`` forwards context fill/window and per-turn USD deltas cleanly."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 1540,
+            "size": 200000,
+            "cost": {"amount": 0.05, "currency": "USD"},
+        }
+    )
+    turn1 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 1200, "outputTokens": 340, "totalTokens": 1540}}
+    )
+    assert turn1 == {
+        "input_tokens": 1200,
+        "output_tokens": 340,
+        "total_tokens": 1540,
+        "cost_usd": pytest.approx(0.05),
+        "context_tokens": 1540,
+        "context_window": 200000,
+    }
+
+    # Cumulative cost rises to $0.12 on turn 2 -> only the $0.07 delta is emitted.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 2800,
+            "size": 200000,
+            "cost": {"amount": 0.12, "currency": "USD"},
+        }
+    )
+    turn2 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 900, "outputTokens": 360, "totalTokens": 1260}}
+    )
+    assert turn2 is not None
+    assert turn2["cost_usd"] == pytest.approx(0.07)
+    assert turn2["context_tokens"] == 2800
+    assert turn2["context_window"] == 200000
+
+    # Non-USD currency and booleans are ignored; session reset clears baselines.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": True,
+            "cost": {"amount": 9.99, "currency": "EUR"},
+        }
+    )
+    turn3 = ex._usage_with_active_model({"usage": {"totalTokens": 100}})
+    assert turn3 is not None
+    assert "cost_usd" not in turn3
+    assert turn3["context_tokens"] == 2800
+
+    ex._reset_session_state()
+    assert ex.max_context_tokens() is None
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.03, "currency": "USD"}}
+    )
+    turn4 = ex._usage_with_active_model({"usage": {"totalTokens": 50}})
+    assert turn4 == {"total_tokens": 50, "cost_usd": pytest.approx(0.03)}
+
+
+def test_result_usage_explicit_cost_overrides_and_advances_baseline() -> None:
+    """Explicit ``result.usage`` USD cost wins and prevents the next delta from double-counting."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}}
+    )
+    turn1 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120, "costUsd": 0.10}}
+    )
+    assert turn1 == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "total_tokens": 120,
+        "cost_usd": pytest.approx(0.10),
+    }
+
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.18, "currency": "USD"}}
+    )
+    turn2 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 80,
+                "outputTokens": 20,
+                "totalTokens": 100,
+                "cost": {"amount": 0.08, "currency": "USD"},
+            }
+        }
+    )
+    assert turn2 is not None
+    assert turn2["cost_usd"] == pytest.approx(0.08)
+
+    # Next turn uses only usage_update cumulative $0.25 -> delta is $0.07 ($0.25 - $0.18).
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.25, "currency": "USD"}}
+    )
+    turn3 = ex._usage_with_active_model({"usage": {"totalTokens": 50}})
+    assert turn3 is not None
+    assert turn3["cost_usd"] == pytest.approx(0.07)
+
+
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:
     """
     ``cachedReadTokens`` surfaces as its own ``cache_read_input_tokens``.

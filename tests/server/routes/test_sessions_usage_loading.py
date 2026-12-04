@@ -160,6 +160,7 @@ async def test_snapshot_can_skip_usage_without_exposing_parent_only_cost(
     assert body["usage_included"] is False
     assert body["total_cost_usd"] is None
     assert body["usage_by_model"] is None
+    assert body["token_usage"] is None
     if method == "PATCH":
         assert body["external_session_id"] == "thread-resumed"
         stored = usage_app.conversations.get_conversation(usage_app.parent_id)
