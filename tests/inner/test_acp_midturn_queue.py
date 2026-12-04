@@ -243,20 +243,25 @@ async def test_enqueue_wire_shape_content_blocks_and_guards() -> None:
     ]
 
     # Empty / whitespace / non-text attachment blocks cleanly refuse (fall back to next turn).
-    assert await queue.enqueue(executor, "") is False
-    assert await queue.enqueue(executor, "   ") is False
-    assert await queue.enqueue(executor, [{"type": "input_text", "text": ""}]) is False
+    assert await queue.enqueue(executor, "") is EnqueueOutcome.REFUSED
+    assert await queue.enqueue(executor, "   ") is EnqueueOutcome.REFUSED
     assert (
-        await queue.enqueue(
-            executor,
-            [
-                {"type": "input_text", "text": "see image"},
-                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
-            ],
-        )
-        is False
+        await queue.enqueue(executor, [{"type": "input_text", "text": ""}])
+        is EnqueueOutcome.REFUSED
     )
-    assert await queue.enqueue(executor, [{"type": "input_file", "filename": "a.txt"}]) is False
+    mixed_refusal = await queue.enqueue(
+        executor,
+        [
+            {"type": "input_text", "text": "see image"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+        ],
+    )
+    assert mixed_refusal is EnqueueOutcome.REFUSED
+    assert not mixed_refusal
+    assert (
+        await queue.enqueue(executor, [{"type": "input_file", "filename": "a.txt"}])
+        is EnqueueOutcome.REFUSED
+    )
 
     # Inactive prompt or dead subprocess refuses.
     assert await queue.enqueue(_FakeExecutor(prompt_id=None), "hi") is False
@@ -362,28 +367,48 @@ async def test_ack_validation_unknown_id_and_router_isolation(
     }
     assert queue.claims(req_with_id) is False
 
-    # Malformed notifications are claimed and dropped without triggering callback or activity.
+    # Malformed notifications (including missing/blank consumedAt) are dropped cleanly.
     malformed_cases = [
         {"jsonrpc": "2.0", "method": f"_{_NS}/user_message_consumed", "params": "bad"},
         {
             "jsonrpc": "2.0",
             "method": f"_{_NS}/user_message_consumed",
-            "params": {"v": 2, "sessionId": "sess-val", "messageId": "item_ok"},
+            "params": {
+                "v": 2,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00Z",
+            },
         },
         {
             "jsonrpc": "2.0",
             "method": f"_{_NS}/user_message_consumed",
-            "params": {"v": True, "sessionId": "sess-val", "messageId": "item_ok"},
+            "params": {
+                "v": True,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00Z",
+            },
         },
         {
             "jsonrpc": "2.0",
             "method": f"_{_NS}/user_message_consumed",
-            "params": {"v": 1, "sessionId": "wrong-sess", "messageId": "item_ok"},
+            "params": {
+                "v": 1,
+                "sessionId": "wrong-sess",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00Z",
+            },
         },
         {
             "jsonrpc": "2.0",
             "method": f"_{_NS}/user_message_consumed",
-            "params": {"v": 1, "sessionId": "sess-val", "messageId": ""},
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "",
+                "consumedAt": "2026-12-04T19:00:00Z",
+            },
         },
         {
             "jsonrpc": "2.0",
@@ -392,6 +417,22 @@ async def test_ack_validation_unknown_id_and_router_isolation(
                 "v": 1,
                 "sessionId": "sess-val",
                 "messageId": "x" * (MAX_MESSAGE_ID_CHARS + 1),
+                "consumedAt": "2026-12-04T19:00:00Z",
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {"v": 1, "sessionId": "sess-val", "messageId": "item_ok"},
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "   ",
             },
         },
     ]
@@ -401,15 +442,71 @@ async def test_ack_validation_unknown_id_and_router_isolation(
     assert ctx.emitted == []
     assert port.activity_notes == 0
 
-    # Consumed ack for an unknown messageId is ignored safely without crashing.
+    # Unsolicited consumed ack for an unknown messageId is ignored AND NOT recorded in
+    # _consumed_ids, so a later enqueue for that same ID still sends on the wire as QUEUED.
     unknown_ack = {
         "jsonrpc": "2.0",
         "method": f"_{_NS}/user_message_consumed",
-        "params": {"v": 1, "sessionId": "sess-val", "messageId": "item_unknown"},
+        "params": {
+            "v": 1,
+            "sessionId": "sess-val",
+            "messageId": "item_unknown",
+            "consumedAt": "2026-12-04T19:00:01Z",
+        },
     }
     assert await router.dispatch(unknown_ack) is True
     assert ctx.emitted == []
-    assert port.activity_notes == 1
+    assert port.activity_notes == 0
+
+    sent_before = len(port.sent)
+    with midturn_delivery_scope(
+        _make_injection(persisted_item_id="item_unknown", injection_id="inj_later"), ctx
+    ):
+        outcome = await queue.enqueue(executor, "arrived after unsolicited ack")
+    assert outcome is EnqueueOutcome.QUEUED
+    assert len(port.sent) == sent_before + 1
+    assert port.sent[-1]["params"]["messageId"] == "item_unknown"
+
+
+async def test_pending_duplicate_message_id_does_not_resend_and_emits_all_callbacks() -> None:
+    port = _FakePort(session_id="sess-dup")
+    queue = MidTurnMessageQueue(port, (NamespaceGrant(_NS, (1,)),))  # type: ignore[arg-type]
+    queue.set_negotiation(
+        {_NS: {"offered": [1], "acked": 1, "features": [USER_MESSAGE_QUEUED_FEATURE]}}
+    )
+    executor = _FakeExecutor()
+    ctx = _FakeCtx()
+
+    with midturn_delivery_scope(
+        _make_injection(persisted_item_id="item_dup", injection_id="inj_1"), ctx
+    ):
+        assert await queue.enqueue(executor, "same message") is EnqueueOutcome.QUEUED
+    with midturn_delivery_scope(
+        _make_injection(persisted_item_id="item_dup", injection_id="inj_2"), ctx
+    ):
+        assert await queue.enqueue(executor, "same message") is EnqueueOutcome.QUEUED
+    # Identical injection_id repeated before ack is deduped.
+    with midturn_delivery_scope(
+        _make_injection(persisted_item_id="item_dup", injection_id="inj_2"), ctx
+    ):
+        assert await queue.enqueue(executor, "same message") is EnqueueOutcome.QUEUED
+
+    assert len(port.sent) == 1
+    assert ctx.emitted == []
+
+    queue.handle(
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-dup",
+                "messageId": "item_dup",
+                "consumedAt": "2026-12-04T19:00:05Z",
+            },
+        }
+    )
+    assert [e.injection_id for e in ctx.emitted] == ["inj_1", "inj_2"]
 
 
 async def test_send_failure_rollback_and_fast_ack_during_send(
@@ -447,6 +544,7 @@ async def test_send_failure_rollback_and_fast_ack_during_send(
                     "v": 1,
                     "sessionId": "sess-race",
                     "messageId": payload["params"]["messageId"],
+                    "consumedAt": "2026-12-04T19:00:00Z",
                 },
             }
         )
@@ -647,12 +745,11 @@ async def _run_adapter_turn_with_injections(
         executor.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1", response_id="resp-1")
     adapter = ExecutorAdapter(executor_factory=lambda: executor)
     ctx = TurnContext("resp_1", asyncio.Queue(), asyncio.Event(), session_id="sess_1")
-    emitted: list[Any] = []
+    timeline: list[Any] = []
     orig_emit = ctx.emit
-    ctx.emit = lambda ev: (emitted.append(ev), orig_emit(ev))  # type: ignore[assignment]
+    ctx.emit = lambda ev: (timeline.append(ev), orig_emit(ev))  # type: ignore[assignment]
 
     watcher = asyncio.create_task(adapter._watch_injections(ctx, executor))
-    turn_events: list[Any] = []
     try:
         with caplog.at_level(
             logging.WARNING, logger="omnigent.runtime.harnesses._executor_adapter"
@@ -664,7 +761,7 @@ async def _run_adapter_turn_with_injections(
                     [],
                     "",
                 ):
-                    turn_events.append(ev)
+                    timeline.append(ev)
 
             turn_task = asyncio.create_task(_drive_turn())
             deadline = asyncio.get_running_loop().time() + 10.0
@@ -696,7 +793,7 @@ async def _run_adapter_turn_with_injections(
             await watcher
         await executor.close()
 
-    return emitted + turn_events, probe, executor
+    return timeline, probe, executor
 
 
 async def test_adapter_live_delivery_suppresses_warning_and_orders_ack_before_turn_complete(
@@ -784,3 +881,29 @@ async def test_adapter_send_failure_falls_back_with_warning(
     )
     assert "LLM will not see the steered message until the next turn" in caplog.text
     assert not any(isinstance(e, InjectionConsumedEvent) for e in events)
+
+
+async def test_adapter_mixed_text_and_image_declined_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    mixed_injection = CreateResponseRequest(
+        model="test-model",
+        input=[
+            {"type": "input_text", "text": "see attached screenshot"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+        ],
+        injection_id="inj_mixed",
+    )
+    mixed_injection._persisted_item_id = "item_mixed"
+
+    events, probe, executor = await _run_adapter_turn_with_injections(
+        tmp_path=tmp_path,
+        mode="live_release",
+        opted=True,
+        injections=[mixed_injection],
+        caplog=caplog,
+    )
+    assert executor.supports_live_message_queue() is True
+    assert not (probe / "queued.jsonl").exists()
+    assert not any(isinstance(e, InjectionConsumedEvent) for e in events)
+    assert "LLM will not see the steered message until the next turn" in caplog.text

@@ -96,12 +96,19 @@ class _MidTurnDeliveryContext:
     message_id: str | None
     injection_id: str | None
     on_consumed: Callable[[str], None] | None
+    has_non_text: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PendingMidTurnMessage:
-    injection_id: str | None
-    on_consumed: Callable[[str], None] | None
+    callbacks: list[tuple[str, Callable[[str], None]]]
+
+    def add(self, injection_id: str | None, on_consumed: Callable[[str], None] | None) -> None:
+        if injection_id is None or on_consumed is None:
+            return
+        if any(existing_id == injection_id for existing_id, _ in self.callbacks):
+            return
+        self.callbacks.append((injection_id, on_consumed))
 
 
 _DELIVERY_CTX: contextvars.ContextVar[_MidTurnDeliveryContext | None] = contextvars.ContextVar(
@@ -109,11 +116,47 @@ _DELIVERY_CTX: contextvars.ContextVar[_MidTurnDeliveryContext | None] = contextv
     default=None,
 )
 
+_NON_TEXT_BLOCK_KEYS = frozenset({"image_url", "file_data", "file_id", "filename", "data", "url"})
+
 
 def _valid_message_id(value: object) -> str | None:
     if isinstance(value, str) and 0 < len(value) <= MAX_MESSAGE_ID_CHARS and bool(value.strip()):
         return value
     return None
+
+
+def _has_non_text_blocks(raw_input: Any) -> bool:
+    """Return True if *raw_input* contains any non-text content blocks or attachments."""
+    if raw_input is None or isinstance(raw_input, str):
+        return False
+    if not isinstance(raw_input, list | tuple):
+        return False
+    for item in raw_input:
+        if isinstance(item, str):
+            continue
+        if isinstance(item, Mapping):
+            item_type = item.get("type")
+            if item_type == "message" and "content" in item:
+                if _has_non_text_blocks(item.get("content")):
+                    return True
+                continue
+            if item_type is not None:
+                if item_type not in _TEXT_BLOCK_TYPES:
+                    return True
+                continue
+            if any(key in item for key in _NON_TEXT_BLOCK_KEYS) or not isinstance(
+                item.get("text"), str
+            ):
+                return True
+            continue
+        item_type = getattr(item, "type", None)
+        if item_type == "message" and hasattr(item, "content"):
+            if _has_non_text_blocks(getattr(item, "content", None)):
+                return True
+            continue
+        if item_type not in _TEXT_BLOCK_TYPES:
+            return True
+    return False
 
 
 def _select_message_id(injection: Any) -> str | None:
@@ -133,6 +176,10 @@ def midturn_delivery_scope(injection: Any, ctx: Any) -> Iterator[None]:
     injection_id = (
         raw_injection_id if isinstance(raw_injection_id, str) and raw_injection_id else None
     )
+    raw_input = getattr(injection, "input", None)
+    if raw_input is None:
+        raw_input = getattr(injection, "content", None)
+    has_non_text = _has_non_text_blocks(raw_input)
 
     def _emit_consumed(inj_id: str) -> None:
         from omnigent.server.schemas import InjectionConsumedEvent
@@ -144,6 +191,7 @@ def midturn_delivery_scope(injection: Any, ctx: Any) -> Iterator[None]:
             message_id=message_id,
             injection_id=injection_id,
             on_consumed=_emit_consumed if injection_id is not None else None,
+            has_non_text=has_non_text,
         )
     )
     try:
@@ -245,11 +293,14 @@ class MidTurnMessageQueue:
         session_id = self._port.root_session_id
         if not isinstance(session_id, str) or not session_id:
             return False
-        blocks = _extract_text_blocks(content)
-        if not blocks:
-            return False
 
         delivery = _DELIVERY_CTX.get()
+        if delivery is not None and delivery.has_non_text:
+            return EnqueueOutcome.REFUSED
+        blocks = _extract_text_blocks(content)
+        if not blocks:
+            return EnqueueOutcome.REFUSED
+
         message_id = (
             delivery.message_id
             if delivery is not None and delivery.message_id is not None
@@ -258,10 +309,16 @@ class MidTurnMessageQueue:
         if message_id in self._consumed_ids:
             return EnqueueOutcome.DELIVERED
 
-        entry = _PendingMidTurnMessage(
-            injection_id=delivery.injection_id if delivery is not None else None,
-            on_consumed=delivery.on_consumed if delivery is not None else None,
-        )
+        injection_id = delivery.injection_id if delivery is not None else None
+        on_consumed = delivery.on_consumed if delivery is not None else None
+
+        existing = self._pending.get(message_id)
+        if existing is not None:
+            existing.add(injection_id, on_consumed)
+            return EnqueueOutcome.QUEUED
+
+        entry = _PendingMidTurnMessage(callbacks=[])
+        entry.add(injection_id, on_consumed)
         # Register before awaiting send_raw so a fast agent ack is never missed.
         self._pending[message_id] = entry
 
@@ -325,13 +382,29 @@ class MidTurnMessageQueue:
         if message_id is None:
             _logger.debug("Ignoring ACP user_message_consumed with invalid messageId")
             return
+        consumed_at = params.get("consumedAt")
+        if not isinstance(consumed_at, str) or not consumed_at.strip():
+            _logger.debug(
+                "Ignoring ACP user_message_consumed with invalid consumedAt=%r", consumed_at
+            )
+            return
+
+        entry = self._pending.pop(message_id, None)
+        if entry is None:
+            if message_id in self._consumed_ids:
+                self._port.note_agent_activity()
+            else:
+                _logger.debug(
+                    "Ignoring unsolicited ACP user_message_consumed for unknown messageId=%r",
+                    message_id,
+                )
+            return
 
         self._port.note_agent_activity()
         self._record_consumed(message_id)
-        entry = self._pending.pop(message_id, None)
-        if entry is not None and entry.on_consumed is not None and entry.injection_id is not None:
+        for inj_id, callback in entry.callbacks:
             try:
-                entry.on_consumed(entry.injection_id)
+                callback(inj_id)
             except Exception:
                 _logger.debug("ACP mid-turn consumption callback failed", exc_info=True)
 

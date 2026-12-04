@@ -158,6 +158,14 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
+def _prompt_text(prompt_row: dict[str, Any]) -> str:
+    return "\n".join(
+        block.get("text", "")
+        for block in prompt_row["params"].get("prompt", [])
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    )
+
+
 def _install_agent(client: httpx.Client, *, name: str, harness: str) -> str:
     bundle = bundle_files(
         {
@@ -347,6 +355,7 @@ def test_acp_midturn_messages_live_unacked_unadvertised_and_non_opted_e2e(tmp_pa
             turn2_meta = unacked_prompts[1]["params"]["_meta"]
             assert turn2_meta["ai.omnigent/inputItemId"] == queued_msg_id
             assert turn2_meta[f"{_NS}/user_message"] == {"v": 1, "messageId": queued_msg_id}
+            assert "needs turn two replay" in _prompt_text(unacked_prompts[1])
 
             # 3. Opted session whose agent omits "user_message_queued" from features:
             # no live notification, delivered on Turn 2, fallback warning logged.
@@ -381,6 +390,7 @@ def test_acp_midturn_messages_live_unacked_unadvertised_and_non_opted_e2e(tmp_pa
             assert not (probes["unadvertised"] / "queued.jsonl").exists()
             fallback_prompts = _read_jsonl(probes["unadvertised"] / "prompts.jsonl")
             assert f"{_NS}/user_message" not in fallback_prompts[1]["params"]["_meta"]
+            assert "fallback mid-turn" in _prompt_text(fallback_prompts[1])
 
             # 4. Non-opted ACP session stays unchanged: next-turn delivery + warning log, no _meta.
             plain_resp = client.post("/v1/sessions", json={"agent_id": plain_agent})
@@ -410,3 +420,4 @@ def test_acp_midturn_messages_live_unacked_unadvertised_and_non_opted_e2e(tmp_pa
             assert not (probes["plain"] / "queued.jsonl").exists()
             plain_prompts = _read_jsonl(probes["plain"] / "prompts.jsonl")
             assert set(plain_prompts[1]["params"]["_meta"].keys()) == {"ai.omnigent/inputItemId"}
+            assert "plain mid-turn" in _prompt_text(plain_prompts[1])
