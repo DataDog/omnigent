@@ -1604,6 +1604,16 @@ def create_runner_app(
     _turn_message_bodies: dict[str, _JsonObject] = {}
     import omnigent.acp_extensions as _acp  # acp-ext: session-settings
     import omnigent.runner.acp_elicitation_ledger as _acp_ledger  # acp-ext: elicitation-ledger
+    import omnigent.runner.acp_extension_idle as _acp_idle  # acp-ext: idle-exemption
+
+    _acp_ext_idle = _acp_idle.AcpExtensionIdleLeaseManager(  # acp-ext: idle-exemption
+        process_manager=process_manager,
+        is_turn_active=lambda sid: (
+            sid in _active_turns
+            or (process_manager is not None and process_manager.has_active_turn(sid))
+        ),
+    )
+    app.state.acp_extension_idle = _acp_ext_idle
 
     _acp_cfg: dict[str, dict[str, Any]] = {}
     _author_attribution_sessions: set[str] = set()
@@ -1811,6 +1821,9 @@ def create_runner_app(
         if process_manager is not None and any(
             process_manager.has_active_turn(session_id) for session_id in session_ids
         ):
+            return True
+        _has_bg = getattr(process_manager, "has_any_active_background_activity", None)
+        if callable(_has_bg) and _has_bg():  # acp-ext: idle-exemption
             return True
         return any(_native_turn_in_flight(session_id) for session_id in session_ids)
 
@@ -3024,6 +3037,8 @@ def create_runner_app(
                 recover_open_child=_recover_open_acp_child,
                 child_terminal_callback=functools.partial(_acp_child_report_acked, session_id),
                 source_failure_callback=_recover_acp_failed_report_source,
+                # acp-ext: idle-exemption
+                extension_activity_callback=_acp_ext_idle.on_report_event,
             )
             try:
                 await subscriber.start()
@@ -3563,6 +3578,7 @@ def create_runner_app(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
+        await _acp_ext_idle.release(session_id)  # acp-ext: idle-exemption
         await _stop_acp_action_subscriber(session_id)
         _acp_action_origin_inventory_generations.pop(session_id, None)
         if settle:
@@ -5970,6 +5986,7 @@ def create_runner_app(
         _turn_occurrences.pop(conv_id, None)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
+        _acp_ext_idle.note_activity(conv_id)  # acp-ext: idle-exemption
 
     def _sweep_dead_turn_slot(conv_id: str, occupant: asyncio.Task[None] | None) -> bool:
         """Remove a completed turn and all its per-turn tokens together (identity-guarded).
@@ -9128,6 +9145,8 @@ def create_runner_app(
                                         _resp_to_conv[_response_id] = conv_id
                                         _live_response_id[conv_id] = _response_id
                                         manager.mark_in_flight(conv_id, _response_id)
+                                        # acp-ext: idle-exemption
+                                        _acp_ext_idle.note_activity(conv_id)
 
                                 _overflow = _is_context_overflow_error(event)
                                 if _overflow is not None:

@@ -1603,6 +1603,13 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
 | `acp_extension_session_lost` | executor / adapter | Opted ACP session ended after binding an epoch; starting a fresh native epoch is refused |
 | `acp_extension_delivery_failed` | executor / runner | Durable extension state delivery failed after the journal latched a fatal error |
 
+#### ACP extension environment variables
+
+| Variable | Scope | Default | Meaning |
+|---|---|---|---|
+| `OMNIGENT_ACP_EXTENSION_RELAY` | server / runner | `1` (enabled) | Set to `0` to disable ACP extension relay negotiation and session creation with `acp_extensions` |
+| `OMNIGENT_ACP_EXTENSION_IDLE_TIMEOUT_S` | host / runner | `86400` (24 h) | Maximum idle window (seconds) that a runner holds the `acp-extension-relay` background activity for a live opted ACP session (root extension negotiated) without turn or relay activity; `0` disables the idle exemption |
+
 ---
 
 ## Not Yet

@@ -777,6 +777,7 @@ class HarnessProcessManager:
                     or self._entries.get(conversation_id) is not entry
                 ):
                     return
+                self._background_activities.pop(conversation_id, None)
                 hook = self._on_process_exit
             if hook is None:
                 return
@@ -950,6 +951,7 @@ class HarnessProcessManager:
                 replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                 await self._close_entry(entry)
                 self._in_flight_response_ids.pop(conversation_id, None)
+                self._background_activities.pop(conversation_id, None)
                 entry = None
                 respawn_reason = "harness_respawn_session_report_capability"
             # "any" control callers may hold an established connection past the
@@ -983,6 +985,7 @@ class HarnessProcessManager:
                 )
                 await self._close_entry(entry)
                 self._in_flight_response_ids.pop(conversation_id, None)
+                self._background_activities.pop(conversation_id, None)
                 entry = None
                 respawn_reason = "harness_respawn_socket_missing"
             if entry is not None and entry.process.returncode is not None:
@@ -1011,6 +1014,7 @@ class HarnessProcessManager:
                 await self._close_entry(entry)
                 # The retired process cannot emit its terminal stream edge.
                 self._in_flight_response_ids.pop(conversation_id, None)
+                self._background_activities.pop(conversation_id, None)
                 entry = None
             if entry is not None and harness != "any" and entry.harness != harness:
                 # The harness is fixed at spawn time (it selects which runner
@@ -1035,6 +1039,7 @@ class HarnessProcessManager:
                 replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                 await self._close_entry(entry)
                 self._in_flight_response_ids.pop(conversation_id, None)
+                self._background_activities.pop(conversation_id, None)
                 entry = None
                 respawn_reason = "harness_respawn_agent_switch"
             if (
@@ -1050,6 +1055,7 @@ class HarnessProcessManager:
                 replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                 await self._close_entry(entry)
                 self._in_flight_response_ids.pop(conversation_id, None)
+                self._background_activities.pop(conversation_id, None)
                 entry = None
                 respawn_reason = "harness_respawn_agent_switch"
             if entry is not None and not (
@@ -1071,6 +1077,7 @@ class HarnessProcessManager:
                     replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                     await self._close_entry(entry)
                     self._in_flight_response_ids.pop(conversation_id, None)
+                    self._background_activities.pop(conversation_id, None)
                     entry = None
                     respawn_reason = "harness_respawn_model_switch"
             if entry is None:
@@ -1304,24 +1311,56 @@ class HarnessProcessManager:
             entry.last_used_at = time.monotonic()
             return True
 
-    async def clear_background_activity(self, parent_id: str, activity_id: str) -> None:
-        """Clear one source activity after its terminal report is settled."""
+    async def clear_background_activity(
+        self,
+        parent_id: str,
+        activity_id: str,
+        *,
+        refresh_last_used: bool = True,
+        can_clear: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Clear one source activity after its terminal report or lease ends.
+
+        When *can_clear* is supplied, it is evaluated under ``_registry_lock``
+        immediately before mutating ``_background_activities``; returning
+        ``False`` aborts the clear so concurrent activity is never dropped.
+
+        :returns: ``True`` if cleared (or already absent), ``False`` if aborted
+            by *can_clear*.
+        """
         async with self._registry_lock:
+            if can_clear is not None and not can_clear():
+                return False
             activities = self._background_activities.get(parent_id)
             if activities is None:
-                return
+                return True
             activities.discard(activity_id)
             if not activities:
                 self._background_activities.pop(parent_id, None)
-            entry = self._entries.get(parent_id)
-            if entry is not None:
-                # Give the completed session a full idle window from its final
-                # forwarded report before considering its harness for reaping.
-                entry.last_used_at = time.monotonic()
+            if refresh_last_used:
+                entry = self._entries.get(parent_id)
+                if entry is not None:
+                    # Give the completed session a full idle window from its final
+                    # forwarded report before considering its harness for reaping.
+                    entry.last_used_at = time.monotonic()
+            return True
 
     def has_active_background_activity(self, parent_id: str) -> bool:
         """Return whether the parent has any live session-owned work."""
-        return bool(self._background_activities.get(parent_id))
+        if not self._background_activities.get(parent_id):
+            return False
+        entry = self._entries.get(parent_id)
+        return entry is not None and entry.process.returncode is None
+
+    def has_any_active_background_activity(self) -> bool:
+        """Return whether any live harness subprocess holds a background activity."""
+        for parent_id, activities in self._background_activities.items():
+            if not activities:
+                continue
+            entry = self._entries.get(parent_id)
+            if entry is not None and entry.process.returncode is None:
+                return True
+        return False
 
     def note_activity(self, conversation_id: str) -> None:
         """Refresh the idle lease for an existing harness subprocess.

@@ -1372,6 +1372,10 @@ class HarnessApp:
         """Return private report-channel capabilities, or ``None`` when unsupported."""
         return None
 
+    def _session_report_poll_state(self) -> tuple[bool, int]:  # acp-ext: idle-exemption
+        """Return ``(executor_retired, relay_activity_count)`` for report long-poll wakeups."""
+        return False, 0
+
     async def read_session_reports(
         self,
         conversation_id: str,
@@ -2042,11 +2046,17 @@ class HarnessApp:
         subscriber_generation: str = Query(min_length=1, max_length=256),
         limit: int = Query(default=100, ge=1, le=1000),
         wait_ms: int = Query(default=0, ge=0, le=25_000),
+        after_relay_activity: int | None = Query(default=None, ge=0),  # acp-ext: idle-exemption
     ) -> Response:
         """Read ordered reports with an optional bounded long poll."""
         refused = self._session_reports_request_error(request, conversation_id)
         if refused is not None:
             return refused
+        _, initial_relay_count = self._session_report_poll_state()  # acp-ext: idle-exemption
+        baseline_relay_count = (
+            after_relay_activity if after_relay_activity is not None else initial_relay_count
+        )
+        relay_count = initial_relay_count
         deadline = asyncio.get_running_loop().time() + wait_ms / 1000
         while True:
             try:
@@ -2063,9 +2073,12 @@ class HarnessApp:
                     {"error": "unsupported", "detail": "Session reports are not enabled."},
                     status_code=status.HTTP_404_NOT_FOUND,
                 )
+            retired, relay_count = self._session_report_poll_state()  # acp-ext: idle-exemption
             if (
                 page.records
                 or (page.source_status is not None and page.source_status.state == "failed")
+                or retired
+                or relay_count > baseline_relay_count
                 or asyncio.get_running_loop().time() >= deadline
             ):
                 break
@@ -2100,6 +2113,9 @@ class HarnessApp:
                         "error": page.source_status.error,
                     }
                 ),
+                **(
+                    {"relay_activity_count": relay_count} if relay_count > 0 else {}
+                ),  # acp-ext: idle-exemption
             }
         )
 

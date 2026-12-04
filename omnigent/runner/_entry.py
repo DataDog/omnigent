@@ -1828,6 +1828,9 @@ def create_app(
             await teardown_all_codex_native_app_servers()
         with contextlib.suppress(Exception):
             await teardown_all_opencode_native_servers()
+        _acp_ext_idle = getattr(app.state, "acp_extension_idle", None)
+        if _acp_ext_idle is not None:
+            await _acp_ext_idle.shutdown()
         await pm.shutdown()
         await _terminal_registry.shutdown()
         if mcp_manager is not None:
