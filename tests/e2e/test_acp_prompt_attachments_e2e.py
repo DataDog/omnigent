@@ -8,7 +8,6 @@ import json
 import shlex
 import sys
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -81,41 +80,54 @@ for line in sys.stdin:
 
 @contextmanager
 def _capture_sse_events(base_url: str, session_id: str) -> Iterator[list[dict[str, Any]]]:
-    """Collect live SSE JSON events for *session_id* until the block exits."""
+    """Collect live SSE JSON events for *session_id* after confirmed subscription."""
     events: list[dict[str, Any]] = []
     ready = threading.Event()
     stop = threading.Event()
+    errors: list[BaseException] = []
     stream_client = httpx.Client(base_url=base_url, timeout=None)
 
     def _reader() -> None:
         try:
             with stream_client.stream("GET", f"/v1/sessions/{session_id}/stream") as resp:
-                ready.set()
+                resp.raise_for_status()
                 for line in resp.iter_lines():
                     if stop.is_set():
                         break
-                    if line.startswith("data:"):
-                        raw = line[5:].strip()
-                        if raw:
-                            try:
-                                parsed = json.loads(raw)
-                            except json.JSONDecodeError:
-                                continue
-                            if isinstance(parsed, dict):
-                                events.append(parsed)
-        except Exception:
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        events.append(parsed)
+                        if parsed.get("type") == "session.heartbeat":
+                            ready.set()
+            if not stop.is_set() and not ready.is_set():
+                errors.append(RuntimeError("SSE stream closed before emitting session.heartbeat"))
+                ready.set()
+        except BaseException as exc:
+            if not stop.is_set():
+                errors.append(exc)
             ready.set()
 
     thread = threading.Thread(target=_reader, daemon=True)
     thread.start()
-    assert ready.wait(timeout=10.0), "SSE stream did not connect in time"
+    assert ready.wait(timeout=10.0), "SSE stream did not confirm subscription in time"
+    if errors:
+        stop.set()
+        stream_client.close()
+        thread.join(timeout=5.0)
+        raise AssertionError(f"SSE stream failed before readiness: {errors[0]!r}") from errors[0]
     try:
         yield events
-        time.sleep(0.15)
     finally:
         stop.set()
         stream_client.close()
         thread.join(timeout=5.0)
+    if errors:
+        raise AssertionError(f"SSE stream failed during capture: {errors[0]!r}") from errors[0]
 
 
 def _read_prompts(probe_dir: Path) -> list[dict[str, Any]]:
@@ -416,6 +428,8 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
 
             # Warm-turn unadvertised input_audio returns synchronous 422 with zero persisted
             # user items, zero session.input.consumed SSE events, and zero session/prompt.
+            # Follow with a known-good event on the SAME live SSE stream to prove the observer
+            # was actively receiving events during the negative assertion.
             items_before = len(snap_full["items"])
             with _capture_sse_events(stack.base_url, full_sid) as full_sse_events:
                 audio_resp = client.post(
@@ -434,13 +448,41 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
                         },
                     },
                 )
-            assert audio_resp.status_code == 422
-            assert (
-                audio_resp.json()["error"]["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+                assert audio_resp.status_code == 422
+                assert audio_resp.json()["error"]["code"] == (
+                    ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+                )
+                assert len(_read_prompts(full_probe)) == 2
+                assert len(client.get(f"/v1/sessions/{full_sid}").json()["items"]) == items_before
+                assert not any(
+                    ev.get("type") == "session.input.consumed" for ev in full_sse_events
+                )
+
+                probe_ok = client.post(
+                    f"/v1/sessions/{full_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "post-422-probe"}],
+                        },
+                    },
+                )
+                assert probe_ok.status_code == 202, probe_ok.text
+                poll_until(
+                    lambda: any(ev.get("type") == "response.completed" for ev in full_sse_events),
+                    timeout_s=30,
+                    interval_s=0.1,
+                )
+            _wait_session_idle(client, full_sid)
+            assert len(_read_prompts(full_probe)) == 3
+            full_consumed = [
+                ev for ev in full_sse_events if ev.get("type") == "session.input.consumed"
+            ]
+            assert len(full_consumed) == 1
+            assert (full_consumed[0].get("data") or {}).get("item_id") == (
+                probe_ok.json()["item_id"]
             )
-            assert len(_read_prompts(full_probe)) == 2
-            assert len(client.get(f"/v1/sessions/{full_sid}").json()["items"]) == items_before
-            assert not any(ev.get("type") == "session.input.consumed" for ev in full_sse_events)
 
             # 2. Text-only opted agent: cold-turn refusal + post-observation 422 + recovery turn.
             text_sid = _create_builtin_agent_session(
@@ -450,36 +492,50 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
             )
             bind_session_runner(client.patch, stack.base_url, text_sid, stack.runner_id)
 
-            cold_resp = client.post(
-                f"/v1/sessions/{text_sid}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_image",
-                                "image_url": (
-                                    f"data:image/png;base64,{base64.b64encode(png_bytes).decode()}"
-                                ),
-                            }
-                        ],
-                    },
-                },
-            )
-            assert cold_resp.status_code == 202, cold_resp.text
-
             snap_text: dict[str, Any] = {}
+            with _capture_sse_events(stack.base_url, text_sid) as cold_sse_events:
+                cold_resp = client.post(
+                    f"/v1/sessions/{text_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_image",
+                                    "image_url": (
+                                        f"data:image/png;base64,{base64.b64encode(png_bytes).decode()}"
+                                    ),
+                                }
+                            ],
+                        },
+                    },
+                )
+                assert cold_resp.status_code == 202, cold_resp.text
 
-            def _obs_ready() -> bool:
-                snap = client.get(f"/v1/sessions/{text_sid}").json()
-                obs = snap.get("acp_session_observation") or {}
-                if snap.get("status") == "failed" and "prompt_capabilities" in obs:
-                    snap_text.update(snap)
-                    return True
-                return False
+                def _obs_and_failed_sse_ready() -> bool:
+                    if not any(ev.get("type") == "response.failed" for ev in cold_sse_events):
+                        return False
+                    snap = client.get(f"/v1/sessions/{text_sid}").json()
+                    obs = snap.get("acp_session_observation") or {}
+                    if snap.get("status") == "failed" and "prompt_capabilities" in obs:
+                        snap_text.update(snap)
+                        return True
+                    return False
 
-            poll_until(_obs_ready, timeout_s=30, interval_s=0.1)
+                poll_until(_obs_and_failed_sse_ready, timeout_s=30, interval_s=0.1)
+
+            failed_events = [ev for ev in cold_sse_events if ev.get("type") == "response.failed"]
+            assert failed_events, f"Expected response.failed SSE event, got: {cold_sse_events}"
+            failed_payload = failed_events[-1]
+            failed_response = failed_payload.get("response")
+            failed_error = (
+                failed_response.get("error")
+                if isinstance(failed_response, dict)
+                else failed_payload.get("error")
+            ) or {}
+            assert failed_error.get("code") == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+            assert failed_error.get("undelivered") is True
             assert (snap_text.get("last_task_error") or {}).get("code") == (
                 ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
             )
@@ -492,6 +548,8 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
             assert _read_prompts(text_probe) == []
 
             # Post-observation warm-turn 422: no item, no input.consumed, no prompt.
+            # Keep the live SSE stream open through the known-good recovery turn so
+            # its arrival proves the stream was live during the negative assertion.
             text_items_before = len(snap_text["items"])
             with _capture_sse_events(stack.base_url, text_sid) as text_sse_events:
                 refuse_file = client.post(
@@ -512,33 +570,42 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
                         },
                     },
                 )
-            assert refuse_file.status_code == 422
-            assert (
-                refuse_file.json()["error"]["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
-            )
-            assert _read_prompts(text_probe) == []
-            assert len(client.get(f"/v1/sessions/{text_sid}").json()["items"]) == text_items_before
-            assert not any(ev.get("type") == "session.input.consumed" for ev in text_sse_events)
+                assert refuse_file.status_code == 422
+                assert (
+                    refuse_file.json()["error"]["code"]
+                    == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+                )
+                assert _read_prompts(text_probe) == []
+                text_items = client.get(f"/v1/sessions/{text_sid}").json()["items"]
+                assert len(text_items) == text_items_before
+                assert not any(
+                    ev.get("type") == "session.input.consumed" for ev in text_sse_events
+                )
 
-            # Preserved session still handles a plain text turn cleanly.
-            ok_text = client.post(
-                f"/v1/sessions/{text_sid}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "still alive"}],
+                # Preserved session still handles a plain text turn cleanly on the same stream.
+                ok_text = client.post(
+                    f"/v1/sessions/{text_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "still alive"}],
+                        },
                     },
-                },
-            )
-            assert ok_text.status_code == 202, ok_text.text
-            poll_until(
-                lambda: len(_read_prompts(text_probe)) >= 1,
-                timeout_s=30,
-                interval_s=0.1,
-            )
+                )
+                assert ok_text.status_code == 202, ok_text.text
+                poll_until(
+                    lambda: any(ev.get("type") == "response.completed" for ev in text_sse_events),
+                    timeout_s=30,
+                    interval_s=0.1,
+                )
             _wait_session_idle(client, text_sid)
             assert len(_read_prompts(text_probe)) == 1
+            text_consumed = [
+                ev for ev in text_sse_events if ev.get("type") == "session.input.consumed"
+            ]
+            assert len(text_consumed) == 1
+            assert (text_consumed[0].get("data") or {}).get("item_id") == ok_text.json()["item_id"]
 
             # 3. Non-opted ACP session remains completely unchanged.
             plain_sid = _create_builtin_agent_session(
