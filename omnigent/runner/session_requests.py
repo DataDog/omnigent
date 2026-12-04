@@ -40,8 +40,11 @@ async def post_on_host(
 
 
 def is_wrong_replica(response: httpx.Response) -> bool:
-    """Only the explicit pre-delivery routing error permits re-addressing."""
-    if response.status_code != 400:
+    """Only the explicit pre-delivery routing error permits re-addressing.
+
+    Accepts HTTP 503 (current) and HTTP 400 (legacy rolling-upgrade replicas).
+    """
+    if response.status_code not in (503, 400):
         return False
     try:
         body = response.json()

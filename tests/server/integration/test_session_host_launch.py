@@ -1436,7 +1436,7 @@ async def test_host_reconnect_on_another_replica_redirects_without_failing_input
     finally:
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
-    assert response.status_code == 400, response.text
+    assert response.status_code == 503, response.text
     assert response.json()["error"]["code"] == "wrong_replica"
     items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
     assert not [item for item in items if item["type"] in {"message", "error"}]
@@ -1984,7 +1984,7 @@ async def test_message_relaunch_classifies_replacement_runner_liveness(
     assert waited_for == [token_bound_runner_id(launch.binding_token)]
     items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
     if liveness_source == "sibling":
-        assert response.status_code == 400, response.text
+        assert response.status_code == 503, response.text
         assert response.json()["error"]["code"] == "wrong_replica", response.text
         assert not [item for item in items if item["type"] in {"message", "error"}], items
     else:

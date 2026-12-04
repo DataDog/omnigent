@@ -567,7 +567,7 @@ def create_imports_router(
         host_conn = host_registry.get(body.host_id)
         if host_conn is None:
             # A live host absent from THIS replica is a wrong-replica landing, not
-            # an offline host: WRONG_REPLICA (400) so the client re-addresses
+            # an offline host: WRONG_REPLICA (503) so the client re-addresses
             # keyless, CONFLICT (409) only when the row is genuinely stale.
             raise host_absent_error(host)
         return user_id, host_conn

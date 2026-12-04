@@ -1314,7 +1314,7 @@ async def test_same_host_creation_across_replicas(
     assert len(posts) == 1
     if routing in {"wrong_replica", "disconnect", "offline"}:
         assert "do not automatically retry" in result["error"], result
-        assert posts == [(host_id, 409 if routing == "offline" else 400)]
+        assert posts == [(host_id, 409 if routing == "offline" else 503)]
         assert len(created) == (0 if routing == "wrong_replica" else 1)
         assert launches == []
     else:

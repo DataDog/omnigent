@@ -9,7 +9,7 @@ const SESSION_ID = "managed-session";
 const EVENTS_URL = `/v1/sessions/${SESSION_ID}/events`;
 
 function wrongReplica(): Response {
-  return Response.json({ error: { code: "wrong_replica" } }, { status: 400 });
+  return Response.json({ error: { code: "wrong_replica" } }, { status: 503 });
 }
 
 function requestHeaders(index: number): Headers {
@@ -155,7 +155,7 @@ describe("managed first-message routing", () => {
 
     const response = await authenticatedFetch(EVENTS_URL, { method: "POST", body: "{}" });
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(503);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(resolve).toHaveBeenCalledTimes(2);
     expect(requestHeaders(1).get(SLICE_KEY)).toBe("new-host");

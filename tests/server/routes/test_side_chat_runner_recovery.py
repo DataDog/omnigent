@@ -316,7 +316,7 @@ async def test_side_chat_recovery_gates_on_source_edit_access_at_the_routes(
 
 @pytest.mark.parametrize(
     ("code", "status"),
-    [(ErrorCode.WRONG_REPLICA, 400), (ErrorCode.FORBIDDEN, 403)],
+    [(ErrorCode.WRONG_REPLICA, 503), (ErrorCode.FORBIDDEN, 403)],
     ids=["wrong-replica", "foreign-runner"],
 )
 async def test_side_chat_recovery_errors_reach_both_routes(

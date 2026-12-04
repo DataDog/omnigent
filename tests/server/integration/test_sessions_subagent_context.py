@@ -845,7 +845,7 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
         parent_terminals = await stack.keyless_client.get(
             f"/v1/sessions/{parent_id}/resources/terminals"
         )
-        assert _status_and_error_code(parent_terminals) == (400, "wrong_replica"), (
+        assert _status_and_error_code(parent_terminals) == (503, "wrong_replica"), (
             f"parent baseline drifted: {parent_terminals.status_code} {parent_terminals.text}"
         )
 
@@ -854,7 +854,7 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
         child_terminals = await stack.keyless_client.get(
             f"/v1/sessions/{child_id}/resources/terminals"
         )
-        assert _status_and_error_code(child_terminals) == (400, "wrong_replica"), (
+        assert _status_and_error_code(child_terminals) == (503, "wrong_replica"), (
             "a hostless sub-agent child on the wrong replica must re-address like its "
             f"parent, not report the runner offline: {child_terminals.status_code} "
             f"{child_terminals.text}"
@@ -871,10 +871,10 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
             patch_stream.setattr(routes_events, "_stream_live_events", finite_stream)
             for session_id in (parent_id, child_id):
                 stream = await stack.keyless_client.get(f"/v1/sessions/{session_id}/stream")
-                assert stream.status_code == 400, (
+                assert stream.status_code == 503, (
                     f"misrouted stream must reject before sending SSE: {stream.status_code}"
                 )
-                assert _status_and_error_code(stream) == (400, "wrong_replica")
+                assert _status_and_error_code(stream) == (503, "wrong_replica")
 
         send = await stack.keyless_client.post(
             f"/v1/sessions/{child_id}/events",
@@ -886,7 +886,7 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
                 },
             },
         )
-        assert _status_and_error_code(send) == (400, "wrong_replica"), (
+        assert _status_and_error_code(send) == (503, "wrong_replica"), (
             "a message to a hostless sub-agent child on the wrong replica must "
             f"re-address, not fail the turn: {send.status_code} {send.text}"
         )
@@ -895,7 +895,7 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
             f"/v1/sessions/{child_id}/events",
             json={"type": "retry_session", "data": {}},
         )
-        assert _status_and_error_code(retry) == (400, "wrong_replica"), (
+        assert _status_and_error_code(retry) == (503, "wrong_replica"), (
             f"retry on the wrong replica must re-address: {retry.status_code} {retry.text}"
         )
 
