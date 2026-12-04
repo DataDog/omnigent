@@ -50,6 +50,8 @@ def options_list():
             "options": [
                 {"value": "demo-v1", "name": "Demo v1"},
                 {"value": "demo-v2", "name": "Demo v2"},
+                {"value": "older", "name": "Older"},
+                {"value": "newer", "name": "Newer"},
             ],
         },
         {
@@ -1514,3 +1516,191 @@ async def test_startup_staged_config_option_update_does_not_roll_back_model_on_f
         "configId": "model",
         "value": "older",
     }
+
+
+@pytest.mark.asyncio
+async def test_observed_partial_set_config_option_echo_preserves_siblings_and_options(
+    tmp_path: Path,
+) -> None:
+    """Observed sessions keep unlisted siblings and omitted options on partial echoes."""
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "demo-v1",
+            "options": [{"value": "demo-v1"}, {"value": "demo-v2"}, {"value": "demo-v3"}],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "name": "Effort",
+            "type": "select",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "xhigh"}],
+        },
+        {
+            "id": "interaction_mode",
+            "name": "Interaction mode",
+            "type": "select",
+            "currentValue": "autonomous",
+            "options": [{"value": "autonomous"}, {"value": "supervised"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-partial-obs", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            # Echo only the changed option with currentValue (no options array or siblings).
+            return {
+                "result": {
+                    "configOptions": [{"id": params["configId"], "currentValue": params["value"]}]
+                }
+            }
+        return {"result": {}}
+
+    journal = _make_journal(tmp_path, "conv_partial_echo_obs")
+    ex = _make_observed_executor(tmp_path, "fake-acp", journal)
+    ex._initialized = True
+    ex._native_epoch = "epoch-partial-obs"
+    ex._session_reports_negotiated = True
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+
+    sid = await ex._ensure_session()
+    assert sid == "s-partial-obs"
+
+    # Warm model switch receives a partial echo containing only model.currentValue.
+    await ex._apply_model_override(sid, "demo-v2")
+    assert ex._active_model == "demo-v2"
+    assert ex._advertised_model_values == ("demo-v1", "demo-v2", "demo-v3")
+
+    # Live effort change receives a partial echo containing only effort.currentValue.
+    ex.request_config_option("effort", "xhigh")
+    await asyncio.gather(*list(state_of(ex).live_tasks))
+
+    st_opts = state_of(ex).options
+    assert st_opts is not None
+    st_by_id = {opt["id"]: opt for opt in st_opts}
+    assert set(st_by_id) == {"model", "effort", "interaction_mode"}
+    assert st_by_id["model"]["currentValue"] == "demo-v2"
+    assert st_by_id["model"]["options"] == [
+        {"value": "demo-v1"},
+        {"value": "demo-v2"},
+        {"value": "demo-v3"},
+    ]
+    assert st_by_id["effort"]["currentValue"] == "xhigh"
+    assert st_by_id["effort"]["options"] == [{"value": "low"}, {"value": "xhigh"}]
+    assert st_by_id["interaction_mode"]["currentValue"] == "autonomous"
+
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    assert [p["config_options_source"] for p in obs_patches] == [
+        "session_new",
+        "set_config_option",
+        "set_config_option",
+    ]
+    for patch in obs_patches[1:]:
+        by_id = {opt["id"]: opt for opt in patch["config_options"]}
+        assert set(by_id) == {"model", "effort", "interaction_mode"}
+        assert by_id["model"]["options"] == [
+            {"value": "demo-v1"},
+            {"value": "demo-v2"},
+            {"value": "demo-v3"},
+        ]
+    last_by_id = {opt["id"]: opt for opt in obs_patches[-1]["config_options"]}
+    assert last_by_id["model"]["currentValue"] == "demo-v2"
+    assert last_by_id["effort"]["currentValue"] == "xhigh"
+    assert last_by_id["interaction_mode"]["currentValue"] == "autonomous"
+
+
+@pytest.mark.asyncio
+async def test_no_echo_model_switch_then_partial_effort_echo_preserves_active_model(
+    tmp_path: Path,
+) -> None:
+    """A partial effort echo after a no-echo A->B switch must not reset _active_model."""
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "demo-v1",
+            "options": [{"value": "demo-v1"}, {"value": "demo-v2"}],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "name": "Effort",
+            "type": "select",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "xhigh"}],
+        },
+    ]
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        rpc_calls.append((method, dict(params)))
+        if method == "session/new":
+            return {"result": {"sessionId": "s-no-echo", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            if params["configId"] == "model":
+                # Agent accepts the model switch with an empty (no-echo) result.
+                return {"result": {}}
+            # Agent replies to effort with a partial echo omitting model.
+            return {
+                "result": {
+                    "configOptions": [{"id": params["configId"], "currentValue": params["value"]}]
+                }
+            }
+        return {"result": {}}
+
+    journal = _make_journal(tmp_path, "conv_no_echo_effort_partial")
+    ex = _make_observed_executor(tmp_path, "fake-acp", journal)
+    ex._initialized = True
+    ex._native_epoch = "epoch-no-echo"
+    ex._session_reports_negotiated = True
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+
+    sid = await ex._ensure_session()
+    assert sid == "s-no-echo"
+    assert ex._active_model == "demo-v1"
+
+    # 1. Switch demo-v1 -> demo-v2 with an empty/no-echo reply.
+    await ex._apply_model_override(sid, "demo-v2")
+    assert ex._active_model == "demo-v2"
+
+    # 2. Live effort switch receives an effort-only partial echo.
+    ex.request_config_option("effort", "xhigh")
+    await asyncio.gather(*list(state_of(ex).live_tasks))
+    assert ex._active_model == "demo-v2"
+
+    # Both state and journaled observation keep demo-v2 and effort=xhigh.
+    st_opts = state_of(ex).options
+    assert st_opts is not None
+    st_by_id = {opt["id"]: opt for opt in st_opts}
+    assert st_by_id["model"]["currentValue"] == "demo-v2"
+    assert st_by_id["model"]["options"] == [{"value": "demo-v1"}, {"value": "demo-v2"}]
+    assert st_by_id["effort"]["currentValue"] == "xhigh"
+    obs_patches = [
+        r.data["operation"]["observation"]
+        for r in journal.get_after(0, subscriber_generation="sub-1").records
+        if r.kind == "observation.patch"
+    ]
+    last_by_id = {opt["id"]: opt for opt in obs_patches[-1]["config_options"]}
+    assert last_by_id["model"]["currentValue"] == "demo-v2"
+    assert last_by_id["effort"]["currentValue"] == "xhigh"
+
+    # 3. Switching back to demo-v1 must send the model RPC (not short-circuit).
+    await ex._apply_model_override(sid, "demo-v1")
+    model_rpcs = [
+        params
+        for method, params in rpc_calls
+        if method == "session/set_config_option" and params.get("configId") == "model"
+    ]
+    assert [p["value"] for p in model_rpcs] == ["demo-v2", "demo-v1"]
+    assert ex._active_model == "demo-v1"

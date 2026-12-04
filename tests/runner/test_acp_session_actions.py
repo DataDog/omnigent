@@ -1004,6 +1004,9 @@ class _ActionAppProcessManager(_FakeProcessManager):
     async def set_session_report_opt_in(self, parent_id: str, enabled: bool) -> None:
         self.report_opt_in[parent_id] = enabled
 
+    async def set_acp_opted_session(self, parent_id: str, enabled: bool) -> None:
+        del parent_id, enabled
+
     def get_session_report_subscriber_generation(self, parent_id: str) -> str | None:
         if not self.has_session(parent_id) or parent_id not in self._report_runtime_incarnations:
             return None
