@@ -59,20 +59,40 @@ def record(entry):
 def send(payload):
     print(json.dumps(payload), flush=True)
 
-def config_options():
-    return [
+prompt_count = 0
+
+def config_options(expanded=False):
+    model_opts = [
+        {"value": "model-alpha", "name": "Model Alpha"},
+        {"value": "model-beta", "name": "Model Beta"},
+    ]
+    if expanded:
+        model_opts.append({"value": "model-gamma", "name": "Model Gamma"})
+    out = [
         {
             "id": "model",
             "name": "Model",
             "category": "model",
             "type": "select",
             "currentValue": current_model,
-            "options": [
-                {"value": "model-alpha", "name": "Model Alpha"},
-                {"value": "model-beta", "name": "Model Beta"},
-            ],
+            "options": model_opts,
         }
     ]
+    if expanded:
+        out.append(
+            {
+                "id": "effort",
+                "name": "Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "low",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "high", "name": "High"},
+                ],
+            }
+        )
+    return out
 
 for line in sys.stdin:
     msg = json.loads(line)
@@ -132,6 +152,7 @@ for line in sys.stdin:
             }
         )
     elif method == "session/prompt":
+        prompt_count += 1
         params = msg.get("params") or {}
         sid = params.get("sessionId")
         prompt_text = " ".join(
@@ -147,6 +168,22 @@ for line in sys.stdin:
             }
         )
         del prompt_text
+        if prompt_count == 1:
+            # Intervening config_option_update expands model options to include
+            # model-gamma and advertises an unrelated effort option.
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": config_options(expanded=True),
+                        },
+                    },
+                }
+            )
         send(
             {
                 "jsonrpc": "2.0",
@@ -424,10 +461,20 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
                     break
                 time.sleep(0.2)
             assert post_switch_opts, "Timed out waiting for post-switch observation"
-            assert any(
-                isinstance(o, dict) and o.get("id") == "model" and o.get("options")
-                for o in post_switch_opts
-            ), post_switch_opts
+            post_by_id = {
+                o["id"]: o for o in post_switch_opts if isinstance(o, dict) and "id" in o
+            }
+            assert set(post_by_id) >= {"model", "effort"}, post_switch_opts
+            assert [opt["value"] for opt in post_by_id["model"].get("options", [])] == [
+                "model-alpha",
+                "model-beta",
+                "model-gamma",
+            ], post_by_id
+            assert post_by_id["effort"].get("currentValue") == "low", post_by_id
+            assert [opt["value"] for opt in post_by_id["effort"].get("options", [])] == [
+                "low",
+                "high",
+            ], post_by_id
 
             # Invalid PATCH after partial switch echo MUST still return HTTP 400
             # and leave model_override unchanged.
@@ -441,17 +488,18 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
             session_after_reject.raise_for_status()
             assert session_after_reject.json().get("model_override") == "model-beta"
 
-            # Follow-up turn on a valid model succeeds on the SAME process and session.
-            patch_alpha = client.patch(
+            # Follow-up turn on model-gamma (added by config_option_update) succeeds
+            # on the SAME process and session.
+            patch_gamma = client.patch(
                 f"/v1/sessions/{session_id}",
-                json={"model_override": "model-alpha", "silent": True},
+                json={"model_override": "model-gamma", "silent": True},
             )
-            assert patch_alpha.status_code == 200, patch_alpha.text
+            assert patch_gamma.status_code == 200, patch_gamma.text
             send_user_text(client, session_id=session_id, text="turn 3 recovery")
             items_3 = _wait_for_items(client, session_id, min_assistant=3)
             _wait_session_idle(client, session_id)
             texts_3 = _assistant_texts(items_3)
-            assert "model=model-alpha" in texts_3[-1], texts_3
+            assert "model=model-gamma" in texts_3[-1], texts_3
             assert f"pid={acp_pid}" in texts_3[-1]
             assert f"session={acp_session_id}" in texts_3[-1]
 
@@ -467,7 +515,7 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
             assert [p["model"] for p in prompts_3] == [
                 "model-alpha",
                 "model-beta",
-                "model-alpha",
+                "model-gamma",
             ]
 
             # Separate executor-fallback check (no reported observation on server):
@@ -543,4 +591,4 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
         all_runner_text = "\n".join(p.read_text(errors="replace") for p in runner_logs)
         assert "applying in-session" in all_runner_text
         assert "model set to model-beta (transcript kept)" in all_runner_text
-        assert "model set to model-alpha (transcript kept)" in all_runner_text
+        assert "model set to model-gamma (transcript kept)" in all_runner_text

@@ -3858,4 +3858,128 @@ async def test_partial_switch_echo_preserves_observed_model_options() -> None:
     assert after_switch[0]["options"] == [{"value": "model-a"}, {"value": "model-b"}]
 
 
+@pytest.mark.asyncio
+async def test_config_option_update_catalog_and_unrelated_options_survive_partial_echo() -> None:
+    """config_option_update refreshes snapshot; partial echoes keep catalog & siblings."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    journaled: list[dict[str, Any]] = []
+
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool) -> None:
+        del latch_on_failure
+        journaled.append(obs)
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    updated_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+        {
+            "id": "interaction_mode",
+            "currentValue": "ask",
+            "options": [{"value": "ask"}, {"value": "auto"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-cfg-upd", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        return {"result": {}}
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._initialized = True
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    assert ex._advertised_model_values == ("model-a", "model-b")
+
+    # Between-turns root config_option_update expands model catalog and adds effort/mode.
+    ops = ex._standard_update_operations(
+        sid,
+        {"sessionUpdate": "config_option_update", "configOptions": updated_options},
+    )
+    assert ops and ops[0][0] == "observation.patch"
+    assert ex._advertised_model_values == ("model-a", "model-b", "model-c")
+
+    # Partial switch echo updates model currentValue without losing [a,b,c] or siblings.
+    await ex._apply_model_override(sid, "model-b")
+    after_switch = journaled[-1]["config_options"]
+    by_id = {opt["id"]: opt for opt in after_switch}
+    assert set(by_id) == {"model", "effort", "interaction_mode"}
+    assert by_id["model"]["currentValue"] == "model-b"
+    assert by_id["model"]["category"] == "model"
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["currentValue"] == "low"
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+    assert by_id["interaction_mode"]["currentValue"] == "ask"
+
+    # In-turn config_option_update via _handle_session_update also refreshes cached snapshot.
+    in_turn_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+                {"value": "model-d"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+    ex._handle_session_update(
+        {"sessionUpdate": "config_option_update", "configOptions": in_turn_options}
+    )
+    assert ex._advertised_model_values == ("model-a", "model-b", "model-c", "model-d")
+    await ex._apply_model_override(sid, "model-d")
+    after_second = journaled[-1]["config_options"]
+    by_id_2 = {opt["id"]: opt for opt in after_second}
+    assert set(by_id_2) == {"model", "effort"}
+    assert by_id_2["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+        {"value": "model-d"},
+    ]
+    assert by_id_2["effort"]["currentValue"] == "high"
+
+
 # ---------------------------------------------------------------------------

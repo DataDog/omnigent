@@ -130,8 +130,15 @@ def should_seed_launch_active_model(
 def merge_config_options_for_observation(
     previous: list[dict[str, Any]] | None,
     incoming: object,
+    *,
+    preserve_unlisted: bool = False,
 ) -> list[dict[str, Any]] | None:
-    """Merge partial ``configOptions`` echoes with prior option lists by option id."""
+    """Merge partial ``configOptions`` echoes with prior option lists by option id.
+
+    When ``preserve_unlisted`` is True (for ``session/set_config_option`` echoes
+    that may omit unrelated options), prior entries whose ``id`` is absent from
+    ``incoming`` are kept in place.
+    """
     if not isinstance(incoming, list):
         return None
     prev_by_id: dict[str, dict[str, Any]] = {}
@@ -141,7 +148,8 @@ def merge_config_options_for_observation(
                 prev_id = prev.get("id")
                 if isinstance(prev_id, str):
                     prev_by_id[prev_id] = prev
-    merged: list[dict[str, Any]] = []
+    incoming_by_id: dict[str, dict[str, Any]] = {}
+    incoming_ordered: list[dict[str, Any]] = []
     for item in incoming:
         if not isinstance(item, dict):
             continue
@@ -149,11 +157,31 @@ def merge_config_options_for_observation(
         opt_id = entry.get("id")
         prev = prev_by_id.get(opt_id) if isinstance(opt_id, str) else None
         if prev is not None:
-            if "options" not in entry and isinstance(prev.get("options"), list):
-                entry["options"] = prev["options"]
-            if "category" not in entry and "category" in prev:
-                entry["category"] = prev["category"]
-        merged.append(entry)
+            for field in ("options", "category", "name", "description", "type"):
+                if field not in entry and field in prev:
+                    entry[field] = prev[field]
+        if isinstance(opt_id, str):
+            incoming_by_id[opt_id] = entry
+        incoming_ordered.append(entry)
+    if not preserve_unlisted or not previous:
+        return incoming_ordered
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for prev in previous:
+        if not isinstance(prev, dict):
+            continue
+        prev_id = prev.get("id")
+        if isinstance(prev_id, str) and prev_id in incoming_by_id:
+            merged.append(incoming_by_id[prev_id])
+            seen_ids.add(prev_id)
+        else:
+            merged.append(dict(prev))
+            if isinstance(prev_id, str):
+                seen_ids.add(prev_id)
+    for entry in incoming_ordered:
+        opt_id = entry.get("id")
+        if not isinstance(opt_id, str) or opt_id not in seen_ids:
+            merged.append(entry)
     return merged
 
 
@@ -163,9 +191,12 @@ async def maybe_journal_root_config_options(
     options: object,
     *,
     previous: list[dict[str, Any]] | None = None,
+    preserve_unlisted: bool = False,
 ) -> list[dict[str, Any]] | None:
     """Publish root ``config_options`` observation for opted ACP sessions, preserving options."""
-    merged = merge_config_options_for_observation(previous, options)
+    merged = merge_config_options_for_observation(
+        previous, options, preserve_unlisted=preserve_unlisted
+    )
     if merged is None:
         return previous
     if policy is None or not getattr(policy, "grants", None):

@@ -72,6 +72,7 @@ from omnigent.inner.acp_model_options import (
     check_advertised_model_pick,
     extract_model_config_option,
     maybe_journal_root_config_options,
+    merge_config_options_for_observation,
     resolve_model_switch_policy,
     should_seed_launch_active_model,
 )
@@ -1942,10 +1943,13 @@ class AcpExecutor(Executor):
             observation = {key: value for key, value in update.items() if key != "sessionUpdate"}
             return [("observation.patch", {"observation": {"usage": observation}})]
         if update_type == _UPDATE_CONFIG_OPTION:
+            config_options = update.get("configOptions")
+            if session_id == self._session_id:
+                self._note_config_options(config_options)
             return [
                 (
                     "observation.patch",
-                    {"observation": {"config_options": update.get("configOptions")}},
+                    {"observation": {"config_options": config_options}},
                 )
             ]
         if update_type == "session_info_update":
@@ -3618,7 +3622,9 @@ class AcpExecutor(Executor):
 
         return events
 
-    def _note_config_options(self, options: object) -> str | None:
+    def _note_config_options(
+        self, options: object, *, preserve_unlisted: bool = False
+    ) -> str | None:
         """Record which session config options the agent exposes, and their values.
 
         ACP agents advertise settable options (``mode``, ``model``, …) via
@@ -3633,6 +3639,11 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
+        self._last_observed_config_options = merge_config_options_for_observation(
+            self._last_observed_config_options,
+            options,
+            preserve_unlisted=preserve_unlisted,
+        )
         model_option: _AcpJsonObject | None = None
         for opt in options:
             if not isinstance(opt, dict):
@@ -3768,7 +3779,7 @@ class AcpExecutor(Executor):
         # switch it should retry.
         result = response.get("result")
         echoed_model = (
-            self._note_config_options(result.get("configOptions"))
+            self._note_config_options(result.get("configOptions"), preserve_unlisted=True)
             if isinstance(result, dict)
             else None
         )
@@ -3778,6 +3789,7 @@ class AcpExecutor(Executor):
                 self._ext_policy,
                 result.get("configOptions"),
                 previous=self._last_observed_config_options,
+                preserve_unlisted=True,
             )
         if echoed_model is None:
             self._active_model = model
@@ -4254,6 +4266,18 @@ class AcpExecutor(Executor):
                             if isinstance(event, TextChunk):
                                 accumulated_text.append(event.text)
                             yield event
+                        if (
+                            isinstance(update, dict)
+                            and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                        ):
+                            self._last_observed_config_options = (
+                                await maybe_journal_root_config_options(
+                                    self,
+                                    self._ext_policy,
+                                    update.get("configOptions"),
+                                    previous=self._last_observed_config_options,
+                                )
+                            )
                     elif notification.get("id") is not None and notification.get("method"):
                         # Server-initiated request (session/request_permission / fs/*):
                         # routes through policy + elicitation. Blocks while the human decides.
