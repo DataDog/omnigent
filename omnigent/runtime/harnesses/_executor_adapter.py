@@ -1052,6 +1052,10 @@ class ExecutorAdapter(HarnessApp):
         """
         if self._executor is not executor:
             return
+        if self._supports_standard_report_source(executor):
+            self._standard_report_source_supported = True
+            if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
+                self._relay_feature_supported = True
         status = executor.session_report_status()
         if status is not None:
             self._session_report_source_status = status

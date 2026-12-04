@@ -6254,6 +6254,11 @@ def create_runner_app(
         # and direct interrupt/stop callers rely on the forwarded interrupt
         # ending proxy_stream.
         if isinstance(target, asyncio.Task):
+            await _acp.await_cancel_grace(  # acp-ext: session-settings
+                target,
+                harness=_session_harness_name(conv_id),
+                desynced=conv_id in _desynced_sessions,
+            )
             await _cancel_active_turn(conv_id, expected_task=target)
 
     async def _resync_turn_state(
