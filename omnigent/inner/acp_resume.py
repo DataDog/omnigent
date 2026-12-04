@@ -1,0 +1,455 @@
+"""ACP session/resume capability parsing, bounded transient retry, and continuity handoff.
+
+Handles opted ACP sessions that already bound a native session: when an executor
+is discarded, a harness/agent process respawns, a replacement runner takes over,
+or a turn is reaped by a watchdog, this module checks whether the agent
+advertises ``agentCapabilities.sessionCapabilities.resume`` and resumes the
+original ``sessionId`` via ``session/resume`` instead of silently forking a
+fresh native epoch.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import secrets
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from omnigent.inner import _proc
+from omnigent.inner import acp_extension_relay as _acp_relay
+from omnigent.inner.acp_negotiation import AcpExtensionError, journal_extension_negotiation
+from omnigent.inner.executor import describe_exception
+
+_logger = logging.getLogger(__name__)
+
+AGENT_METHOD_SESSION_RESUME = "session/resume"
+DEFAULT_RESUME_MAX_ATTEMPTS = 3
+DEFAULT_RESUME_BACKOFF_SECONDS: tuple[float, ...] = (0.25, 0.75)
+
+
+@dataclass(frozen=True)
+class ResumeTarget:
+    """Original ACP session identity to resume for an opted session."""
+
+    session_id: str
+    native_epoch: str | None = None
+    context_generation: str | None = None
+    next_ingress_sequence: int = 1
+
+
+def supports_session_resume(initialize_result: object) -> bool:
+    """Return True when ``initialize`` advertises ``agentCapabilities.sessionCapabilities.resume``.
+
+    Per the ACP unstable resume capability, an empty object ``{}`` (or any other
+    non-null, non-False value) advertises support; ``None``, ``False``, or an
+    omitted key means resume is not supported.
+    """
+    if not isinstance(initialize_result, Mapping):
+        return False
+    agent_caps = initialize_result.get("agentCapabilities")
+    if not isinstance(agent_caps, Mapping):
+        return False
+    session_caps = agent_caps.get("sessionCapabilities")
+    if not isinstance(session_caps, Mapping):
+        return False
+    if "resume" not in session_caps:
+        return False
+    resume_cap = session_caps["resume"]
+    return resume_cap is not None and resume_cap is not False
+
+
+def session_lost_error(reason: str, *, attempted_resume: bool) -> AcpExtensionError:
+    """Build the single fatal ``acp_extension_session_lost`` error with no continue hint."""
+    if attempted_resume:
+        message = (
+            f"ACP extension session could not be resumed (session/resume was attempted): {reason}"
+        )
+    else:
+        message = f"ACP extension session ended and cannot be resumed: {reason}"
+    return AcpExtensionError("acp_extension_session_lost", message, remediation=None)
+
+
+def should_abandon_dead_opted_executor(executor: Any) -> bool:
+    """Return True when a live-slot opted executor's subprocess died between turns.
+
+    Genuine durable journal write failures (e.g. ``OSError`` / journal errors)
+    return False so they remain ``acp_extension_delivery_failed``.
+    """
+    if executor is None:
+        return False
+    report_failure = getattr(executor, "_report_failure", None)
+    if report_failure is not None:
+        return isinstance(report_failure, EOFError)
+    proc = getattr(executor, "_proc", None)
+    return proc is not None and getattr(proc, "returncode", None) is not None
+
+
+def attach_resume_target(executor: Any, target: ResumeTarget | None) -> None:
+    """Attach *target* onto *executor* so startup uses ``session/resume``."""
+    if target is None:
+        return
+    executor._resume_target = target
+    executor._expected_resume_session_id = target.session_id
+
+
+async def resolve_adapter_resume_target(adapter: Any, request: Any) -> ResumeTarget | None:
+    """Resolve the opted-session resume target for an adapter turn, if any.
+
+    Abandons a dead opted executor whose subprocess exited between turns so the
+    replacement executor runs ``session/resume``. Fails closed with
+    ``acp_extension_session_lost`` if a prior opted epoch was seen with no
+    persisted session id anywhere.
+    """
+    if not getattr(request, "_acp_extensions", None):
+        return None
+    if should_abandon_dead_opted_executor(adapter._executor):
+        adapter._abandon_executor(adapter._executor)
+    if (
+        adapter._executor is not None
+        and getattr(adapter._executor, "_session_id", None) is not None
+    ):
+        return None
+
+    target: ResumeTarget | None = None
+    journal = adapter._session_report_journal
+    if journal is not None:
+        bound_fn = getattr(journal, "bound_epoch", None)
+        if callable(bound_fn):
+            bound: Any = await asyncio.to_thread(bound_fn)
+            if isinstance(bound, tuple) and len(bound) == 4:
+                native_epoch, native_session_id, context_generation, next_ingress_sequence = bound
+                target = ResumeTarget(
+                    session_id=native_session_id,
+                    native_epoch=native_epoch,
+                    context_generation=context_generation,
+                    next_ingress_sequence=next_ingress_sequence,
+                )
+
+    if target is None:
+        opted_sid = getattr(adapter, "_opted_session_id", None)
+        if isinstance(opted_sid, str) and opted_sid:
+            target = ResumeTarget(session_id=opted_sid)
+
+    if target is None:
+        server_sid = getattr(request, "_acp_resume_session_id", None)
+        if isinstance(server_sid, str) and server_sid:
+            target = ResumeTarget(session_id=server_sid)
+
+    if target is None:
+        if getattr(adapter, "_opted_epoch_seen", False):
+            raise session_lost_error(
+                "no persisted session id was found to resume.",
+                attempted_resume=False,
+            )
+        return None
+
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+
+    report_features = getattr(request, "_standard_acp_report_features", None)
+    if (
+        journal is None
+        or report_features is None
+        or EXTENSION_RELAY_FEATURE not in report_features
+    ):
+        raise session_lost_error(
+            "extension relay channel is unavailable to resume the session.",
+            attempted_resume=False,
+        )
+    return target
+
+
+async def resolve_executor_resume_target(executor: Any) -> ResumeTarget | None:
+    """Return the ``ResumeTarget`` when an opted executor must resume."""
+    policy = getattr(executor, "_ext_policy", None)
+    if policy is None or not policy.grants:
+        return None
+    if getattr(executor, "_session_id", None) is not None:
+        return None
+    target = getattr(executor, "_resume_target", None)
+    if target is not None:
+        return target
+    sink = getattr(executor, "_session_report_sink", None)
+    bound_fn = getattr(sink, "bound_epoch", None)
+    if callable(bound_fn):
+        bound: Any = await asyncio.to_thread(bound_fn)
+        if isinstance(bound, tuple) and len(bound) == 4:
+            native_epoch, native_session_id, context_generation, next_ingress_sequence = bound
+            return ResumeTarget(
+                session_id=native_session_id,
+                native_epoch=native_epoch,
+                context_generation=context_generation,
+                next_ingress_sequence=next_ingress_sequence,
+            )
+    expected_sid = getattr(executor, "_expected_resume_session_id", None)
+    if isinstance(expected_sid, str) and expected_sid:
+        return ResumeTarget(session_id=expected_sid)
+    return None
+
+
+async def _cleanup_failed_resume_attempt(executor: Any) -> None:
+    """Tear down a failed startup/resume subprocess and reset pre-bind latches."""
+    pending = list(executor._pending.values())
+    executor._pending.clear()
+    for fut in pending:
+        if not fut.done():
+            fut.cancel()
+    while not executor._queue.empty():
+        with contextlib.suppress(asyncio.QueueEmpty):
+            executor._queue.get_nowait()
+
+    for attr in (
+        "_report_failure_shutdown_task",
+        "_session_action_failure_task",
+        "_reader_task",
+        "_stderr_task",
+    ):
+        task = getattr(executor, attr, None)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            setattr(executor, attr, None)
+
+    proc = executor._proc
+    if proc is not None:
+        if proc.stdin is not None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+        if proc.returncode is None:
+            with contextlib.suppress(Exception):
+                _proc.terminate_tree(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:  # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    _proc.kill_tree(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        executor._proc = None
+
+    executor._initialized = False
+    executor._session_reports_negotiated = False
+    executor._resume_supported = False
+    executor._authenticated = False
+    executor._auth_advertisement = {}
+    executor._report_failure = None
+
+
+async def _authenticate_and_retry_resume(
+    executor: Any,
+    resp: dict[str, Any],
+    params: dict[str, Any],
+    *,
+    timeout: float,
+) -> dict[str, Any]:
+    """Authenticate once with an advertised headless method and retry ``session/resume``."""
+    from omnigent.inner.acp_executor import _unattended_auth_method_id
+
+    method_id = _unattended_auth_method_id(executor._auth_advertisement)
+    if method_id is None:
+        if executor._auth_advertisement.get("authMethods"):
+            error = resp["error"]
+            message = error.get("message", error) if isinstance(error, dict) else error
+            raise session_lost_error(
+                "ACP session/resume requires authentication, but the agent advertises "
+                f"no headless auth method: {message}",
+                attempted_resume=True,
+            )
+        return resp
+    await executor._authenticate(method_id)
+    return await executor._rpc(AGENT_METHOD_SESSION_RESUME, params, timeout=timeout)
+
+
+def _format_rpc_error(error: object) -> str:
+    if isinstance(error, Mapping):
+        code = error.get("code")
+        msg = error.get("message", error)
+        if code is not None:
+            return f"{msg} (code {code})"
+        return str(msg)
+    return str(error)
+
+
+async def start_and_resume_session(
+    executor: Any,
+    target: ResumeTarget,
+    *,
+    max_attempts: int | None = None,
+    backoff_seconds: Sequence[float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> str:
+    """Start/initialize the ACP agent and resume *target* via ``session/resume``.
+
+    - Unadvertised resume (older agent) fails immediately with
+      ``acp_extension_session_lost`` and never calls ``session/new``.
+    - A JSON-RPC error from ``session/resume`` is a definitive refusal and fails
+      immediately with ``acp_extension_session_lost`` noting resume was attempted.
+    - Transient startup/connect/EOF/timeout failures retry with bounded backoff;
+      exhausted retries fail with ``acp_extension_session_lost`` noting resume
+      was attempted.
+    """
+    from omnigent.inner.acp_executor import (
+        _INIT_TIMEOUT_SECONDS,
+        _is_auth_required_error,
+        _SessionTranslationContext,
+        _StandardSessionAssociation,
+    )
+
+    attempts = max(
+        1,
+        max_attempts
+        if max_attempts is not None
+        else getattr(executor, "_resume_max_attempts", DEFAULT_RESUME_MAX_ATTEMPTS),
+    )
+    delays = tuple(
+        backoff_seconds
+        if backoff_seconds is not None
+        else getattr(executor, "_resume_backoff_seconds", DEFAULT_RESUME_BACKOFF_SECONDS)
+    )
+    sleep_fn = getattr(executor, "_resume_sleep", sleep)
+
+    executor._resume_target = target
+    executor._expected_resume_session_id = target.session_id
+
+    for attempt in range(attempts):
+        try:
+            if executor._proc is None or executor._proc.returncode is not None:
+                await executor._start_process()
+            await executor._ensure_initialized()
+
+            if not getattr(executor, "_resume_supported", False):
+                await _cleanup_failed_resume_attempt(executor)
+                raise session_lost_error(
+                    "ACP agent does not advertise session/resume; starting a fresh native "
+                    "epoch is refused.",
+                    attempted_resume=False,
+                )
+
+            params: dict[str, Any] = {
+                "sessionId": target.session_id,
+                "cwd": executor._cwd,
+                "mcpServers": executor._session_mcp_servers(),
+            }
+            resp = await executor._rpc(
+                AGENT_METHOD_SESSION_RESUME, params, timeout=_INIT_TIMEOUT_SECONDS
+            )
+            if (
+                "error" in resp
+                and not executor._authenticated
+                and _is_auth_required_error(resp["error"])
+            ):
+                resp = await _authenticate_and_retry_resume(
+                    executor, resp, params, timeout=_INIT_TIMEOUT_SECONDS
+                )
+            if "error" in resp:
+                detail = _format_rpc_error(resp["error"])
+                await _cleanup_failed_resume_attempt(executor)
+                raise session_lost_error(
+                    f"agent refused session/resume: {detail}",
+                    attempted_resume=True,
+                )
+
+            result = resp.get("result", {})
+            server_session_id = result.get("sessionId") if isinstance(result, dict) else None
+            if server_session_id is not None and (
+                not isinstance(server_session_id, str)
+                or not server_session_id
+                or server_session_id != target.session_id
+            ):
+                await _cleanup_failed_resume_attempt(executor)
+                raise session_lost_error(
+                    f"agent returned mismatched sessionId {server_session_id!r} "
+                    f"(expected {target.session_id!r})",
+                    attempted_resume=True,
+                )
+
+            session_id = target.session_id
+            if target.native_epoch is not None:
+                executor._native_epoch = target.native_epoch
+                executor._next_ingress_sequence = target.next_ingress_sequence
+                executor._native_context_generation = (
+                    target.context_generation
+                    if target.context_generation is not None
+                    else (
+                        executor._active_session_action_origin[3]
+                        if executor._active_session_action_origin is not None
+                        else None
+                    )
+                )
+            else:
+                sink = executor._session_report_sink
+                if sink is not None:
+                    native_epoch = secrets.token_urlsafe(24)
+                    await executor._call_report_sink(sink.begin_native_epoch, native_epoch)
+                    await executor._call_report_sink(
+                        sink.bind_native_session, native_epoch, session_id
+                    )
+                    executor._native_epoch = native_epoch
+                else:
+                    executor._native_epoch = None
+                executor._next_ingress_sequence = 1
+                executor._native_context_generation = (
+                    executor._active_session_action_origin[3]
+                    if executor._active_session_action_origin is not None
+                    else None
+                )
+
+            executor._session_id = session_id
+            executor._report_event_count = 0
+            executor._next_child_request_invocation_id = 0
+            executor._standard_associations.clear()
+            executor._session_translation_contexts.clear()
+            executor._root_tool_call_scopes.clear()
+            executor._extension_negotiation_committed = False
+            _acp_relay.reset_router(executor._agent_request_router)
+            executor._session_reports_negotiated = executor._session_reports_enabled
+            # Resumed session already holds conversation history and instructions;
+            # prevent history replay and duplicate system-prompt injection.
+            executor._system_prompt_sent = True
+            executor._resume_target = None
+
+            await journal_extension_negotiation(
+                executor, executor._ext_policy, executor._extension_negotiation
+            )
+            if executor._standard_subagents_enabled:
+                executor._standard_associations[session_id] = _StandardSessionAssociation(
+                    parent_session_id=None,
+                    association_source_id="",
+                    origin=executor._active_session_action_origin,
+                )
+                executor._session_translation_contexts[session_id] = _SessionTranslationContext()
+            if isinstance(result, dict):
+                executor._note_config_options(result.get("configOptions"))
+                executor._note_session_models(result.get("models"))
+            executor._initial_model = executor._active_model
+            return session_id
+        except AcpExtensionError:
+            raise
+        except asyncio.CancelledError:
+            await _cleanup_failed_resume_attempt(executor)
+            raise
+        except Exception as exc:
+            await _cleanup_failed_resume_attempt(executor)
+            if attempt + 1 < attempts:
+                delay = delays[min(attempt, len(delays) - 1)] if delays else 0.0
+                _logger.warning(
+                    "acp[%s] session/resume attempt %d/%d failed transiently (%s); "
+                    "retrying in %.2fs",
+                    executor._config.name,
+                    attempt + 1,
+                    attempts,
+                    describe_exception(exc),
+                    delay,
+                )
+                if delay > 0:
+                    await sleep_fn(delay)
+                continue
+            raise session_lost_error(
+                f"resume failed after {attempts} attempt(s): {describe_exception(exc)}",
+                attempted_resume=True,
+            ) from exc
+
+    raise session_lost_error("resume attempts exhausted.", attempted_resume=True)
