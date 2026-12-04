@@ -168,6 +168,7 @@ class _ScriptedAgentRuntime:
         ] = queue.Queue()
         self._worker = threading.Thread(target=self._turn_worker, daemon=True)
         self._bg_threads: list[threading.Thread] = []
+        self.clean_shutdown = True
 
     def _bump_fail_counter(self, path_str: str) -> int:
         counter_path = Path(path_str)
@@ -796,13 +797,23 @@ class _ScriptedAgentRuntime:
             self._worker.join(timeout=1.0)
             for thread in self._bg_threads:
                 thread.join(timeout=1.0)
-            with self._io_lock:
-                if self._log_fh is not None:
-                    self._log_fh.close()
-                    self._log_fh = None
+            still_running = self._worker.is_alive() or any(
+                thread.is_alive() for thread in self._bg_threads
+            )
+            lock_acquired = self._io_lock.acquire(timeout=0.5)
+            if lock_acquired:
+                try:
+                    if self._log_fh is not None:
+                        self._log_fh.close()
+                        self._log_fh = None
+                finally:
+                    self._io_lock.release()
+            self.clean_shutdown = not still_running and lock_acquired
 
 
-def run_scripted_agent_cli(argv: list[str] | None = None) -> int:
+def run_scripted_agent_cli(
+    argv: list[str] | None = None, *, exit_on_blocked_io: bool = False
+) -> int:
     """Entry point for running the scripted fake ACP agent over stdio."""
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 2:
@@ -811,7 +822,12 @@ def run_scripted_agent_cli(argv: list[str] | None = None) -> int:
     spec_path = Path(args[0])
     log_path = Path(args[1])
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    _ScriptedAgentRuntime(spec, log_path).run()
+    runtime = _ScriptedAgentRuntime(spec, log_path)
+    runtime.run()
+    if exit_on_blocked_io and not runtime.clean_shutdown:
+        # Skip CPython's interpreter-exit stdout flush if a daemon thread is
+        # still wedged in sys.stdout.write() on an unread pipe.
+        os._exit(0)
     return 0
 
 
@@ -1181,4 +1197,4 @@ def make_scripted_acp_agent(
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_scripted_agent_cli())
+    raise SystemExit(run_scripted_agent_cli(exit_on_blocked_io=True))
