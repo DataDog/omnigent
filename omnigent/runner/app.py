@@ -240,6 +240,10 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
+# Drain already-emitted harness SSE frames after interrupt before force-cancelling.
+_INTERRUPT_DRAIN_TIMEOUT_S = 1.5
+# Shared ceiling across interrupt forward + drain + cancel join (under server's 5s stop deadline).
+_INTERRUPT_TOTAL_BUDGET_S = 4.5
 
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
@@ -1614,6 +1618,8 @@ def create_runner_app(
     _turn_pending_ids: dict[str, set[str]] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
+    _interrupt_teardowns: dict[tuple[str, int], asyncio.Task[None]] = {}
+    app.state.interrupt_teardowns = _interrupt_teardowns
     # Desynced conversations; cleared when a fresh turn binds.
     _desynced_sessions: set[str] = set()
     app.state.desynced_sessions = _desynced_sessions
@@ -5989,13 +5995,16 @@ def create_runner_app(
         *,
         error: dict[str, Any] | None = None,
         owner_response_id: str | None = None,
+        owner_epoch: int | None = None,
         sign_in_hold: bool = False,
         cancelled: bool = False,
     ) -> None:
+        # Stale-finalizer guard: when owner_epoch or owner_response_id no longer matches
+        # the live turn, a newer turn has taken over — skip all conversation-state mutations.
+        if owner_epoch is not None and _turn_bind_epoch.get(conv_id) != owner_epoch:
+            return
         # Harness children record PRs without a server client; report them as the turn ends.
         pr_reports.notify(conv_id)
-        # Stale-finalizer guard: when owner_response_id no longer matches the live response,
-        # a newer turn has taken over — skip all conversation-state mutations.
         if owner_response_id is not None and _live_response_id.get(conv_id) != owner_response_id:
             _logger.debug(
                 "proxy stream end for %s ignored: response %s superseded by %s",
@@ -6188,7 +6197,9 @@ def create_runner_app(
                 )
         return True
 
-    async def _forward_harness_interrupt(conv_id: str, *, turn_epoch: int) -> None:
+    async def _forward_harness_interrupt(
+        conv_id: str, *, turn_epoch: int, had_live_response: bool = False
+    ) -> bool:
         """Best-effort POST ``{"type":"interrupt"}`` to a conversation's harness.
 
         Releases the harness's parked policy/tool future so its ``run_turn``
@@ -6197,9 +6208,13 @@ def create_runner_app(
 
         :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param turn_epoch: Turn generation captured before resolving its harness.
+        :param had_live_response: Whether a live response was already tracked when
+            teardown began, preserving 404 drain eligibility across overlapping resyncs.
+        :returns: ``True`` if the harness acknowledged the interrupt or has a live stream draining.
         """
         if process_manager is None:
-            return
+            return False
+        had_live_response = had_live_response or (conv_id in _live_response_id)
         # Cancel the runner-side durable-ask parks FIRST: the harness-side
         # future alone does not unwind a runner dispatch parked on a durable
         # human question, and its cancellation handler is what cancels the
@@ -6210,12 +6225,17 @@ def create_runner_app(
         try:
             harness_client = await process_manager.get_client(conv_id, "any")
             if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
-                return
-            await harness_client.post(
+                return False
+            resp = await harness_client.post(
                 f"/v1/sessions/{conv_id}/events",
                 json={"type": "interrupt"},
                 # Bounded under the Omnigent server's 5s stop deadline.
                 timeout=3.0,
+            )
+            status_code = getattr(resp, "status_code", 204)
+            return isinstance(status_code, int) and (
+                status_code < 400
+                or (status_code == 404 and (had_live_response or conv_id in _live_response_id))
             )
         except NoLiveHarnessError:
             _logger.debug(
@@ -6230,8 +6250,9 @@ def create_runner_app(
                 exc_info=True,
                 extra={"session_id": conv_id},
             )
+        return False
 
-    async def _cancel_inprocess_turn(conv_id: str) -> None:
+    async def _cancel_inprocess_turn(conv_id: str, *, drain: bool = True) -> None:
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
         # the None sentinel — driven by the AP request's consumption of
         # proxy_stream, so the runner owns no cancellable Task). Both a live Task
@@ -6248,13 +6269,103 @@ def create_runner_app(
             _sweep_dead_turn_slot(conv_id, target)
             return
         _interrupted_sessions.add(conv_id)
-        await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
         # Floor: force-cancel the runner Task when we own one. In stream mode
         # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
         # and direct interrupt/stop callers rely on the forwarded interrupt
         # ending proxy_stream.
-        if isinstance(target, asyncio.Task):
+        if not isinstance(target, asyncio.Task):
+            await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            return
+        key = (conv_id, turn_epoch)
+        teardown = _interrupt_teardowns.get(key)
+        if teardown is not None and not teardown.done():
+            await asyncio.shield(teardown)
+            return
+        if not drain or not _acp_elicit.pending(conv_id):
+            await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
             await _cancel_active_turn(conv_id, expected_task=target)
+            return
+
+        had_live_response = conv_id in _live_response_id
+
+        async def _run_teardown() -> None:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _INTERRUPT_TOTAL_BUDGET_S
+            try:
+
+                def _finish_forward_task(task: asyncio.Task[bool]) -> None:
+                    _background_tasks.discard(task)
+                    if not task.cancelled():
+                        with contextlib.suppress(Exception):
+                            task.exception()
+
+                forward_task = asyncio.create_task(
+                    _forward_harness_interrupt(
+                        conv_id,
+                        turn_epoch=turn_epoch,
+                        had_live_response=had_live_response,
+                    )
+                )
+                forward_task.add_done_callback(_finish_forward_task)
+                _background_tasks.add(forward_task)
+                done, _ = await asyncio.wait(
+                    {forward_task}, timeout=max(0.0, deadline - loop.time())
+                )
+                if (
+                    forward_task in done
+                    and not forward_task.cancelled()
+                    and forward_task.exception() is None
+                ):
+                    forwarded = forward_task.result()
+                else:
+                    if forward_task not in done:
+                        forward_task.cancel()
+                        _logger.warning(
+                            "Timed out forwarding interrupt to harness for %s",
+                            conv_id,
+                            extra={"session_id": conv_id},
+                        )
+                    forwarded = False
+                drain_timeout = min(_INTERRUPT_DRAIN_TIMEOUT_S, max(0.0, deadline - loop.time()))
+                if (
+                    forwarded
+                    and drain_timeout > 0
+                    and not target.done()
+                    and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
+                    and _active_turns.get(conv_id) is target
+                ):
+                    await asyncio.wait({target}, timeout=drain_timeout)
+                cancel_task = asyncio.create_task(
+                    _cancel_active_turn(conv_id, expected_task=target)
+                )
+                cancel_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(cancel_task)
+                # Always give cancel_task one loop turn so target.cancel() is issued.
+                await asyncio.sleep(0)
+                if not cancel_task.done():
+                    cancel_cap = (
+                        _INTERRUPT_DRAIN_TIMEOUT_S
+                        if _INTERRUPT_DRAIN_TIMEOUT_S > 0
+                        else _INTERRUPT_TOTAL_BUDGET_S
+                    )
+                    cancel_timeout = min(cancel_cap, max(0.0, deadline - loop.time()))
+                    if cancel_timeout > 0:
+                        await asyncio.wait({cancel_task}, timeout=cancel_timeout)
+                if cancel_task.done():
+                    await cancel_task
+                else:
+                    _logger.warning(
+                        "Timed out waiting for cancelled turn teardown for %s",
+                        conv_id,
+                        extra={"session_id": conv_id},
+                    )
+            finally:
+                if _interrupt_teardowns.get(key) is asyncio.current_task():
+                    _interrupt_teardowns.pop(key, None)
+
+        teardown = asyncio.create_task(_run_teardown())
+        _interrupt_teardowns[key] = teardown
+        await asyncio.shield(teardown)
 
     async def _resync_turn_state(
         conv_id: str, reason: str, *, owner_response_id: str | None = None
@@ -6316,7 +6427,7 @@ def create_runner_app(
             _turn_pending_ids.pop(conv_id, None)
             await _forward_harness_interrupt(conv_id, turn_epoch=_entry_epoch)
         else:
-            await _cancel_inprocess_turn(conv_id)
+            await _cancel_inprocess_turn(conv_id, drain=False)
         # Epoch advanced → a replacement ran (covers live-slot and empty-slot after teardown).
         _continuation_ran = _turn_bind_epoch.get(conv_id, 0) != _entry_epoch
         _has_buffer = bool(_session_message_buffers.get(conv_id))
@@ -7362,14 +7473,23 @@ def create_runner_app(
         _desynced_sessions.discard(conv)
         _desync_terminalized.pop(conv, None)
         handed_off = [False]
+
         # Locate any uncoded exception logged below in the turn phase (this task's
         # context carries it for its lifetime). Coded errors keep their own phase.
+        def _owns_turn_slot() -> bool:
+            if _own_epoch is not None and _turn_bind_epoch.get(conv) != _own_epoch:
+                return False
+            slot = _active_turns.get(conv)
+            return slot is None or slot is _own_task
+
         with (
             scheduled_run_scope(_turn_occurrences.get(conv), session_id=conv),
             phase_scope(ErrorPhase.TURN),
         ):
             try:
-                await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
+                await _run_turn_bg_setup_and_stream(
+                    msg_body, conv, handed_off, owner_epoch=_own_epoch
+                )
             except _ContextWindowOverflow:
                 # Re-raise so the streaming-phase handler (which publishes the
                 # error event) is never shadowed by the generic except below.
@@ -7394,7 +7514,12 @@ def create_runner_app(
                         task_cancel_count=_own_task.cancelling() if _own_task else None,
                     ),
                 )
-                _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+                if _owns_turn_slot():
+                    _on_proxy_stream_end(
+                        conv,
+                        error={"message": f"turn setup failed: {exc}"},
+                        owner_epoch=_own_epoch,
+                    )
                 raise
             except Exception as exc:
                 _logger.error(
@@ -7415,7 +7540,8 @@ def create_runner_app(
                                 input_identity=identity,
                             ),
                         )
-                _on_proxy_stream_end(conv, error=error)
+                if _owns_turn_slot():
+                    _on_proxy_stream_end(conv, error=error, owner_epoch=_own_epoch)
             finally:
                 # Permanent-wedge floor: guarantee _active_turns is never left stale,
                 # however the body exits — including a BaseException that escapes
@@ -7431,7 +7557,7 @@ def create_runner_app(
                 # identity CAS fixes). When the slot is a None sentinel or a
                 # different task, this turn is already accounted for — skip.
                 if _active_turns.get(conv) is _own_task and _own_task is not None:
-                    _on_proxy_stream_end(conv)
+                    _on_proxy_stream_end(conv, owner_epoch=_own_epoch)
                 if _turn_message_bodies.get(conv) is msg_body:
                     _turn_message_bodies.pop(conv, None)
 
@@ -7458,6 +7584,8 @@ def create_runner_app(
         msg_body: _JsonObject,
         conv: str,
         handed_off: list[bool],
+        *,
+        owner_epoch: int | None = None,
     ) -> None:
         _dispatched_agent_id = cast(str | None, msg_body.get("agent_id"))
         await _sync_session_agent(
@@ -7867,7 +7995,7 @@ def create_runner_app(
             _session_init_envelopes.pop(conv, None)
         if isinstance(response, StreamingResponse):
             handed_off[0] = True
-            await _drain_streaming_response(response, conv)
+            await _drain_streaming_response(response, conv, owner_epoch=owner_epoch)
         else:
             error = _harness_error_response_error(response)
             _logger.error(
@@ -7886,11 +8014,13 @@ def create_runner_app(
                         input_identity=identity,
                     ),
                 )
-            _on_proxy_stream_end(conv, error=error)
+            _on_proxy_stream_end(conv, error=error, owner_epoch=owner_epoch)
 
     async def _drain_streaming_response(
         response: StreamingResponse,
         session_id: str,
+        *,
+        owner_epoch: int | None = None,
     ) -> None:
         try:
             async for _chunk in response.body_iterator:
@@ -7905,7 +8035,9 @@ def create_runner_app(
             # ``delete_session`` pops the slot before cancelling, so an empty
             # slot still means "no newer turn took over" — publish for it too.
             _slot = _active_turns.get(session_id)
-            if _slot is None or _slot is asyncio.current_task():
+            if (owner_epoch is None or _turn_bind_epoch.get(session_id) == owner_epoch) and (
+                _slot is None or _slot is asyncio.current_task()
+            ):
                 _active_turns.pop(session_id, None)
                 _turn_pending_ids.pop(session_id, None)
                 # Clear the live response AND the in-flight marker together (B1
@@ -7932,6 +8064,7 @@ def create_runner_app(
                 error={
                     "message": f"background turn drain failed: {exc}",
                 },
+                owner_epoch=owner_epoch,
             )
 
     async def _stream_message_to_harness(

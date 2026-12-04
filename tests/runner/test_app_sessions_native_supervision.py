@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work, tool_dispatch
+from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
@@ -268,6 +270,951 @@ async def test_interrupt_cancel_floor_finalizes_stuck_turn() -> None:
         f"turn is still blocked — interrupt only forwarded to the harness "
         f"without cancelling the runner turn task."
     )
+
+
+class _InterruptDrainingHarnessClient(_ScriptedHarnessClient):
+    """Harness whose interrupt returns 204 while trailing SSE frames drain."""
+
+    def __init__(
+        self,
+        *,
+        elicitation_id: str | None,
+        post_interrupt_delay_s: float = 0.01,
+        close_after_resolved: bool = True,
+        fail_interrupt: bool = False,
+        fail_subsequent_interrupts: bool = False,
+        release_drain: asyncio.Event | None = None,
+        on_interrupt: Callable[[], None] | None = None,
+        hang_on_cancel: bool = False,
+        interrupt_forward_delay_s: float = 0.0,
+        interrupt_status_code: int = 204,
+        release_forward: asyncio.Event | None = None,
+    ) -> None:
+        super().__init__([])
+        self._elicitation_id = elicitation_id
+        self._post_interrupt_delay_s = post_interrupt_delay_s
+        self._close_after_resolved = close_after_resolved
+        self._fail_interrupt = fail_interrupt
+        self._fail_subsequent_interrupts = fail_subsequent_interrupts
+        self._release_drain = release_drain
+        self._on_interrupt = on_interrupt
+        self._hang_on_cancel = hang_on_cancel
+        self._interrupt_forward_delay_s = interrupt_forward_delay_s
+        self._interrupt_status_code = interrupt_status_code
+        self._release_forward = release_forward
+        self._interrupt_count = 0
+        self.elicitation_emitted = asyncio.Event()
+        self.forward_started = asyncio.Event()
+        self.interrupt_received = asyncio.Event()
+        self.resolved_emitted = asyncio.Event()
+        self.stream_cancelled_at: float | None = None
+        self._never = asyncio.Event()
+        self.release_cancel_hang = asyncio.Event()
+        self.second_turn_started = asyncio.Event()
+        self.release_second_turn = asyncio.Event()
+
+    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+        del method, url, timeout
+        self.posted_bodies.append(json)
+        turn_index = len(self.posted_bodies)
+        outer = self
+
+        class _Ctx:
+            status_code = 200
+
+            async def __aenter__(self) -> Any:
+                return _Handle()
+
+            async def __aexit__(self, *_: Any) -> None:
+                return None
+
+        class _Handle:
+            status_code = 200
+
+            async def aiter_text(self) -> Any:
+                if turn_index > 1:
+                    resp_id = f"resp_replacement_{turn_index}"
+                    yield _sse({"type": "response.created", "response": {"id": resp_id}})
+                    outer.second_turn_started.set()
+                    await outer.release_second_turn.wait()
+                    yield _sse(
+                        {
+                            "type": "response.completed",
+                            "response": {"id": resp_id, "status": "completed", "output": []},
+                        }
+                    )
+                    return
+                try:
+                    yield _sse(
+                        {"type": "response.created", "response": {"id": "resp_elicit_race"}}
+                    )
+                    if outer._elicitation_id is not None:
+                        yield _sse(
+                            {
+                                "type": "response.elicitation_request",
+                                "elicitation_id": outer._elicitation_id,
+                                "params": {
+                                    "mode": "form",
+                                    "message": "Hold for interrupt",
+                                    "requestedSchema": {"type": "object", "properties": {}},
+                                },
+                            }
+                        )
+                    outer.elicitation_emitted.set()
+                    await outer.interrupt_received.wait()
+                    if outer._release_drain is not None:
+                        await outer._release_drain.wait()
+                    # Simulate the ~1-10ms gap between 204 return and SSE socket read.
+                    if outer._post_interrupt_delay_s > 0:
+                        await asyncio.sleep(outer._post_interrupt_delay_s)
+                    if outer._elicitation_id is not None:
+                        yield _sse(
+                            {
+                                "type": "response.elicitation_resolved",
+                                "elicitation_id": outer._elicitation_id,
+                                "action": "cancel",
+                            }
+                        )
+                    outer.resolved_emitted.set()
+                    if not outer._close_after_resolved:
+                        await outer._never.wait()
+                    yield _sse(
+                        {
+                            "type": "response.cancelled",
+                            "response": {"id": "resp_elicit_race", "status": "cancelled"},
+                        }
+                    )
+                except asyncio.CancelledError:
+                    outer.stream_cancelled_at = asyncio.get_running_loop().time()
+                    if outer._hang_on_cancel:
+                        while not outer.release_cancel_hang.is_set():
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await outer.release_cancel_hang.wait()
+                    raise
+
+        return _Ctx()
+
+    async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+        del url, timeout
+        self.patched_events.append(json)
+        if json.get("type") == "interrupt":
+            self._interrupt_count += 1
+            if self._on_interrupt is not None:
+                self._on_interrupt()
+            self.forward_started.set()
+            if self._release_forward is not None:
+                await self._release_forward.wait()
+            if self._interrupt_forward_delay_s > 0:
+                await asyncio.sleep(self._interrupt_forward_delay_s)
+            if self._fail_interrupt or (
+                self._fail_subsequent_interrupts and self._interrupt_count > 1
+            ):
+                raise httpx.ConnectError("harness unreachable")
+            self.interrupt_received.set()
+            return httpx.Response(self._interrupt_status_code)
+        return httpx.Response(200)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_drains_emitted_elicitation_resolved_before_cancelling_turn() -> None:
+    """Interrupt drains already-emitted response.elicitation_resolved before cancelling."""
+    elicitation_id = "elicit_acp_interrupt_race_1"
+    conv_id = "c9-interrupt-drain-race"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.01,
+        close_after_resolved=True,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hold on elicitation"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+        pre_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+        assert any(
+            ev.get("type") == "response.elicitation_request"
+            and ev.get("elicitation_id") == elicitation_id
+            for ev in pre_events
+        ), pre_events
+        assert len(app.state.acp_elicitation_ledger.pending(conv_id)) == 1
+
+        int_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "interrupt"},
+        )
+        assert int_resp.status_code == 204, int_resp.text
+
+    post_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    post_types = [ev.get("type") for ev in post_events]
+    resolved_idx = post_types.index("response.elicitation_resolved")
+    cancelled_idx = post_types.index("response.cancelled")
+    idle_idx = next(
+        i
+        for i, ev in enumerate(post_events)
+        if ev.get("type") == "session.status" and ev.get("status") == "idle"
+    )
+    assert resolved_idx < cancelled_idx < idle_idx, post_events
+
+    resolved = post_events[resolved_idx]
+    assert resolved["elicitation_id"] == elicitation_id
+    assert resolved.get("action") == "cancel"
+    assert resolved.get("reason") is None
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
+
+
+@pytest.mark.asyncio
+async def test_interrupt_drain_timeout_bounds_stuck_stream_after_elicitation_resolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drain wait relays emitted resolution yet cancels a stuck stream at the timeout bound."""
+    from omnigent.runner.app import _session_histories_ref
+
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 0.08)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    elicitation_id = "elicit_acp_stuck_stream_1"
+    conv_id = "c9-interrupt-drain-timeout"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.005,
+        close_after_resolved=False,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    loop = asyncio.get_running_loop()
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hold forever after resolve"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+
+        started = loop.time()
+        int_resp = await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "interrupt"},
+            ),
+            timeout=5.0,
+        )
+        assert int_resp.status_code == 204, int_resp.text
+        markers = _interrupt_markers(list(_session_histories_ref.get(conv_id, [])))
+
+    assert harness.stream_cancelled_at is not None
+    cancel_delay = harness.stream_cancelled_at - started
+    assert 0.05 <= cancel_delay < 1.0, f"Unexpected drain cancel delay: {cancel_delay:.3f}s"
+    events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    resolved = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.elicitation_resolved"
+        and ev.get("elicitation_id") == elicitation_id
+    ]
+    assert len(resolved) == 1, events
+    assert resolved[0].get("action") == "cancel"
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
+    assert len(markers) == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupt_skips_drain_wait_when_harness_forward_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When interrupt forwarding fails, cancel the stuck task without waiting for drain."""
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 5.0)
+    warnings: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        runner_app._logger,
+        "warning",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    conv_id = "c9-interrupt-forward-failed"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id="elicit_acp_forward_fail_1",
+        close_after_resolved=False,
+        fail_interrupt=True,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    loop = asyncio.get_running_loop()
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "dead harness"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+
+        started = loop.time()
+        int_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "interrupt"},
+        )
+        assert int_resp.status_code == 204, int_resp.text
+
+    assert harness.stream_cancelled_at is not None
+    cancel_delay = harness.stream_cancelled_at - started
+    assert cancel_delay < 1.0, (
+        f"Failed interrupt forward waited on drain timeout: {cancel_delay:.3f}s"
+    )
+    assert any("Interrupt forward to harness failed" in str(a[0]) for a in warnings if a)
+    assert conv_id not in app.state.active_turns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["non_opted_interrupt", "resync_with_pending_elicitation"])
+async def test_non_opted_interrupt_and_resync_skip_drain_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Non-opted interrupts and desync resync recovery run inline without entering drain."""
+    # Far exceeds the 5s outer wait_for so entering the drain wait fails deterministically.
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    conv_id = f"c9-fast-path-{mode}"
+    elicitation_id = None if mode == "non_opted_interrupt" else "elicit_acp_resync_fast_1"
+    teardowns_during_forward: list[int] = []
+    app_holder: list[Any] = []
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=False,
+        on_interrupt=lambda: teardowns_during_forward.append(
+            len(app_holder[0].state.interrupt_teardowns)
+        ),
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    app_holder.append(app)
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "stuck stream"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+
+        if mode == "non_opted_interrupt":
+            int_resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={"type": "interrupt"},
+                ),
+                timeout=5.0,
+            )
+            assert int_resp.status_code == 204, int_resp.text
+        else:
+            assert len(app.state.acp_elicitation_ledger.pending(conv_id)) == 1
+            await asyncio.wait_for(
+                app.state.resync_turn_state(conv_id, "policy_desync"),
+                timeout=5.0,
+            )
+
+    assert harness.stream_cancelled_at is not None
+    assert teardowns_during_forward == [0], f"{mode} unexpectedly entered detached drain teardown"
+    assert app.state.interrupt_teardowns == {}
+    assert conv_id not in app.state.active_turns
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_interrupt_coalesces_and_preserves_drain() -> None:
+    """A duplicate interrupt during drain coalesces instead of force-cancelling the turn."""
+    elicitation_id = "elicit_acp_concurrent_dup_1"
+    conv_id = "c9-concurrent-dup-interrupt"
+    release_drain = asyncio.Event()
+    second_interrupt_arrived = asyncio.Event()
+
+    class _TrackingResourceRegistry(SessionResourceRegistry):
+        def __init__(self) -> None:
+            super().__init__()
+            self.interrupt_requests = 0
+
+        def note_terminal_control_request(self, session_id: str, action: str) -> None:
+            super().note_terminal_control_request(session_id, action)
+            if session_id == conv_id and action == "interrupt":
+                self.interrupt_requests += 1
+                if self.interrupt_requests >= 2:
+                    second_interrupt_arrived.set()
+
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=True,
+        fail_subsequent_interrupts=True,
+        release_drain=release_drain,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        resource_registry=_TrackingResourceRegistry(),
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hold on elicitation"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+        _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+
+        first_int = asyncio.create_task(
+            client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+        )
+        await asyncio.wait_for(harness.interrupt_received.wait(), timeout=5.0)
+        # Cooperative turns so first teardown finishes forward and parks in asyncio.wait.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert len(app.state.interrupt_teardowns) == 1
+
+        second_int = asyncio.create_task(
+            client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+        )
+        await asyncio.wait_for(second_interrupt_arrived.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert harness.stream_cancelled_at is None
+        assert not second_int.done()
+        assert len(harness.patched_events) == 1
+
+        release_drain.set()
+        r1, r2 = await asyncio.wait_for(asyncio.gather(first_int, second_int), timeout=5.0)
+        assert r1.status_code == 204, r1.text
+        assert r2.status_code == 204, r2.text
+
+    assert harness.stream_cancelled_at is None
+    assert len(harness.patched_events) == 1
+    assert app.state.interrupt_teardowns == {}
+    post_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    post_types = [ev.get("type") for ev in post_events]
+    assert "response.elicitation_resolved" in post_types, post_events
+    assert post_types.index("response.elicitation_resolved") < post_types.index(
+        "response.cancelled"
+    )
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
+
+
+@pytest.mark.asyncio
+async def test_cancelled_interrupt_request_still_force_cancels_wedged_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an interrupt request mid-drain still cancels a wedged turn at timeout."""
+    from omnigent.runner.app import _session_histories_ref
+
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 0.08)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    elicitation_id = "elicit_acp_req_cancel_1"
+    conv_id = "c9-cancelled-interrupt-request"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=False,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "wedge after resolve"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+        turn_task = app.state.active_turns[conv_id]
+        assert isinstance(turn_task, asyncio.Task)
+
+        int_req = asyncio.create_task(
+            client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+        )
+        await asyncio.wait_for(harness.resolved_emitted.wait(), timeout=5.0)
+        teardown = next(iter(app.state.interrupt_teardowns.values()))
+        # Cancel the caller while the shared teardown is still draining.
+        int_req.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await int_req
+
+        # Shielded teardown must still force-cancel the wedged turn after timeout.
+        await asyncio.wait_for(teardown, timeout=5.0)
+        assert turn_task.done(), "wedged turn was not force-cancelled after request cancellation"
+        markers = _interrupt_markers(list(_session_histories_ref.get(conv_id, [])))
+
+    assert harness.stream_cancelled_at is not None
+    assert conv_id not in app.state.active_turns
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    assert any(
+        ev.get("type") == "response.elicitation_resolved"
+        and ev.get("elicitation_id") == elicitation_id
+        for ev in events
+    ), events
+    assert app.state.interrupt_teardowns == {}
+    assert len(markers) == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupt_teardown_bounds_hung_cancellation_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn stuck in cancellation cleanup cannot hang teardown or leak its registry entry."""
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 0.08)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    warnings: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        runner_app._logger,
+        "warning",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    conv_id = "c9-hung-cancel-cleanup"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id="elicit_acp_hung_cancel_1",
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=False,
+        hang_on_cancel=True,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "hang in cancel cleanup"}],
+                    "harness": "runner-test-default",
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+            turn_task = app.state.active_turns[conv_id]
+            assert isinstance(turn_task, asyncio.Task)
+
+            int_resp = await asyncio.wait_for(
+                client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"}),
+                timeout=5.0,
+            )
+            assert int_resp.status_code == 204, int_resp.text
+            assert harness.stream_cancelled_at is not None
+            assert app.state.interrupt_teardowns == {}
+            assert any(
+                "Timed out waiting for cancelled turn teardown" in str(a[0]) for a in warnings if a
+            )
+    finally:
+        harness.release_cancel_hang.set()
+        if isinstance(app.state.active_turns.get(conv_id), asyncio.Task):
+            await asyncio.wait({app.state.active_turns[conv_id]}, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_stale_turn_cleanup_after_timed_out_cancel_preserves_replacement_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Releasing a timed-out cancelled turn must preserve a replacement turn in _active_turns."""
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(runner_app, "_INTERRUPT_TOTAL_BUDGET_S", 0.12)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner_app._logger, "warning", lambda *args, **kwargs: None)
+    conv_id = "c9-stale-cleanup-preserves-replacement"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id="elicit_acp_stale_cleanup_1",
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=False,
+        hang_on_cancel=True,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            resp1 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "first turn"}],
+                    "harness": "runner-test-default",
+                },
+            )
+            assert resp1.status_code == 202, resp1.text
+            await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+            turn1_task = app.state.active_turns[conv_id]
+            assert isinstance(turn1_task, asyncio.Task)
+            turn1_epoch = app.state.turn_bind_epoch[conv_id]
+
+            int_resp = await asyncio.wait_for(
+                client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"}),
+                timeout=5.0,
+            )
+            assert int_resp.status_code == 204, int_resp.text
+            assert harness.stream_cancelled_at is not None
+            assert not turn1_task.done()
+
+            # Simulate a replacement turn binding on a new epoch while turn1 is still stuck.
+            app.state.active_turns.pop(conv_id, None)
+            resp2 = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "replacement turn"}],
+                    "harness": "runner-test-default",
+                },
+            )
+            assert resp2.status_code == 202, resp2.text
+            await asyncio.wait_for(harness.second_turn_started.wait(), timeout=5.0)
+            turn2_task = app.state.active_turns[conv_id]
+            turn2_epoch = app.state.turn_bind_epoch[conv_id]
+            assert isinstance(turn2_task, asyncio.Task)
+            assert turn2_task is not turn1_task
+            assert turn2_epoch != turn1_epoch
+
+            # Release turn1's stuck cancellation cleanup; it must not clobber turn2.
+            harness.release_cancel_hang.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(turn1_task, timeout=5.0)
+            await asyncio.sleep(0)
+
+            assert app.state.active_turns.get(conv_id) is turn2_task
+            assert not turn2_task.done()
+            assert app.state.turn_bind_epoch[conv_id] == turn2_epoch
+
+            harness.release_second_turn.set()
+            await asyncio.wait_for(turn2_task, timeout=5.0)
+    finally:
+        harness.release_cancel_hang.set()
+        harness.release_second_turn.set()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_resync_joins_active_interrupt_drain() -> None:
+    """Overlapping _resync_turn_state joins an active interrupt drain instead of cutting it off."""
+    elicitation_id = "elicit_acp_resync_join_1"
+    conv_id = "c9-overlapping-resync-drain"
+    release_drain = asyncio.Event()
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=True,
+        fail_subsequent_interrupts=True,
+        release_drain=release_drain,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hold on elicitation"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+        _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+
+        first_int = asyncio.create_task(
+            client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+        )
+        await asyncio.wait_for(harness.interrupt_received.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert len(app.state.interrupt_teardowns) == 1
+
+        resync_task = asyncio.create_task(app.state.resync_turn_state(conv_id, "policy_desync"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert harness.stream_cancelled_at is None
+        assert not resync_task.done()
+        assert len(harness.patched_events) == 1
+
+        release_drain.set()
+        int_resp, _ = await asyncio.wait_for(asyncio.gather(first_int, resync_task), timeout=5.0)
+        assert int_resp.status_code == 204, int_resp.text
+
+    assert harness.stream_cancelled_at is None
+    assert len(harness.patched_events) == 1
+    assert app.state.interrupt_teardowns == {}
+    post_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    post_types = [ev.get("type") for ev in post_events]
+    assert "response.elicitation_resolved" in post_types, post_events
+    assert post_types.index("response.elicitation_resolved") < post_types.index(
+        "response.cancelled"
+    )
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
+
+
+@pytest.mark.asyncio
+async def test_interrupt_teardown_respects_shared_total_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Total teardown budget bounds slow harness POST + drain + cancel cleanup under 5s."""
+    assert runner_app._INTERRUPT_TOTAL_BUDGET_S < 5.0
+    # Unbounded stacking would exceed 20s; shared budget caps total teardown at 0.25s.
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(runner_app, "_INTERRUPT_TOTAL_BUDGET_S", 0.25)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner_app._logger, "warning", lambda *args, **kwargs: None)
+    conv_id = "c9-shared-total-budget"
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id="elicit_acp_total_budget_1",
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=False,
+        hang_on_cancel=True,
+        interrupt_forward_delay_s=0.1,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "slow forward and cancel"}],
+                    "harness": "runner-test-default",
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+            turn_task = app.state.active_turns[conv_id]
+            assert isinstance(turn_task, asyncio.Task)
+
+            int_resp = await asyncio.wait_for(
+                client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"}),
+                timeout=2.0,
+            )
+            assert int_resp.status_code == 204, int_resp.text
+            assert harness.stream_cancelled_at is not None
+            assert app.state.interrupt_teardowns == {}
+    finally:
+        harness.release_cancel_hang.set()
+        if isinstance(app.state.active_turns.get(conv_id), asyncio.Task):
+            await asyncio.wait({app.state.active_turns[conv_id]}, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_teardown_bounds_blocked_get_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked process_manager.get_client() cannot exceed the shared interrupt budget."""
+    monkeypatch.setattr(runner_app, "_INTERRUPT_TOTAL_BUDGET_S", 0.15)
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(runner_app._logger, "exception", lambda *args, **kwargs: None)
+    warnings: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        runner_app._logger,
+        "warning",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    conv_id = "c9-blocked-get-client"
+    unblock_get_client = asyncio.Event()
+    get_client_cancelled = asyncio.Event()
+    release_get_client_cleanup = asyncio.Event()
+    get_client_exited = asyncio.Event()
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id="elicit_acp_blocked_get_client_1",
+        post_interrupt_delay_s=0.0,
+        close_after_resolved=False,
+    )
+
+    class _BlockingInterruptProcessManager(_FakeProcessManager):
+        async def get_client(
+            self, conversation_id: str, harness: str, env: Any = None
+        ) -> _ScriptedHarnessClient:
+            if harness == "any":
+                try:
+                    await unblock_get_client.wait()
+                except asyncio.CancelledError:
+                    get_client_cancelled.set()
+                    # Hold cancellation cleanup until the test explicitly releases it.
+                    while not release_get_client_cleanup.is_set():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await release_get_client_cleanup.wait()
+                    raise
+                finally:
+                    get_client_exited.set()
+            return await super().get_client(conversation_id, harness, env)
+
+    app = create_runner_app(
+        process_manager=_BlockingInterruptProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "block get_client"}],
+                    "harness": "runner-test-default",
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+
+            int_resp = await asyncio.wait_for(
+                client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"}),
+                timeout=2.0,
+            )
+            assert int_resp.status_code == 204, int_resp.text
+            assert not release_get_client_cleanup.is_set()
+            assert harness.stream_cancelled_at is not None
+            assert app.state.interrupt_teardowns == {}
+            assert conv_id not in app.state.active_turns
+            assert any(
+                "Timed out forwarding interrupt to harness" in str(a[0]) for a in warnings if a
+            )
+            await asyncio.wait_for(get_client_cancelled.wait(), timeout=5.0)
+    finally:
+        unblock_get_client.set()
+        release_get_client_cleanup.set()
+        if get_client_cancelled.is_set():
+            await asyncio.wait_for(get_client_exited.wait(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_resync_preserves_drain_when_harness_returns_404() -> None:
+    """Overlapping resync clearing _live_response_id still drains when harness returns 404."""
+    elicitation_id = "elicit_acp_resync_404_1"
+    conv_id = "c9-overlapping-resync-404"
+    release_forward = asyncio.Event()
+    harness = _InterruptDrainingHarnessClient(
+        elicitation_id=elicitation_id,
+        post_interrupt_delay_s=0.01,
+        close_after_resolved=True,
+        fail_subsequent_interrupts=True,
+        interrupt_status_code=404,
+        release_forward=release_forward,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hold on 404 elicitation"}],
+                "harness": "runner-test-default",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        await asyncio.wait_for(harness.elicitation_emitted.wait(), timeout=5.0)
+        assert conv_id in app.state.live_response_id
+        _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+
+        first_int = asyncio.create_task(
+            client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+        )
+        await asyncio.wait_for(harness.forward_started.wait(), timeout=5.0)
+
+        # Overlapping resync pops _live_response_id while interrupt forward is in flight.
+        resync_task = asyncio.create_task(app.state.resync_turn_state(conv_id, "policy_desync"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert conv_id not in app.state.live_response_id
+        assert not resync_task.done()
+
+        release_forward.set()
+        int_resp, _ = await asyncio.wait_for(asyncio.gather(first_int, resync_task), timeout=5.0)
+        assert int_resp.status_code == 204, int_resp.text
+
+    assert harness.stream_cancelled_at is None
+    assert len(harness.patched_events) == 1
+    assert app.state.interrupt_teardowns == {}
+    post_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    post_types = [ev.get("type") for ev in post_events]
+    assert "response.elicitation_resolved" in post_types, post_events
+    assert post_types.index("response.elicitation_resolved") < post_types.index(
+        "response.cancelled"
+    )
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
 
 
 @pytest.mark.asyncio
