@@ -1210,6 +1210,8 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
         if code == ErrorCode.SESSION_AGENT_MISSING:
             # A lifecycle condition the web UI explains; keep its code and text.
             return {"code": code, "message": detail or SESSION_AGENT_MISSING_MESSAGE}
+        if code == "acp_extension_session_lost":  # acp-ext: session-settings
+            return {"code": code, "message": detail or code}
         if code and detail:
             return {"message": f"{code}: {detail}"}
         if detail:
@@ -6256,6 +6258,8 @@ def create_runner_app(
         if isinstance(target, asyncio.Task):
             await _acp.await_cancel_grace(  # acp-ext: session-settings
                 target,
+                cache=_acp_cfg,
+                session_id=conv_id,
                 harness=_session_harness_name(conv_id),
                 desynced=conv_id in _desynced_sessions,
             )
