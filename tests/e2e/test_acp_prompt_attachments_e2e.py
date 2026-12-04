@@ -7,6 +7,10 @@ import hashlib
 import json
 import shlex
 import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +77,45 @@ for line in sys.stdin:
         })
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
 """
+
+
+@contextmanager
+def _capture_sse_events(base_url: str, session_id: str) -> Iterator[list[dict[str, Any]]]:
+    """Collect live SSE JSON events for *session_id* until the block exits."""
+    events: list[dict[str, Any]] = []
+    ready = threading.Event()
+    stop = threading.Event()
+    stream_client = httpx.Client(base_url=base_url, timeout=None)
+
+    def _reader() -> None:
+        try:
+            with stream_client.stream("GET", f"/v1/sessions/{session_id}/stream") as resp:
+                ready.set()
+                for line in resp.iter_lines():
+                    if stop.is_set():
+                        break
+                    if line.startswith("data:"):
+                        raw = line[5:].strip()
+                        if raw:
+                            try:
+                                parsed = json.loads(raw)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(parsed, dict):
+                                events.append(parsed)
+        except Exception:
+            ready.set()
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=10.0), "SSE stream did not connect in time"
+    try:
+        yield events
+        time.sleep(0.15)
+    finally:
+        stop.set()
+        stream_client.close()
+        thread.join(timeout=5.0)
 
 
 def _read_prompts(probe_dir: Path) -> list[dict[str, Any]]:
@@ -371,30 +414,33 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
                 "name": "next.json",
             }
 
-            # Unadvertised input_audio on fullattach returns synchronous 422 without persisting.
+            # Warm-turn unadvertised input_audio returns synchronous 422 with zero persisted
+            # user items, zero session.input.consumed SSE events, and zero session/prompt.
             items_before = len(snap_full["items"])
-            audio_resp = client.post(
-                f"/v1/sessions/{full_sid}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_audio",
-                                "mimeType": "audio/wav",
-                                "data": base64.b64encode(b"RIFF....WAVE").decode(),
-                            }
-                        ],
+            with _capture_sse_events(stack.base_url, full_sid) as full_sse_events:
+                audio_resp = client.post(
+                    f"/v1/sessions/{full_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_audio",
+                                    "mimeType": "audio/wav",
+                                    "data": base64.b64encode(b"RIFF....WAVE").decode(),
+                                }
+                            ],
+                        },
                     },
-                },
-            )
+                )
             assert audio_resp.status_code == 422
             assert (
                 audio_resp.json()["error"]["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
             )
             assert len(_read_prompts(full_probe)) == 2
             assert len(client.get(f"/v1/sessions/{full_sid}").json()["items"]) == items_before
+            assert not any(ev.get("type") == "session.input.consumed" for ev in full_sse_events)
 
             # 2. Text-only opted agent: cold-turn refusal + post-observation 422 + recovery turn.
             text_sid = _create_builtin_agent_session(
@@ -445,32 +491,34 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
             # Zero session/prompt reached the agent on the cold refusal!
             assert _read_prompts(text_probe) == []
 
-            # Post-observation: synchronous 422 with zero new items and zero session/prompt.
+            # Post-observation warm-turn 422: no item, no input.consumed, no prompt.
             text_items_before = len(snap_text["items"])
-            refuse_file = client.post(
-                f"/v1/sessions/{text_sid}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_file",
-                                "filename": "a.json",
-                                "file_data": (
-                                    f"data:application/json;base64,{base64.b64encode(json_bytes).decode()}"
-                                ),
-                            }
-                        ],
+            with _capture_sse_events(stack.base_url, text_sid) as text_sse_events:
+                refuse_file = client.post(
+                    f"/v1/sessions/{text_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_file",
+                                    "filename": "a.json",
+                                    "file_data": (
+                                        f"data:application/json;base64,{base64.b64encode(json_bytes).decode()}"
+                                    ),
+                                }
+                            ],
+                        },
                     },
-                },
-            )
+                )
             assert refuse_file.status_code == 422
             assert (
                 refuse_file.json()["error"]["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
             )
             assert _read_prompts(text_probe) == []
             assert len(client.get(f"/v1/sessions/{text_sid}").json()["items"]) == text_items_before
+            assert not any(ev.get("type") == "session.input.consumed" for ev in text_sse_events)
 
             # Preserved session still handles a plain text turn cleanly.
             ok_text = client.post(

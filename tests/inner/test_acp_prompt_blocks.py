@@ -47,6 +47,38 @@ def test_parse_prompt_capabilities_and_observation_round_trip() -> None:
     assert AcpPromptCapabilities.from_observation_dict(None) is None
 
 
+@pytest.mark.parametrize("bad_value", ["false", "true", 1, {}, [], None])
+def test_parse_prompt_capabilities_requires_literal_booleans(bad_value: object) -> None:
+    caps = parse_prompt_capabilities(
+        {
+            "agentCapabilities": {
+                "promptCapabilities": {
+                    "image": bad_value,
+                    "embeddedContext": bad_value,
+                    "audio": bad_value,
+                }
+            }
+        }
+    )
+    assert caps == AcpPromptCapabilities(image=False, embedded_context=False, audio=False)
+    obs_caps = AcpPromptCapabilities.from_observation_dict(
+        {"image": bad_value, "embeddedContext": bad_value, "audio": bad_value}
+    )
+    assert obs_caps == AcpPromptCapabilities(image=False, embedded_context=False, audio=False)
+    with pytest.raises(AcpPromptBlockError) as exc_info:
+        build_acp_prompt_blocks(
+            [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+            caps,
+        )
+    assert exc_info.value.code == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+    with pytest.raises(OmnigentError) as obs_exc:
+        validate_opted_acp_message_blocks(
+            [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+            observation={"prompt_capabilities": {"image": bad_value}},
+        )
+    assert obs_exc.value.code == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+
+
 @pytest.mark.parametrize(
     ("mime", "expected"),
     [

@@ -766,7 +766,21 @@ async def resolve_file_id_block(
             file_id,
             session_id,
         )
+    resource_metadata = meta.get("metadata")
+    source_metadata = (
+        resource_metadata.get("source_metadata")
+        if isinstance(resource_metadata, Mapping)
+        else None
+    )
     content_type = meta.get("content_type")
+    if (
+        preserve_acp_metadata
+        and (not isinstance(content_type, str) or not content_type)
+        and isinstance(source_metadata, Mapping)
+    ):
+        stored_content_type = source_metadata.get("content_type")
+        if isinstance(stored_content_type, str) and stored_content_type:
+            content_type = stored_content_type
     if not isinstance(content_type, str) or not content_type:
         content_type = content_resp.headers.get("content-type") or "application/octet-stream"
     # Strip any charset suffix: data URIs need the media type hint.
@@ -780,12 +794,6 @@ async def resolve_file_id_block(
         # The stored name decides delivery. The block's own filename comes from
         # the client and could steer an upload past the upload checks.
         new_block["filename"] = stored_name
-    resource_metadata = meta.get("metadata")
-    source_metadata = (
-        resource_metadata.get("source_metadata")
-        if isinstance(resource_metadata, Mapping)
-        else None
-    )
     delivery = source_metadata.get(DELIVERY_KEY) if isinstance(source_metadata, Mapping) else None
     if delivery in (FILESYSTEM_DELIVERY, INLINE_DELIVERY):
         new_block[DELIVERY_KEY] = delivery

@@ -1942,7 +1942,11 @@ def register_events_routes(
             "message",
             _SLASH_COMMAND_TYPE,
         ) and await validate_opted_acp_event_content(
-            conversation_store, session_id, body.data.get("content"), file_store=file_store
+            conversation_store,
+            session_id,
+            body.data.get("content"),
+            file_store=file_store,
+            event_type=body.type,
         ):
             pass
         elif body.type in ("message", _SLASH_COMMAND_TYPE):
