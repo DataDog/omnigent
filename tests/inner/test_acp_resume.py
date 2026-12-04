@@ -1838,3 +1838,37 @@ async def test_resume_populates_config_options_journals_patch_and_reconciles_des
         "session/resume",
         "session/resume",
     ]
+
+
+@pytest.mark.asyncio
+async def test_non_opted_acp_abandoned_executor_returns_none_capabilities(
+    tmp_path: Path,
+) -> None:
+    """Non-opted ACP sessions (no grants) return None capabilities after abandonment."""
+    conv_id = "conv_non_opted_abandoned"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, _ = build_scripted_acp_command(
+        tmp_path,
+        name="non_opted_abandon",
+        session_id="orig-sid-non-opted",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "hello"}, {"op": "done"}]],
+    )
+    # Agent config advertises acp_extensions, but the turn carries NO per-session grants.
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req = _make_turn_request("turn 1", opted=False)
+        await adapter.run_turn(req, _make_ctx(conv_id, "resp_1"))
+        caps_before = await adapter.session_report_capabilities(conv_id)
+        assert caps_before is not None
+        assert adapter._executor is not None
+        adapter._abandon_executor(adapter._executor)
+        assert adapter._executor is None
+        assert await adapter.session_report_capabilities(conv_id) is None
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
