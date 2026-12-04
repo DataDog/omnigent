@@ -962,6 +962,54 @@ def runner_report_unavailable_payload(
 
 
 _ACP_CANCEL_DRAIN_SECONDS = 1.5
+_REPORT_TRANSPORT_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.15)
+
+
+async def retry_report_subscriber_transport(
+    exc: BaseException,
+    *,
+    attempt: int,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Mapping[str, str],
+    process_manager: Any,
+    generation_before: str | None,
+    expected_generation: str | None,
+    harness_client: Any,
+    delays: Sequence[float] = _REPORT_TRANSPORT_RETRY_DELAYS,
+) -> tuple[int, Any]:
+    """Retry transient transport errors during ACP report-subscriber readiness."""
+    import httpx
+
+    generation_after = process_manager.get_session_report_subscriber_generation(session_id)
+    if expected_generation is not None and generation_after != expected_generation:
+        raise RuntimeError(
+            "ACP report recovery lost ownership of the replacement generation"
+        ) from exc
+    if expected_generation is None and generation_after != generation_before:
+        refreshed = await process_manager.get_client(session_id, harness_name, env=dict(spawn_env))
+        return attempt, refreshed
+    remaining = deadline - loop.time()
+    if attempt < len(delays) and remaining > 0:
+        _logger.warning(
+            "Transient ACP report subscriber transport error for %s (attempt %d/%d); retrying: %s",
+            session_id,
+            attempt + 1,
+            len(delays) + 1,
+            exc,
+            extra={"session_id": session_id},
+        )
+        await asyncio.sleep(min(delays[attempt], remaining))
+        if expected_generation is None:
+            harness_client = await process_manager.get_client(
+                session_id, harness_name, env=dict(spawn_env)
+            )
+        return attempt + 1, harness_client
+    if isinstance(exc, httpx.HTTPError):
+        raise exc
+    raise RuntimeError(f"ACP report subscriber transport failed after retries: {exc}") from exc
 
 
 async def await_cancel_grace(

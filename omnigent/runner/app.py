@@ -3133,6 +3133,7 @@ def create_runner_app(
                     extra={"session_id": session_id},
                 )
 
+        transient_retries = 0  # acp-ext: session-settings
         while True:
             if loop.time() >= deadline:
                 raise RuntimeError("Timed out waiting for ACP report subscriber readiness")
@@ -3164,6 +3165,25 @@ def create_runner_app(
                 )
             except _AcpReportRecoveryPending as pending:
                 await _wait_for_recovery(pending.task)
+                continue
+            except (
+                httpx.TransportError,
+                OSError,
+                TimeoutError,
+            ) as exc:  # acp-ext: session-settings
+                transient_retries, harness_client = await _acp.retry_report_subscriber_transport(
+                    exc,
+                    attempt=transient_retries,
+                    deadline=deadline,
+                    loop=loop,
+                    session_id=session_id,
+                    harness_name=harness_name,
+                    spawn_env=spawn_env,
+                    process_manager=process_manager,
+                    generation_before=generation_before,
+                    expected_generation=expected_generation,
+                    harness_client=harness_client,
+                )
                 continue
             except RuntimeError:
                 generation_after = process_manager.get_session_report_subscriber_generation(
