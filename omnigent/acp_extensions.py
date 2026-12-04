@@ -1160,6 +1160,75 @@ class SubscriberRetry:
         return client
 
 
+_DEFAULT_REPORT_READINESS_WAIT_SECONDS = 60.0
+
+
+def _readiness_wait_seconds(ensure_subscriber: Any) -> float:
+    """Read `_ACP_REPORT_RECOVERY_WAIT_SECONDS` from *ensure_subscriber*'s closure when present."""
+    code = getattr(ensure_subscriber, "__code__", None)
+    closure = getattr(ensure_subscriber, "__closure__", None)
+    if code is not None and closure:
+        for name, cell in zip(code.co_freevars, closure, strict=False):
+            if name == "_ACP_REPORT_RECOVERY_WAIT_SECONDS":
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    break
+                if isinstance(value, (int, float)) and value > 0:
+                    return float(value)
+    return _DEFAULT_REPORT_READINESS_WAIT_SECONDS
+
+
+async def _acquire_stream_client(
+    manager: Any,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Any,
+    *,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    delays: Sequence[float],
+) -> Any:
+    """Acquire a harness client within *deadline*, retrying transient spawn/transport errors."""
+    import httpx
+
+    attempt = 0
+    while True:
+        try:
+            return await within_deadline(
+                deadline,
+                manager.get_client(session_id, harness_name, env=spawn_env),
+                loop=loop,
+            )
+        except (httpx.TransportError, OSError, TimeoutError) as exc:
+            remaining = deadline - loop.time()
+            if attempt >= len(delays) or remaining <= 0:
+                if isinstance(exc, httpx.HTTPError):
+                    raise
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for ACP report subscriber readiness"
+                    ) from exc
+                raise RuntimeError(
+                    f"ACP report subscriber client acquisition failed after retries: {exc}"
+                ) from exc
+            _logger.warning(
+                "Transient stream-phase harness client error for %s (attempt %d/%d); retrying: %s",
+                session_id,
+                attempt + 1,
+                len(delays) + 1,
+                exc,
+                extra={"session_id": session_id},
+            )
+            delay = delays[attempt]
+            attempt += 1
+            await asyncio.sleep(min(delay, remaining))
+            if loop.time() >= deadline:
+                raise TimeoutError(
+                    "Timed out waiting for ACP report subscriber readiness"
+                ) from exc
+
+
 async def ensure_stream_report_subscriber(
     manager: Any,
     ensure_subscriber: Callable[[str, Any, Mapping[str, str], str], Awaitable[Any]],
@@ -1169,6 +1238,9 @@ async def ensure_stream_report_subscriber(
     cache: Mapping[str, Mapping[str, Any]],
     body: Mapping[str, Any],
     format_detail: Callable[..., str],
+    *,
+    readiness_timeout: float | None = None,
+    delays: Sequence[float] | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Reacquire harness client and report subscriber inside a live proxy stream.
 
@@ -1179,10 +1251,32 @@ async def ensure_stream_report_subscriber(
     import httpx
 
     env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
+    loop = asyncio.get_running_loop()
+    wait_seconds = (
+        readiness_timeout
+        if readiness_timeout is not None
+        else _readiness_wait_seconds(ensure_subscriber)
+    )
+    deadline = loop.time() + wait_seconds
+    retry_delays = _REPORT_TRANSPORT_RETRY_DELAYS if delays is None else delays
     try:
-        client = await manager.get_client(session_id, harness_name, env=spawn_env)
-        return await ensure_subscriber(session_id, client, env_map, harness_name), None
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        client = await _acquire_stream_client(
+            manager,
+            session_id,
+            harness_name,
+            spawn_env,
+            deadline=deadline,
+            loop=loop,
+            delays=retry_delays,
+        )
+        ready_client = await within_deadline(
+            deadline,
+            ensure_subscriber(session_id, client, env_map, harness_name),
+            loop=loop,
+            as_runtime_error=True,
+        )
+        return ready_client, None
+    except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
         _logger.error(
             "ACP session-report channel is unavailable during stream for %s",
             session_id,
