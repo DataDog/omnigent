@@ -224,7 +224,7 @@ interface ApprovalCardProps {
   response: {
     action: "accept" | "decline" | "cancel" | "auto_resolved";
     /** Why an `auto_resolved` card has no verdict; see `ElicitationBlock`. */
-    reason?: "unanswered";
+    reason?: "unanswered" | "withdrawn" | "agent_gone";
     content?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   } | null;

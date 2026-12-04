@@ -70,6 +70,7 @@ from omnigent.native.input_diagnostics import (
     log_input_event,
 )
 from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.runtime.harnesses import _acp_elicitation_scaffold as _acp_elicit
 from omnigent.runtime.harnesses._scaffold import (
     HarnessApp,
     PolicyVerdictPayload,
@@ -1038,10 +1039,7 @@ class ExecutorAdapter(HarnessApp):
         Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
         generation stops even when the run loop is blocked awaiting the first token.
         """
-        response = await super()._handle_interrupt_event()
-        if self._executor is not None:
-            await self._executor.interrupt_session(self._session_key)
-        return response
+        return await _acp_elicit.interrupt_adapter_session(self, super()._handle_interrupt_event)
 
     async def _prepare_turn_retry(self) -> bool:
         """Wait for confirmed teardown without cancelling the background reap."""
@@ -1545,6 +1543,8 @@ class ExecutorAdapter(HarnessApp):
         self,
         elicitation_id: str,
         params: ElicitationRequestParams,
+        *,
+        hold_absolute: bool = False,
     ) -> ElicitationResult:
         """Forward a form without treating a decline as turn cancellation."""
         ctx = self._callback_context()
@@ -1554,7 +1554,7 @@ class ExecutorAdapter(HarnessApp):
             )
             return ElicitationResult(action="cancel")
 
-        return await ctx.elicit(elicitation_id, params)
+        return await _acp_elicit.elicit_form(ctx, elicitation_id, params, hold_absolute)
 
     async def _stable_ask_question_handler(
         self,

@@ -46,6 +46,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import AcpSessionMessage, StartupInputOptions
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.acp_session_settings import omit_unset_acp_field
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -5033,6 +5034,7 @@ class ElicitationRequestParams(BaseModel):
         this elicitation, e.g. ``"conv_child123"``. Present when a
         child/sub-agent prompt is mirrored into an ancestor stream;
         ``None`` means resolve against the current session.
+    :param acp: Optional ACP-originated elicitation metadata.
     """
 
     mode: Literal["form", "url"] = "form"
@@ -5046,12 +5048,15 @@ class ElicitationRequestParams(BaseModel):
     policy_name: str | None = None
     content_preview: str | None = None
     target_session_id: str | None = None
+    acp: dict[str, Any] | None = None
 
     # MCP's ElicitRequestParams uses ``extra="allow"``; mirror
     # that here so MCP-shaped passthrough (an MCP server's
     # ``elicitation/create`` traversing harness → Omnigent → client)
     # preserves any fields the MCP server added.
     model_config = ConfigDict(extra="allow")
+
+    _omit_unset_acp = model_serializer(mode="wrap")(omit_unset_acp_field)
 
 
 class ElicitationRequestEvent(_SSEEventBase):
@@ -5167,7 +5172,7 @@ class ElicitationResolvedEvent(_SSEEventBase):
     type: Literal["response.elicitation_resolved"]
     elicitation_id: str
     action: Literal["accept", "decline", "cancel"] | None = None
-    reason: Literal["unanswered"] | None = None
+    reason: Literal["unanswered", "withdrawn", "agent_gone"] | None = None
 
 
 class PolicyDeniedEvent(_SSEEventBase):

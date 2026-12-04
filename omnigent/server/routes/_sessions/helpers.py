@@ -119,6 +119,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
+from omnigent.server import acp_session_settings as _acp_set
 from omnigent.server import presence, session_live_state, session_pull_requests, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -3472,7 +3473,7 @@ _VALID_ELICITATION_ACTIONS: tuple[str, ...] = ("accept", "decline", "cancel")
 # Why a resolved event carries no verdict. ``"unanswered"``: the hook stopped
 # waiting (a severed poll never re-parked, or the ask timed out) before anyone
 # answered, so the prompt is gone rather than decided.
-_VALID_ELICITATION_RESOLVED_REASONS: tuple[str, ...] = ("unanswered",)
+_VALID_ELICITATION_RESOLVED_REASONS: tuple[str, ...] = ("unanswered", "withdrawn", "agent_gone")
 
 
 def _publish_elicitation_resolved(
@@ -3542,11 +3543,12 @@ async def _forward_approval_to_runner(
     if runner_client is None:
         return
     try:
-        await runner_client.post(
+        resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json={"type": _APPROVAL_TYPE, "data": data},
             timeout=10.0,
         )
+        _acp_set.raise_if_elicitation_already_resolved(resp)
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",

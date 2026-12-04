@@ -10545,6 +10545,7 @@ def create_runner_app(
                 _recovery_task.add_done_callback(_background_tasks.discard)
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            pi_dialog = pi_dialog or _acp.is_acp_elicitation(_data.get("elicitation_id"))
             if (
                 _elicit_action == "decline"
                 and not _data.get("durable")

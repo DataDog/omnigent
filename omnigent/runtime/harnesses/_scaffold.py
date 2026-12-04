@@ -74,6 +74,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.runtime.harnesses import _acp_elicitation_scaffold as _acp_elicit
 from omnigent.runtime.harnesses.session_reports import (
     SessionReportJournalBusy,
     SessionReportJournalCapacity,
@@ -687,6 +688,7 @@ class TurnContext:
         session_action_origin_token: str | None = None,
         session_action_origin_generation: str | None = None,
         session_action_context_generation: str | None = None,
+        on_acp_elicitation_settled: Callable[[str], None] | None = None,
     ) -> None:
         self.session_id = session_id
         self.response_id = response_id
@@ -701,6 +703,7 @@ class TurnContext:
         # Future[ElicitationResult]. Populated by ``elicit``;
         # resolved by the ``approval`` /events handler.
         self._pending_elicitations: dict[str, asyncio.Future[ElicitationResult]] = {}
+        _acp_elicit.init_turn_state(self, on_acp_elicitation_settled)
         # Human-approval waits in flight (elicitation replies, policy
         # verdicts, client-tool call results). While > 0 heartbeats hold
         # the idle window open so an unanswered wait isn't failed as a
@@ -711,6 +714,7 @@ class TurnContext:
         # while > 0: the question is persisted server-side and the human
         # may answer hours later, after a disconnect/reconnect.
         self._durable_human_waits = 0
+        self._long_human_waits = 0
         # Layer 3 per-policy-evaluation state:
         # ``evaluation_id`` → Future[PolicyVerdictPayload].
         # Populated by ``evaluate_policy``; resolved by the
@@ -944,8 +948,11 @@ class TurnContext:
             if client_owned:
                 self._pending_human_waits -= 1
 
+    def set_elicitation_settle_reason(self, elicitation_id: str, reason: str | None) -> None:
+        _acp_elicit.set_settle_reason(self, elicitation_id, reason)
+
     async def elicit(
-        self, elicitation_id: str, params: ElicitationRequestParams
+        self, elicitation_id: str, params: ElicitationRequestParams, *, hold_absolute: bool = False
     ) -> ElicitationResult:
         """
         Emit an elicitation request and park until the reply.
@@ -969,6 +976,7 @@ class TurnContext:
         future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
         self._pending_elicitations[elicitation_id] = future
         self._pending_human_waits += 1
+        _acp_elicit.enter_elicit(self, hold_absolute)
         if self._session_action_handler is not None:
             try:
                 response = await self._send_session_action(
@@ -987,6 +995,7 @@ class TurnContext:
             finally:
                 self._pending_elicitations.pop(elicitation_id, None)
                 self._pending_human_waits -= 1
+                _acp_elicit.leave_elicit(self, hold_absolute)
         self.emit(
             ElicitationRequestEvent(
                 type="response.elicitation_request",
@@ -1001,12 +1010,13 @@ class TurnContext:
         finally:
             self._pending_elicitations.pop(elicitation_id, None)
             self._pending_human_waits -= 1
+            action, reason = _acp_elicit.settle_elicit(self, elicitation_id, result, hold_absolute)
             self.emit(
                 ElicitationResolvedEvent(
                     type="response.elicitation_resolved",
                     elicitation_id=elicitation_id,
-                    action=result.action if result is not None else None,
-                    reason="unanswered" if result is None else None,
+                    action=action,
+                    reason=reason,
                 )
             )
 
@@ -1349,6 +1359,7 @@ class HarnessApp:
         self._session_action_changed = asyncio.Event()
         self._session_action_pollers = 0
         self._bound_conversation_id: str | None = None
+        self._settled_acp_elicitations: OrderedDict[str, None] = OrderedDict()
         # Set by graceful-shutdown signal handlers; checked by the
         # ``message`` /events handler to refuse new turns once
         # shutdown started.
@@ -2485,6 +2496,7 @@ class HarnessApp:
                 session_action_origin_token=request._session_action_origin_token,
                 session_action_origin_generation=request._session_action_origin_generation,
                 session_action_context_generation=request._session_action_context_generation,
+                on_acp_elicitation_settled=self._record_settled_acp_elicitation,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
@@ -2752,11 +2764,7 @@ class HarnessApp:
                             # ceiling too — the question is persisted
                             # server-side and the answer may arrive hours
                             # later, after a client disconnect/reconnect.
-                            ctx_durable = getattr(ctx, "_durable_human_waits", 0)
-                            if not idle_wd.expired():
-                                idle_wd.reschedule(loop.time() + idle_timeout)
-                            if ctx_durable > 0 and not absolute_wd.expired():
-                                absolute_wd.reschedule(loop.time() + idle_timeout)
+                            _acp_elicit.hold_idle(ctx, loop, idle_wd, absolute_wd, idle_timeout)
 
                         ctx._reset_idle_watchdog = _reset
                         ctx._hold_idle_watchdog = _hold_idle
@@ -3083,11 +3091,16 @@ class HarnessApp:
         """
         for ctx in self._in_flight.values():
             if ctx._complete_elicitation(elicitation_id, body):
+                self._record_settled_acp_elicitation(elicitation_id)
                 return Response(status_code=status.HTTP_204_NO_CONTENT)
+        _acp_elicit.raise_if_settled(self._settled_acp_elicitations, elicitation_id)
         raise OmnigentError(
             f"no outstanding elicitation {elicitation_id!r}",
             code=ErrorCode.NOT_FOUND,
         )
+
+    def _record_settled_acp_elicitation(self, elicitation_id: str) -> None:
+        _acp_elicit.record_settled(self._settled_acp_elicitations, elicitation_id)
 
 
 def _format_sse_event(event: HarnessStreamEvent) -> bytes:
