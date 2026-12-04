@@ -529,7 +529,7 @@ def validate_observed_acp_model(
     """Reject an unadvertised model for an uncurated ACP session with observed options."""
     if model_override is None or conversation_store is None:
         return
-    from omnigent.inner.acp_executor import extract_model_config_option
+    from omnigent.inner.acp_model_options import extract_model_config_option
     from omnigent.models.model_catalog import acp_curated_models
 
     if acp_curated_models(spec):

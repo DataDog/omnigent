@@ -130,6 +130,11 @@ for line in sys.stdin:
     elif method == "session/prompt":
         params = msg.get("params") or {}
         sid = params.get("sessionId")
+        prompt_text = " ".join(
+            block.get("text", "")
+            for block in (params.get("prompt") or [])
+            if isinstance(block, dict)
+        )
         record(
             {
                 "method": "session/prompt",
@@ -137,6 +142,20 @@ for line in sys.stdin:
                 "model": current_model,
             }
         )
+        if "emit-config-update" in prompt_text:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": config_options(),
+                        },
+                    },
+                }
+            )
         send(
             {
                 "jsonrpc": "2.0",
@@ -223,6 +242,28 @@ def _wait_session_idle(client: httpx.Client, session_id: str, *, timeout_s: floa
         if resp.json().get("status") in {"idle", "failed"}:
             return
         time.sleep(0.2)
+
+
+def _wait_for_observed_model_options(
+    client: httpx.Client, session_id: str, *, timeout_s: float = 30.0
+) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + timeout_s
+    last_obs: Any = None
+    while time.monotonic() < deadline:
+        resp = client.get(f"/v1/sessions/{session_id}", timeout=15.0)
+        resp.raise_for_status()
+        last_obs = resp.json().get("acp_session_observation")
+        if isinstance(last_obs, dict):
+            opts = last_obs.get("config_options")
+            if isinstance(opts, list) and any(
+                isinstance(opt, dict) and opt.get("id") == "model" and opt.get("options")
+                for opt in opts
+            ):
+                return opts
+        time.sleep(0.2)
+    raise TimeoutError(
+        f"Timed out waiting for acp_session_observation.config_options; last={last_obs!r}"
+    )
 
 
 def _collect_respawn_log_hits(paths: list[Path]) -> list[str]:
@@ -314,6 +355,17 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
             assert "model=model-alpha" in texts_1[-1], texts_1
 
             records_1 = _read_records(record_path)
+            init_records = [r for r in records_1 if r["method"] == "initialize"]
+            assert len(init_records) == 1, records_1
+            relay_offer = (
+                (init_records[0].get("params") or {})
+                .get("clientCapabilities", {})
+                .get("_meta", {})
+                .get("ai.omnigent/extensionRelay", {})
+            )
+            assert relay_offer.get("v") == 1, init_records[0]
+            assert relay_offer.get("namespaces") == {_EXT_NAMESPACE: [1]}, relay_offer
+
             new_records_1 = [r for r in records_1 if r["method"] == "session/new"]
             assert len(new_records_1) == 1, records_1
             acp_pid = new_records_1[0]["pid"]
@@ -327,7 +379,7 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
                 json={"model_override": "model-beta", "silent": True},
             )
             assert patch_beta.status_code == 200, patch_beta.text
-            send_user_text(client, session_id=session_id, text="turn 2")
+            send_user_text(client, session_id=session_id, text="turn 2 emit-config-update")
             items_2 = _wait_for_items(client, session_id, min_assistant=2)
             _wait_session_idle(client, session_id)
             texts_2 = _assistant_texts(items_2)
@@ -347,24 +399,20 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
                 s["configId"] == "model" and s["value"] == "model-beta" for s in set_opts_2
             ), set_opts_2
 
-            # Invalid model: rejected cleanly without killing or respawning the session.
-            patch_invalid = client.patch(
+            # Reported-observation PATCH check: once config_options has been reported
+            # to the server, PATCH with an unadvertised model MUST return HTTP 400
+            # and leave model_override unchanged.
+            observed_opts = _wait_for_observed_model_options(client, session_id)
+            assert observed_opts
+            patch_invalid_observed = client.patch(
                 f"/v1/sessions/{session_id}",
                 json={"model_override": "model-nonexistent", "silent": True},
             )
-            if patch_invalid.status_code == 400:
-                assert "model-nonexistent" in patch_invalid.text
-            else:
-                assert patch_invalid.status_code == 200, patch_invalid.text
-                send_user_text(client, session_id=session_id, text="turn 3 invalid")
-                items_3 = _wait_for_items(client, session_id, min_assistant=2, min_errors=1)
-                _wait_session_idle(client, session_id)
-                errors_3 = _error_items(items_3)
-                assert errors_3, items_3
-                assert "model-nonexistent" in json.dumps(errors_3[-1])
-                records_3 = _read_records(record_path)
-                assert len([r for r in records_3 if r["method"] == "session/prompt"]) == 2
-                assert len([r for r in records_3 if r["method"] == "session/new"]) == 1
+            assert patch_invalid_observed.status_code == 400, patch_invalid_observed.text
+            assert "model-nonexistent" in patch_invalid_observed.text
+            session_after_reject = client.get(f"/v1/sessions/{session_id}", timeout=15.0)
+            session_after_reject.raise_for_status()
+            assert session_after_reject.json().get("model_override") == "model-beta"
 
             # Follow-up turn on a valid model succeeds on the SAME process and session.
             patch_alpha = client.patch(
@@ -372,28 +420,92 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
                 json={"model_override": "model-alpha", "silent": True},
             )
             assert patch_alpha.status_code == 200, patch_alpha.text
-            send_user_text(client, session_id=session_id, text="turn 4 recovery")
-            items_4 = _wait_for_items(client, session_id, min_assistant=3)
+            send_user_text(client, session_id=session_id, text="turn 3 recovery")
+            items_3 = _wait_for_items(client, session_id, min_assistant=3)
             _wait_session_idle(client, session_id)
-            texts_4 = _assistant_texts(items_4)
-            assert "model=model-alpha" in texts_4[-1], texts_4
-            assert f"pid={acp_pid}" in texts_4[-1]
-            assert f"session={acp_session_id}" in texts_4[-1]
+            texts_3 = _assistant_texts(items_3)
+            assert "model=model-alpha" in texts_3[-1], texts_3
+            assert f"pid={acp_pid}" in texts_3[-1]
+            assert f"session={acp_session_id}" in texts_3[-1]
 
-            records_4 = _read_records(record_path)
-            assert len([r for r in records_4 if r["method"] == "session/new"]) == 1, records_4
-            prompts_4 = [r for r in records_4 if r["method"] == "session/prompt"]
-            assert [p["pid"] for p in prompts_4] == [acp_pid, acp_pid, acp_pid]
-            assert [p["sessionId"] for p in prompts_4] == [
+            records_3 = _read_records(record_path)
+            assert len([r for r in records_3 if r["method"] == "session/new"]) == 1, records_3
+            prompts_3 = [r for r in records_3 if r["method"] == "session/prompt"]
+            assert [p["pid"] for p in prompts_3] == [acp_pid, acp_pid, acp_pid]
+            assert [p["sessionId"] for p in prompts_3] == [
                 acp_session_id,
                 acp_session_id,
                 acp_session_id,
             ]
-            assert [p["model"] for p in prompts_4] == [
+            assert [p["model"] for p in prompts_3] == [
                 "model-alpha",
                 "model-beta",
                 "model-alpha",
             ]
+
+            # Separate executor-fallback check (no reported observation on server):
+            # a non-opted advertising ACP session has no server observation, so PATCH
+            # returns 200 and the live AcpExecutor rejects the unadvertised model
+            # without sending session/prompt or respawning.
+            unobs_created = client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": agent_id,
+                    "model_override": "model-alpha",
+                },
+            )
+            assert unobs_created.status_code == 201, unobs_created.text
+            unobs_session_id = unobs_created.json()["id"]
+            bind_session_runner(
+                client.patch, stack.base_url, unobs_session_id, stack.runner_id, timeout=15.0
+            )
+            send_user_text(client, session_id=unobs_session_id, text="unobs turn 1")
+            unobs_items_1 = _wait_for_items(client, unobs_session_id, min_assistant=1)
+            _wait_session_idle(client, unobs_session_id)
+            assert "model=model-alpha" in _assistant_texts(unobs_items_1)[-1]
+            unobs_get = client.get(f"/v1/sessions/{unobs_session_id}", timeout=15.0)
+            unobs_get.raise_for_status()
+            assert unobs_get.json().get("acp_session_observation") is None
+            unobs_records_1 = _read_records(record_path)
+            unobs_new = [r for r in unobs_records_1 if r["method"] == "session/new"][-1]
+            unobs_pid = unobs_new["pid"]
+            unobs_acp_sid = unobs_new["sessionId"]
+
+            patch_unobs_invalid = client.patch(
+                f"/v1/sessions/{unobs_session_id}",
+                json={"model_override": "model-nonexistent", "silent": True},
+            )
+            assert patch_unobs_invalid.status_code == 200, patch_unobs_invalid.text
+            send_user_text(client, session_id=unobs_session_id, text="unobs invalid")
+            unobs_items_err = _wait_for_items(
+                client, unobs_session_id, min_assistant=1, min_errors=1
+            )
+            _wait_session_idle(client, unobs_session_id)
+            unobs_errors = _error_items(unobs_items_err)
+            assert unobs_errors, unobs_items_err
+            assert "model-nonexistent" in json.dumps(unobs_errors[-1])
+            unobs_records_err = _read_records(record_path)
+            assert len([r for r in unobs_records_err if r["method"] == "session/prompt"]) == len(
+                [r for r in unobs_records_1 if r["method"] == "session/prompt"]
+            )
+            assert len([r for r in unobs_records_err if r["method"] == "session/new"]) == 2
+
+            patch_unobs_beta = client.patch(
+                f"/v1/sessions/{unobs_session_id}",
+                json={"model_override": "model-beta", "silent": True},
+            )
+            assert patch_unobs_beta.status_code == 200, patch_unobs_beta.text
+            send_user_text(client, session_id=unobs_session_id, text="unobs recovery")
+            unobs_items_2 = _wait_for_items(
+                client, unobs_session_id, min_assistant=2, min_errors=1
+            )
+            _wait_session_idle(client, unobs_session_id)
+            unobs_text_2 = _assistant_texts(unobs_items_2)[-1]
+            assert "model=model-beta" in unobs_text_2, unobs_text_2
+            assert f"pid={unobs_pid}" in unobs_text_2
+            assert f"session={unobs_acp_sid}" in unobs_text_2
+            unobs_records_2 = _read_records(record_path)
+            assert len([r for r in unobs_records_2 if r["method"] == "session/new"]) == 2
 
         # Zero model-switch respawn log lines across runner & harness logs.
         runner_logs = sorted(stack.runner_home.rglob("*.log"))

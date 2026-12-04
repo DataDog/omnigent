@@ -2927,53 +2927,76 @@ async def test_acp_model_change_respawns_when_not_advertising_and_not_opted(
     "exc",
     [httpx.ReadTimeout("probe timeout"), httpx.ConnectError("transient error")],
 )
-@pytest.mark.parametrize("known_via", ["cached", "env"])
-async def test_acp_model_change_probe_failure_preserves_live_opted_session(
+@pytest.mark.parametrize("known_via", ["prior_probe", "session_opt_in"])
+async def test_acp_model_change_probe_failure_rejects_live_opted_session_without_respawn(
     tmp_path: Path,
     exc: Exception,
     known_via: str,
 ) -> None:
-    """A probe timeout/error against a live opted ACP session never SIGTERMs/respawns."""
+    """A probe timeout/error on a live opted session raises a retryable error without respawn."""
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    probe_calls = 0
 
     def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal probe_calls
+        probe_calls += 1
+        if known_via == "prior_probe" and probe_calls == 1:
+            return httpx.Response(
+                200, json={"advertises_model_option": False, "opted_session": True}
+            )
         raise exc
 
     manager = HarnessProcessManager(tmp_parent=tmp_path)
     manager._started = True
     manager.instance_dir.mkdir(parents=True, exist_ok=True)
     acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
-    if known_via == "env":
-        acp_cfg["HARNESS_ACP_EXTENSIONS"] = "com.example/test@1"
     entry = _fake_acp_entry(
         manager.instance_dir,
         transport=httpx.MockTransport(handler),
         acp_config=acp_cfg,
-        acp_opted_session=(known_via == "cached"),
     )
     manager._entries["conv_opted"] = entry
+    if known_via == "session_opt_in":
+        await manager.set_acp_opted_session("conv_opted", True)
     close_mock = AsyncMock()
     spawn_mock = AsyncMock()
     manager._close_entry = close_mock  # type: ignore[method-assign]
     manager._spawn_entry = spawn_mock  # type: ignore[method-assign]
     try:
-        client = await manager.get_client(
-            "conv_opted",
-            "acp",
-            env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
-        )
-        assert client is entry.client
+        if known_via == "prior_probe":
+            # First probe succeeds and records per-session opted state.
+            ok_client = await manager.get_client(
+                "conv_opted",
+                "acp",
+                env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+            )
+            assert ok_client is entry.client
+            assert entry.acp_opted_session is True
+        # Subsequent probe failure rejects cleanly without respawning or returning a client.
+        with pytest.raises(LiveModelSwitchProbeError) as exc_info:
+            await manager.get_client(
+                "conv_opted",
+                "acp",
+                env={**acp_cfg, "HARNESS_ACP_MODEL": "model-c"},
+            )
+        assert exc_info.value.retryable is True
+        assert manager._entries["conv_opted"] is entry
         close_mock.assert_not_awaited()
         spawn_mock.assert_not_awaited()
     finally:
         await entry.client.aclose()
 
 
-@pytest.mark.parametrize("case", ["non-opted-timeout", "opted-dead-socket", "opted-exited"])
+@pytest.mark.parametrize(
+    "case",
+    ["non-opted-timeout", "non-opted-with-host-allowlist", "opted-dead-socket", "opted-exited"],
+)
 async def test_acp_model_change_probe_failure_respawns_non_opted_or_dead_session(
     tmp_path: Path,
     case: str,
 ) -> None:
-    """Non-opted probe timeouts, vanished sockets, and exited processes still respawn."""
+    """Non-opted sessions (even with host allowlist) and dead/exited entries respawn."""
 
     def handler(_request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("probe timeout")
@@ -2981,9 +3004,9 @@ async def test_acp_model_change_probe_failure_respawns_non_opted_or_dead_session
     manager = HarnessProcessManager(tmp_parent=tmp_path)
     manager._started = True
     manager.instance_dir.mkdir(parents=True, exist_ok=True)
-    is_opted = case != "non-opted-timeout"
+    is_opted = case in {"opted-dead-socket", "opted-exited"}
     acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
-    if is_opted:
+    if case != "non-opted-timeout":
         acp_cfg["HARNESS_ACP_EXTENSIONS"] = "com.example/test@1"
     old_entry = _fake_acp_entry(
         manager.instance_dir,

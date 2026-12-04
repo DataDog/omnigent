@@ -3653,4 +3653,127 @@ async def test_opted_session_without_model_option_rejects_switch_preserving_sess
     ex._send.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_fresh_opted_no_picker_keeps_launch_model_rejects_mid_switch() -> None:
+    """Fresh opted no-picker session succeeds on turn 1 and rejects a later model switch."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="x",
+            model="model-a",
+            send_model_in_session_new=True,
+            omnigent_mcp=False,
+        )
+    )
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._proc = Mock(returncode=None)
+    ex._reader_task = Mock(done=Mock(return_value=False))
+    ex._initialized = True
+
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict:
+        rpc_calls.append((method, params))
+        if method == "session/new":
+            return {"result": {"sessionId": "s-launch"}}
+        return {"error": {"code": -32601, "message": "not supported"}}
+
+    sent_prompts: list[dict[str, Any]] = []
+
+    async def fake_send(payload: dict[str, Any]) -> None:
+        sent_prompts.append(payload)
+        fut = ex._pending.pop(payload["id"])
+        fut.set_result({"id": payload["id"], "result": {"stopReason": "end_turn"}})
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    ex._send = fake_send  # type: ignore[assignment]
+
+    # Turn 1 with configured launch model succeeds and sends session/prompt.
+    turn1_events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "turn 1"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-a"),
+        )
+    ]
+    assert not any(isinstance(ev, ExecutorError) for ev in turn1_events)
+    assert len(sent_prompts) == 1
+    assert any(m == "session/new" and p.get("model") == "model-a" for m, p in rpc_calls)
+    assert not any(m == "session/set_config_option" for m, _ in rpc_calls)
+    assert ex._active_model == "model-a"
+
+    # Mid-session switch to model-b is rejected cleanly without sending session/prompt.
+    turn2_events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "turn 2"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-b"),
+        )
+    ]
+    assert len(turn2_events) == 1
+    assert isinstance(turn2_events[0], ExecutorError)
+    assert turn2_events[0].retryable is True
+    assert turn2_events[0].preserve_session is True
+    assert len(sent_prompts) == 1
+    assert ex._active_model == "model-a"
+
+    # Follow-up turn staying on model-a still succeeds on the same session.
+    turn3_events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "turn 3"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-a"),
+        )
+    ]
+    assert not any(isinstance(ev, ExecutorError) for ev in turn3_events)
+    assert len(sent_prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_explicit_pick_removed_from_advertised_options_rejected_even_when_active() -> None:
+    """Explicit pick removed from advertised options is rejected even if active."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._session_id = "s1"
+    ex._handle_session_update(_model_option("model-a", "model-a", "model-b"))
+    assert ex._active_model == "model-a"
+    assert ex._advertised_model_values == ("model-a", "model-b")
+
+    # Agent updates advertised options to drop model-a while currentValue stays model-a.
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "model-a",
+                "options": [{"value": "model-b"}],
+            }
+        ]
+    )
+    assert ex._active_model == "model-a"
+    assert ex._advertised_model_values == ("model-b",)
+
+    rpc_mock = AsyncMock()
+    ex._rpc = rpc_mock  # type: ignore[assignment]
+    with pytest.raises(_AcpModelSwitchError, match="model-a"):
+        await ex._apply_model_override("s1", "model-a")
+    rpc_mock.assert_not_awaited()
+
+    # Switching to the still-advertised model-b works, and repeating model-b short-circuits.
+    ex._rpc = AsyncMock(
+        return_value={"result": {"configOptions": [{"id": "model", "currentValue": "model-b"}]}}
+    )  # type: ignore[assignment]
+    await ex._apply_model_override("s1", "model-b")
+    assert ex._active_model == "model-b"
+    ex._rpc.assert_awaited_once()
+    await ex._apply_model_override("s1", "model-b")
+    ex._rpc.assert_awaited_once()
+
+
 # ---------------------------------------------------------------------------

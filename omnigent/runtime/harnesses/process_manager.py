@@ -237,6 +237,16 @@ class NoLiveHarnessError(RuntimeError):
     """Raised when ``get_client`` is called with ``harness="any"`` and no subprocess is live."""
 
 
+class LiveModelSwitchProbeError(RuntimeError):
+    """Raised when a live opted ACP harness cannot be probed during a model switch.
+
+    Retryable: callers abort the turn cleanly without respawning the opted
+    harness subprocess or forwarding a prompt.
+    """
+
+    retryable: bool = True
+
+
 def _default_tmp_parent() -> Path:
     """
     Resolve the deployment-level parent for harness Unix sockets.
@@ -520,6 +530,7 @@ class _SubprocessEntry:
         session_report_subscriber_generation: str | None = None,
         session_report_runtime_incarnation: int | None = None,
         session_report_enabled: bool = False,
+        acp_opted_session: bool = False,
     ) -> None:
         self.process = process
         self.client = client
@@ -533,7 +544,7 @@ class _SubprocessEntry:
         self.last_used_at: float = 0.0
         self.process_exit_watcher: asyncio.Task[None] | None = None
         self.process_exit_expected = False
-        self.acp_opted_session = False
+        self.acp_opted_session = acp_opted_session
 
 
 _MODEL_SWITCH_CAPABILITIES_TIMEOUT_S = 2.0
@@ -640,6 +651,7 @@ class HarnessProcessManager:
         self._started_at: float | None = None
         self._entries: dict[str, _SubprocessEntry] = {}
         self._session_report_opt_in: dict[str, bool] = {}
+        self._acp_opted_sessions: dict[str, bool] = {}
         self._session_report_runtime_incarnations: dict[str, int] = {}
         # Per-conversation in-flight harness response_id. The runner's
         # ``proxy_stream`` populates it via :meth:`mark_in_flight` when
@@ -733,6 +745,16 @@ class HarnessProcessManager:
             raise ValueError("session report opt-in must be boolean")
         async with self._registry_lock:
             self._session_report_opt_in[conversation_id] = enabled
+
+    async def set_acp_opted_session(self, conversation_id: str, opted: bool) -> None:
+        """Record per-session ACP extension opt-in for *conversation_id*."""
+        if not isinstance(opted, bool):
+            raise ValueError("ACP session opt-in must be boolean")
+        async with self._registry_lock:
+            self._acp_opted_sessions[conversation_id] = opted
+            entry = self._entries.get(conversation_id)
+            if entry is not None and opted:
+                entry.acp_opted_session = True
 
     def _start_process_exit_watcher(self, conversation_id: str, entry: _SubprocessEntry) -> None:
         """Watch only report-enabled process entries after registration."""
@@ -1158,18 +1180,34 @@ class HarnessProcessManager:
                 )
         return client
 
+    @staticmethod
+    def _entry_process_and_socket_alive(entry: _SubprocessEntry) -> bool:
+        if entry.process.returncode is not None:
+            return False
+        if (
+            not IS_WINDOWS
+            and entry.endpoint is not None
+            and entry.endpoint.socket_path is not None
+            and not entry.endpoint.socket_path.exists()
+        ):
+            return False
+        return True
+
     async def _acp_supports_live_model_switch(
         self, conversation_id: str, entry: _SubprocessEntry
     ) -> bool:
         """Query the live ACP harness subprocess for in-session model-switch capability.
 
-        Returns ``True`` when the agent advertises a ``model`` option or is an opted
-        extension session. If the probe fails or times out against a live opted
-        session, skip respawning to preserve the session; if the subprocess exited
-        or its socket vanished, return ``False`` so respawn recovery still runs.
+        Returns ``True`` when a successful probe confirms the agent advertises a
+        ``model`` option or is an opted extension session. Raises
+        :class:`LiveModelSwitchProbeError` when the probe fails/times out against
+        a live harness whose per-session state is known to be opted, so the switch
+        is rejected cleanly without respawning or forwarding a prompt. Returns
+        ``False`` for dead/missing sockets or non-opted sessions so existing
+        respawn triggers remain intact.
         """
-        known_opted = entry.acp_opted_session or bool(
-            entry.acp_config.get("HARNESS_ACP_EXTENSIONS")
+        known_opted = entry.acp_opted_session or getattr(self, "_acp_opted_sessions", {}).get(
+            conversation_id, False
         )
         try:
             response = await entry.client.get(
@@ -1177,23 +1215,19 @@ class HarnessProcessManager:
                 timeout=_MODEL_SWITCH_CAPABILITIES_TIMEOUT_S,
             )
         except Exception as exc:
-            if entry.process.returncode is not None:
-                return False
-            if (
-                not IS_WINDOWS
-                and entry.endpoint is not None
-                and entry.endpoint.socket_path is not None
-                and not entry.endpoint.socket_path.exists()
-            ):
+            if not self._entry_process_and_socket_alive(entry):
                 return False
             if known_opted:
                 _logger.warning(
                     "ACP model-switch capability probe failed for live opted session %s (%s); "
-                    "skipping respawn to preserve session",
+                    "rejecting switch without respawn",
                     conversation_id,
                     exc,
                 )
-                return True
+                raise LiveModelSwitchProbeError(
+                    "Could not verify live model switching on opted ACP session; "
+                    "retry without respawning."
+                ) from exc
             _logger.debug(
                 "ACP model-switch capability probe failed for conversation %s (%s); "
                 "falling back to respawn",
@@ -1203,22 +1237,35 @@ class HarnessProcessManager:
             return False
 
         if response.status_code != 200:
-            if known_opted and entry.process.returncode is None:
+            if known_opted and self._entry_process_and_socket_alive(entry):
                 _logger.warning(
                     "ACP model-switch capability probe returned HTTP %s for live opted "
-                    "session %s; skipping respawn to preserve session",
+                    "session %s; rejecting switch without respawn",
                     response.status_code,
                     conversation_id,
                 )
-                return True
+                raise LiveModelSwitchProbeError(
+                    f"ACP model-switch probe returned HTTP {response.status_code} for opted "
+                    "session; retry without respawning."
+                )
             return False
 
         try:
             payload = response.json()
-        except Exception:
-            return known_opted and entry.process.returncode is None
+        except Exception as exc:
+            if known_opted and self._entry_process_and_socket_alive(entry):
+                raise LiveModelSwitchProbeError(
+                    "Malformed ACP model-switch probe response for opted session; "
+                    "retry without respawning."
+                ) from exc
+            return False
         if not isinstance(payload, dict):
-            return known_opted and entry.process.returncode is None
+            if known_opted and self._entry_process_and_socket_alive(entry):
+                raise LiveModelSwitchProbeError(
+                    "Unexpected ACP model-switch probe payload for opted session; "
+                    "retry without respawning."
+                )
+            return False
         advertises = bool(payload.get("advertises_model_option"))
         opted = bool(payload.get("opted_session"))
         if opted:
@@ -1538,6 +1585,9 @@ class HarnessProcessManager:
                 entry = self._entries.pop(conversation_id, None)
                 self._in_flight_response_ids.pop(conversation_id, None)
                 self._background_activities.pop(conversation_id, None)
+                opted_sessions = getattr(self, "_acp_opted_sessions", None)
+                if opted_sessions is not None:
+                    opted_sessions.pop(conversation_id, None)
                 # NOTE: ``_spawn_locks[conversation_id]`` intentionally
                 # NOT popped — see this method's docstring for the
                 # per-conv lock-identity invariant rationale.
@@ -1779,6 +1829,7 @@ class HarnessProcessManager:
                 session_report_subscriber_generation=report_generation,
                 session_report_runtime_incarnation=report_runtime_incarnation,
                 session_report_enabled=reports_session_activity,
+                acp_opted_session=self._acp_opted_sessions.get(conversation_id, False),
             )
         except BaseException:
             # From spawn onward the process must have exactly one owner:

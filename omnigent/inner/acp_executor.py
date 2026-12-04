@@ -68,6 +68,12 @@ from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_model_options import (
+    check_advertised_model_pick,
+    extract_model_config_option,
+    maybe_journal_root_config_options,
+    resolve_model_switch_policy,
+)
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
     ACP_TOOL_OUTPUT_METADATA_KEY,
@@ -337,58 +343,6 @@ class AcpAgentConfig:
 
 class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
-
-
-def extract_model_config_option(
-    options: object,
-) -> tuple[str | None, str | None, tuple[str, ...] | None]:
-    """Extract ``(option_id, current_value, advertised_values)`` from ACP ``configOptions``.
-
-    An option literally named ``model`` wins over the first option with
-    ``category == "model"``. Supports both flat select options
-    (``[{"value": ...}]``) and grouped select options
-    (``[{"group": ..., "options": [{"value": ...}]}]``). Returns ``None`` for
-    ``advertised_values`` when the ``"options"`` key is absent so partial
-    echoes do not erase previously advertised values.
-    """
-    if not isinstance(options, list):
-        return None, None, None
-    model_option: _AcpJsonObject | None = None
-    for opt in options:
-        if not isinstance(opt, dict):
-            continue
-        opt_id = opt.get("id")
-        if not isinstance(opt_id, str):
-            continue
-        if opt_id == _CONFIG_OPTION_MODEL or (
-            model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
-        ):
-            model_option = opt
-    if model_option is None:
-        return None, None, None
-    option_id = model_option["id"]
-    raw_current = model_option.get("currentValue")
-    current_value = raw_current if isinstance(raw_current, str) and raw_current else None
-    if "options" not in model_option:
-        return option_id, current_value, None
-    raw_options = model_option.get("options")
-    if not isinstance(raw_options, list):
-        return option_id, current_value, None
-    values: list[str] = []
-    seen: set[str] = set()
-    for item in raw_options:
-        if not isinstance(item, dict):
-            continue
-        nested = item.get("options")
-        entries = nested if isinstance(nested, list) else (item,)
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            val = entry.get("value")
-            if isinstance(val, str) and val and val not in seen:
-                seen.add(val)
-                values.append(val)
-    return option_id, current_value, tuple(values)
 
 
 class _AcpRequestError(Exception):
@@ -2618,6 +2572,15 @@ class AcpExecutor(Executor):
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
+            await maybe_journal_root_config_options(
+                self, self._ext_policy, result.get("configOptions")
+            )
+        if (
+            self._active_model is None
+            and self._config.send_model_in_session_new
+            and self._config.model
+        ):
+            self._active_model = self._config.model
         self._initial_model = self._active_model
         return self._session_id
 
@@ -3664,16 +3627,28 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
+        model_option: _AcpJsonObject | None = None
         for opt in options:
-            if isinstance(opt, dict) and isinstance(opt.get("id"), str):
-                self._config_option_ids.add(opt["id"])
-        option_id, current, advertised = extract_model_config_option(options)
-        if option_id is None:
+            if not isinstance(opt, dict):
+                continue
+            opt_id = opt.get("id")
+            if not isinstance(opt_id, str):
+                continue
+            self._config_option_ids.add(opt_id)
+            # An option literally named ``model`` wins; otherwise the first one
+            # in the model category, so several matches resolve deterministically.
+            if opt_id == _CONFIG_OPTION_MODEL or (
+                model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
+            ):
+                model_option = opt
+        if model_option is None:
             return None
-        self._model_config_option_id = option_id
+        self._model_config_option_id = model_option["id"]
+        _, _, advertised = extract_model_config_option([model_option])
         if advertised is not None:
             self._advertised_model_values = advertised
-        if current is None:
+        current = model_option.get("currentValue")
+        if not isinstance(current, str) or not current:
             return None
         self._active_model = current
         return current
@@ -3699,6 +3674,7 @@ class AcpExecutor(Executor):
             default_model = self._config.model
         elif not default_model:
             default_model = self._initial_model
+        explicit_model = model
         model = model or default_model
         if not model:
             return
@@ -3707,15 +3683,26 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"Model {model!r} is not in this ACP agent's configured model list."
             )
+        advertised_err = check_advertised_model_pick(
+            available=available,
+            advertised=self._advertised_model_values,
+            model=model,
+            explicit_model=explicit_model,
+            active_model=self._active_model,
+        )
+        if advertised_err is not None:
+            raise _AcpModelSwitchError(advertised_err)
         if model == self._active_model:
             return
-        advertised = self._advertised_model_values
-        opted = bool(self._ext_policy and self._ext_policy.grants)
-        strict = bool(available or advertised or opted)
-        if not available and advertised and model not in advertised:
-            raise _AcpModelSwitchError(
-                f"Model {model!r} is not in this ACP agent's advertised model options."
-            )
+        strict, no_picker_check, fallback_active = resolve_model_switch_policy(
+            available=available,
+            advertised=self._advertised_model_values,
+            opted=bool(self._ext_policy and self._ext_policy.grants),
+            has_picker=bool(self._session_model_ids or self._model_config_option_id is not None),
+            has_prompted=self._system_prompt_sent,
+            config_model=self._config.model,
+            model=model,
+        )
         if not self._model_switch_supported:
             if strict:
                 raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
@@ -3728,14 +3715,14 @@ class AcpExecutor(Executor):
             await self._set_model_via_catalog(session_id, model)
             return
         # Before the first config update, the RPC response determines support.
-        if (self._config_option_ids and self._model_config_option_id is None) or (
-            opted and self._model_config_option_id is None
-        ):
+        if (self._config_option_ids or no_picker_check) and self._model_config_option_id is None:
             if strict:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
                 )
             self._model_switch_supported = False
+            if fallback_active is not None:
+                self._active_model = fallback_active
             logger.info(
                 "acp[%s] agent exposes no %r config option; leaving model as-is",
                 self._config.name,
@@ -3758,6 +3745,8 @@ class AcpExecutor(Executor):
                     f"{response['error'].get('message', response['error'])}"
                 )
             self._model_switch_supported = False
+            if fallback_active is not None:
+                self._active_model = fallback_active
             logger.warning(
                 "acp[%s] model switch to %s rejected (%s); continuing on the current model",
                 self._config.name,
@@ -3777,6 +3766,10 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else None
         )
+        if isinstance(result, dict):
+            await maybe_journal_root_config_options(
+                self, self._ext_policy, result.get("configOptions")
+            )
         if echoed_model is None:
             self._active_model = model
         elif strict and echoed_model != model:
