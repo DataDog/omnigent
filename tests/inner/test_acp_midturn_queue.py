@@ -515,6 +515,16 @@ async def test_ack_validation_unknown_id_and_router_isolation(
                 "consumedAt": "2026-12-04t19:00:00Z",
             },
         },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00.123456\u0661Z",
+            },
+        },
     ]
     with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_midturn_queue"):
         for bad in malformed_cases:
@@ -576,6 +586,25 @@ async def test_ack_validation_unknown_id_and_router_isolation(
     }
     assert await router.dispatch(non_utc_ack) is True
     assert [e.injection_id for e in ctx.emitted] == ["inj_later"]
+    ctx.emitted.clear()
+
+    # Sub-microsecond ASCII fractional seconds are accepted.
+    with midturn_delivery_scope(
+        _make_injection(persisted_item_id="item_frac", injection_id="inj_frac"), ctx
+    ):
+        assert await queue.enqueue(executor, "fractional ts") is EnqueueOutcome.QUEUED
+    frac_ack = {
+        "jsonrpc": "2.0",
+        "method": f"_{_NS}/user_message_consumed",
+        "params": {
+            "v": 1,
+            "sessionId": "sess-val",
+            "messageId": "item_frac",
+            "consumedAt": "2026-12-04T19:00:00.1234561Z",
+        },
+    }
+    assert await router.dispatch(frac_ack) is True
+    assert [e.injection_id for e in ctx.emitted] == ["inj_frac"]
 
 
 async def test_pending_duplicate_message_id_does_not_resend_and_emits_all_callbacks() -> None:
