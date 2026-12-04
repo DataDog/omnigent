@@ -2622,38 +2622,77 @@ def register_resources_routes(
                     file_store=file_store,
                     sizes=[stored.bytes for stored in filesystem_sources],
                 )
+
+            async def _compress_copied_image(
+                raw_content: bytes,
+                raw_type: str,
+                raw_filename: str,
+                raw_meta: dict[str, Any] | None,
+            ) -> tuple[bytes, str, str, dict[str, Any] | None]:
+                try:
+                    compressed, resolved_type, source_dims = await asyncio.to_thread(
+                        compress_image_attachment, raw_content, raw_type
+                    )
+                except ImageCompressionError as exc:
+                    raise HTTPException(status_code=413, detail=str(exc)) from exc
+                out_filename = (
+                    image_filename_for_content_type(raw_filename, resolved_type)
+                    if resolved_type != raw_type and raw_filename
+                    else raw_filename
+                )
+                out_meta = raw_meta
+                if source_dims:
+                    meta_dict = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+                    meta_dict["width"] = source_dims[0]
+                    meta_dict["height"] = source_dims[1]
+                    out_meta = meta_dict
+                return compressed, resolved_type, out_filename, out_meta
+
             # Commit the copies one file at a time (read → create → put) so peak
             # memory is a single blob, not the whole batch. If any step fails
-            # mid-batch, roll back the rows/blobs already created.
+            # or is canceled mid-batch, roll back the rows/blobs already created.
             mapping: dict[str, CopiedFile] = {}
             created: list[str] = []
             copied: list[StoredFile] = []
             try:
                 for stored in sources:
-                    content = artifact_store.get(stored.blob_key or stored.id)
+                    blob_key = stored.blob_key or stored.id
                     filename = stored.filename
                     content_type = dest_content_type_by_id[stored.id]
                     dest_meta = dest_metadata_by_id[stored.id]
                     if (
                         stored.id in normalize_image_ids
                         and content_type is not None
-                        and image_needs_compression(len(content), content_type)
+                        and image_needs_compression(stored.bytes, content_type)
                     ):
+                        # Acquire the admission gate before loading the raw image blob.
                         async with _get_image_compression_gate():
-                            try:
-                                compressed, resolved_type, source_dims = await asyncio.to_thread(
-                                    compress_image_attachment, content, content_type
+                            content = artifact_store.get(blob_key)
+                            if image_needs_compression(len(content), content_type):
+                                (
+                                    content,
+                                    content_type,
+                                    filename,
+                                    dest_meta,
+                                ) = await _compress_copied_image(
+                                    content, content_type, filename, dest_meta
                                 )
-                            except ImageCompressionError as exc:
-                                raise HTTPException(status_code=413, detail=str(exc)) from exc
-                        if resolved_type != content_type and filename:
-                            filename = image_filename_for_content_type(filename, resolved_type)
-                        content, content_type = compressed, resolved_type
-                        if source_dims:
-                            meta_dict = dict(dest_meta) if isinstance(dest_meta, dict) else {}
-                            meta_dict["width"] = source_dims[0]
-                            meta_dict["height"] = source_dims[1]
-                            dest_meta = meta_dict
+                    else:
+                        content = artifact_store.get(blob_key)
+                        if (
+                            stored.id in normalize_image_ids
+                            and content_type is not None
+                            and image_needs_compression(len(content), content_type)
+                        ):
+                            async with _get_image_compression_gate():
+                                (
+                                    content,
+                                    content_type,
+                                    filename,
+                                    dest_meta,
+                                ) = await _compress_copied_image(
+                                    content, content_type, filename, dest_meta
+                                )
                     new = file_store.create(
                         session_id=session_id,
                         filename=filename,
@@ -2672,7 +2711,7 @@ def register_resources_routes(
                         content_type=new.content_type,
                     )
                     copied.append(new)
-            except Exception as exc:
+            except BaseException as exc:
                 for new_id in created:
                     try:
                         file_store.delete(new_id, session_id=session_id)
@@ -2692,7 +2731,7 @@ def register_resources_routes(
                             new_id,
                             exc_info=True,
                         )
-                if isinstance(exc, HTTPException):
+                if not isinstance(exc, Exception) or isinstance(exc, HTTPException):
                     raise
                 raise OmnigentError(
                     "Failed to copy files into destination session",
