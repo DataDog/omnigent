@@ -17,7 +17,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/errors.py` | 25 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 25 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 320 | 48 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening/resume (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`) |
+| `omnigent/inner/acp_executor.py` | 320 | 49 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening/resume (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/inner/executor.py` | 10 | 0 | (reserved for I6) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
