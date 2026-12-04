@@ -359,22 +359,25 @@ def filter_runner_report_features(
     return out
 
 
+RUNNER_PRIVATE_KEYS: tuple[str, ...] = (
+    "_omnigent_acp_extensions",
+    "_omnigent_acp_initial_config_options",
+    "_omnigent_acp_resume_session_id",
+)
+
+
 def cache_runner_acp_settings(
     cache: dict[str, dict[str, Any]], session_id: str, body: Mapping[str, Any]
 ) -> None:
     """Remember server-supplied private ACP session keys for recovery turns."""
-    saved: dict[str, Any] = {}
-    for key in ("_omnigent_acp_extensions", "_omnigent_acp_initial_config_options"):
+    saved: dict[str, Any] = dict(cache.get(session_id) or {})
+    for key in RUNNER_PRIVATE_KEYS:
         if key in body:
             saved[key] = body[key]
     if saved:
         cache[session_id] = saved
 
 
-RUNNER_PRIVATE_KEYS: tuple[str, ...] = (
-    "_omnigent_acp_extensions",
-    "_omnigent_acp_initial_config_options",
-)
 ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
 
 
@@ -454,8 +457,8 @@ def sanitize_runner_acp_event(
 ) -> None:
     """Strip untrusted private ACP keys from an event, or cache trusted server ones."""
     if headers.get(ACP_SESSION_SETTINGS_HEADER) != "1":
-        body.pop("_omnigent_acp_extensions", None)
-        body.pop("_omnigent_acp_initial_config_options", None)
+        for key in RUNNER_PRIVATE_KEYS:
+            body.pop(key, None)
     else:
         cache_runner_acp_settings(cache, session_id, body)
 
@@ -934,6 +937,27 @@ patch_obs = apply_observation_patch
 def is_acp_elicitation(elicitation_id: object) -> bool:
     """Return True when *elicitation_id* belongs to an ACP form elicitation."""
     return str(elicitation_id or "").startswith("elicit_acp_")
+
+
+def runner_report_unavailable_payload(
+    cache: Mapping[str, Mapping[str, Any]],
+    session_id: str,
+    body: Mapping[str, Any],
+    detail: str,
+) -> dict[str, str]:
+    """Return fatal ``acp_extension_session_lost`` for opted sessions, else unavailable."""
+    is_opted = bool(body.get("_omnigent_acp_extensions")) or bool(
+        (cache.get(session_id) or {}).get("_omnigent_acp_extensions")
+    )
+    if is_opted:
+        return {
+            "error": "acp_extension_session_lost",
+            "detail": (
+                "ACP extension session recovery/resume was attempted, but the "
+                f"session report channel could not be restored: {detail}"
+            ),
+        }
+    return {"error": "acp_session_reports_unavailable", "detail": detail}
 
 
 report_res = acp_report_result

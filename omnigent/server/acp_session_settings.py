@@ -38,6 +38,7 @@ ACP_SESSION_SETTINGS_KEY = "_omnigent_acp_session_settings_v1"
 # Private runner-body keys stripped from client input and populated by the server.
 RUNNER_ACP_EXTENSIONS_KEY = "_omnigent_acp_extensions"
 RUNNER_ACP_INITIAL_CONFIG_OPTIONS_KEY = "_omnigent_acp_initial_config_options"
+RUNNER_ACP_RESUME_SESSION_ID_KEY = "_omnigent_acp_resume_session_id"
 _PRIVATE_ACP_KEY_PREFIX = "_omnigent_acp_"
 
 CONFIG_OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
@@ -376,6 +377,41 @@ async def _load_acp_session_settings(
     return raw if isinstance(raw, dict) else None
 
 
+async def _load_persisted_root_acp_session_id(
+    conversation_store: Any,
+    session_id: str,
+) -> str | None:
+    """Return the latest persisted root native ACP ``sessionId`` for *session_id*, if any."""
+    list_fn = getattr(conversation_store, "list_acp_session_associations", None)
+    if not callable(list_fn):
+        return None
+    try:
+        page = await asyncio.to_thread(list_fn, session_id)
+    except Exception:  # noqa: BLE001 — store may not have ACP reporting initialized
+        return None
+    items = getattr(page, "data", None)
+    if not isinstance(items, list):
+        return None
+    roots = [
+        item
+        for item in items
+        if isinstance(item, Mapping)
+        and item.get("parent_native_session_id") is None
+        and isinstance(item.get("native_session_id"), str)
+        and item["native_session_id"]
+    ]
+    if not roots:
+        return None
+    roots.sort(
+        key=lambda item: (
+            str(item.get("last_reported_at") or ""),
+            str(item.get("state_observed_at") or ""),
+            str(item.get("native_epoch") or ""),
+        )
+    )
+    return str(roots[-1]["native_session_id"])
+
+
 async def attach_runner_body_acp_settings(
     runner_body: dict[str, Any],
     conversation_store: ConversationStore,
@@ -386,9 +422,14 @@ async def attach_runner_body_acp_settings(
 
     strip_private_acp_keys(runner_body)
     raw = await _load_acp_session_settings(conversation_store, session_id)
-    private_keys = runner_body_private_keys(AcpSessionSettings.from_dict(raw))
+    settings = AcpSessionSettings.from_dict(raw)
+    private_keys = runner_body_private_keys(settings)
     if not private_keys:
         return None
+    if settings is not None and settings.is_opted:
+        resume_sid = await _load_persisted_root_acp_session_id(conversation_store, session_id)
+        if resume_sid is not None:
+            private_keys[RUNNER_ACP_RESUME_SESSION_ID_KEY] = resume_sid
     runner_body.update(private_keys)
     return {ACP_SESSION_SETTINGS_HEADER: "1"}
 
