@@ -15,7 +15,7 @@ import pytest
 
 from omnigent.inner import acp_executor as acp_executor_module
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete
+from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete, TurnLiveness
 
 # Hermetic stdio ACP agent driven by scenario name (arg 1).
 _FAKE_AGENT_SCRIPT = r"""
@@ -335,6 +335,7 @@ async def test_note_agent_activity_resets_idle_deadline_and_noop_outside_turn(
     # Still a safe no-op after the turn exits.
     ex.note_agent_activity()
 
+    assert any(isinstance(ev, TurnLiveness) for ev in events[:-1])
     assert isinstance(events[-1], TurnComplete)
     assert events[-1].response == "done"
 

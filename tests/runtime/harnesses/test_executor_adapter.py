@@ -1548,6 +1548,7 @@ class _RecordingTurnContext:
         """
         self.response_id = response_id
         self.emitted: list[Any] = []
+        self.liveness_calls = 0
 
     def emit(self, event: Any) -> None:
         """Record an emitted event.
@@ -1556,6 +1557,10 @@ class _RecordingTurnContext:
             :class:`OutputItemDoneEvent`).
         """
         self.emitted.append(event)
+
+    def note_liveness(self) -> None:
+        """Record a silent turn-liveness signal."""
+        self.liveness_calls += 1
 
 
 def test_translate_event_mcp_tool_call_request_emits_observed_with_bare_name() -> None:
@@ -2569,7 +2574,7 @@ def test_standard_acp_completion_output_presence_survives_adapter_translation(
         ACP_TOOL_CALL_SCOPE_METADATA_KEY,
         ACP_TOOL_OUTPUT_METADATA_KEY,
     )
-    from omnigent.inner.executor import ToolCallComplete, ToolCallRequest
+    from omnigent.inner.executor import ToolCallComplete, ToolCallRequest, TurnLiveness
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
     from omnigent.server.schemas import OutputItemDoneEvent
@@ -2612,17 +2617,16 @@ def test_standard_acp_completion_output_presence_survives_adapter_translation(
     adapter._translate_event(start_event, ctx)
 
     if initial_content is not None:
-        assert (
-            native_executor._handle_session_update(
-                {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": call_id,
-                    "status": "in_progress",
-                    "content": initial_content,
-                }
-            )
-            == []
+        interim_events = native_executor._handle_session_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "in_progress",
+                "content": initial_content,
+            }
         )
+        assert interim_events == [TurnLiveness()]
+        adapter._translate_event(interim_events[0], ctx)
 
     completed_events = native_executor._handle_session_update(
         {
@@ -3975,6 +3979,18 @@ def test_translate_event_emits_subagent_tool_call() -> None:
     assert json.loads(ev.arguments) == {"file_path": "mathutils.py"}
 
 
+def test_translate_event_turn_liveness_notes_liveness_without_emitting() -> None:
+    """``TurnLiveness`` resets the idle watchdog via ``ctx.note_liveness`` with no SSE emit."""
+    from omnigent.inner.executor import TurnLiveness
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    ctx = _RecordingTurnContext(response_id="resp_liveness")
+    adapter._translate_event(TurnLiveness(), ctx)  # type: ignore[arg-type]
+    assert ctx.liveness_calls == 1
+    assert ctx.emitted == []
+
+
 def test_interrupt_slice_covers_pi_rpc_session_close_reap_budget() -> None:
     """_INTERRUPT_SLICE_S must be >= _PiRpcSession.close()'s reap wait_for budget.
 
@@ -4430,3 +4446,178 @@ async def test_live_mcp_routes_reach_only_an_executor_that_reports_them() -> Non
             await client.post(reconnect_path, json={"name": "docs"}),
         ):
             assert (resp.status_code, resp.json()["error"]) == (404, "unsupported")
+
+
+_HEARTBEAT_ACP_AGENT_SCRIPT = r"""
+import json
+import sys
+import time
+
+MODE = sys.argv[1]
+PROMPT_MARKER = sys.argv[2] if len(sys.argv) > 2 else ""
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+
+    if method == "initialize":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"promptCapabilities": {"image": False}},
+                },
+            }
+        )
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "hb-session-1"}})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        if PROMPT_MARKER:
+            with open(PROMPT_MARKER, "w", encoding="utf-8") as marker_file:
+                marker_file.write("prompted")
+        if MODE == "silent":
+            time.sleep(30.0)
+            continue
+        for step in range(1, 9):
+            time.sleep(0.1)
+            meta = {"com.datadog.vitrine.heartbeat": {"elapsedMs": step * 100}}
+            if MODE == "in_progress_tool_update":
+                update = {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-hb-1",
+                    "status": "in_progress",
+                    "_meta": meta,
+                }
+            else:
+                update = {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": meta,
+                }
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": sid, "update": update},
+                }
+            )
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"""
+
+
+def _make_heartbeat_acp_adapter(
+    tmp_path: Path, mode: str, prompt_marker: Path | None = None
+) -> Any:
+    import shlex
+    import sys
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    agent_script = tmp_path / f"hb_acp_agent_{mode}.py"
+    agent_script.write_text(_HEARTBEAT_ACP_AGENT_SCRIPT)
+    argv = [sys.executable, str(agent_script), mode]
+    if prompt_marker is not None:
+        argv.append(str(prompt_marker))
+    cmd = shlex.join(argv)
+    return ExecutorAdapter(
+        executor_factory=lambda: AcpExecutor(
+            AcpAgentConfig(command=cmd, name="HeartbeatAcp", omnigent_mcp=False),
+            cwd=str(tmp_path),
+        )
+    )
+
+
+@pytest.mark.parametrize("mode", ["in_progress_tool_update", "session_info_update"])
+async def test_acp_heartbeat_frames_keep_turn_alive_past_idle_and_absolute_watchdog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """ACP heartbeat frames reset the idle watchdog and absolute ceiling with no SSE events."""
+    from omnigent.runtime.harnesses import _scaffold
+    from omnigent.server.schemas import CreateResponseRequest
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.35)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 0.55)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+
+    adapter = _make_heartbeat_acp_adapter(tmp_path, mode)
+    request = CreateResponseRequest(
+        model="acp-heartbeat-test",
+        input=[{"type": "message", "role": "user", "content": "run quietly"}],
+    )
+    event_queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext(
+        response_id=f"resp_hb_{mode}",
+        event_queue=event_queue,
+        cancelled=asyncio.Event(),
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        async with asyncio.timeout(10):
+            await adapter._guarded_run_turn(request, ctx)
+    finally:
+        await adapter.on_shutdown()
+    elapsed = loop.time() - started
+
+    assert elapsed > 0.65
+    # Heartbeats must emit no SSE or transcript events (only the end-of-stream None sentinel).
+    assert list(iter(event_queue.get_nowait, None)) == []
+    # After the turn ends, the liveness hook is detached and late calls are no-ops.
+    assert ctx._reset_idle_watchdog is None
+    ctx.note_liveness()
+    assert event_queue.empty()
+
+
+async def test_acp_silent_turn_still_reaped_by_idle_watchdog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ACP turn sending no frames at all is still reaped by the idle watchdog."""
+    from omnigent.runtime.harnesses import _scaffold
+    from omnigent.server.schemas import CreateResponseRequest
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.6)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 2.0)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+
+    prompt_marker = tmp_path / "silent_prompt_received.txt"
+    adapter = _make_heartbeat_acp_adapter(tmp_path, "silent", prompt_marker=prompt_marker)
+    request = CreateResponseRequest(
+        model="acp-silent-test",
+        input=[{"type": "message", "role": "user", "content": "hang"}],
+    )
+    event_queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext(
+        response_id="resp_acp_silent",
+        event_queue=event_queue,
+        cancelled=asyncio.Event(),
+    )
+    try:
+        async with asyncio.timeout(10):
+            with pytest.raises(RuntimeError, match="idle watchdog"):
+                await adapter._guarded_run_turn(request, ctx)
+    finally:
+        await adapter.on_shutdown()
+
+    assert prompt_marker.exists(), (
+        "Idle watchdog fired before fake ACP agent received session/prompt"
+    )
+    assert list(iter(event_queue.get_nowait, None)) == []
+    assert ctx._reset_idle_watchdog is None
+    ctx.note_liveness()
+    assert event_queue.empty()

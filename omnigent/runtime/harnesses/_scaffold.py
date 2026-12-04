@@ -831,6 +831,16 @@ class TurnContext:
             self._hold_idle_watchdog()
         self._event_queue.put_nowait(event)
 
+    def note_liveness(self) -> None:
+        """Record agent liveness without emitting an SSE or transcript event.
+
+        Resets the per-turn idle watchdog and extends its progress-aware
+        absolute ceiling while a guarded turn is in flight. Safe no-op once
+        the turn ends or when the idle watchdog is disabled.
+        """
+        if self._reset_idle_watchdog is not None:
+            self._reset_idle_watchdog()
+
     async def dispatch_tool(
         self,
         call_id: str,

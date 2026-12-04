@@ -61,6 +61,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     TurnCancelled,
     TurnComplete,
+    TurnLiveness,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
@@ -1949,6 +1950,8 @@ class ExecutorAdapter(HarnessApp):
                     arguments=_serialize_args(event.args),
                 )
             )
+        elif isinstance(event, TurnLiveness):
+            ctx.note_liveness()
         # ExecutorError handled by the caller (re-raises so the
         # scaffold can build a response.failed terminal event).
 

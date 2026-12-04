@@ -408,6 +408,15 @@ class SubAgentToolCall(ExecutorEvent):
 
 
 @dataclass
+class TurnLiveness(ExecutorEvent):
+    """Agent-reported turn liveness with no user-visible output.
+
+    Resets the harness idle watchdog and extends its progress-aware
+    absolute ceiling without emitting SSE or transcript events.
+    """
+
+
+@dataclass
 class TurnCancelled(ExecutorEvent):
     """The current assistant turn was cancelled before completion."""
 
