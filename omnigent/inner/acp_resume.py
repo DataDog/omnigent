@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from omnigent.inner import _proc
+from omnigent.inner import acp_config_options as _acp_cfg
 from omnigent.inner import acp_extension_relay as _acp_relay
 from omnigent.inner.acp_negotiation import AcpExtensionError, journal_extension_negotiation
 from omnigent.inner.executor import describe_exception
@@ -379,6 +380,7 @@ async def start_and_resume_session(
     )
     sleep_fn = getattr(executor, "_resume_sleep", sleep)
 
+    _acp_cfg.reset(executor)
     executor._resume_target = target
     executor._expected_resume_session_id = target.session_id
 
@@ -543,6 +545,7 @@ async def start_and_resume_session(
         if isinstance(resumed_result, dict):
             executor._note_config_options(resumed_result.get("configOptions"))
             executor._note_session_models(resumed_result.get("models"))
+        await _acp_cfg.after_session_new(executor, resumed_result)
         executor._initial_model = executor._active_model
         return session_id
     except AcpExtensionError:

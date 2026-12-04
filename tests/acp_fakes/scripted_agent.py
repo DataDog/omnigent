@@ -70,7 +70,13 @@ HAS_RESUME_CAP = "resume_capability" in SPEC
 RESUME_CAP = SPEC.get("resume_capability")
 RESUME_ERROR = SPEC.get("resume_error")
 RESUME_SESSION_ID = SPEC.get("resume_session_id")
+RESUME_RESULT = SPEC.get("resume_result")
 FAIL_BEFORE_RESUME_COUNT = int(SPEC.get("fail_before_resume_count", 0))
+ACTIVE_CONFIG_OPTIONS = (
+    list(RESUME_RESULT.get("configOptions", []))
+    if isinstance(RESUME_RESULT, dict) and isinstance(RESUME_RESULT.get("configOptions"), list)
+    else []
+)
 
 
 def send(obj):
@@ -244,6 +250,13 @@ for raw_line in sys.stdin:
                 sys.exit(1)
         if RESUME_ERROR is not None:
             send({"jsonrpc": "2.0", "id": mid, "error": RESUME_ERROR})
+        elif isinstance(RESUME_RESULT, dict):
+            active_sid = (
+                RESUME_RESULT.get("sessionId")
+                if isinstance(RESUME_RESULT.get("sessionId"), str)
+                else msg["params"]["sessionId"]
+            )
+            send({"jsonrpc": "2.0", "id": mid, "result": RESUME_RESULT})
         else:
             resumed_sid = (
                 RESUME_SESSION_ID
@@ -252,6 +265,17 @@ for raw_line in sys.stdin:
             )
             active_sid = resumed_sid
             send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": resumed_sid}})
+    elif method == "session/set_config_option":
+        config_id = msg.get("params", {}).get("configId")
+        value = msg.get("params", {}).get("value")
+        updated = []
+        for opt in ACTIVE_CONFIG_OPTIONS:
+            entry = dict(opt)
+            if entry.get("id") == config_id:
+                entry["currentValue"] = value
+            updated.append(entry)
+        ACTIVE_CONFIG_OPTIONS[:] = updated
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": updated}})
     elif method == "session/prompt":
         active_prompt_id = mid
         active_sid = msg["params"]["sessionId"]
@@ -352,6 +376,7 @@ def build_scripted_acp_command(
     resume_capability: Any = ...,
     resume_error: dict[str, Any] | None = None,
     resume_session_id: str | None = None,
+    resume_result: dict[str, Any] | None = None,
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
@@ -375,6 +400,8 @@ def build_scripted_acp_command(
         spec["resume_error"] = resume_error
     if resume_session_id is not None:
         spec["resume_session_id"] = resume_session_id
+    if resume_result is not None:
+        spec["resume_result"] = resume_result
     if fail_start_count > 0 or fail_before_resume_count > 0:
         spec["fail_state_path"] = str(tmp_path / f"scripted_fail_{name}.txt")
         spec["fail_start_count"] = fail_start_count
