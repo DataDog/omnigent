@@ -565,3 +565,171 @@ def test_copy_from_opted_acp_parent_enforces_non_opted_child_policy(
         DELIVERY_KEY: INLINE_DELIVERY,
         "content_type": "application/zip",
     }
+
+
+def test_copy_from_opted_acp_parent_honors_empty_filesystem_policy_on_file_capable_host(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Empty FilesystemAttachmentPolicy.extensions rejects opted-parent .zip on Claude Code."""
+    from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
+    from omnigent.inner.native_attachments import (
+        CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
+        CAP_FILESYSTEM_ATTACHMENTS,
+        FILESYSTEM_DELIVERY,
+        FilesystemAttachmentPolicy,
+    )
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(db_uri, artifact_store=artifact_store)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    agent_store.create(
+        agent_id=_AGENT_ID,
+        name="acp-copy-policy-agent",
+        bundle_location=f"{_AGENT_ID}/bundle",
+    )
+
+    opted_parent = conv_store.create_conversation(
+        title="opted acp parent",
+        agent_id=_AGENT_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/attach@1",)).to_dict(),
+    )
+    file_host_id = "11" * 16
+    claude_child = conv_store.create_conversation(
+        title="claude code child",
+        agent_id=_AGENT_ID,
+        parent_conversation_id=opted_parent.id,
+        host_id=file_host_id,
+        workspace=str(tmp_path),
+        labels=dict(CLAUDE_NATIVE_CODING_AGENT.presentation_labels),
+    )
+
+    host_entry = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=[CAP_FILESYSTEM_ATTACHMENTS, CAP_FILESYSTEM_ATTACHMENT_DELIVERY]
+        )
+    )
+
+    class _HostRegistry:
+        def get(self, host_id: str) -> Any:
+            return host_entry if host_id == file_host_id else None
+
+    app = FastAPI()
+    policy = FilesystemAttachmentPolicy(extensions=frozenset())
+    app.state.filesystem_attachment_policy = lambda: policy
+    app.include_router(
+        create_sessions_router(
+            conversation_store=conv_store,
+            agent_store=agent_store,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            host_registry=_HostRegistry(),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+
+    with TestClient(app) as client:
+        zip_up = client.post(
+            f"/v1/sessions/{opted_parent.id}/resources/files",
+            files={"file": ("fixture.zip", b"PK\x03\x04zip-bytes", "application/zip")},
+        )
+        assert zip_up.status_code == 201, zip_up.text
+        zip_id = zip_up.json()["id"]
+
+        # Empty extensions: destination policy refuses .zip even on a file-capable Claude host.
+        rejected = client.post(
+            f"/v1/sessions/{claude_child.id}/resources/files:copy",
+            json={"source_session_id": opted_parent.id, "file_ids": [zip_id]},
+        )
+        assert rejected.status_code == 415, rejected.text
+        assert file_store.list(session_id=claude_child.id, limit=10).data == []
+
+        # Sanity check: allowing .zip accepts the same host/child copy via filesystem delivery.
+        policy = FilesystemAttachmentPolicy(extensions=frozenset({".zip"}))
+        allowed = client.post(
+            f"/v1/sessions/{claude_child.id}/resources/files:copy",
+            json={"source_session_id": opted_parent.id, "file_ids": [zip_id]},
+        )
+        assert allowed.status_code == 200, allowed.text
+        copied_id = allowed.json()["mapping"][zip_id]["new_id"]
+        copied = file_store.get(copied_id, session_id=claude_child.id)
+        assert copied is not None
+        assert copied.source_metadata == {DELIVERY_KEY: FILESYSTEM_DELIVERY}
+
+
+def test_copy_from_opted_acp_parent_normalizes_large_image_for_non_opted_child(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    """Copying an uncompressed opted-ACP PNG to a non-opted child runs image compression."""
+    client, conv_store, file_store, artifact_store, opted_parent_id, plain_id = acp_upload_env
+
+    non_opted_child = conv_store.create_conversation(
+        title="non-opted image child",
+        agent_id=_AGENT_ID,
+        parent_conversation_id=opted_parent_id,
+    )
+    opted_child = conv_store.create_conversation(
+        title="opted image child",
+        agent_id=_AGENT_ID,
+        parent_conversation_id=opted_parent_id,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/attach@1",)).to_dict(),
+    )
+
+    large_png = _make_large_compressible_png()
+    assert image_needs_compression(len(large_png), "image/png")
+
+    parent_up = client.post(
+        f"/v1/sessions/{opted_parent_id}/resources/files",
+        files={"file": ("large.png", large_png, "image/png")},
+    )
+    assert parent_up.status_code == 201, parent_up.text
+    parent_id = parent_up.json()["id"]
+    parent_stored = file_store.get(parent_id, session_id=opted_parent_id)
+    assert parent_stored is not None
+    assert parent_stored.bytes == len(large_png)
+    assert parent_stored.content_type == "image/png"
+
+    # Reference: direct upload to a non-opted session compresses to budget-compliant output.
+    direct_up = client.post(
+        f"/v1/sessions/{plain_id}/resources/files",
+        files={"file": ("large.png", large_png, "image/png")},
+    )
+    assert direct_up.status_code == 201, direct_up.text
+    direct_stored = file_store.get(direct_up.json()["id"], session_id=plain_id)
+    assert direct_stored is not None
+    assert direct_stored.content_type is not None
+    assert not image_needs_compression(direct_stored.bytes, direct_stored.content_type)
+
+    # Copy to non-opted child must normalize identically to direct upload.
+    copy_non_opted = client.post(
+        f"/v1/sessions/{non_opted_child.id}/resources/files:copy",
+        json={"source_session_id": opted_parent_id, "file_ids": [parent_id]},
+    )
+    assert copy_non_opted.status_code == 200, copy_non_opted.text
+    mapped = copy_non_opted.json()["mapping"][parent_id]
+    copied = file_store.get(mapped["new_id"], session_id=non_opted_child.id)
+    assert copied is not None
+    assert copied.content_type == direct_stored.content_type
+    assert copied.filename == direct_stored.filename
+    assert copied.bytes == direct_stored.bytes
+    assert copied.bytes < len(large_png)
+    assert copied.content_type is not None
+    assert not image_needs_compression(copied.bytes, copied.content_type)
+    assert copied.source_metadata == direct_stored.source_metadata
+    assert mapped["content_type"] == direct_stored.content_type
+    assert mapped["filename"] == direct_stored.filename
+    assert len(artifact_store.get(copied.id)) == copied.bytes
+
+    # Copy to opted ACP child preserves original raw PNG bytes untouched.
+    copy_opted = client.post(
+        f"/v1/sessions/{opted_child.id}/resources/files:copy",
+        json={"source_session_id": opted_parent_id, "file_ids": [parent_id]},
+    )
+    assert copy_opted.status_code == 200, copy_opted.text
+    opted_copied = file_store.get(
+        copy_opted.json()["mapping"][parent_id]["new_id"], session_id=opted_child.id
+    )
+    assert opted_copied is not None
+    assert opted_copied.bytes == len(large_png)
+    assert opted_copied.content_type == "image/png"
+    assert artifact_store.get(opted_copied.id) == large_png
