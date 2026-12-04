@@ -3135,12 +3135,15 @@ def create_runner_app(
                 continue
 
             try:
-                result = await _ensure_acp_report_subscriber_once(
+                attempt_coro = _ensure_acp_report_subscriber_once(
                     session_id,
                     harness_client,
                     spawn_env,
                     harness_name,
                     expected_generation=expected_generation,
+                )
+                result = await _acp.within_deadline(  # acp-ext: session-settings
+                    deadline, attempt_coro
                 )
             except _AcpReportRecoveryPending as pending:
                 await _wait_for_recovery(pending.task)
@@ -3171,8 +3174,8 @@ def create_runner_app(
                 if expected_generation is not None:
                     raise
                 if generation_after != generation_before:
-                    harness_client = await process_manager.get_client(
-                        session_id, harness_name, env=dict(spawn_env)
+                    harness_client = await _acp.bounded_get_client(  # acp-ext: session-settings
+                        process_manager, session_id, harness_name, spawn_env, deadline
                     )
                     continue
                 raise
@@ -3192,8 +3195,8 @@ def create_runner_app(
             ):
                 return result
             if expected_generation is None and generation_after != generation_before:
-                harness_client = await process_manager.get_client(
-                    session_id, harness_name, env=dict(spawn_env)
+                harness_client = await _acp.bounded_get_client(  # acp-ext: session-settings
+                    process_manager, session_id, harness_name, spawn_env, deadline
                 )
                 continue
             raise RuntimeError("ACP report subscriber did not become capability-ready")
