@@ -889,13 +889,17 @@ _ACP_CANCEL_DRAIN_SECONDS = 1.5
 async def await_cancel_grace(
     target: asyncio.Task[Any],
     *,
+    cache: Mapping[str, Mapping[str, Any]],
+    session_id: str,
     harness: str | None,
     desynced: bool,
     timeout: float = _ACP_CANCEL_DRAIN_SECONDS,
 ) -> None:
-    """Wait briefly for an ACP turn task to unwind cleanly after session/cancel."""
+    """Wait briefly for an opted ACP turn task to unwind cleanly after session/cancel."""
+    is_opted = bool((cache.get(session_id) or {}).get("_omnigent_acp_extensions"))
     if (
-        desynced
+        not is_opted
+        or desynced
         or target.done()
         or not isinstance(harness, str)
         or (harness != "acp" and not harness.startswith("acp:"))
