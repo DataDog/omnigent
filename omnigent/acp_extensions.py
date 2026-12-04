@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
     from omnigent.onboarding.acp_auth import AcpAgentEntry
@@ -983,33 +983,49 @@ async def retry_report_subscriber_transport(
     """Retry transient transport errors during ACP report-subscriber readiness."""
     import httpx
 
-    generation_after = process_manager.get_session_report_subscriber_generation(session_id)
-    if expected_generation is not None and generation_after != expected_generation:
-        raise RuntimeError(
-            "ACP report recovery lost ownership of the replacement generation"
-        ) from exc
-    if expected_generation is None and generation_after != generation_before:
-        refreshed = await process_manager.get_client(session_id, harness_name, env=dict(spawn_env))
-        return attempt, refreshed
-    remaining = deadline - loop.time()
-    if attempt < len(delays) and remaining > 0:
+    def _raise_exhausted(err: BaseException) -> NoReturn:
+        if isinstance(err, httpx.HTTPError):
+            raise err
+        raise RuntimeError(f"ACP report subscriber transport failed after retries: {err}") from err
+
+    last_exc: BaseException = exc
+    while True:
+        generation_after = process_manager.get_session_report_subscriber_generation(session_id)
+        if expected_generation is not None and generation_after != expected_generation:
+            raise RuntimeError(
+                "ACP report recovery lost ownership of the replacement generation"
+            ) from last_exc
+        remaining = deadline - loop.time()
+        if attempt >= len(delays) or remaining <= 0:
+            _raise_exhausted(last_exc)
+        rotated = expected_generation is None and generation_after != generation_before
         _logger.warning(
             "Transient ACP report subscriber transport error for %s (attempt %d/%d); retrying: %s",
             session_id,
             attempt + 1,
             len(delays) + 1,
-            exc,
+            last_exc,
             extra={"session_id": session_id},
         )
-        await asyncio.sleep(min(delays[attempt], remaining))
-        if expected_generation is None:
-            harness_client = await process_manager.get_client(
-                session_id, harness_name, env=dict(spawn_env)
+        delay = delays[attempt]
+        attempt += 1
+        if not rotated:
+            await asyncio.sleep(min(delay, remaining))
+        if expected_generation is not None:
+            return attempt, harness_client
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            _raise_exhausted(TimeoutError("Timed out waiting for ACP report subscriber readiness"))
+        try:
+            refreshed = await asyncio.wait_for(
+                process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
+                timeout=remaining,
             )
-        return attempt + 1, harness_client
-    if isinstance(exc, httpx.HTTPError):
-        raise exc
-    raise RuntimeError(f"ACP report subscriber transport failed after retries: {exc}") from exc
+        except (httpx.TransportError, OSError, TimeoutError) as client_exc:
+            last_exc = client_exc
+            generation_before = generation_after
+            continue
+        return attempt, refreshed
 
 
 async def await_cancel_grace(
