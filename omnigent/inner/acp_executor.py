@@ -67,6 +67,7 @@ from omnigent.inner import _proc
 from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
+from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_model_options import (
@@ -4251,13 +4252,12 @@ class AcpExecutor(Executor):
             )
 
         try:
-            prompt_meta: dict[str, Any] = _acp_mtq.meta(  # acp-ext: midturn-queue
-                self, input_item_id
-            )
+            prompt_meta: dict[str, Any] = {_META_INPUT_ITEM_ID: input_item_id}
             if self._ext_policy is not None and self._ext_policy.grants:  # acp-ext: prompt-meta
                 from omnigent.acp_extensions import build_prompt_meta
 
                 prompt_meta = build_prompt_meta(prompt_meta, messages, self._ext_policy.grants)
+            prompt_meta = _acp_mtq.meta(self, input_item_id, prompt_meta)  # acp-ext: midturn-queue
             await self._send(
                 {
                     "jsonrpc": "2.0",

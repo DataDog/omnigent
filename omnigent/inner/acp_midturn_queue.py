@@ -432,10 +432,24 @@ class MidTurnMessageQueue:
             except Exception:
                 _logger.debug("ACP mid-turn consumption callback failed", exc_info=True)
 
-    def prompt_meta(self, input_item_id: str | None) -> dict[str, Any]:
-        """Build ``session/prompt._meta`` and clear stale per-turn pending entries."""
+    def prompt_meta(
+        self,
+        input_item_id: str | None,
+        base: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build ``session/prompt._meta`` and clear stale per-turn pending entries.
+
+        Always reserves ``<ns>/user_message`` for granted namespaces so client-supplied
+        ``acp_meta`` cannot inject or spoof the dedupe control key when ``input_item_id``
+        is missing or invalid.
+        """
         self._pending.clear()
-        result: dict[str, Any] = {_META_INPUT_ITEM_ID: input_item_id}
+        result: dict[str, Any] = (
+            dict(base) if base is not None else {_META_INPUT_ITEM_ID: input_item_id}
+        )
+        result.setdefault(_META_INPUT_ITEM_ID, input_item_id)
+        for grant in self._grants:
+            result.pop(f"{grant.namespace}/user_message", None)
         valid_id = _valid_message_id(input_item_id)
         if self._namespace is not None and valid_id is not None:
             result[f"{self._namespace}/user_message"] = {
@@ -481,12 +495,16 @@ async def enqueue(
     return await queue.enqueue(executor, content)
 
 
-def meta(executor: Any, input_item_id: str | None) -> dict[str, Any]:
-    """Return ``session/prompt._meta`` with optional mid-turn dedupe identity."""
+def meta(
+    executor: Any,
+    input_item_id: str | None,
+    base: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return ``session/prompt._meta`` with reserved mid-turn dedupe identity."""
     queue = _queue_for(executor)
     if queue is None:
-        return {_META_INPUT_ITEM_ID: input_item_id}
-    return queue.prompt_meta(input_item_id)
+        return dict(base) if base is not None else {_META_INPUT_ITEM_ID: input_item_id}
+    return queue.prompt_meta(input_item_id, base=base)
 
 
 __all__ = [

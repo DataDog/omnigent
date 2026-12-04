@@ -1104,3 +1104,100 @@ async def test_non_acp_executor_receives_unhashable_block_type_without_type_erro
         is EnqueueOutcome.REFUSED
     )
     assert port.sent == []
+
+
+async def test_prompt_meta_reserves_user_message_against_client_acp_meta(tmp_path: Path) -> None:
+    # 1. Unit check on MidTurnMessageQueue.prompt_meta with client-supplied acp_meta in base.
+    port = _FakePort(session_id="sess-reserve")
+    queue = MidTurnMessageQueue(port, (NamespaceGrant(_NS, (1,)),))  # type: ignore[arg-type]
+    queue.set_negotiation(
+        {_NS: {"offered": [1], "acked": 1, "features": [USER_MESSAGE_QUEUED_FEATURE]}}
+    )
+    base_with_spoof = {
+        _META_INPUT_ITEM_ID: None,
+        f"{_NS}/user_message": {"v": 1, "messageId": "spoofed"},
+        f"{_NS}/custom": "keep-me",
+    }
+    assert queue.prompt_meta(None, base=base_with_spoof) == {
+        _META_INPUT_ITEM_ID: None,
+        f"{_NS}/custom": "keep-me",
+    }
+    assert queue.prompt_meta("   ", base=base_with_spoof) == {
+        _META_INPUT_ITEM_ID: None,
+        f"{_NS}/custom": "keep-me",
+    }
+    assert queue.prompt_meta("item_server", base=base_with_spoof) == {
+        _META_INPUT_ITEM_ID: None,
+        f"{_NS}/custom": "keep-me",
+        f"{_NS}/user_message": {"v": 1, "messageId": "item_server"},
+    }
+
+    # 2. Real AcpExecutor.run_turn check combining build_prompt_meta and _acp_mtq.meta.
+    probe = tmp_path / "probe_reserve"
+    probe.mkdir(parents=True, exist_ok=True)
+    (probe / "release").write_text("1", encoding="utf-8")
+    script = _write_fake_agent(tmp_path)
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            name="demo-reserve",
+            command=f"{sys.executable} {script} live_release {probe}",
+            acp_extensions=(f"{_NS}@1",),
+            standard_subagents=False,
+        ),
+        cwd=str(tmp_path),
+    )
+    journal = SessionReportJournal(
+        "conv_reserve",
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / "journal_reserve",
+    )
+    journal.acquire_owner()
+    executor.enable_session_extensions(
+        requested=(f"{_NS}@1",),
+        observed=True,
+        report_features=(EXTENSION_RELAY_FEATURE,),
+    )
+    executor.set_session_report_sink(journal)
+    executor.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1", response_id="resp-1")
+
+    client_acp_meta = {
+        f"{_NS}/user_message": {"v": 1, "messageId": "spoofed-by-client"},
+        f"{_NS}/custom": "preserved",
+    }
+    try:
+        # Turn 1: missing input_item_id -> strips client <ns>/user_message, keeps <ns>/custom.
+        async for _ in executor.run_turn(
+            [{"role": "user", "content": "turn without id", "acp_meta": client_acp_meta}],
+            [],
+            "",
+        ):
+            pass
+
+        # Turn 2: valid input_item_id -> overrides client <ns>/user_message with server value.
+        async for _ in executor.run_turn(
+            [
+                {
+                    "role": "user",
+                    "content": "turn with id",
+                    "input_item_id": "item_server_2",
+                    "acp_meta": client_acp_meta,
+                }
+            ],
+            [],
+            "",
+        ):
+            pass
+    finally:
+        await executor.close()
+
+    prompt_rows = [json.loads(line) for line in (probe / "prompts.jsonl").read_text().splitlines()]
+    assert len(prompt_rows) == 2
+
+    turn1_meta = prompt_rows[0]["_meta"]
+    assert f"{_NS}/user_message" not in turn1_meta
+    assert turn1_meta[f"{_NS}/custom"] == "preserved"
+
+    turn2_meta = prompt_rows[1]["_meta"]
+    assert turn2_meta[f"{_NS}/user_message"] == {"v": 1, "messageId": "item_server_2"}
+    assert turn2_meta[f"{_NS}/custom"] == "preserved"
