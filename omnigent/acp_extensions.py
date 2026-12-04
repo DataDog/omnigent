@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
@@ -997,13 +997,141 @@ async def retry_report_subscriber_transport(
         return attempt, refreshed
 
 
+async def retry_subscriber_err(
+    exc: BaseException,
+    attempt: int,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Mapping[str, str],
+    process_manager: Any,
+    generation_before: str | None,
+    expected_generation: str | None,
+    harness_client: Any,
+) -> tuple[int, Any]:
+    """Compact runner hook delegating to ``retry_report_subscriber_transport``."""
+    return await retry_report_subscriber_transport(
+        exc,
+        attempt=attempt,
+        deadline=deadline,
+        loop=loop,
+        session_id=session_id,
+        harness_name=harness_name,
+        spawn_env=spawn_env,
+        process_manager=process_manager,
+        generation_before=generation_before,
+        expected_generation=expected_generation,
+        harness_client=harness_client,
+    )
+
+
+class SubscriberRetry:
+    """Bounded deadline/retry coordinator for runner ACP report-subscriber startup."""
+
+    def __init__(
+        self,
+        process_manager: Any,
+        session_id: str,
+        harness_name: str,
+        spawn_env: Mapping[str, str],
+        deadline: float,
+    ) -> None:
+        self._process_manager = process_manager
+        self._session_id = session_id
+        self._harness_name = harness_name
+        self._spawn_env = spawn_env
+        self._deadline = deadline
+        self._attempts = 0
+
+    async def run(self, awaitable: Awaitable[_DeadlineResultT]) -> _DeadlineResultT:
+        """Await *awaitable* bounded by this coordinator's monotonic deadline."""
+        return await within_deadline(self._deadline, awaitable)
+
+    async def get_client(self) -> Any:
+        """Reacquire the harness client bounded by this coordinator's deadline."""
+        return await bounded_get_client(
+            self._process_manager,
+            self._session_id,
+            self._harness_name,
+            self._spawn_env,
+            self._deadline,
+        )
+
+    async def retry(
+        self,
+        exc: BaseException,
+        generation_before: str | None,
+        expected_generation: str | None,
+        harness_client: Any,
+    ) -> Any:
+        """Retry a transient subscriber transport error and return the active client."""
+        self._attempts, client = await retry_report_subscriber_transport(
+            exc,
+            attempt=self._attempts,
+            deadline=self._deadline,
+            loop=asyncio.get_running_loop(),
+            session_id=self._session_id,
+            harness_name=self._harness_name,
+            spawn_env=self._spawn_env,
+            process_manager=self._process_manager,
+            generation_before=generation_before,
+            expected_generation=expected_generation,
+            harness_client=harness_client,
+        )
+        return client
+
+
+async def ensure_stream_report_subscriber(
+    manager: Any,
+    ensure_subscriber: Callable[[str, Any, Mapping[str, str], str], Awaitable[Any]],
+    session_id: str,
+    harness_name: str,
+    spawn_env: Any,
+    cache: Mapping[str, Mapping[str, Any]],
+    body: Mapping[str, Any],
+    format_detail: Callable[..., str],
+) -> tuple[Any, dict[str, Any] | None]:
+    """Reacquire harness client and report subscriber inside a live proxy stream.
+
+    Returns ``(client, None)`` on success or ``(None, error_dict)`` when
+    reacquisition or subscriber readiness fails so the stream can emit a
+    terminal ``response.failed`` SSE event instead of crashing the ASGI body.
+    """
+    import httpx
+
+    env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
+    try:
+        client = await manager.get_client(session_id, harness_name, env=spawn_env)
+        return await ensure_subscriber(session_id, client, env_map, harness_name), None
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        _logger.error(
+            "ACP session-report channel is unavailable during stream for %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        payload = runner_report_unavailable_payload(
+            cache,
+            session_id,
+            body,
+            format_detail(exc, context="ACP session reporting"),
+        )
+        return None, {
+            "code": payload["error"],
+            "message": payload["detail"],
+            "type": payload["error"],
+            "undelivered": True,
+        }
+
+
 async def await_cancel_grace(
     target: asyncio.Task[Any],
-    *,
     cache: Mapping[str, Mapping[str, Any]],
     session_id: str,
     harness: str | None,
-    desynced: bool,
+    desynced: bool = False,
+    *,
     timeout: float = _ACP_CANCEL_DRAIN_SECONDS,
 ) -> None:
     """Wait briefly for an opted ACP turn task to unwind cleanly after session/cancel."""
@@ -1017,6 +1145,9 @@ async def await_cancel_grace(
     ):
         return
     await asyncio.wait({target}, timeout=timeout)
+
+
+cancel_grace = await_cancel_grace
 
 
 report_res = acp_report_result
