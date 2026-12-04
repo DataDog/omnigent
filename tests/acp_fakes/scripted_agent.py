@@ -794,12 +794,11 @@ class _ScriptedAgentRuntime:
                 self._shutdown = True
                 self._state_cond.notify_all()
             self._turn_queue.put(None)
-            self._worker.join(timeout=1.0)
-            for thread in self._bg_threads:
-                thread.join(timeout=1.0)
-            still_running = self._worker.is_alive() or any(
-                thread.is_alive() for thread in self._bg_threads
-            )
+            join_deadline = time.monotonic() + 1.0
+            threads = (self._worker, *self._bg_threads)
+            for thread in threads:
+                thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
+            still_running = any(thread.is_alive() for thread in threads)
             lock_acquired = self._io_lock.acquire(timeout=0.5)
             if lock_acquired:
                 try:
