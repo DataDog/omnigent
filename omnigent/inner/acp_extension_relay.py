@@ -300,16 +300,18 @@ class ExtensionRelay:
 
 
 class AgentRequestRouter:
-    """Reader-side dispatcher composing ExtensionRelay and AcpElicitationBridge."""
+    """Reader-side dispatcher for ExtensionRelay, MidTurnMessageQueue, and AcpElicitationBridge."""
 
     def __init__(
         self,
         *,
         relay: ExtensionRelay | None = None,
         elicitation_bridge: Any | None = None,
+        midturn_queue: Any | None = None,
     ) -> None:
         self.relay = relay
         self.elicitation_bridge = elicitation_bridge
+        self.midturn_queue = midturn_queue
 
     async def dispatch(self, msg: dict[str, Any]) -> bool:
         """Dispatch an inbound agent request or notification; return True if claimed."""
@@ -317,6 +319,9 @@ class AgentRequestRouter:
             observe = getattr(self.elicitation_bridge, "observe_notification", None)
             if callable(observe):
                 observe(msg)
+        if self.midturn_queue is not None and self.midturn_queue.claims(msg):
+            self.midturn_queue.handle(msg)
+            return True
         if self.relay is not None and self.relay.claims(msg):
             await self.relay.handle(msg)
             return True
@@ -333,6 +338,10 @@ class AgentRequestRouter:
             reset_bridge = getattr(self.elicitation_bridge, "reset_epoch", None)
             if callable(reset_bridge):
                 reset_bridge()
+        if self.midturn_queue is not None:
+            reset_midturn = getattr(self.midturn_queue, "reset_epoch", None)
+            if callable(reset_midturn):
+                reset_midturn()
 
 
 def build_agent_request_router(
@@ -351,7 +360,13 @@ def build_agent_request_router(
             meta_namespaces=tuple(grant.namespace for grant in policy.grants),
             hold_absolute=True,
         )
-    return AgentRequestRouter(relay=ExtensionRelay(port, policy.grants), elicitation_bridge=bridge)
+    from omnigent.inner.acp_midturn_queue import MidTurnMessageQueue
+
+    return AgentRequestRouter(
+        relay=ExtensionRelay(port, policy.grants),
+        elicitation_bridge=bridge,
+        midturn_queue=MidTurnMessageQueue(port, policy.grants),
+    )
 
 
 def router_elicitation_bridge(router: AgentRequestRouter | None) -> Any:
