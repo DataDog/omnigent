@@ -66,7 +66,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
-from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
+from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_model_options import (
@@ -2472,6 +2472,7 @@ class AcpExecutor(Executor):
             from omnigent.inner.acp_negotiation import check_ack
 
             self._extension_negotiation = check_ack(result, self._ext_policy)
+            _acp_mtq.bind_negotiation(self)  # acp-ext: midturn-queue
         self._session_reports_negotiated = self._session_reports_enabled  # acp-ext: sink-decouple
         self._initialized = True
 
@@ -4250,7 +4251,9 @@ class AcpExecutor(Executor):
             )
 
         try:
-            prompt_meta: dict[str, Any] = {_META_INPUT_ITEM_ID: input_item_id}
+            prompt_meta: dict[str, Any] = _acp_mtq.meta(  # acp-ext: midturn-queue
+                self, input_item_id
+            )
             if self._ext_policy is not None and self._ext_policy.grants:  # acp-ext: prompt-meta
                 from omnigent.acp_extensions import build_prompt_meta
 
@@ -4476,6 +4479,14 @@ class AcpExecutor(Executor):
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
             return False
+
+    def supports_live_message_queue(self) -> bool:  # acp-ext: midturn-queue
+        return _acp_mtq.is_supported(self)
+
+    async def enqueue_session_message(  # acp-ext: midturn-queue
+        self, session_key: str, content: Any
+    ) -> bool | _acp_mtq.EnqueueOutcome:
+        return await _acp_mtq.enqueue(self, session_key, content)
 
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""

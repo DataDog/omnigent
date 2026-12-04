@@ -340,6 +340,7 @@ class MessageEvent(BaseModel):
         action_features = payload.pop("_omnigent_acp_action_features", None)
         acp_extensions = payload.pop("_omnigent_acp_extensions", None)  # acp-ext: session-settings
         acp_initial_config = payload.pop("_omnigent_acp_initial_config_options", None)
+        persisted_item_id = payload.pop("persisted_item_id", None)  # acp-ext: midturn-queue
         payload.pop("type", None)
         payload.pop("role", None)
         payload["input"] = payload.pop("content")
@@ -365,6 +366,8 @@ class MessageEvent(BaseModel):
             isinstance(k, str) and isinstance(v, str) for k, v in acp_initial_config.items()
         ):
             request._acp_initial_config_options = dict(acp_initial_config)
+        if isinstance(persisted_item_id, str) and persisted_item_id:
+            request._persisted_item_id = persisted_item_id
         return request
 
 

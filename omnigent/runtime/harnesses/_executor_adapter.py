@@ -27,6 +27,7 @@ from fastapi import Response
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
+from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
     ACP_TOOL_OUTPUT_METADATA_KEY,
@@ -1241,6 +1242,7 @@ class ExecutorAdapter(HarnessApp):
                         response_id=ctx.response_id,
                     ),
                     native_shell_authorization(injection.authorized_native_shell_command),
+                    _acp_mtq.midturn_delivery_scope(injection, ctx),  # acp-ext: midturn-queue
                 ):
                     log_input_event(
                         _logger, "native_input_steering_started", session_id=ctx.session_id
@@ -1249,7 +1251,7 @@ class ExecutorAdapter(HarnessApp):
                         accepted = await executor.enqueue_session_message(
                             self._session_key, content
                         )
-                        outcome = "executor_accepted" if accepted else "executor_refused"
+                        outcome = _acp_mtq.outcome_label(accepted)
                     except InjectionDeliveryAmbiguous:
                         # The harness may already hold the message; resending could duplicate it.
                         accepted, outcome = True, "executor_ambiguous"
@@ -1281,6 +1283,8 @@ class ExecutorAdapter(HarnessApp):
                     "(supports_live_message_queue=False?); LLM will "
                     "not see the steered message until the next turn"
                 )
+                continue
+            if _acp_mtq.is_deferred_ack(accepted):
                 continue
             # Echo injection_id so the runner drops the buffered copy and doesn't re-deliver it.
             injection_id = getattr(injection, "injection_id", None)
