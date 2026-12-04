@@ -268,6 +268,8 @@ class ErrorCode:
     ACP_SESSION_NOT_OBSERVED = "acp_session_not_observed"
     ACP_CONFIG_OPTION_UNKNOWN = "acp_config_option_unknown"
     ELICITATION_ALREADY_RESOLVED = "elicitation_already_resolved"
+    ATTACHMENT_TOO_LARGE = "attachment_too_large"
+    ACP_PROMPT_CAPABILITY_UNSUPPORTED = "acp_prompt_capability_unsupported"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -479,6 +481,8 @@ for _acp_code, _acp_status in (
     (ErrorCode.ACP_SESSION_NOT_OBSERVED, 400),
     (ErrorCode.ACP_CONFIG_OPTION_UNKNOWN, 422),
     (ErrorCode.ELICITATION_ALREADY_RESOLVED, 409),
+    (ErrorCode.ATTACHMENT_TOO_LARGE, 413),
+    (ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, 422),
 ):
     _CODE_TO_HTTP_STATUS[_acp_code] = _acp_status
     _CODE_TO_CATEGORY[_acp_code] = ErrorCategory.USER

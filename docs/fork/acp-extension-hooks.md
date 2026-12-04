@@ -18,7 +18,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/errors.py` | 25 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 25 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 320 | 50 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`) |
+| `omnigent/inner/acp_executor.py` | 320 | 56 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`), prompt capabilities and opted prompt block translation (`prompt-blocks`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/inner/executor.py` | 10 | 2 | `TextChunk.message_id` and `TextChunk.meta` additive defaults (`message-identity`) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
@@ -59,3 +59,4 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 - `omnigent/runtime/harnesses/report_barrier.py`
 - `omnigent/inner/acp_elicitation_bridge.py`
 - `omnigent/runner/acp_elicitation_ledger.py`
+- `omnigent/inner/acp_prompt_blocks.py`

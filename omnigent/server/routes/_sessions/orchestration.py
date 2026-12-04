@@ -7935,12 +7935,16 @@ async def _forward_event_to_runner(
             b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
         ]
         if _unresolved:
+            from omnigent.server.acp_session_settings import is_opted_acp_session
+
+            _preserve_acp = await is_opted_acp_session(conversation_store, session_id)
             try:
                 forwarded_data["content"] = _resolve_message_content(
                     forwarded_data["content"],
                     file_store,
                     artifact_store,
                     session_id=session_id,
+                    preserve_acp_metadata=_preserve_acp,
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",

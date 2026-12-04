@@ -1936,7 +1936,16 @@ def register_events_routes(
         # Set when this message sends a file outside the default extensions, which
         # the bound runtime must be able to deliver as a file.
         outgoing_needs_delivery_capability = False
-        if body.type in ("message", _SLASH_COMMAND_TYPE):
+        from omnigent.server.acp_session_settings import validate_opted_acp_event_content
+
+        if body.type in (
+            "message",
+            _SLASH_COMMAND_TYPE,
+        ) and await validate_opted_acp_event_content(
+            conversation_store, session_id, body.data.get("content"), file_store=file_store
+        ):
+            pass
+        elif body.type in ("message", _SLASH_COMMAND_TYPE):
             from omnigent.inner.native_attachments import (
                 DELIVERY_KEY,
                 inline_filesystem_attachment_name,

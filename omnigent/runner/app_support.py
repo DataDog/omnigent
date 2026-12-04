@@ -175,6 +175,7 @@ async def _resolve_forwarded_message_content(
     *,
     session_id: str,
     server_client: httpx.AsyncClient,
+    preserve_acp_metadata: bool = False,
 ) -> list[_JsonObject]:
     """Resolve server-uploaded ``file_id`` blocks inside the runner.
 
@@ -193,7 +194,10 @@ async def _resolve_forwarded_message_content(
         result = None
         if isinstance(block, dict) and has_unresolved_file_id(block):
             result = await resolve_file_id_block(
-                block, session_id=session_id, client=server_client
+                block,
+                session_id=session_id,
+                client=server_client,
+                preserve_acp_metadata=preserve_acp_metadata,
             )
         if result is None:
             resolved.append(block)
