@@ -3056,40 +3056,25 @@ async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_res
     payload: dict[str, Any],
 ) -> None:
     """Malformed HTTP 200 probe payloads fail closed on live opted entries, respawn dead."""
-    from types import SimpleNamespace
-
-    from omnigent.runtime.harnesses.process_manager import (
-        LiveModelSwitchProbeError,
-        _acp_startup_config,
-    )
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/model-switch-capabilities"):
             return httpx.Response(200, json=payload)
         return httpx.Response(404)
 
-    manager = object.__new__(HarnessProcessManager)
-    manager._entries = {}
-    manager._spawn_locks = {}
-    manager._acp_opted_sessions = {}
-    acp_cfg = {
-        "HARNESS_ACP_COMMAND": "fake-acp",
-        "HARNESS_ACP_MODEL": "model-a",
-    }
+    manager = HarnessProcessManager(tmp_parent=tmp_path)
+    manager._started = True
+    manager.instance_dir.mkdir(parents=True, exist_ok=True)
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
 
     # Live known-opted entry: malformed 200 raises LiveModelSwitchProbeError, no respawn.
-    live_sock = tmp_path / "live_malformed.sock"
-    live_sock.write_text("")
-    live_entry = _SubprocessEntry(
-        harness="acp",
-        proc=SimpleNamespace(returncode=None),  # type: ignore[arg-type]
-        socket_path=live_sock,
-        client=httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), base_url="http://harness.local"
-        ),
-        model="model-a",
-        acp_startup_config=_acp_startup_config(acp_cfg),
+    live_entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
+        acp_config=acp_cfg,
         acp_opted_session=True,
+        socket_name="conv-live.sock",
     )
     manager._entries["conv_live"] = live_entry
     close_live = AsyncMock()
@@ -3109,30 +3094,20 @@ async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_res
         await live_entry.client.aclose()
 
     # Dead known-opted entry (exited process): still respawns cleanly.
-    dead_sock = tmp_path / "dead_malformed.sock"
-    dead_sock.write_text("")
-    dead_entry = _SubprocessEntry(
-        harness="acp",
-        proc=SimpleNamespace(returncode=1),  # type: ignore[arg-type]
-        socket_path=dead_sock,
-        client=httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), base_url="http://harness.local"
-        ),
-        model="model-a",
-        acp_startup_config=_acp_startup_config(acp_cfg),
+    dead_entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
+        acp_config=acp_cfg,
         acp_opted_session=True,
+        returncode=1,
+        socket_name="conv-dead.sock",
     )
-    new_sock = tmp_path / "respawn_malformed.sock"
-    new_sock.write_text("")
-    new_entry = _SubprocessEntry(
-        harness="acp",
-        proc=SimpleNamespace(returncode=None),  # type: ignore[arg-type]
-        socket_path=new_sock,
-        client=httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), base_url="http://harness.local"
-        ),
+    new_entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
         model="model-b",
-        acp_startup_config=_acp_startup_config(acp_cfg),
+        acp_config=acp_cfg,
+        socket_name="conv-respawn.sock",
     )
     manager._entries["conv_dead"] = dead_entry
     close_dead = AsyncMock()
