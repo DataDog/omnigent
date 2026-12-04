@@ -96,7 +96,7 @@ class _MidTurnDeliveryContext:
     message_id: str | None
     injection_id: str | None
     on_consumed: Callable[[str], None] | None
-    has_non_text: bool = False
+    raw_injection: Any = None
 
 
 @dataclass
@@ -125,6 +125,16 @@ def _valid_message_id(value: object) -> str | None:
     return None
 
 
+def _is_valid_rfc3339_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or not value or ("T" not in value and "t" not in value):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
 def _has_non_text_blocks(raw_input: Any) -> bool:
     """Return True if *raw_input* contains any non-text content blocks or attachments."""
     if raw_input is None or isinstance(raw_input, str):
@@ -136,12 +146,12 @@ def _has_non_text_blocks(raw_input: Any) -> bool:
             continue
         if isinstance(item, Mapping):
             item_type = item.get("type")
-            if item_type == "message" and "content" in item:
+            if isinstance(item_type, str) and item_type == "message" and "content" in item:
                 if _has_non_text_blocks(item.get("content")):
                     return True
                 continue
             if item_type is not None:
-                if item_type not in _TEXT_BLOCK_TYPES:
+                if not isinstance(item_type, str) or item_type not in _TEXT_BLOCK_TYPES:
                     return True
                 continue
             if any(key in item for key in _NON_TEXT_BLOCK_KEYS) or not isinstance(
@@ -150,13 +160,22 @@ def _has_non_text_blocks(raw_input: Any) -> bool:
                 return True
             continue
         item_type = getattr(item, "type", None)
-        if item_type == "message" and hasattr(item, "content"):
+        if isinstance(item_type, str) and item_type == "message" and hasattr(item, "content"):
             if _has_non_text_blocks(getattr(item, "content", None)):
                 return True
             continue
-        if item_type not in _TEXT_BLOCK_TYPES:
+        if not isinstance(item_type, str) or item_type not in _TEXT_BLOCK_TYPES:
             return True
     return False
+
+
+def _injection_has_non_text(injection: Any) -> bool:
+    if injection is None:
+        return False
+    raw_input = getattr(injection, "input", None)
+    if raw_input is None:
+        raw_input = getattr(injection, "content", None)
+    return _has_non_text_blocks(raw_input)
 
 
 def _select_message_id(injection: Any) -> str | None:
@@ -176,10 +195,6 @@ def midturn_delivery_scope(injection: Any, ctx: Any) -> Iterator[None]:
     injection_id = (
         raw_injection_id if isinstance(raw_injection_id, str) and raw_injection_id else None
     )
-    raw_input = getattr(injection, "input", None)
-    if raw_input is None:
-        raw_input = getattr(injection, "content", None)
-    has_non_text = _has_non_text_blocks(raw_input)
 
     def _emit_consumed(inj_id: str) -> None:
         from omnigent.server.schemas import InjectionConsumedEvent
@@ -191,7 +206,7 @@ def midturn_delivery_scope(injection: Any, ctx: Any) -> Iterator[None]:
             message_id=message_id,
             injection_id=injection_id,
             on_consumed=_emit_consumed if injection_id is not None else None,
-            has_non_text=has_non_text,
+            raw_injection=injection,
         )
     )
     try:
@@ -220,7 +235,9 @@ def _extract_text_blocks(content: Any) -> list[dict[str, str]]:
         if not isinstance(item, Mapping):
             return []
         block_type = item.get("type")
-        if block_type is not None and block_type not in _TEXT_BLOCK_TYPES:
+        if block_type is not None and (
+            not isinstance(block_type, str) or block_type not in _TEXT_BLOCK_TYPES
+        ):
             return []
         text = item.get("text")
         if isinstance(text, str) and text.strip():
@@ -295,7 +312,7 @@ class MidTurnMessageQueue:
             return False
 
         delivery = _DELIVERY_CTX.get()
-        if delivery is not None and delivery.has_non_text:
+        if delivery is not None and _injection_has_non_text(delivery.raw_injection):
             return EnqueueOutcome.REFUSED
         blocks = _extract_text_blocks(content)
         if not blocks:
@@ -383,7 +400,7 @@ class MidTurnMessageQueue:
             _logger.debug("Ignoring ACP user_message_consumed with invalid messageId")
             return
         consumed_at = params.get("consumedAt")
-        if not isinstance(consumed_at, str) or not consumed_at.strip():
+        if not _is_valid_rfc3339_timestamp(consumed_at):
             _logger.debug(
                 "Ignoring ACP user_message_consumed with invalid consumedAt=%r", consumed_at
             )

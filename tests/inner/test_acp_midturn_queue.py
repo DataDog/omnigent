@@ -435,12 +435,48 @@ async def test_ack_validation_unknown_id_and_router_isolation(
                 "consumedAt": "   ",
             },
         },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "not-a-timestamp",
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00",
+            },
+        },
     ]
     with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_midturn_queue"):
         for bad in malformed_cases:
             assert await router.dispatch(bad) is True
     assert ctx.emitted == []
     assert port.activity_notes == 0
+
+    # Pending entry for item_ok must still be intact after malformed acks.
+    valid_ack = {
+        "jsonrpc": "2.0",
+        "method": f"_{_NS}/user_message_consumed",
+        "params": {
+            "v": 1,
+            "sessionId": "sess-val",
+            "messageId": "item_ok",
+            "consumedAt": "2026-12-04T19:00:00Z",
+        },
+    }
+    assert await router.dispatch(valid_ack) is True
+    assert [e.injection_id for e in ctx.emitted] == ["inj_ok"]
+    assert port.activity_notes == 1
+    ctx.emitted.clear()
 
     # Unsolicited consumed ack for an unknown messageId is ignored AND NOT recorded in
     # _consumed_ids, so a later enqueue for that same ID still sends on the wire as QUEUED.
@@ -456,7 +492,7 @@ async def test_ack_validation_unknown_id_and_router_isolation(
     }
     assert await router.dispatch(unknown_ack) is True
     assert ctx.emitted == []
-    assert port.activity_notes == 0
+    assert port.activity_notes == 1
 
     sent_before = len(port.sent)
     with midturn_delivery_scope(
@@ -907,3 +943,61 @@ async def test_adapter_mixed_text_and_image_declined_with_warning(
     assert not (probe / "queued.jsonl").exists()
     assert not any(isinstance(e, InjectionConsumedEvent) for e in events)
     assert "LLM will not see the steered message until the next turn" in caplog.text
+
+
+async def test_non_acp_executor_receives_unhashable_block_type_without_type_error() -> None:
+    received: list[Any] = []
+
+    class _NonAcpExecutor:
+        def preserves_message_content_blocks(self) -> bool:
+            return False
+
+        async def enqueue_session_message(self, _session_key: str, content: Any) -> bool:
+            received.append(content)
+            return True
+
+    msg = MessageEvent(
+        type="message",
+        role="user",
+        model="test-model",
+        content=[{"type": [], "text": "old text path"}],
+        injection_id="inj_non_acp",
+    )
+    req = msg.to_create_request()
+    executor = _NonAcpExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)  # type: ignore[arg-type,return-value]
+    ctx = TurnContext("resp_non_acp", asyncio.Queue(), asyncio.Event(), session_id="sess_non_acp")
+    emitted: list[Any] = []
+    orig_emit = ctx.emit
+    ctx.emit = lambda ev: (emitted.append(ev), orig_emit(ev))  # type: ignore[assignment]
+
+    watcher = asyncio.create_task(adapter._watch_injections(ctx, executor))  # type: ignore[arg-type]
+    try:
+        ctx._injection_queue.put_nowait(req)
+        ctx._injection_queue.put_nowait(None)
+        await asyncio.wait_for(watcher, timeout=5.0)
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+
+    assert received == ["old text path"]
+    assert [e.injection_id for e in emitted if isinstance(e, InjectionConsumedEvent)] == [
+        "inj_non_acp"
+    ]
+
+    # Negotiated ACP midturn queue also safely declines unhashable block types without TypeError.
+    port = _FakePort(session_id="sess-unhashable")
+    queue = MidTurnMessageQueue(port, (NamespaceGrant(_NS, (1,)),))  # type: ignore[arg-type]
+    queue.set_negotiation(
+        {_NS: {"offered": [1], "acked": 1, "features": [USER_MESSAGE_QUEUED_FEATURE]}}
+    )
+    fake_exec = _FakeExecutor()
+    with midturn_delivery_scope(req, _FakeCtx()):
+        assert await queue.enqueue(fake_exec, "old text path") is EnqueueOutcome.REFUSED
+    assert (
+        await queue.enqueue(fake_exec, [{"type": [], "text": "old text path"}])
+        is EnqueueOutcome.REFUSED
+    )
+    assert port.sent == []
