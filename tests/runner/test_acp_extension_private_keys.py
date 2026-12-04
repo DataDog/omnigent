@@ -838,3 +838,255 @@ async def test_runner_returns_503_on_live_model_switch_probe_error_without_forwa
         assert "detail" in payload
     assert getattr(manager, "acp_opted_sessions", {}).get("sess_probe_err") is True
     assert harness.posted_bodies == []
+
+
+class _FlakyCapabilitiesHarnessClient(_ReportingHarnessClient):
+    """Reporting harness client that can inject transient ReadErrors on /reports/capabilities."""
+
+    def __init__(self, sse_frames: list[str]) -> None:
+        super().__init__(sse_frames)
+        self.fail_next_capabilities = 0
+        self.injected_read_errors = 0
+        self.poll_parked = asyncio.Event()
+        self.release_poll = asyncio.Event()
+
+    async def get(
+        self, url: str, *, params: Mapping[str, Any] | None = None, timeout: Any = None
+    ) -> httpx.Response:
+        if url.endswith("/reports/capabilities") and self.fail_next_capabilities > 0:
+            self.fail_next_capabilities -= 1
+            self.injected_read_errors += 1
+            raise httpx.ReadError("stale keep-alive connection reset")
+        if url.endswith("/reports"):
+            self.poll_parked.set()
+            await self.release_poll.wait()
+        return await super().get(url, params=params, timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_refresh_retries_transient_read_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient httpx.ReadError in refresh_delivery_owner retries instead of failing fatally."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_refresh_retry"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+
+    refresh_calls = 0
+    original_refresh = AcpSessionReportSubscriber.refresh_delivery_owner
+
+    async def _counting_refresh(
+        self: AcpSessionReportSubscriber,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+    ) -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        await original_refresh(self, connection_admission_id, runtime_incarnation)
+
+    monkeypatch.setattr(AcpSessionReportSubscriber, "refresh_delivery_owner", _counting_refresh)
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            refresh_calls = 0
+
+            # Inject a transient httpx.ReadError on turn 2's refresh_delivery_owner call.
+            harness.fail_next_capabilities = 1
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 200, turn2.text
+            assert harness.injected_read_errors == 1
+            assert refresh_calls >= 2
+            assert len(harness.posted_bodies) == 2
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_refresh_exhausted_read_error_returns_fatal_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted transient retries on an opted session return acp_extension_session_lost."""
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_refresh_exhausted"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    refresh_calls = 0
+    original_refresh = AcpSessionReportSubscriber.refresh_delivery_owner
+
+    async def _counting_refresh(
+        self: AcpSessionReportSubscriber,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+    ) -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        await original_refresh(self, connection_admission_id, runtime_incarnation)
+
+    monkeypatch.setattr(AcpSessionReportSubscriber, "refresh_delivery_owner", _counting_refresh)
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            refresh_calls = 0
+
+            # Fail every attempt so the bounded retry budget (initial + 2 retries) exhausts.
+            harness.fail_next_capabilities = 10
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 503, turn2.text
+            payload = turn2.json()
+            assert payload["error"] == "acp_extension_session_lost"
+            assert "resume was attempted" in payload["detail"]
+            assert refresh_calls == 3
+            assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
