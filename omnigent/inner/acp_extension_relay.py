@@ -11,11 +11,12 @@ from :mod:`omnigent.acp_extensions`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.acp_extensions import (
     MAX_EXTENSION_SEQ,
@@ -298,7 +299,7 @@ class ExtensionRelay:
 
 
 class AgentRequestRouter:
-    """Reader-side dispatcher composing :class:`ExtensionRelay` and a reserved elicitation slot."""
+    """Reader-side dispatcher composing ExtensionRelay and AcpElicitationBridge."""
 
     def __init__(
         self,
@@ -311,6 +312,10 @@ class AgentRequestRouter:
 
     async def dispatch(self, msg: dict[str, Any]) -> bool:
         """Dispatch an inbound agent request or notification; return True if claimed."""
+        if self.elicitation_bridge is not None:
+            observe = getattr(self.elicitation_bridge, "observe_notification", None)
+            if callable(observe):
+                observe(msg)
         if self.relay is not None and self.relay.claims(msg):
             await self.relay.handle(msg)
             return True
@@ -323,6 +328,10 @@ class AgentRequestRouter:
         """Reset per-epoch state across installed handlers."""
         if self.relay is not None:
             self.relay.reset_epoch()
+        if self.elicitation_bridge is not None:
+            reset_bridge = getattr(self.elicitation_bridge, "reset_epoch", None)
+            if callable(reset_bridge):
+                reset_bridge()
 
 
 def build_agent_request_router(
@@ -332,7 +341,87 @@ def build_agent_request_router(
     """Build the reader-side router for opted sessions, or ``None`` for non-opted sessions."""
     if policy is None or not policy.grants:
         return None
-    return AgentRequestRouter(relay=ExtensionRelay(port, policy.grants), elicitation_bridge=None)
+    bridge: Any = None
+    if policy.form_elicitation:
+        from omnigent.inner.acp_elicitation_bridge import AcpElicitationBridge
+
+        bridge = AcpElicitationBridge(
+            port,
+            meta_namespaces=tuple(grant.namespace for grant in policy.grants),
+            hold_absolute=True,
+        )
+    return AgentRequestRouter(relay=ExtensionRelay(port, policy.grants), elicitation_bridge=bridge)
+
+
+def router_elicitation_bridge(router: AgentRequestRouter | None) -> Any:
+    """Return the elicitation bridge installed on *router*, or ``None``."""
+    return router.elicitation_bridge if router is not None else None
+
+
+async def cancel_router_elicitations(
+    router: AgentRequestRouter | None,
+    *,
+    reason: Literal["interrupted", "agent_gone"] = "interrupted",
+) -> None:
+    """Cancel all pending elicitations on *router* when a bridge is installed."""
+    bridge = router_elicitation_bridge(router)
+    if bridge is not None:
+        await bridge.cancel_all(reason=reason)
+
+
+def abandon_router_elicitations(router: AgentRequestRouter | None) -> None:
+    """Abandon pending elicitations on *router* on EOF/close without wire replies."""
+    bridge = router_elicitation_bridge(router)
+    if bridge is not None:
+        bridge.abandon_all()
+
+
+class ElicitationDeadlineTracker:
+    """Refreshes a turn idle deadline while elicitations are pending or newly settled."""
+
+    def __init__(self, bridge: Any) -> None:
+        self._bridge = bridge
+        self._seen_epoch: int = bridge.settle_epoch if bridge is not None else 0
+
+    def refresh(self, deadline: float, now: float, timeout_seconds: float) -> float:
+        if self._bridge is not None and (
+            self._bridge.pending or self._bridge.settle_epoch != self._seen_epoch
+        ):
+            self._seen_epoch = self._bridge.settle_epoch
+            return now + timeout_seconds
+        return deadline
+
+
+def elicitation_deadline_tracker(
+    router: AgentRequestRouter | None,
+) -> ElicitationDeadlineTracker:
+    """Build a deadline tracker bound to the elicitation bridge on *router*."""
+    return ElicitationDeadlineTracker(router_elicitation_bridge(router))
+
+
+async def drain_abnormal_exit(executor: Any, started_at: float, timeout_seconds: float) -> None:
+    """Drain abnormal-exit elicitations within the remaining drain budget."""
+    loop = asyncio.get_running_loop()
+    drain_deadline = started_at + timeout_seconds
+    router = getattr(executor, "_agent_request_router", None)
+    if getattr(executor, "_proc", None) is not None and drain_deadline <= loop.time():
+        abandon_router_elicitations(router)
+        await executor._abort_stuck_transport()
+    bridge_timeout = (
+        max(0.0, drain_deadline - loop.time())
+        if getattr(executor, "_proc", None) is not None
+        else timeout_seconds
+    )
+    try:
+        await asyncio.wait_for(executor._on_turn_abnormal_exit(), timeout=bridge_timeout)
+    except TimeoutError:
+        _logger.warning(
+            "acp[%s] abnormal-exit elicitation drain timed out after %.2fs; closing transport",
+            executor._config.name,
+            timeout_seconds,
+        )
+        abandon_router_elicitations(router)
+        await executor._abort_stuck_transport()
 
 
 def is_opted(policy: SessionExtensionPolicy | None) -> bool:
@@ -394,9 +483,14 @@ __all__ = [
     "MAX_SEQ",
     "SLOT_RE",
     "AgentRequestRouter",
+    "ElicitationDeadlineTracker",
     "ExtensionRelay",
+    "abandon_router_elicitations",
     "build_agent_request_router",
+    "cancel_router_elicitations",
     "delivery_error_code",
+    "drain_abnormal_exit",
+    "elicitation_deadline_tracker",
     "get_relay_journal_bytes_total",
     "is_opted",
     "merge_extension_observation",
@@ -404,5 +498,6 @@ __all__ = [
     "record_relay_journal_bytes",
     "report_failure_executor_error",
     "reset_router",
+    "router_elicitation_bridge",
     "store_key",
 ]

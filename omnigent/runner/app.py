@@ -1603,6 +1603,7 @@ def create_runner_app(
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
     import omnigent.acp_extensions as _acp  # acp-ext: session-settings
+    import omnigent.runner.acp_elicitation_ledger as _acp_ledger  # acp-ext: elicitation-ledger
 
     _acp_cfg: dict[str, dict[str, Any]] = {}
     _author_attribution_sessions: set[str] = set()
@@ -1668,6 +1669,7 @@ def create_runner_app(
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
+    _acp_elicit = _acp_ledger.install(app, _session_event_queues)
     app.state.session_event_queues = _session_event_queues
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
@@ -1844,6 +1846,7 @@ def create_runner_app(
 
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
         event_body = cast(_JsonObject, event)
+        _acp_elicit.observe(session_id, event_body)
         if not str(event_body.get("type", "")).startswith("session."):
             _last_event_published_at[0] = time.monotonic()
         queue = _session_event_queues.get(session_id)
@@ -11136,6 +11139,7 @@ def create_runner_app(
         # The new connection may reach an older server; it must accept inferred status anew.
         _server_accepts_inferred_status = False
         recreated_prompts = pending_approvals.notify_server_reconnect()
+        recreated_prompts += _acp_elicit.republish(_publish_event)
         if recreated_prompts:
             _logger.info(
                 "Recreating %d pending approval or elicitation request(s) after reconnect",
