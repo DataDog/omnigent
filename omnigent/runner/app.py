@@ -10065,6 +10065,10 @@ def create_runner_app(
                         _raw_content,
                         session_id=conversation_id,
                         server_client=server_client,
+                        preserve_acp_metadata=bool(
+                            message_body.get("_omnigent_acp_extensions")
+                            or _acp.is_opted_runner_session(_acp_cfg, conversation_id)
+                        ),
                     )
 
                 if conversation_id in _active_turns:

@@ -67,6 +67,7 @@ from omnigent.inner import _acp_usage, _proc
 from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
+from omnigent.inner import acp_prompt_blocks as _acp_prompt  # acp-ext: prompt-blocks
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
@@ -642,6 +643,7 @@ class AcpExecutor(Executor):
         ) = None
         self._session_action_failure_handler: Callable[[], Awaitable[None]] | None = None
         self._initialized: bool = False
+        self._prompt_capabilities = _acp_prompt.AcpPromptCapabilities()  # acp-ext: prompt-blocks
         self._image_supported: bool = False
         # One-way latch per subprocess: set after a successful ACP
         # ``authenticate``; reset on restart so a fresh process re-auths.
@@ -860,6 +862,7 @@ class AcpExecutor(Executor):
         self._initialized = False
         self._session_reports_negotiated = False
         self._report_prompt_started = False
+        self._prompt_capabilities = _acp_prompt.AcpPromptCapabilities()  # acp-ext: prompt-blocks
         self._image_supported = False
         self._authenticated = False
         self._auth_advertisement = {}
@@ -2456,13 +2459,10 @@ class AcpExecutor(Executor):
             self._warn_initialize_failed(str(message))
             raise RuntimeError(f"ACP initialize failed: {message}")
         result = resp.get("result") or {}
-        agent_capabilities = result.get("agentCapabilities") if isinstance(result, dict) else None
-        prompt_caps = (
-            agent_capabilities.get("promptCapabilities", {})
-            if isinstance(agent_capabilities, dict)
-            else {}
-        )
-        self._image_supported = bool(prompt_caps.get("image"))
+        self._prompt_capabilities = _acp_prompt.parse_prompt_capabilities(
+            result
+        )  # acp-ext: prompt-blocks
+        self._image_supported = self._prompt_capabilities.image
         # Stash the advertised auth methods but do NOT authenticate here:
         # sending an unsolicited ``authenticate`` would change the handshake
         # for every agent that advertises methods informationally (or is
@@ -3921,6 +3921,10 @@ class AcpExecutor(Executor):
             elif stale.get("id") is not None and stale.get("method"):
                 await self._respond_to_agent_request(stale)
 
+    def preserves_message_content_blocks(self) -> bool:  # acp-ext: prompt-blocks
+        """Preserve attachment and resource_link blocks on opted ACP sessions."""
+        return bool(self._ext_policy and self._ext_policy.grants)
+
     async def run_turn(
         self,
         messages: list[Message],
@@ -4013,50 +4017,75 @@ class AcpExecutor(Executor):
         # flips so we know whether to replay history into this turn.
         fresh_session = not self._system_prompt_sent
 
-        user_text = ""
-        image_blocks: list[_AcpJsonObject] = []
-        latest_user_idx: int | None = None
         candidate_id = messages[-1].get("input_item_id") if messages else None
         input_item_id = candidate_id if isinstance(candidate_id, str) else None
-        for idx in range(len(messages) - 1, -1, -1):
-            msg = messages[idx]
-            role = msg.get("role", "") if isinstance(msg, dict) else ""
-            if role == "user":
-                latest_user_idx = idx
-                content = msg.get("content", "") if isinstance(msg, dict) else ""
-                if isinstance(content, str):
-                    user_text = content
-                elif isinstance(content, list):
-                    if self._image_supported:
-                        image_blocks = self._image_blocks_from_content(content)
-                    user_text = self._text_from_blocks(
-                        content, emit_image_marker=not self._image_supported
-                    )
-                break
+        if self._ext_policy and self._ext_policy.grants:  # acp-ext: prompt-blocks
+            try:
+                prompt_blocks = _acp_prompt.build_opted_acp_turn_prompt(
+                    messages,
+                    capabilities=self._prompt_capabilities,
+                    fresh_session=fresh_session,
+                    system_prompt=system_prompt,
+                    inject_system_prompt=self._config.inject_system_prompt,
+                    history_prefix_fn=self._history_prefix,
+                )
+            except _acp_prompt.AcpPromptBlockError as exc:
+                yield ExecutorError(
+                    message=str(exc),
+                    code=exc.code,
+                    remediation=exc.remediation,
+                    retryable=False,
+                    preserve_session=True,
+                    undelivered=True,
+                )
+                return
+            if fresh_session:
+                self._system_prompt_sent = True
+        else:
+            user_text = ""
+            image_blocks: list[_AcpJsonObject] = []
+            latest_user_idx: int | None = None
+            for idx in range(len(messages) - 1, -1, -1):
+                msg = messages[idx]
+                role = msg.get("role", "") if isinstance(msg, dict) else ""
+                if role == "user":
+                    latest_user_idx = idx
+                    content = msg.get("content", "") if isinstance(msg, dict) else ""
+                    if isinstance(content, str):
+                        user_text = content
+                    elif isinstance(content, list):
+                        if self._image_supported:
+                            image_blocks = self._image_blocks_from_content(content)
+                        user_text = self._text_from_blocks(
+                            content, emit_image_marker=not self._image_supported
+                        )
+                    break
 
-        # On a fresh session, replay prior conversation so a subprocess restart
-        # (after the agent process exits) or a session reset doesn't drop the
-        # thread. A ``/model`` switch no longer respawns — it reconfigures the
-        # live session (see ``_apply_model_override``) — so it never reaches here.
-        if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
-            history_prefix = self._history_prefix(messages[:latest_user_idx])
-            user_text = f"{history_prefix}\n\nuser: {user_text}" if user_text else history_prefix
+            # On a fresh session, replay prior conversation so a subprocess restart
+            # (after the agent process exits) or a session reset doesn't drop the
+            # thread. A ``/model`` switch no longer respawns — it reconfigures the
+            # live session (see ``_apply_model_override``) — so it never reaches here.
+            if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
+                history_prefix = self._history_prefix(messages[:latest_user_idx])
+                user_text = (
+                    f"{history_prefix}\n\nuser: {user_text}" if user_text else history_prefix
+                )
 
-        # ACP has no system-prompt field. When inject_system_prompt is enabled
-        # (the default), fold the Omnigent system prompt into the first turn so
-        # the agent's model sees the spec instructions. When disabled (e.g. for
-        # Pi forks like omp that fully own their own system prompt), skip the
-        # injection to avoid prepending text that confuses the agent's internal
-        # Claude model into emitting XML tool-call fragments (#4917).
-        if fresh_session:
-            if system_prompt and self._config.inject_system_prompt:
-                user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
-            self._system_prompt_sent = True
+            # ACP has no system-prompt field. When inject_system_prompt is enabled
+            # (the default), fold the Omnigent system prompt into the first turn so
+            # the agent's model sees the spec instructions. When disabled (e.g. for
+            # Pi forks like omp that fully own their own system prompt), skip the
+            # injection to avoid prepending text that confuses the agent's internal
+            # Claude model into emitting XML tool-call fragments (#4917).
+            if fresh_session:
+                if system_prompt and self._config.inject_system_prompt:
+                    user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
+                self._system_prompt_sent = True
 
-        prompt_blocks: list[_AcpJsonObject] = []
-        if user_text or not image_blocks:
-            prompt_blocks.append({"type": "text", "text": user_text})
-        prompt_blocks.extend(image_blocks)
+            prompt_blocks = []
+            if user_text or not image_blocks:
+                prompt_blocks.append({"type": "text", "text": user_text})
+            prompt_blocks.extend(image_blocks)
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()
