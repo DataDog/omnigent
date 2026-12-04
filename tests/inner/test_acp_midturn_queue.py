@@ -485,6 +485,36 @@ async def test_ack_validation_unknown_id_and_router_isolation(
                 "consumedAt": "2026-12-04T19:00:00+0000",
             },
         },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00+00:60",
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00-01:99",
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04t19:00:00Z",
+            },
+        },
     ]
     with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_midturn_queue"):
         for bad in malformed_cases:
@@ -532,6 +562,20 @@ async def test_ack_validation_unknown_id_and_router_isolation(
     assert outcome is EnqueueOutcome.QUEUED
     assert len(port.sent) == sent_before + 1
     assert port.sent[-1]["params"]["messageId"] == "item_unknown"
+
+    # A valid non-UTC RFC 3339 offset is accepted and emits consumption.
+    non_utc_ack = {
+        "jsonrpc": "2.0",
+        "method": f"_{_NS}/user_message_consumed",
+        "params": {
+            "v": 1,
+            "sessionId": "sess-val",
+            "messageId": "item_unknown",
+            "consumedAt": "2026-12-04T19:00:00-07:00",
+        },
+    }
+    assert await router.dispatch(non_utc_ack) is True
+    assert [e.injection_id for e in ctx.emitted] == ["inj_later"]
 
 
 async def test_pending_duplicate_message_id_does_not_resend_and_emits_all_callbacks() -> None:
