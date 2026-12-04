@@ -13,10 +13,10 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 if TYPE_CHECKING:
     from omnigent.onboarding.acp_auth import AcpAgentEntry
@@ -963,6 +963,53 @@ def runner_report_unavailable_payload(
 
 _ACP_CANCEL_DRAIN_SECONDS = 1.5
 _REPORT_TRANSPORT_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.15)
+_DeadlineResultT = TypeVar("_DeadlineResultT")
+
+
+async def within_deadline(
+    deadline: float,
+    awaitable: Awaitable[_DeadlineResultT],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+    as_runtime_error: bool = False,
+) -> _DeadlineResultT:
+    """Await *awaitable* in the current task, failing closed once *deadline* passes."""
+    active_loop = loop or asyncio.get_running_loop()
+    err_type: type[Exception] = RuntimeError if as_runtime_error else TimeoutError
+    if active_loop.time() >= deadline:
+        if hasattr(awaitable, "close"):
+            awaitable.close()  # type: ignore[union-attr]
+        raise err_type("Timed out waiting for ACP report subscriber readiness")
+    timeout_cm = asyncio.timeout_at(deadline)
+    try:
+        async with timeout_cm:
+            result = await awaitable
+    except TimeoutError as exc:
+        if timeout_cm.expired():
+            raise err_type("Timed out waiting for ACP report subscriber readiness") from exc
+        raise
+    if active_loop.time() >= deadline:
+        raise err_type("Timed out waiting for ACP report subscriber readiness")
+    return result
+
+
+async def bounded_get_client(
+    process_manager: Any,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Mapping[str, str],
+    deadline: float,
+) -> Any:
+    """Reacquire a harness client within the ACP report readiness deadline."""
+    loop = asyncio.get_running_loop()
+    if loop.time() >= deadline:
+        raise RuntimeError("Timed out waiting for ACP report subscriber readiness")
+    return await within_deadline(
+        deadline,
+        process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
+        loop=loop,
+        as_runtime_error=True,
+    )
 
 
 async def retry_report_subscriber_transport(
@@ -1013,13 +1060,13 @@ async def retry_report_subscriber_transport(
             await asyncio.sleep(min(delay, remaining))
         if expected_generation is not None:
             return attempt, harness_client
-        remaining = deadline - loop.time()
-        if remaining <= 0:
+        if loop.time() >= deadline:
             _raise_exhausted(TimeoutError("Timed out waiting for ACP report subscriber readiness"))
         try:
-            refreshed = await asyncio.wait_for(
+            refreshed = await within_deadline(
+                deadline,
                 process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
-                timeout=remaining,
+                loop=loop,
             )
         except (httpx.TransportError, OSError, TimeoutError) as client_exc:
             last_exc = client_exc

@@ -841,22 +841,33 @@ async def test_runner_returns_503_on_live_model_switch_probe_error_without_forwa
 
 
 class _FlakyCapabilitiesHarnessClient(_ReportingHarnessClient):
-    """Reporting harness client that can inject transient ReadErrors on /reports/capabilities."""
+    """Reporting harness client that can inject ReadErrors or delays on /reports/capabilities."""
 
     def __init__(self, sse_frames: list[str]) -> None:
         super().__init__(sse_frames)
         self.fail_next_capabilities = 0
+        self.delay_next_capabilities_s = 0.0
         self.injected_read_errors = 0
+        self.capabilities_cancelled = False
         self.poll_parked = asyncio.Event()
         self.release_poll = asyncio.Event()
 
     async def get(
         self, url: str, *, params: Mapping[str, Any] | None = None, timeout: Any = None
     ) -> httpx.Response:
-        if url.endswith("/reports/capabilities") and self.fail_next_capabilities > 0:
-            self.fail_next_capabilities -= 1
-            self.injected_read_errors += 1
-            raise httpx.ReadError("stale keep-alive connection reset")
+        if url.endswith("/reports/capabilities"):
+            if self.fail_next_capabilities > 0:
+                self.fail_next_capabilities -= 1
+                self.injected_read_errors += 1
+                raise httpx.ReadError("stale keep-alive connection reset")
+            if self.delay_next_capabilities_s > 0:
+                delay_s = self.delay_next_capabilities_s
+                self.delay_next_capabilities_s = 0.0
+                try:
+                    await asyncio.sleep(delay_s)
+                except asyncio.CancelledError:
+                    self.capabilities_cancelled = True
+                    raise
         if url.endswith("/reports"):
             self.poll_parked.set()
             await self.release_poll.wait()
@@ -1479,3 +1490,200 @@ async def test_retry_report_subscriber_transport_bounds_get_client_by_deadline()
             delays=(0.1, 0.1),
         )
     assert pm_expired.get_client_calls == 0
+
+
+def _set_report_recovery_wait_seconds(app: Any, seconds: float) -> None:
+    """Lower create_runner_app's local _ACP_REPORT_RECOVERY_WAIT_SECONDS cell for fast tests."""
+    seen: set[int] = set()
+    stack: list[Any] = [route.endpoint for route in app.routes if hasattr(route, "endpoint")]
+    found = 0
+    while stack:
+        fn = stack.pop()
+        if not callable(fn) or id(fn) in seen:
+            continue
+        seen.add(id(fn))
+        closure = getattr(fn, "__closure__", None)
+        code = getattr(fn, "__code__", None)
+        if not closure or not code:
+            continue
+        for name, cell in zip(code.co_freevars, closure, strict=True):
+            if name == "_ACP_REPORT_RECOVERY_WAIT_SECONDS":
+                cell.cell_contents = seconds
+                found += 1
+            else:
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                if callable(value):
+                    stack.append(value)
+    assert found >= 1, "_ACP_REPORT_RECOVERY_WAIT_SECONDS closure cell not found"
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fatal_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry whose /reports/capabilities exceeds the readiness deadline returns 503 fatal."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    _set_report_recovery_wait_seconds(app, 0.2)
+    session_id = "sess_retry_deadline_exceeded"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            # Attempt 1 fails with ReadError; retry's /reports/capabilities delays 400ms (> 200ms).
+            harness.fail_next_capabilities = 1
+            harness.delay_next_capabilities_s = 0.4
+            started = asyncio.get_running_loop().time()
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            elapsed = asyncio.get_running_loop().time() - started
+            assert turn2.status_code == 503, turn2.text
+            payload = turn2.json()
+            assert payload["error"] == "acp_extension_session_lost", payload
+            assert "resume" in payload["detail"].lower(), payload
+            assert harness.injected_read_errors == 1
+            assert harness.capabilities_cancelled is True
+            assert len(harness.posted_bodies) == 1
+            assert elapsed < 0.38
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_within_deadline_preserves_task_identity_and_rejects_late_success() -> None:
+    """within_deadline keeps caller task identity, inner timeouts, and rejects late success."""
+    from omnigent.acp_extensions import bounded_get_client, within_deadline
+
+    caller_task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+
+    async def _check_task() -> asyncio.Task[Any] | None:
+        return asyncio.current_task()
+
+    seen_task = await within_deadline(loop.time() + 1.0, _check_task(), loop=loop)
+    assert seen_task is caller_task
+
+    # Inner TimeoutError before deadline propagates unchanged (cm.expired() is False).
+    async def _inner_timeout() -> None:
+        raise TimeoutError("inner connect timeout")
+
+    with pytest.raises(TimeoutError, match="inner connect timeout"):
+        await within_deadline(loop.time() + 1.0, _inner_timeout(), loop=loop)
+
+    # Late success where clock passes deadline during await is rejected instead of accepted.
+    future_deadline = loop.time() + 5.0
+
+    class _AdvancingLoop:
+        def __init__(self, target_deadline: float) -> None:
+            self._deadline = target_deadline
+            self.calls = 0
+
+        def time(self) -> float:
+            self.calls += 1
+            return self._deadline - 1.0 if self.calls == 1 else self._deadline + 1.0
+
+    async def _late_return() -> str:
+        return "late-ok"
+
+    advancing = _AdvancingLoop(future_deadline)
+    with pytest.raises(
+        TimeoutError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await within_deadline(
+            future_deadline,
+            _late_return(),
+            loop=advancing,  # type: ignore[arg-type]
+        )
+
+    # bounded_get_client raises RuntimeError when deadline expired without calling get_client.
+    class _CountingPM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_client(self, _sid: str, _harness: str, *, env: dict[str, str]) -> object:
+            del env
+            self.calls += 1
+            return "client"
+
+    pm = _CountingPM()
+    with pytest.raises(
+        RuntimeError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await bounded_get_client(pm, "sess_1", "acp:demo", {}, loop.time() - 0.01)
+    assert pm.calls == 0
