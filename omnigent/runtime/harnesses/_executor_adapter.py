@@ -28,6 +28,7 @@ from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
+from omnigent.inner import acp_resume as _acp_resume
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
     ACP_TOOL_OUTPUT_METADATA_KEY,
@@ -239,10 +240,7 @@ class ExecutorAdapter(HarnessApp):
         self._session_report_conversation_id: str | None = None
         self._session_report_source_status: SessionReportStatus | None = None
         self._standard_subagents_negotiated = False
-        self._standard_report_source_supported = False  # acp-ext: continuity
-        self._relay_feature_supported = False
         self._opted_epoch_seen = False  # acp-ext: continuity
-        self._opted_session_id: str | None = None
         if session_report_protocol is None and any(
             value is not None
             for value in (
@@ -323,9 +321,7 @@ class ExecutorAdapter(HarnessApp):
             # capability endpoint will report unsupported, allowing parent-only ACP
             # behavior before the native initialize handshake.
             return
-        self._standard_report_source_supported = True  # acp-ext: continuity
-        if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
-            self._relay_feature_supported = True
+        _acp_resume.note_adapter_report_source(self, executor)
         journal = SessionReportJournal(
             conversation_id,
             server_identity=self._session_report_server_identity,
@@ -464,15 +460,15 @@ class ExecutorAdapter(HarnessApp):
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
         executor = self._executor
-        if journal is None:
-            return None
-        if executor is not None:
-            if not self._supports_standard_report_source(executor):
-                return None
-            self._standard_report_source_supported = True  # acp-ext: continuity
-            if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
-                self._relay_feature_supported = True
-        elif not self._standard_report_source_supported:
+        if executor is None and getattr(self, "_standard_report_source_supported", False):
+            return await _acp_resume.abandoned_report_capabilities(
+                self, journal
+            )  # acp-ext: continuity
+        if (
+            journal is None
+            or executor is None
+            or not self._supports_standard_report_source(executor)
+        ):
             return None
         assert self._session_report_subscriber_generation is not None
         highest, acknowledged = await asyncio.to_thread(
@@ -480,19 +476,13 @@ class ExecutorAdapter(HarnessApp):
             subscriber_generation=self._session_report_subscriber_generation,
         )
         source_status = self._session_report_status_payload(self._session_report_status())
-        native_epoch = getattr(executor, "_native_epoch", None) if executor is not None else None
-        if executor is None:
-            bound = await asyncio.to_thread(journal.bound_epoch)
-            if bound is not None:
-                native_epoch = bound[0]
+        native_epoch = getattr(executor, "_native_epoch", None)
         journal_id, epoch_ordinal = await asyncio.to_thread(
             journal.identity_for_epoch, native_epoch
         )
         features = list(SESSION_REPORT_FEATURES)
         # acp-ext: relay-feature
-        if self._relay_feature_supported or getattr(
-            getattr(executor, "_config", None), "acp_extensions", ()
-        ):
+        if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
             from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
 
             features.append(EXTENSION_RELAY_FEATURE)
@@ -571,18 +561,7 @@ class ExecutorAdapter(HarnessApp):
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
         # acp-ext: continuity
-        from omnigent.inner.acp_negotiation import AcpExtensionError
-        from omnigent.inner.acp_resume import (
-            attach_resume_target,
-            resolve_adapter_resume_target,
-        )
-
-        try:
-            resume_target = await resolve_adapter_resume_target(self, request)
-        except AcpExtensionError as exc:
-            raise InnerExecutorError(str(exc), code=exc.code, remediation=exc.remediation) from exc
-        executor = self._ensure_executor()
-        attach_resume_target(executor, resume_target)
+        executor = await _acp_resume.prepare_adapter_executor(self, request)
         report_features = request._standard_acp_report_features
         action_features = request._standard_acp_action_features
         report_features_proven = (
@@ -1071,11 +1050,9 @@ class ExecutorAdapter(HarnessApp):
                 self._current_agent = None
                 self._current_client_tool_names = frozenset()
             # acp-ext: continuity
-            if request._acp_extensions:
-                opted_sid = getattr(executor, "_session_id", None)
-                if isinstance(opted_sid, str) and opted_sid:
-                    self._opted_epoch_seen = True
-                    self._opted_session_id = opted_sid
+            if request._acp_extensions and getattr(executor, "_session_id", None) is not None:
+                self._opted_epoch_seen = True
+                self._opted_session_id = getattr(executor, "_session_id", None)
             # Detach before background cleanup so a continuation cannot reuse this executor.
             if not clean_exit:
                 self._abandon_executor(executor)
@@ -1087,10 +1064,7 @@ class ExecutorAdapter(HarnessApp):
         """
         if self._executor is not executor:
             return
-        if self._supports_standard_report_source(executor):
-            self._standard_report_source_supported = True
-            if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
-                self._relay_feature_supported = True
+        _acp_resume.note_adapter_report_source(self, executor)
         status = executor.session_report_status()
         if status is not None:
             self._session_report_source_status = status
