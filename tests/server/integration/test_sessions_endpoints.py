@@ -8700,6 +8700,181 @@ async def test_accumulate_session_usage_codex_unpinned_model_gets_by_model_entry
     assert snapshot["usage_by_model"]["gpt-5.4-mini"]["input_tokens"] == 200
 
 
+async def test_session_token_usage_surfaces_model_less_acp_usage(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tokens reported without a model still read back via ``token_usage``.
+
+    Generic ACP harnesses (``acp:vit``) report ``result.usage`` counts but no
+    model, so ``usage_by_model`` stays empty and the turn is unpriced. Before
+    ``token_usage`` existed the recorded tokens had no read path on
+    ``GET /v1/sessions/{id}``.
+    """
+    from omnigent.server.routes import sessions as sessions_routes
+
+    monkeypatch.setattr("omnigent.llms.context_window.fetch_model_pricing", lambda model: None)
+    agent = await create_test_agent(client, include_llm=False)
+    session = await _create_session(client, agent["id"])
+
+    fresh = (await client.get(f"/v1/sessions/{session['id']}")).json()
+    assert fresh.get("token_usage") is None
+
+    sessions_routes._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 340,
+                "total_tokens": 1540,
+                "cache_read_input_tokens": 900,
+                "cache_creation_input_tokens": 50,
+            }
+        },
+        session["id"],
+        SqlAlchemyConversationStore(db_uri),
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+    assert snapshot["usage_by_model"] is None
+    assert snapshot["total_cost_usd"] is None
+    assert snapshot["token_usage"] == {
+        "input_tokens": 1200,
+        "output_tokens": 340,
+        "total_tokens": 1540,
+        "cache_read_input_tokens": 900,
+        "cache_creation_input_tokens": 50,
+        "total_cost_usd": None,
+    }
+
+
+async def test_session_token_usage_no_double_counting_root_vs_subagent_tree(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Root-aggregated ACP spend and Omnigent child-tree spend each count exactly once.
+
+    Covers both subagent topologies:
+    1. A root ACP session whose harness already aggregates Worker/Reviewer spend
+       into the root turn's usage (with no child conversations) records tokens
+       and authoritative ``cost_usd`` exactly once across turns and reloads.
+    2. A root session with explicit Omnigent child conversations (including an
+       archived subagent) rolls up every child's usage into the root snapshot
+       and ancestor ``session.usage`` SSE broadcast without double-counting the
+       root's own spend.
+    """
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_routes
+
+    monkeypatch.setattr("omnigent.llms.context_window.fetch_model_pricing", lambda model: None)
+    agent = await create_test_agent(client, include_llm=False)
+    store = SqlAlchemyConversationStore(db_uri)
+
+    # Case 1: root-only ACP session reporting aggregated subagent tokens + authoritative cost.
+    root_only = await _create_session(client, agent["id"])
+    sessions_routes._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 2000,
+                "output_tokens": 500,
+                "total_tokens": 2500,
+                "cache_read_input_tokens": 800,
+                "cache_creation_input_tokens": 100,
+                "cost_usd": 0.25,
+            }
+        },
+        root_only["id"],
+        store,
+    )
+    snap1 = (await client.get(f"/v1/sessions/{root_only['id']}")).json()
+    snap2 = (await client.get(f"/v1/sessions/{root_only['id']}")).json()
+    assert snap1["usage_by_model"] is None
+    assert snap1["total_cost_usd"] == pytest.approx(0.25)
+    assert snap1["token_usage"] == {
+        "input_tokens": 2000,
+        "output_tokens": 500,
+        "total_tokens": 2500,
+        "cache_read_input_tokens": 800,
+        "cache_creation_input_tokens": 100,
+        "total_cost_usd": pytest.approx(0.25),
+    }
+    assert snap2["token_usage"] == snap1["token_usage"]
+
+    # Case 2: root + Omnigent Worker child + archived Reviewer child roll up once.
+    tree_root = await _create_session(client, agent["id"])
+    worker_child = store.create_conversation(
+        agent_id=agent["id"],
+        kind="sub_agent",
+        parent_conversation_id=tree_root["id"],
+        sub_agent_name="worker",
+    )
+    reviewer_child = store.create_conversation(
+        agent_id=agent["id"],
+        kind="sub_agent",
+        parent_conversation_id=tree_root["id"],
+        sub_agent_name="reviewer",
+    )
+    sessions_routes._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "total_tokens": 1200,
+                "cost_usd": 0.10,
+            }
+        },
+        tree_root["id"],
+        store,
+    )
+    sessions_routes._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 500,
+                "output_tokens": 100,
+                "total_tokens": 600,
+                "cost_usd": 0.05,
+            }
+        },
+        worker_child.id,
+        store,
+    )
+    sessions_routes._accumulate_session_usage(
+        {
+            "usage": {
+                "input_tokens": 300,
+                "output_tokens": 50,
+                "total_tokens": 350,
+                "cost_usd": 0.03,
+            }
+        },
+        reviewer_child.id,
+        store,
+    )
+    store.update_conversation(reviewer_child.id, archived=True)
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(session_stream, "publish", lambda sid, ev: published.append((sid, ev)))
+    sessions_routes._publish_subtree_cost_to_ancestors(store, worker_child.id)
+
+    tree_snap = (await client.get(f"/v1/sessions/{tree_root['id']}")).json()
+    expected_rollup = {
+        "input_tokens": 1800,
+        "output_tokens": 350,
+        "total_tokens": 2150,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "total_cost_usd": pytest.approx(0.18),
+    }
+    assert tree_snap["total_cost_usd"] == pytest.approx(0.18)
+    assert tree_snap["token_usage"] == expected_rollup
+
+    root_events = [ev for sid, ev in published if sid == tree_root["id"]]
+    assert len(root_events) == 1
+    assert root_events[0]["type"] == "session.usage"
+    assert root_events[0]["total_cost_usd"] == pytest.approx(0.18)
+    assert root_events[0]["token_usage"] == expected_rollup
+
+
 async def test_accumulate_session_usage_records_per_model_breakdown(
     client: httpx.AsyncClient,
     db_uri: str,
