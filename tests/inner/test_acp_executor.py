@@ -4210,4 +4210,138 @@ async def test_delayed_switch_writer_does_not_overwrite_newer_journaled_config_o
     assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
 
 
+@pytest.mark.asyncio
+async def test_config_option_update_does_not_block_event_loop_while_journal_lock_held() -> None:
+    """_note_config_options stays lock-free while _report_append_lock is held on a worker."""
+    import threading
+
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.executor import SessionReportAppendResult, SessionReportRecord
+
+    class _RecordingSink(_TestSessionReportSink):
+        def __init__(self) -> None:
+            self.reports: list[SessionReport] = []
+
+        def append(self, report: SessionReport) -> SessionReportAppendResult:
+            self.reports.append(report)
+            return SessionReportAppendResult(
+                record=SessionReportRecord(
+                    sequence=len(self.reports),
+                    journal_id="j-nonblock-test",
+                    native_epoch=report.native_epoch,
+                    epoch_ordinal=1,
+                    ingress_sequence=report.ingress_sequence,
+                    source_id=report.source_id,
+                    kind=report.kind,
+                    data=dict(report.data),
+                ),
+                inserted=True,
+            )
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    newer_update = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        del params
+        if method == "session/new":
+            return {"result": {"sessionId": "s-nonblock", "configOptions": initial_options}}
+        return {"result": {}}
+
+    sink = _RecordingSink()
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._standard_subagents_enabled = True
+    ex._session_reports_negotiated = True
+    ex.set_session_report_sink(sink)
+    ex._initialized = True
+    ex._native_epoch = "epoch-nonblock-test"
+    ex.bind_session_action_origin(
+        "a" * 32,
+        "test-agent",
+        "action-gen",
+        "ctx-nonblock-test",
+        response_id="resp-nonblock-test",
+    )
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+
+    sid = await ex._ensure_session()
+    assert len(sink.reports) == 1
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_journal_lock() -> None:
+        with ex._report_append_lock:
+            lock_held.set()
+            release_lock.wait(timeout=10.0)
+
+    holder = threading.Thread(target=_hold_journal_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+
+    try:
+        # Dispatch a config_option_update while the worker thread holds _report_append_lock.
+        dispatch_task = asyncio.create_task(
+            ex._dispatch_session_report(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": newer_update,
+                        },
+                    },
+                }
+            )
+        )
+        # The event loop must continue making prompt progress without waiting for the lock.
+        tick_ran = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.01, tick_ran.set)
+        await asyncio.wait_for(tick_ran.wait(), timeout=1.0)
+        assert ex._advertised_model_values == ("model-a", "model-b", "model-c")
+        assert not dispatch_task.done()
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    handled = await asyncio.wait_for(dispatch_task, timeout=2.0)
+    assert handled is True
+    assert len(sink.reports) == 2
+    latest_opts = sink.reports[-1].data["operation"]["observation"]["config_options"]
+    by_id = {opt["id"]: opt for opt in latest_opts}
+    assert set(by_id) == {"model", "effort"}
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+
+
 # ---------------------------------------------------------------------------

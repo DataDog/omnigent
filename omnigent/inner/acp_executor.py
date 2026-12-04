@@ -3506,9 +3506,8 @@ class AcpExecutor(Executor):
         self._extension_negotiation_committed = False  # acp-ext: relay
         _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
         self._advertised_model_values = ()
-        with self._report_append_lock:
-            self._last_observed_config_options = None
-            self._observed_config_options_seq += 1
+        self._last_observed_config_options = None
+        self._observed_config_options_seq += 1
         self._initial_model = None
         self._system_prompt_sent = False
         self._tool_names.clear()
@@ -3677,13 +3676,12 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
-        with self._report_append_lock:
-            self._last_observed_config_options = merge_config_options_for_observation(
-                self._last_observed_config_options,
-                options,
-                preserve_unlisted=preserve_unlisted,
-            )
-            self._observed_config_options_seq += 1
+        self._last_observed_config_options = merge_config_options_for_observation(
+            self._last_observed_config_options,
+            options,
+            preserve_unlisted=preserve_unlisted,
+        )
+        self._observed_config_options_seq += 1
         model_option: _AcpJsonObject | None = None
         for opt in options:
             if not isinstance(opt, dict):
