@@ -57,6 +57,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     ToolCallStatus,
     TurnComplete,
+    TurnLiveness,
     describe_exception,
 )
 
@@ -976,7 +977,7 @@ async def test_root_tool_update_events_preserve_output_presence_after_content(
         )
         is False
     )
-    assert executor._handle_session_update(interim_update) == []
+    assert executor._handle_session_update(interim_update) == [TurnLiveness()]
     output_entity_id = acp_executor_module.acp_standard_tool_output_entity_id(call_id)
     initial_output_reports = [
         report for report in reports if report["operation"].get("entity_id") == output_entity_id
@@ -1223,15 +1224,35 @@ def test_usage_with_active_model_is_none_when_no_usage_reported() -> None:
     assert ex._usage_with_active_model({}) is None
 
 
-def test_in_progress_tool_update_emits_nothing() -> None:
+def test_in_progress_tool_update_emits_turn_liveness_only() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     ex._handle_session_update({"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "t"})
-    assert (
-        ex._handle_session_update(
-            {"sessionUpdate": "tool_call_update", "toolCallId": "c3", "status": "in_progress"}
-        )
-        == []
-    )
+    assert ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c3", "status": "in_progress"}
+    ) == [TurnLiveness()]
+    assert ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c3",
+            "status": "in_progress",
+            "_meta": {"com.datadog.vitrine.heartbeat": {"elapsedMs": 60000}},
+        }
+    ) == [TurnLiveness()]
+    # The in-progress heartbeat does not close the cached tool call.
+    assert ex._tool_names["c3"] == "t"
+
+
+def test_session_info_update_emits_turn_liveness() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    assert ex._handle_session_update(
+        {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"com.datadog.vitrine.heartbeat": {"elapsedMs": 60000}},
+        }
+    ) == [TurnLiveness()]
+    assert ex._handle_session_update(
+        {"sessionUpdate": "session_info_update", "title": "still running"}
+    ) == [TurnLiveness()]
 
 
 # ---------------------------------------------------------------------------

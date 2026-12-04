@@ -1368,6 +1368,104 @@ async def test_turn_stalling_past_absolute_ceiling_fails_via_idle_watchdog(
     assert "idle watchdog" in str(excinfo.value), str(excinfo.value)
 
 
+async def test_note_liveness_extends_idle_and_absolute_watchdog_without_emitting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TurnContext.note_liveness`` keeps a quiet turn alive without emitting SSE events."""
+    from omnigent.runtime.harnesses import _scaffold
+
+    class _LivenessOnlyApp(HarnessApp):
+        async def run_turn(self, request: Any, ctx: TurnContext) -> None:
+            del request
+            for _ in range(8):  # ~0.64s > 0.25s idle and > 0.4s absolute ceiling
+                await asyncio.sleep(0.08)
+                ctx.note_liveness()
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+
+    app = _LivenessOnlyApp()
+    event_queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext(
+        response_id="resp_liveness_only",
+        event_queue=event_queue,
+        cancelled=asyncio.Event(),
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    async with asyncio.timeout(5):
+        await app._guarded_run_turn(None, ctx)  # type: ignore[arg-type]
+    elapsed = loop.time() - started
+
+    assert elapsed > 0.5
+    assert list(iter(event_queue.get_nowait, None)) == []
+    assert ctx._has_progress is False
+    # Detaching the hook on turn exit makes late liveness calls safe no-ops.
+    assert ctx._reset_idle_watchdog is None
+    ctx.note_liveness()
+    assert event_queue.empty()
+
+
+async def test_note_liveness_after_stalled_turn_is_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled turn is still reaped and late ``note_liveness`` calls cannot revive it."""
+    from omnigent.runtime.harnesses import _scaffold
+
+    class _SilentStallApp(HarnessApp):
+        async def run_turn(self, request: Any, ctx: TurnContext) -> None:
+            del request, ctx
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 0)
+
+    app = _SilentStallApp()
+    event_queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext(
+        response_id="resp_silent_stall",
+        event_queue=event_queue,
+        cancelled=asyncio.Event(),
+    )
+    async with asyncio.timeout(5):
+        with pytest.raises(RuntimeError, match="idle watchdog"):
+            await app._guarded_run_turn(None, ctx)  # type: ignore[arg-type]
+
+    assert list(iter(event_queue.get_nowait, None)) == []
+    assert ctx._reset_idle_watchdog is None
+    ctx.note_liveness()
+    assert event_queue.empty()
+
+
+async def test_note_liveness_respects_strict_absolute_cap_when_idle_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the idle watchdog disabled, ``note_liveness`` does not extend the hard cap."""
+    from omnigent.runtime.harnesses import _scaffold
+
+    class _LivenessForeverApp(HarnessApp):
+        async def run_turn(self, request: Any, ctx: TurnContext) -> None:
+            del request
+            while True:
+                await asyncio.sleep(0.05)
+                ctx.note_liveness()
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 0.2)
+
+    app = _LivenessForeverApp()
+    ctx = TurnContext(
+        response_id="resp_liveness_strict_cap",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    async with asyncio.timeout(5):
+        with pytest.raises(RuntimeError, match="absolute"):
+            await app._guarded_run_turn(None, ctx)  # type: ignore[arg-type]
+
+
 # ── Health probe ──────────────────────────────────────────────
 
 
