@@ -113,16 +113,34 @@ async def resolve_adapter_resume_target(adapter: Any, request: Any) -> ResumeTar
     ):
         return None
     cleanup = getattr(adapter, "_abandoned_executor_cleanup", None)
-    if cleanup is not None and not cleanup.done():
-        with contextlib.suppress(Exception):
-            await asyncio.shield(cleanup)
+    if cleanup is not None:
+        try:
+            teardown_ok = await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise session_lost_error(
+                f"prior ACP executor teardown failed before resume: {describe_exception(exc)}",
+                attempted_resume=False,
+            ) from exc
+        if teardown_ok is not True:
+            raise session_lost_error(
+                "prior ACP executor teardown did not complete cleanly before resume.",
+                attempted_resume=False,
+            )
 
     target: ResumeTarget | None = None
     journal = adapter._session_report_journal
     if journal is not None:
         bound_fn = getattr(journal, "bound_epoch", None)
         if callable(bound_fn):
-            bound: Any = await asyncio.to_thread(bound_fn)
+            try:
+                bound: Any = await asyncio.to_thread(bound_fn)
+            except Exception as exc:
+                raise session_lost_error(
+                    f"failed to read persisted ACP journal epoch: {describe_exception(exc)}",
+                    attempted_resume=False,
+                ) from exc
             if isinstance(bound, tuple) and len(bound) == 4:
                 native_epoch, native_session_id, context_generation, next_ingress_sequence = bound
                 target = ResumeTarget(
@@ -250,7 +268,10 @@ async def _authenticate_and_retry_resume(
     timeout: float,
 ) -> dict[str, Any]:
     """Authenticate once with an advertised headless method and retry ``session/resume``."""
-    from omnigent.inner.acp_executor import _unattended_auth_method_id
+    from omnigent.inner.acp_executor import (
+        _AGENT_METHOD_AUTHENTICATE,
+        _unattended_auth_method_id,
+    )
 
     method_id = _unattended_auth_method_id(executor._auth_advertisement)
     if method_id is None:
@@ -263,7 +284,19 @@ async def _authenticate_and_retry_resume(
                 attempted_resume=True,
             )
         return resp
-    await executor._authenticate(method_id)
+    auth_resp = await executor._rpc(
+        _AGENT_METHOD_AUTHENTICATE,
+        {"methodId": method_id},
+        timeout=timeout,
+    )
+    if "error" in auth_resp:
+        detail = _format_rpc_error(auth_resp["error"])
+        await _cleanup_failed_resume_attempt(executor)
+        raise session_lost_error(
+            f"ACP authenticate refused during session/resume: {detail}",
+            attempted_resume=True,
+        )
+    executor._authenticated = True
     return await executor._rpc(AGENT_METHOD_SESSION_RESUME, params, timeout=timeout)
 
 
@@ -318,6 +351,10 @@ async def start_and_resume_session(
     executor._resume_target = target
     executor._expected_resume_session_id = target.session_id
 
+    # Phase 1: bounded retries cover strictly process start, initialize, and
+    # transport failures before a JSON-RPC response from session/resume.
+    resumed_result: object = None
+    resumed = False
     for attempt in range(attempts):
         try:
             if executor._proc is None or executor._proc.returncode is not None:
@@ -369,68 +406,11 @@ async def start_and_resume_session(
                     f"(expected {target.session_id!r})",
                     attempted_resume=True,
                 )
-
-            session_id = target.session_id
-            if target.native_epoch is not None:
-                executor._native_epoch = target.native_epoch
-                executor._next_ingress_sequence = target.next_ingress_sequence
-                executor._native_context_generation = (
-                    target.context_generation
-                    if target.context_generation is not None
-                    else (
-                        executor._active_session_action_origin[3]
-                        if executor._active_session_action_origin is not None
-                        else None
-                    )
-                )
-            else:
-                sink = executor._session_report_sink
-                if sink is not None:
-                    native_epoch = secrets.token_urlsafe(24)
-                    await executor._call_report_sink(sink.begin_native_epoch, native_epoch)
-                    await executor._call_report_sink(
-                        sink.bind_native_session, native_epoch, session_id
-                    )
-                    executor._native_epoch = native_epoch
-                else:
-                    executor._native_epoch = None
-                executor._next_ingress_sequence = 1
-                executor._native_context_generation = (
-                    executor._active_session_action_origin[3]
-                    if executor._active_session_action_origin is not None
-                    else None
-                )
-
-            executor._session_id = session_id
-            executor._report_event_count = 0
-            executor._next_child_request_invocation_id = 0
-            executor._standard_associations.clear()
-            executor._session_translation_contexts.clear()
-            executor._root_tool_call_scopes.clear()
-            executor._extension_negotiation_committed = False
-            _acp_relay.reset_router(executor._agent_request_router)
-            executor._session_reports_negotiated = executor._session_reports_enabled
-            # Resumed session already holds conversation history and instructions;
-            # prevent history replay and duplicate system-prompt injection.
-            executor._system_prompt_sent = True
-            executor._resume_target = None
-
-            await journal_extension_negotiation(
-                executor, executor._ext_policy, executor._extension_negotiation
-            )
-            if executor._standard_subagents_enabled:
-                executor._standard_associations[session_id] = _StandardSessionAssociation(
-                    parent_session_id=None,
-                    association_source_id="",
-                    origin=executor._active_session_action_origin,
-                )
-                executor._session_translation_contexts[session_id] = _SessionTranslationContext()
-            if isinstance(result, dict):
-                executor._note_config_options(result.get("configOptions"))
-                executor._note_session_models(result.get("models"))
-            executor._initial_model = executor._active_model
-            return session_id
+            resumed_result = result
+            resumed = True
+            break
         except AcpExtensionError:
+            await _cleanup_failed_resume_attempt(executor)
             raise
         except asyncio.CancelledError:
             await _cleanup_failed_resume_attempt(executor)
@@ -456,4 +436,81 @@ async def start_and_resume_session(
                 attempted_resume=True,
             ) from exc
 
-    raise session_lost_error("resume attempts exhausted.", attempted_resume=True)
+    if not resumed:
+        raise session_lost_error("resume attempts exhausted.", attempted_resume=True)
+
+    # Phase 2: post-resume journal binding and executor setup run once and
+    # never retry or send a second session/resume.
+    session_id = target.session_id
+    try:
+        if target.native_epoch is not None:
+            executor._native_epoch = target.native_epoch
+            executor._next_ingress_sequence = target.next_ingress_sequence
+            executor._native_context_generation = (
+                target.context_generation
+                if target.context_generation is not None
+                else (
+                    executor._active_session_action_origin[3]
+                    if executor._active_session_action_origin is not None
+                    else None
+                )
+            )
+        else:
+            sink = executor._session_report_sink
+            if sink is not None:
+                native_epoch = secrets.token_urlsafe(24)
+                await executor._call_report_sink(sink.begin_native_epoch, native_epoch)
+                await executor._call_report_sink(
+                    sink.bind_native_session, native_epoch, session_id
+                )
+                executor._native_epoch = native_epoch
+            else:
+                executor._native_epoch = None
+            executor._next_ingress_sequence = 1
+            executor._native_context_generation = (
+                executor._active_session_action_origin[3]
+                if executor._active_session_action_origin is not None
+                else None
+            )
+
+        executor._session_id = session_id
+        executor._report_event_count = 0
+        executor._next_child_request_invocation_id = 0
+        executor._standard_associations.clear()
+        executor._session_translation_contexts.clear()
+        executor._root_tool_call_scopes.clear()
+        executor._extension_negotiation_committed = False
+        _acp_relay.reset_router(executor._agent_request_router)
+        executor._session_reports_negotiated = executor._session_reports_enabled
+        # Resumed session already holds conversation history and instructions;
+        # prevent history replay and duplicate system-prompt injection.
+        executor._system_prompt_sent = True
+        executor._resume_target = None
+
+        await journal_extension_negotiation(
+            executor, executor._ext_policy, executor._extension_negotiation
+        )
+        if executor._standard_subagents_enabled:
+            executor._standard_associations[session_id] = _StandardSessionAssociation(
+                parent_session_id=None,
+                association_source_id="",
+                origin=executor._active_session_action_origin,
+            )
+            executor._session_translation_contexts[session_id] = _SessionTranslationContext()
+        if isinstance(resumed_result, dict):
+            executor._note_config_options(resumed_result.get("configOptions"))
+            executor._note_session_models(resumed_result.get("models"))
+        executor._initial_model = executor._active_model
+        return session_id
+    except AcpExtensionError:
+        await _cleanup_failed_resume_attempt(executor)
+        raise
+    except asyncio.CancelledError:
+        await _cleanup_failed_resume_attempt(executor)
+        raise
+    except Exception as exc:
+        await _cleanup_failed_resume_attempt(executor)
+        raise session_lost_error(
+            f"post-resume initialization failed: {describe_exception(exc)}",
+            attempted_resume=True,
+        ) from exc

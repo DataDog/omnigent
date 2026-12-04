@@ -381,25 +381,52 @@ async def _load_persisted_root_acp_session_id(
     conversation_store: Any,
     session_id: str,
 ) -> str | None:
-    """Return the latest persisted root native ACP ``sessionId`` for *session_id*, if any."""
+    """Authoritatively look up the persisted root ACP ``sessionId``; fail closed on read error."""
+    direct_fn = getattr(conversation_store, "get_latest_root_acp_session_id", None)
+    if callable(direct_fn):
+        try:
+            direct = await asyncio.to_thread(direct_fn, session_id)
+        except NotImplementedError:
+            pass
+        else:
+            if direct is None:
+                return None
+            if isinstance(direct, str) and direct:
+                return direct
+            raise RuntimeError("Persisted ACP root session lookup returned an invalid session id")
+
     list_fn = getattr(conversation_store, "list_acp_session_associations", None)
     if not callable(list_fn):
-        return None
-    try:
-        page = await asyncio.to_thread(list_fn, session_id)
-    except Exception:  # noqa: BLE001 — store may not have ACP reporting initialized
-        return None
-    items = getattr(page, "data", None)
-    if not isinstance(items, list):
-        return None
-    roots = [
-        item
-        for item in items
-        if isinstance(item, Mapping)
-        and item.get("parent_native_session_id") is None
-        and isinstance(item.get("native_session_id"), str)
-        and item["native_session_id"]
-    ]
+        raise RuntimeError(
+            "Conversation store cannot authoritatively verify persisted ACP sessions"
+        )
+    roots: list[Mapping[str, Any]] = []
+    after: str | None = None
+    seen_cursors: set[str] = set()
+    while True:
+        page = (
+            await asyncio.to_thread(list_fn, session_id)
+            if after is None
+            else await asyncio.to_thread(list_fn, session_id, after=after)
+        )
+        items = getattr(page, "data", None)
+        if not isinstance(items, list):
+            raise RuntimeError("Persisted ACP association lookup returned malformed page data")
+        for item in items:
+            if (
+                isinstance(item, Mapping)
+                and item.get("parent_native_session_id") is None
+                and isinstance(item.get("native_session_id"), str)
+                and item["native_session_id"]
+            ):
+                roots.append(item)
+        if not getattr(page, "has_more", False):
+            break
+        next_cursor = getattr(page, "last_id", None)
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            raise RuntimeError("Persisted ACP association pagination cursor is missing or cyclic")
+        seen_cursors.add(next_cursor)
+        after = next_cursor
     if not roots:
         return None
     roots.sort(
@@ -407,6 +434,7 @@ async def _load_persisted_root_acp_session_id(
             str(item.get("last_reported_at") or ""),
             str(item.get("state_observed_at") or ""),
             str(item.get("native_epoch") or ""),
+            str(item.get("native_session_id") or ""),
         )
     )
     return str(roots[-1]["native_session_id"])
