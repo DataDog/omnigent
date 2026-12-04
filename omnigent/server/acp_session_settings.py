@@ -518,3 +518,27 @@ def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
     if getattr(self, "acp", None) is None:
         data.pop("acp", None)
     return data
+
+
+def validate_observed_acp_model(
+    spec: Any,
+    model_override: str | None,
+    conversation_id: str,
+    conversation_store: ConversationStore | None,
+) -> None:
+    """Reject an unadvertised model for an uncurated ACP session with observed options."""
+    if model_override is None or conversation_store is None:
+        return
+    from omnigent.inner.acp_executor import extract_model_config_option
+    from omnigent.models.model_catalog import acp_curated_models
+
+    if acp_curated_models(spec):
+        return
+    observation = conversation_store.get_acp_session_observation(conversation_id)
+    config_options = observation.get("config_options") if isinstance(observation, dict) else None
+    _, _, advertised = extract_model_config_option(config_options)
+    if advertised and model_override not in advertised:
+        raise OmnigentError(
+            f"Model {model_override!r} is not in this ACP session's advertised model options.",
+            code=ErrorCode.INVALID_INPUT,
+        )

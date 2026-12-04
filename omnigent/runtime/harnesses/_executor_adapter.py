@@ -430,6 +430,24 @@ class ExecutorAdapter(HarnessApp):
         finally:
             self._callback_ctx.reset(token)
 
+    def live_model_switch_capabilities(self) -> dict[str, bool]:
+        """Report whether the live executor can switch models without respawning."""
+        executor = self._executor
+        ext_policy = getattr(executor, "_ext_policy", None) if executor is not None else None
+        opted_session = bool(self._opted_epoch_seen or (ext_policy and ext_policy.grants))
+        advertises_model_option = bool(
+            executor is not None
+            and getattr(executor, "_model_switch_supported", False)
+            and (
+                getattr(executor, "_model_config_option_id", None) is not None
+                or bool(getattr(executor, "_session_model_ids", ()))
+            )
+        )
+        return {
+            "advertises_model_option": advertises_model_option,
+            "opted_session": opted_session,
+        }
+
     async def session_report_capabilities(self, conversation_id: str) -> dict[str, object] | None:
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)

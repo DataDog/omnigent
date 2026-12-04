@@ -339,6 +339,58 @@ class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
 
 
+def extract_model_config_option(
+    options: object,
+) -> tuple[str | None, str | None, tuple[str, ...] | None]:
+    """Extract ``(option_id, current_value, advertised_values)`` from ACP ``configOptions``.
+
+    An option literally named ``model`` wins over the first option with
+    ``category == "model"``. Supports both flat select options
+    (``[{"value": ...}]``) and grouped select options
+    (``[{"group": ..., "options": [{"value": ...}]}]``). Returns ``None`` for
+    ``advertised_values`` when the ``"options"`` key is absent so partial
+    echoes do not erase previously advertised values.
+    """
+    if not isinstance(options, list):
+        return None, None, None
+    model_option: _AcpJsonObject | None = None
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        opt_id = opt.get("id")
+        if not isinstance(opt_id, str):
+            continue
+        if opt_id == _CONFIG_OPTION_MODEL or (
+            model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
+        ):
+            model_option = opt
+    if model_option is None:
+        return None, None, None
+    option_id = model_option["id"]
+    raw_current = model_option.get("currentValue")
+    current_value = raw_current if isinstance(raw_current, str) and raw_current else None
+    if "options" not in model_option:
+        return option_id, current_value, None
+    raw_options = model_option.get("options")
+    if not isinstance(raw_options, list):
+        return option_id, current_value, None
+    values: list[str] = []
+    seen: set[str] = set()
+    for item in raw_options:
+        if not isinstance(item, dict):
+            continue
+        nested = item.get("options")
+        entries = nested if isinstance(nested, list) else (item,)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            val = entry.get("value")
+            if isinstance(val, str) and val and val not in seen:
+                seen.add(val)
+                values.append(val)
+    return option_id, current_value, tuple(values)
+
+
 class _AcpRequestError(Exception):
     """A handler failure to return as a JSON-RPC error on a server request.
 
@@ -551,6 +603,7 @@ class AcpExecutor(Executor):
         self._config_option_ids: set[str] = set()
         self._active_model: str | None = None
         self._model_config_option_id: str | None = None
+        self._advertised_model_values: tuple[str, ...] = ()
         self._initial_model: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
@@ -2862,6 +2915,7 @@ class AcpExecutor(Executor):
         self._reset_session_state()
         self._config_option_ids.clear()
         self._model_config_option_id = None
+        self._advertised_model_values = ()
         self._active_model = None
         preserved_events: list[_AcpJsonObject] = []
         while not self._queue.empty():
@@ -3610,25 +3664,16 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
-        model_option: _AcpJsonObject | None = None
         for opt in options:
-            if not isinstance(opt, dict):
-                continue
-            opt_id = opt.get("id")
-            if not isinstance(opt_id, str):
-                continue
-            self._config_option_ids.add(opt_id)
-            # An option literally named ``model`` wins; otherwise the first one
-            # in the model category, so several matches resolve deterministically.
-            if opt_id == _CONFIG_OPTION_MODEL or (
-                model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
-            ):
-                model_option = opt
-        if model_option is None:
+            if isinstance(opt, dict) and isinstance(opt.get("id"), str):
+                self._config_option_ids.add(opt["id"])
+        option_id, current, advertised = extract_model_config_option(options)
+        if option_id is None:
             return None
-        self._model_config_option_id = model_option["id"]
-        current = model_option.get("currentValue")
-        if not isinstance(current, str) or not current:
+        self._model_config_option_id = option_id
+        if advertised is not None:
+            self._advertised_model_values = advertised
+        if current is None:
             return None
         self._active_model = current
         return current
@@ -3664,8 +3709,15 @@ class AcpExecutor(Executor):
             )
         if model == self._active_model:
             return
+        advertised = self._advertised_model_values
+        opted = bool(self._ext_policy and self._ext_policy.grants)
+        strict = bool(available or advertised or opted)
+        if not available and advertised and model not in advertised:
+            raise _AcpModelSwitchError(
+                f"Model {model!r} is not in this ACP agent's advertised model options."
+            )
         if not self._model_switch_supported:
-            if available:
+            if strict:
                 raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
             return
         # An agent that returned a model catalog from ``session/new`` selects
@@ -3676,8 +3728,10 @@ class AcpExecutor(Executor):
             await self._set_model_via_catalog(session_id, model)
             return
         # Before the first config update, the RPC response determines support.
-        if self._config_option_ids and self._model_config_option_id is None:
-            if available:
+        if (self._config_option_ids and self._model_config_option_id is None) or (
+            opted and self._model_config_option_id is None
+        ):
+            if strict:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
                 )
@@ -3698,7 +3752,7 @@ class AcpExecutor(Executor):
             },
         )
         if "error" in response:
-            if available:
+            if strict:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -3725,7 +3779,7 @@ class AcpExecutor(Executor):
         )
         if echoed_model is None:
             self._active_model = model
-        elif available and echoed_model != model:
+        elif strict and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )
@@ -3754,7 +3808,7 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
-            if self._config.available_models:
+            if self._config.available_models or (self._ext_policy and self._ext_policy.grants):
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -3873,7 +3927,11 @@ class AcpExecutor(Executor):
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if (
+                self._config.available_models
+                or self._advertised_model_values
+                or isinstance(exc, _AcpModelSwitchError)
+            ):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None

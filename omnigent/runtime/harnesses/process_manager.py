@@ -533,6 +533,10 @@ class _SubprocessEntry:
         self.last_used_at: float = 0.0
         self.process_exit_watcher: asyncio.Task[None] | None = None
         self.process_exit_expected = False
+        self.acp_opted_session = False
+
+
+_MODEL_SWITCH_CAPABILITIES_TIMEOUT_S = 2.0
 
 
 def _model_env_key(harness: str) -> str:
@@ -1057,22 +1061,35 @@ class HarnessProcessManager:
                 or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
             ):
                 # Most harnesses bake the model into the subprocess env. A
-                # later model change respawns them; curated ACP and harnesses
-                # in the live-config set instead apply it in-session.
+                # later model change respawns them; curated ACP, ACP agents
+                # advertising a live model option / opted extension sessions,
+                # and harnesses in the live-config set instead apply it in-session.
                 requested_model = (env or {}).get(_model_env_key(harness))
                 if requested_model is not None and requested_model != entry.model:
-                    _logger.info(
-                        "harness %s for conversation %s: model changed %r -> %r; respawning",
-                        harness,
-                        conversation_id,
-                        entry.model,
-                        requested_model,
-                    )
-                    replaced_response_id = self._in_flight_response_ids.get(conversation_id)
-                    await self._close_entry(entry)
-                    self._in_flight_response_ids.pop(conversation_id, None)
-                    entry = None
-                    respawn_reason = "harness_respawn_model_switch"
+                    if harness == "acp" and await self._acp_supports_live_model_switch(
+                        conversation_id, entry
+                    ):
+                        _logger.info(
+                            "harness %s for conversation %s: model changed %r -> %r; "
+                            "applying in-session",
+                            harness,
+                            conversation_id,
+                            entry.model,
+                            requested_model,
+                        )
+                    else:
+                        _logger.info(
+                            "harness %s for conversation %s: model changed %r -> %r; respawning",
+                            harness,
+                            conversation_id,
+                            entry.model,
+                            requested_model,
+                        )
+                        replaced_response_id = self._in_flight_response_ids.get(conversation_id)
+                        await self._close_entry(entry)
+                        self._in_flight_response_ids.pop(conversation_id, None)
+                        entry = None
+                        respawn_reason = "harness_respawn_model_switch"
             if entry is None:
                 if harness == "any":
                     raise NoLiveHarnessError(
@@ -1140,6 +1157,73 @@ class HarnessProcessManager:
                     exc_info=True,
                 )
         return client
+
+    async def _acp_supports_live_model_switch(
+        self, conversation_id: str, entry: _SubprocessEntry
+    ) -> bool:
+        """Query the live ACP harness subprocess for in-session model-switch capability.
+
+        Returns ``True`` when the agent advertises a ``model`` option or is an opted
+        extension session. If the probe fails or times out against a live opted
+        session, skip respawning to preserve the session; if the subprocess exited
+        or its socket vanished, return ``False`` so respawn recovery still runs.
+        """
+        known_opted = entry.acp_opted_session or bool(
+            entry.acp_config.get("HARNESS_ACP_EXTENSIONS")
+        )
+        try:
+            response = await entry.client.get(
+                f"/v1/sessions/{conversation_id}/model-switch-capabilities",
+                timeout=_MODEL_SWITCH_CAPABILITIES_TIMEOUT_S,
+            )
+        except Exception as exc:
+            if entry.process.returncode is not None:
+                return False
+            if (
+                not IS_WINDOWS
+                and entry.endpoint is not None
+                and entry.endpoint.socket_path is not None
+                and not entry.endpoint.socket_path.exists()
+            ):
+                return False
+            if known_opted:
+                _logger.warning(
+                    "ACP model-switch capability probe failed for live opted session %s (%s); "
+                    "skipping respawn to preserve session",
+                    conversation_id,
+                    exc,
+                )
+                return True
+            _logger.debug(
+                "ACP model-switch capability probe failed for conversation %s (%s); "
+                "falling back to respawn",
+                conversation_id,
+                exc,
+            )
+            return False
+
+        if response.status_code != 200:
+            if known_opted and entry.process.returncode is None:
+                _logger.warning(
+                    "ACP model-switch capability probe returned HTTP %s for live opted "
+                    "session %s; skipping respawn to preserve session",
+                    response.status_code,
+                    conversation_id,
+                )
+                return True
+            return False
+
+        try:
+            payload = response.json()
+        except Exception:
+            return known_opted and entry.process.returncode is None
+        if not isinstance(payload, dict):
+            return known_opted and entry.process.returncode is None
+        advertises = bool(payload.get("advertises_model_option"))
+        opted = bool(payload.get("opted_session"))
+        if opted:
+            entry.acp_opted_session = True
+        return advertises or opted
 
     def get_session_report_subscriber_generation(self, conversation_id: str) -> str | None:
         """Return the generation minted for this live report-enabled harness.
