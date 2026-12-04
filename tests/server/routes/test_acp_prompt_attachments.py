@@ -485,7 +485,9 @@ async def test_opted_acp_zip_resolution_and_runner_fallback_mime_preservation(
     assert fallback_result is not None
     resolved_block, _notice = fallback_result
     assert resolved_block[ACP_SOURCE_FILE_ID_KEY] == bin_id
-    assert resolved_block["file_data"].startswith("data:application/json;base64,")
+    file_data = resolved_block["file_data"]
+    assert isinstance(file_data, str)
+    assert file_data.startswith("data:application/json;base64,")
 
     acp_blocks = build_acp_prompt_blocks(
         [resolved_block],
@@ -501,3 +503,65 @@ async def test_opted_acp_zip_resolution_and_runner_fallback_mime_preservation(
             },
         }
     ]
+
+
+def test_copy_from_opted_acp_parent_enforces_non_opted_child_policy(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    client, conv_store, file_store, _artifact_store, opted_parent_id, _plain_id = acp_upload_env
+
+    # Create a non-opted child and an opted ACP child under the opted parent.
+    non_opted_child = conv_store.create_conversation(
+        title="non-opted acp child",
+        agent_id=_AGENT_ID,
+        parent_conversation_id=opted_parent_id,
+    )
+    opted_child = conv_store.create_conversation(
+        title="opted acp child",
+        agent_id=_AGENT_ID,
+        parent_conversation_id=opted_parent_id,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/attach@1",)).to_dict(),
+    )
+
+    zip_resp = client.post(
+        f"/v1/sessions/{opted_parent_id}/resources/files",
+        files={"file": ("fixture.zip", b"PK\x03\x04zip-bytes", "application/zip")},
+    )
+    assert zip_resp.status_code == 201, zip_resp.text
+    zip_id = zip_resp.json()["id"]
+
+    bin_resp = client.post(
+        f"/v1/sessions/{opted_parent_id}/resources/files",
+        files={"file": ("raw.bin", b"\x00\x01\x02", "application/octet-stream")},
+    )
+    assert bin_resp.status_code == 201, bin_resp.text
+    bin_id = bin_resp.json()["id"]
+
+    # Non-opted child must reject copying opted parent's fixture.zip (415) and raw.bin (415).
+    copy_zip_non_opted = client.post(
+        f"/v1/sessions/{non_opted_child.id}/resources/files:copy",
+        json={"source_session_id": opted_parent_id, "file_ids": [zip_id]},
+    )
+    assert copy_zip_non_opted.status_code == 415, copy_zip_non_opted.text
+    assert file_store.list(session_id=non_opted_child.id, limit=10).data == []
+
+    copy_bin_non_opted = client.post(
+        f"/v1/sessions/{non_opted_child.id}/resources/files:copy",
+        json={"source_session_id": opted_parent_id, "file_ids": [bin_id]},
+    )
+    assert copy_bin_non_opted.status_code == 415, copy_bin_non_opted.text
+    assert file_store.list(session_id=non_opted_child.id, limit=10).data == []
+
+    # Opted ACP child preserves inline delivery when copying fixture.zip from its opted parent.
+    copy_zip_opted = client.post(
+        f"/v1/sessions/{opted_child.id}/resources/files:copy",
+        json={"source_session_id": opted_parent_id, "file_ids": [zip_id]},
+    )
+    assert copy_zip_opted.status_code == 200, copy_zip_opted.text
+    copied_zip_id = copy_zip_opted.json()["mapping"][zip_id]["new_id"]
+    copied_stored = file_store.get(copied_zip_id, session_id=opted_child.id)
+    assert copied_stored is not None
+    assert copied_stored.source_metadata == {
+        DELIVERY_KEY: INLINE_DELIVERY,
+        "content_type": "application/zip",
+    }
