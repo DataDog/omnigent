@@ -3959,6 +3959,11 @@ def create_app(
         prefix="/v1",
         tags=["sessions"],
     )
+    from omnigent.server.routes.sessions.routes_acp import (  # acp-ext: config-options
+        mount_acp_router,
+    )
+
+    mount_acp_router(app, conversation_store, auth_provider, permission_store, runner_router)
     from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
     from omnigent.server.routes.mcp_gateway import create_mcp_gateway_router
 
