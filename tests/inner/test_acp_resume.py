@@ -1488,3 +1488,180 @@ async def test_resume_definitive_initialize_rejection_does_not_retry() -> None:
     assert start_calls == 1
     assert init_calls == 1
     assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_confirm_process_exit_requires_returncode_even_on_process_lookup_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import _proc as inner_proc
+    from omnigent.inner.acp_resume import confirm_process_exit
+
+    def _raise_lookup(_proc_obj: Any) -> None:
+        raise ProcessLookupError("no such process group")
+
+    monkeypatch.setattr(inner_proc, "terminate_tree", _raise_lookup)
+    monkeypatch.setattr(inner_proc, "kill_tree", _raise_lookup)
+
+    class _StillAliveProc:
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            await asyncio.sleep(10.0)
+            return 0
+
+    assert await confirm_process_exit(_StillAliveProc(), terminate_timeout=0.02) is False
+
+    class _ExitedAfterLookupProc:
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    assert await confirm_process_exit(_ExitedAfterLookupProc(), terminate_timeout=0.05) is True
+
+
+@pytest.mark.asyncio
+async def test_failed_resume_cleanup_and_abort_preserve_proc_for_subsequent_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import _proc as inner_proc
+    from omnigent.inner.acp_resume import ResumeTarget, start_and_resume_session
+
+    def _fail_signal(_proc_obj: Any) -> None:
+        raise OSError("Operation not permitted")
+
+    monkeypatch.setattr(inner_proc, "terminate_tree", _fail_signal)
+    monkeypatch.setattr(inner_proc, "kill_tree", _fail_signal)
+
+    class _UnkillableProc:
+        returncode: int | None = None
+        stdin = None
+
+        async def wait(self) -> int:
+            await asyncio.sleep(10.0)
+            return 0
+
+    # 1. Opted executor whose resume attempt hits EOF + failed TERM/KILL keeps _proc,
+    #    so a subsequent adapter _safe_interrupt() returns False and blocks next-turn resume.
+    conv_id = "conv_preserve_proc"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="preserve_proc",
+        session_id="orig-sid-preserve",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "t1"}, {"op": "done"}]],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        # Turn 1 binds orig-sid-preserve cleanly before monkeypatching signals.
+        monkeypatch.undo()
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "r1"))
+        assert adapter._executor is not None
+        await adapter._executor.close()
+        adapter._executor = None
+
+        # Simulate a second executor whose resume hits EOF and cannot confirm exit.
+        monkeypatch.setattr(inner_proc, "terminate_tree", _fail_signal)
+        monkeypatch.setattr(inner_proc, "kill_tree", _fail_signal)
+        ex2 = AcpExecutor(
+            AcpAgentConfig(name="demo", command=cmd, acp_extensions=_EXT_GRANT),
+            cwd=str(tmp_path),
+        )
+        ex2.enable_session_extensions(
+            requested=_EXT_GRANT,
+            observed=True,
+            report_features=_RELAY_REPORT_FEATURES,
+        )
+        unkillable = _UnkillableProc()
+
+        async def _fake_start() -> None:
+            ex2._proc = unkillable  # type: ignore[assignment]
+
+        async def _fake_init() -> None:
+            raise EOFError("premature eof")
+
+        monkeypatch.setattr(ex2, "_start_process", _fake_start)
+        monkeypatch.setattr(ex2, "_ensure_initialized", _fake_init)
+        with pytest.raises(AcpExtensionError):
+            await start_and_resume_session(
+                ex2,
+                ResumeTarget(session_id="orig-sid-preserve"),
+                max_attempts=2,
+                backoff_seconds=(0.0,),
+            )
+        # _proc was preserved because exit was not confirmed.
+        assert ex2._proc is unkillable
+
+        # Subsequent adapter reap must return False and block the next turn from resuming.
+        adapter._executor = ex2
+        adapter._abandon_executor(ex2)
+        assert adapter._abandoned_executor_cleanup is not None
+        assert await adapter._abandoned_executor_cleanup is False
+        with pytest.raises(InnerExecutorError) as exc_next:
+            await adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "r2"))
+        assert exc_next.value.code == "acp_extension_session_lost"
+        assert len(created) == 1
+
+        # 2. _abort_stuck_transport also preserves _proc when exit cannot be confirmed.
+        ex3 = AcpExecutor(
+            AcpAgentConfig(name="demo", command=cmd, acp_extensions=_EXT_GRANT),
+            cwd=str(tmp_path),
+        )
+        ex3.enable_session_extensions(
+            requested=_EXT_GRANT,
+            observed=True,
+            report_features=_RELAY_REPORT_FEATURES,
+        )
+        ex3._proc = _UnkillableProc()  # type: ignore[assignment]
+        await ex3._abort_stuck_transport(preserve_turn_events=False)
+        assert ex3._proc is not None
+        with pytest.raises(RuntimeError, match="exit could not be confirmed"):
+            await ex3.close()
+    finally:
+        monkeypatch.undo()
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    assert not any(f.get("method") == "session/resume" for f in frames)
+
+
+@pytest.mark.asyncio
+async def test_observation_only_policy_keeps_non_opted_close_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import _proc as inner_proc
+
+    def _fail_signal(_proc_obj: Any) -> None:
+        raise OSError("Operation not permitted")
+
+    monkeypatch.setattr(inner_proc, "terminate_tree", _fail_signal)
+    monkeypatch.setattr(inner_proc, "kill_tree", _fail_signal)
+
+    class _StubProc:
+        returncode: int | None = None
+        stdin = None
+
+        async def wait(self) -> int:
+            await asyncio.sleep(10.0)
+            return 0
+
+    ex = AcpExecutor(AcpAgentConfig(name="demo", command="echo ok"), cwd=str(tmp_path))
+    ex.enable_session_extensions(
+        requested=(),
+        observed=True,
+        report_features=_RELAY_REPORT_FEATURES,
+    )
+    assert ex._ext_policy is not None and ex._ext_policy.grants == ()
+    ex._proc = _StubProc()  # type: ignore[assignment]
+
+    # Observation-only non-opted session keeps best-effort close without raising.
+    await ex.close()
+    assert ex._proc is None

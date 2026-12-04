@@ -2866,16 +2866,29 @@ class AcpExecutor(Executor):
             if proc.stdin is not None:
                 with contextlib.suppress(Exception):
                     proc.stdin.close()
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    _proc.terminate_tree(proc)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
-                except Exception:  # noqa: BLE001
+            if bool(self._ext_policy and self._ext_policy.grants):  # acp-ext: continuity
+                from omnigent.inner.acp_resume import confirm_process_exit
+
+                if (
+                    await confirm_process_exit(
+                        proc, terminate_timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
+                    )
+                    and self._proc is proc
+                ):
+                    self._proc = None
+            else:
+                if proc.returncode is None:
                     with contextlib.suppress(Exception):
-                        _proc.kill_tree(proc)
-            if self._proc is proc:
-                self._proc = None
+                        _proc.terminate_tree(proc)
+                    try:
+                        await asyncio.wait_for(
+                            proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
+                        )
+                    except Exception:  # noqa: BLE001
+                        with contextlib.suppress(Exception):
+                            _proc.kill_tree(proc)
+                if self._proc is proc:
+                    self._proc = None
         pending_futs = list(self._pending.values())
         self._pending.clear()
         for fut in pending_futs:
@@ -4439,14 +4452,14 @@ class AcpExecutor(Executor):
             proc = self._proc
             with contextlib.suppress(Exception):
                 proc.stdin.close()  # type: ignore[union-attr]
-            if self._ext_policy is not None:  # acp-ext: continuity
+            if bool(self._ext_policy and self._ext_policy.grants):  # acp-ext: continuity
                 from omnigent.inner.acp_resume import confirm_process_exit
 
-                self._proc = None
                 if not await confirm_process_exit(
                     proc, terminate_timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
                 ):
                     raise RuntimeError("ACP subprocess exit could not be confirmed during close")
+                self._proc = None
             else:
                 try:
                     # Tree-aware: the handle is the sandbox launcher, not the
