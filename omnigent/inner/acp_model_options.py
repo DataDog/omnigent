@@ -107,13 +107,73 @@ def resolve_model_switch_policy(
     return strict, no_picker_check, fallback_active
 
 
-async def maybe_journal_root_config_options(port: Any, policy: Any, options: object) -> None:
-    """Publish root ``config_options`` observation for opted ACP sessions when available."""
+def should_seed_launch_active_model(
+    *,
+    active_model: str | None,
+    send_model_in_session_new: bool,
+    config_model: str | None,
+    available_models: Sequence[str],
+    opted: bool,
+    has_picker: bool,
+) -> bool:
+    """Return True only for fresh, opted, uncurated sessions without a model picker."""
+    return bool(
+        active_model is None
+        and send_model_in_session_new
+        and config_model
+        and not available_models
+        and opted
+        and not has_picker
+    )
+
+
+def merge_config_options_for_observation(
+    previous: list[dict[str, Any]] | None,
+    incoming: object,
+) -> list[dict[str, Any]] | None:
+    """Merge partial ``configOptions`` echoes with prior option lists by option id."""
+    if not isinstance(incoming, list):
+        return None
+    prev_by_id: dict[str, dict[str, Any]] = {}
+    if previous:
+        for prev in previous:
+            if isinstance(prev, dict):
+                prev_id = prev.get("id")
+                if isinstance(prev_id, str):
+                    prev_by_id[prev_id] = prev
+    merged: list[dict[str, Any]] = []
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        opt_id = entry.get("id")
+        prev = prev_by_id.get(opt_id) if isinstance(opt_id, str) else None
+        if prev is not None:
+            if "options" not in entry and isinstance(prev.get("options"), list):
+                entry["options"] = prev["options"]
+            if "category" not in entry and "category" in prev:
+                entry["category"] = prev["category"]
+        merged.append(entry)
+    return merged
+
+
+async def maybe_journal_root_config_options(
+    port: Any,
+    policy: Any,
+    options: object,
+    *,
+    previous: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Publish root ``config_options`` observation for opted ACP sessions, preserving options."""
+    merged = merge_config_options_for_observation(previous, options)
+    if merged is None:
+        return previous
     if policy is None or not getattr(policy, "grants", None):
-        return
-    if not isinstance(options, list) or not port.report_identity_ready():
-        return
+        return merged
+    if not port.report_identity_ready():
+        return merged
     try:
-        await port.append_root_observation({"config_options": options}, latch_on_failure=False)
+        await port.append_root_observation({"config_options": merged}, latch_on_failure=False)
     except Exception:
         logger.debug("Could not journal ACP root config_options", exc_info=True)
+    return merged

@@ -3776,4 +3776,86 @@ async def test_explicit_pick_removed_from_advertised_options_rejected_even_when_
     ex._rpc.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_curated_send_model_in_session_new_still_confirms_via_set_config_option() -> None:
+    """Curated sessions returning only sessionId must still run set_config_option."""
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        rpc_calls.append((method, params))
+        if method == "session/new":
+            return {"result": {"sessionId": "s-curated"}}
+        if method == "session/set_config_option":
+            return {"result": {"configOptions": [{"id": "model", "currentValue": "m1"}]}}
+        return {"result": {}}
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="x",
+            model="m1",
+            available_models=("m1", "m2"),
+            send_model_in_session_new=True,
+            omnigent_mcp=False,
+        )
+    )
+    ex._initialized = True
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    sid = await ex._ensure_session("conv-curated")
+    assert sid == "s-curated"
+    assert ex._active_model is None
+    await ex._apply_model_override(sid, "m1")
+    assert [m for m, _ in rpc_calls] == ["session/new", "session/set_config_option"]
+    assert ex._active_model == "m1"
+
+
+@pytest.mark.asyncio
+async def test_partial_switch_echo_preserves_observed_model_options() -> None:
+    """A currentValue-only switch echo preserves prior advertised options when journaling."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    journaled: list[dict[str, Any]] = []
+
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool) -> None:
+        del latch_on_failure
+        journaled.append(obs)
+
+    full_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    partial_echo = [
+        {"id": "model", "currentValue": "model-b"},
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        del params
+        if method == "session/new":
+            return {"result": {"sessionId": "s-partial", "configOptions": full_options}}
+        if method == "session/set_config_option":
+            return {"result": {"configOptions": partial_echo}}
+        return {"result": {}}
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._initialized = True
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session("conv-partial")
+    await ex._apply_model_override(sid, "model-b")
+
+    assert len(journaled) == 2
+    after_switch = journaled[-1]["config_options"]
+    assert len(after_switch) == 1
+    assert after_switch[0]["currentValue"] == "model-b"
+    assert after_switch[0]["category"] == "model"
+    assert after_switch[0]["options"] == [{"value": "model-a"}, {"value": "model-b"}]
+
+
 # ---------------------------------------------------------------------------

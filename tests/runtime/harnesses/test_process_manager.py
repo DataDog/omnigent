@@ -3042,6 +3042,114 @@ async def test_acp_model_change_probe_failure_respawns_non_opted_or_dead_session
         await new_entry.client.aclose()
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"advertises_model_option": True},
+        {"advertises_model_option": "yes", "opted_session": False},
+        {"advertises_model_option": 0, "opted_session": 0},
+    ],
+)
+async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_respawns_dead(
+    tmp_path: Path,
+    payload: dict[str, Any],
+) -> None:
+    """Malformed HTTP 200 probe payloads fail closed on live opted entries, respawn dead."""
+    from types import SimpleNamespace
+
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/model-switch-capabilities"):
+            return httpx.Response(200, json=payload)
+        return httpx.Response(404)
+
+    manager = object.__new__(HarnessProcessManager)
+    manager._entries = {}
+    manager._spawn_locks = {}
+    manager._acp_opted_sessions = {}
+    acp_cfg = {
+        "HARNESS_ACP_COMMAND": "fake-acp",
+        "HARNESS_ACP_MODEL": "model-a",
+    }
+
+    # Live known-opted entry: malformed 200 raises LiveModelSwitchProbeError, no respawn.
+    live_sock = tmp_path / "live_malformed.sock"
+    live_sock.write_text("")
+    live_entry = _SubprocessEntry(
+        harness="acp",
+        proc=SimpleNamespace(returncode=None),  # type: ignore[arg-type]
+        socket_path=live_sock,
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://harness.local"
+        ),
+        model="model-a",
+        acp_startup_config=HarnessProcessManager._acp_startup_config(acp_cfg),
+        acp_opted_session=True,
+    )
+    manager._entries["conv_live"] = live_entry
+    close_live = AsyncMock()
+    spawn_live = AsyncMock()
+    manager._close_entry = close_live  # type: ignore[method-assign]
+    manager._spawn_entry = spawn_live  # type: ignore[method-assign]
+    try:
+        with pytest.raises(LiveModelSwitchProbeError):
+            await manager.get_client(
+                "conv_live",
+                "acp",
+                env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+            )
+        close_live.assert_not_awaited()
+        spawn_live.assert_not_awaited()
+    finally:
+        await live_entry.client.aclose()
+
+    # Dead known-opted entry (exited process): still respawns cleanly.
+    dead_sock = tmp_path / "dead_malformed.sock"
+    dead_sock.write_text("")
+    dead_entry = _SubprocessEntry(
+        harness="acp",
+        proc=SimpleNamespace(returncode=1),  # type: ignore[arg-type]
+        socket_path=dead_sock,
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://harness.local"
+        ),
+        model="model-a",
+        acp_startup_config=HarnessProcessManager._acp_startup_config(acp_cfg),
+        acp_opted_session=True,
+    )
+    new_sock = tmp_path / "respawn_malformed.sock"
+    new_sock.write_text("")
+    new_entry = _SubprocessEntry(
+        harness="acp",
+        proc=SimpleNamespace(returncode=None),  # type: ignore[arg-type]
+        socket_path=new_sock,
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://harness.local"
+        ),
+        model="model-b",
+        acp_startup_config=HarnessProcessManager._acp_startup_config(acp_cfg),
+    )
+    manager._entries["conv_dead"] = dead_entry
+    close_dead = AsyncMock()
+    spawn_dead = AsyncMock(return_value=new_entry)
+    manager._close_entry = close_dead  # type: ignore[method-assign]
+    manager._spawn_entry = spawn_dead  # type: ignore[method-assign]
+    try:
+        client = await manager.get_client(
+            "conv_dead",
+            "acp",
+            env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+        )
+        assert client is new_entry.client
+        close_dead.assert_awaited_once_with(dead_entry)
+        spawn_dead.assert_awaited_once()
+    finally:
+        await dead_entry.client.aclose()
+        await new_entry.client.aclose()
+
+
 async def test_model_switch_capabilities_scaffold_auth_and_adapter_reporting() -> None:
     """The scaffold route enforces auth + conversation binding and reflects executor state."""
     from omnigent.acp_extensions import to_grants

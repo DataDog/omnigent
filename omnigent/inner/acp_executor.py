@@ -73,6 +73,7 @@ from omnigent.inner.acp_model_options import (
     extract_model_config_option,
     maybe_journal_root_config_options,
     resolve_model_switch_policy,
+    should_seed_launch_active_model,
 )
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
@@ -558,6 +559,7 @@ class AcpExecutor(Executor):
         self._active_model: str | None = None
         self._model_config_option_id: str | None = None
         self._advertised_model_values: tuple[str, ...] = ()
+        self._last_observed_config_options: list[dict[str, Any]] | None = None
         self._initial_model: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
@@ -2572,13 +2574,16 @@ class AcpExecutor(Executor):
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
-            await maybe_journal_root_config_options(
+            self._last_observed_config_options = await maybe_journal_root_config_options(
                 self, self._ext_policy, result.get("configOptions")
             )
-        if (
-            self._active_model is None
-            and self._config.send_model_in_session_new
-            and self._config.model
+        if should_seed_launch_active_model(
+            active_model=self._active_model,
+            send_model_in_session_new=self._config.send_model_in_session_new,
+            config_model=self._config.model,
+            available_models=self._config.available_models,
+            opted=bool(self._ext_policy and self._ext_policy.grants),
+            has_picker=bool(self._model_config_option_id or self._session_model_ids),
         ):
             self._active_model = self._config.model
         self._initial_model = self._active_model
@@ -3461,6 +3466,7 @@ class AcpExecutor(Executor):
         self._extension_negotiation_committed = False  # acp-ext: relay
         _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
         self._advertised_model_values = ()
+        self._last_observed_config_options = None
         self._initial_model = None
         self._system_prompt_sent = False
         self._tool_names.clear()
@@ -3767,8 +3773,11 @@ class AcpExecutor(Executor):
             else None
         )
         if isinstance(result, dict):
-            await maybe_journal_root_config_options(
-                self, self._ext_policy, result.get("configOptions")
+            self._last_observed_config_options = await maybe_journal_root_config_options(
+                self,
+                self._ext_policy,
+                result.get("configOptions"),
+                previous=self._last_observed_config_options,
             )
         if echoed_model is None:
             self._active_model = model

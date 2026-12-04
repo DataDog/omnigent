@@ -120,11 +120,15 @@ for line in sys.stdin:
                 "value": params.get("value"),
             }
         )
+        # Return a partial currentValue-only echo (omitting 'options') to verify
+        # that root observation journaling preserves previously advertised options.
         send(
             {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"configOptions": config_options()},
+                "result": {
+                    "configOptions": [{"id": "model", "currentValue": current_model}]
+                },
             }
         )
     elif method == "session/prompt":
@@ -142,20 +146,7 @@ for line in sys.stdin:
                 "model": current_model,
             }
         )
-        if "emit-config-update" in prompt_text:
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": {
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "config_option_update",
-                            "configOptions": config_options(),
-                        },
-                    },
-                }
-            )
+        del prompt_text
         send(
             {
                 "jsonrpc": "2.0",
@@ -373,13 +364,28 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
             assert f"pid={acp_pid}" in texts_1[-1]
             assert f"session={acp_session_id}" in texts_1[-1]
 
-            # Turn 2: PATCH model_override -> model-beta and verify live switch.
+            # Initial session/new observation check (before any config_option_update):
+            # server already recorded config_options and enforces HTTP 400 on invalid PATCH.
+            initial_obs = _wait_for_observed_model_options(client, session_id)
+            assert initial_obs
+            patch_invalid_initial = client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"model_override": "model-nonexistent", "silent": True},
+            )
+            assert patch_invalid_initial.status_code == 400, patch_invalid_initial.text
+            assert "model-nonexistent" in patch_invalid_initial.text
+            session_after_init_reject = client.get(f"/v1/sessions/{session_id}", timeout=15.0)
+            session_after_init_reject.raise_for_status()
+            assert session_after_init_reject.json().get("model_override") == "model-alpha"
+
+            # Turn 2: PATCH model_override -> model-beta; fake agent returns a partial
+            # currentValue-only echo from session/set_config_option (omitting 'options').
             patch_beta = client.patch(
                 f"/v1/sessions/{session_id}",
                 json={"model_override": "model-beta", "silent": True},
             )
             assert patch_beta.status_code == 200, patch_beta.text
-            send_user_text(client, session_id=session_id, text="turn 2 emit-config-update")
+            send_user_text(client, session_id=session_id, text="turn 2")
             items_2 = _wait_for_items(client, session_id, min_assistant=2)
             _wait_session_idle(client, session_id)
             texts_2 = _assistant_texts(items_2)
@@ -399,11 +405,32 @@ def test_opted_advertising_acp_session_switches_model_live_without_respawn(
                 s["configId"] == "model" and s["value"] == "model-beta" for s in set_opts_2
             ), set_opts_2
 
-            # Reported-observation PATCH check: once config_options has been reported
-            # to the server, PATCH with an unadvertised model MUST return HTTP 400
+            # Wait until the post-switch partial echo reaches the server observation,
+            # verifying currentValue updated to model-beta while options stayed intact.
+            deadline = time.monotonic() + 30.0
+            post_switch_opts: list[dict[str, Any]] = []
+            while time.monotonic() < deadline:
+                obs_resp = client.get(f"/v1/sessions/{session_id}", timeout=15.0)
+                obs_resp.raise_for_status()
+                obs = obs_resp.json().get("acp_session_observation") or {}
+                opts = obs.get("config_options") or []
+                if any(
+                    isinstance(o, dict)
+                    and o.get("id") == "model"
+                    and o.get("currentValue") == "model-beta"
+                    for o in opts
+                ):
+                    post_switch_opts = opts
+                    break
+                time.sleep(0.2)
+            assert post_switch_opts, "Timed out waiting for post-switch observation"
+            assert any(
+                isinstance(o, dict) and o.get("id") == "model" and o.get("options")
+                for o in post_switch_opts
+            ), post_switch_opts
+
+            # Invalid PATCH after partial switch echo MUST still return HTTP 400
             # and leave model_override unchanged.
-            observed_opts = _wait_for_observed_model_options(client, session_id)
-            assert observed_opts
             patch_invalid_observed = client.patch(
                 f"/v1/sessions/{session_id}",
                 json={"model_override": "model-nonexistent", "silent": True},

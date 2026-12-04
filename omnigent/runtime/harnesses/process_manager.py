@@ -1266,8 +1266,20 @@ class HarnessProcessManager:
                     "retry without respawning."
                 )
             return False
-        advertises = bool(payload.get("advertises_model_option"))
-        opted = bool(payload.get("opted_session"))
+        advertises = payload.get("advertises_model_option")
+        opted = payload.get("opted_session")
+        if not isinstance(advertises, bool) or not isinstance(opted, bool):
+            if known_opted and self._entry_process_and_socket_alive(entry):
+                _logger.warning(
+                    "Malformed ACP model-switch capability payload for live opted "
+                    "session %s; rejecting switch without respawn",
+                    conversation_id,
+                )
+                raise LiveModelSwitchProbeError(
+                    "Malformed ACP model-switch probe payload for opted session; "
+                    "retry without respawning."
+                )
+            return False
         if opted:
             entry.acp_opted_session = True
         return advertises or opted

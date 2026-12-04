@@ -734,3 +734,107 @@ async def test_rebind_init_and_reconnect_catch_up_preserve_acp_extensions_and_fa
         await adapter.run_turn(req, ctx)
     assert exc_info.value.code == "acp_extension_session_lost"
     assert not session_new_called
+
+
+@pytest.mark.asyncio
+async def test_runner_returns_503_on_live_model_switch_probe_error_without_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiveModelSwitchProbeError surfaces cleanly as HTTP 503 without forwarding a prompt."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:gemini-test"}),
+    )
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "acp": {
+                    "agents": [
+                        {
+                            "name": "Gemini Test",
+                            "command": "demo acp",
+                            "acp_extensions": ["com.example/demo@1"],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _ReportingHarnessClient([])
+
+    class _ProbeErrorManager(_ReportCapableProcessManager):
+        def __init__(self, harness_client: Any) -> None:
+            super().__init__(harness_client)
+            self.fail_next_get_client = False
+
+        async def get_client(self, conversation_id: str, harness: str, env: Any = None) -> Any:
+            if self.fail_next_get_client:
+                raise LiveModelSwitchProbeError(
+                    "ACP model-switch probe failed for opted session; retry without respawning."
+                )
+            return await super().get_client(conversation_id, harness, env)
+
+    manager = _ProbeErrorManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id="sess_probe_err",
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": "sess_probe_err",
+                "agent_id": "agent-1",
+                "session_init": envelope.model_dump(mode="json"),
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        manager.fail_next_get_client = True
+
+        turn_resp = await client.post(
+            "/v1/sessions/sess_probe_err/events?stream=true",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent-1",
+                "caller_user_id": "alice@example.com",
+                "content": [{"type": "input_text", "text": "hello"}],
+                "_omnigent_action_origin_token": "0" * 32,
+            },
+        )
+        assert turn_resp.status_code == 503, turn_resp.text
+        payload = turn_resp.json()
+        assert payload["error"] == "harness_spawn_failed"
+        assert "detail" in payload
+    assert getattr(manager, "acp_opted_sessions", {}).get("sess_probe_err") is True
+    assert harness.posted_bodies == []

@@ -128,6 +128,10 @@ class _NonReportingProcessManager:
         """Accept the opt-in; this fake never starts a report-enabled harness."""
         del conversation_id, enabled
 
+    async def set_acp_opted_session(self, conversation_id: str, enabled: bool) -> None:
+        """Accept per-session ACP extension opt-in; no-op for non-reporting fakes."""
+        del conversation_id, enabled
+
     def get_session_report_runtime_incarnation(self, conversation_id: str) -> int | None:
         """Return no incarnation because this fake has no report-enabled harness."""
         del conversation_id
