@@ -1,0 +1,874 @@
+"""Unit and integration tests for opted ACP session/resume recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import signal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from omnigent.acp_extensions import (
+    ACP_SESSION_SETTINGS_HEADER,
+    EXTENSION_RELAY_FEATURE,
+    runner_report_unavailable_payload,
+    sanitize_runner_acp_event,
+)
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.inner.acp_negotiation import AcpExtensionError, require_session_continuity
+from omnigent.inner.acp_resume import supports_session_resume
+from omnigent.inner.acp_standard_subagents import (
+    REPORT_FEATURES,
+    acp_standard_report_source_id,
+)
+from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, InnerExecutorError
+from omnigent.runtime.harnesses._scaffold import MessageEvent, TurnContext
+from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+from omnigent.server.acp_session_settings import (
+    RUNNER_ACP_RESUME_SESSION_ID_KEY,
+    AcpSessionSettings,
+    attach_runner_body_acp_settings,
+)
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.acp_fakes.scripted_agent import build_scripted_acp_command
+
+_EXT_GRANT = ("com.example/demo@1",)
+_EXT_ACK = {"com.example/demo": {"version": 1, "features": ["f1"]}}
+_RELAY_REPORT_FEATURES = [*REPORT_FEATURES, EXTENSION_RELAY_FEATURE]
+
+
+def _read_wire_log(log_path: Path) -> list[dict[str, Any]]:
+    if not log_path.exists():
+        return []
+    frames: list[dict[str, Any]] = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        frames.append(json.loads(json.loads(line)["raw"]))
+    return frames
+
+
+def _make_journal(tmp_path: Path, conv_id: str, subdir: str = "journal") -> SessionReportJournal:
+    journal = SessionReportJournal(
+        conv_id,
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / subdir,
+    )
+    journal.acquire_owner()
+    return journal
+
+
+def _start_journal_acker(journal: SessionReportJournal) -> asyncio.Task[None]:
+    """Acknowledge durable journal records so TurnComplete barrier finishes promptly."""
+
+    async def _loop() -> None:
+        while True:
+            page = await asyncio.to_thread(journal.get_after, 0, subscriber_generation="sub-1")
+            if page.highest_sequence > 0:
+                await asyncio.to_thread(
+                    journal.ack, page.highest_sequence, subscriber_generation="sub-1"
+                )
+            await asyncio.sleep(0.01)
+
+    return asyncio.create_task(_loop())
+
+
+def _msg_item(role: str, text: str) -> dict[str, Any]:
+    part_type = "output_text" if role == "assistant" else "input_text"
+    return {
+        "type": "message",
+        "role": role,
+        "content": [{"type": part_type, "text": text}],
+    }
+
+
+def _configure_opted_executor(executor: AcpExecutor, journal: SessionReportJournal) -> None:
+    executor.enable_session_extensions(
+        requested=_EXT_GRANT,
+        observed=True,
+        report_features=_RELAY_REPORT_FEATURES,
+    )
+    executor.set_session_report_sink(journal)
+    executor.bind_session_action_origin("tok-1", None, "gen-1", "ctx-1")
+
+
+def _make_adapter(
+    tmp_path: Path,
+    cmd: str,
+    conv_id: str,
+    journal: SessionReportJournal,
+    *,
+    acp_extensions: tuple[str, ...] = _EXT_GRANT,
+    standard_subagents: bool = False,
+    resume_backoff: tuple[float, ...] = (0.0, 0.0),
+) -> tuple[ExecutorAdapter, list[AcpExecutor]]:
+    created: list[AcpExecutor] = []
+
+    def _factory() -> AcpExecutor:
+        ex = AcpExecutor(
+            AcpAgentConfig(
+                command=cmd,
+                name="ScriptedResume",
+                omnigent_mcp=False,
+                acp_extensions=acp_extensions,
+                standard_subagents=standard_subagents,
+            ),
+            cwd=str(tmp_path),
+        )
+        ex._resume_backoff_seconds = resume_backoff  # type: ignore[attr-defined]
+        created.append(ex)
+        return ex
+
+    adapter = ExecutorAdapter(
+        _factory,
+        harness_label="ACP",
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-1",
+        session_report_subscriber_generation="sub-1",
+        session_report_root=journal.path.parents[1],
+    )
+    adapter._session_report_journal = journal
+    adapter._session_report_conversation_id = conv_id
+    return adapter, created
+
+
+def _make_turn_request(
+    content: str | list[dict[str, Any]],
+    *,
+    opted: bool = True,
+    resume_session_id: str | None = None,
+    instructions: str | None = None,
+) -> Any:
+    payload: dict[str, Any] = {
+        "type": "message",
+        "role": "user",
+        "content": content,
+        "model": "demo",
+    }
+    if instructions is not None:
+        payload["instructions"] = instructions
+    if opted:
+        payload["_omnigent_acp_extensions"] = list(_EXT_GRANT)
+        payload["_omnigent_acp_report_features"] = list(_RELAY_REPORT_FEATURES)
+    if resume_session_id is not None:
+        payload["_omnigent_acp_resume_session_id"] = resume_session_id
+    return MessageEvent.model_validate(payload).to_create_request()
+
+
+def _make_ctx(conv_id: str, response_id: str, ctx_gen: str = "ctx-1") -> TurnContext:
+    ctx = TurnContext(
+        response_id=response_id,
+        session_id=conv_id,
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    ctx._session_action_origin_token = "tok-1"
+    ctx._session_action_origin_generation = "gen-1"
+    ctx._session_action_context_generation = ctx_gen
+    return ctx
+
+
+def test_supports_session_resume_matrix() -> None:
+    assert (
+        supports_session_resume({"agentCapabilities": {"sessionCapabilities": {"resume": {}}}})
+        is True
+    )
+    assert (
+        supports_session_resume({"agentCapabilities": {"sessionCapabilities": {"resume": True}}})
+        is True
+    )
+    assert (
+        supports_session_resume(
+            {"agentCapabilities": {"sessionCapabilities": {"resume": {"v": 1}}}}
+        )
+        is True
+    )
+    assert (
+        supports_session_resume({"agentCapabilities": {"sessionCapabilities": {"resume": None}}})
+        is False
+    )
+    assert (
+        supports_session_resume({"agentCapabilities": {"sessionCapabilities": {"resume": False}}})
+        is False
+    )
+    assert supports_session_resume({"agentCapabilities": {"sessionCapabilities": {}}}) is False
+    assert supports_session_resume({"agentCapabilities": {}}) is False
+    assert supports_session_resume({}) is False
+    assert supports_session_resume(None) is False
+
+
+def test_journal_bound_epoch_picks_latest_bound_ordinal(tmp_path: Path) -> None:
+    journal = _make_journal(tmp_path, "conv_be")
+    assert journal.bound_epoch() is None
+    assert journal.has_bound_epoch() is False
+
+    journal.begin_native_epoch("ep-unbound")
+    assert journal.bound_epoch() is None
+
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "sid-1")
+    assert journal.bound_epoch() == ("ep-1", "sid-1", None, 1)
+    assert journal.has_bound_epoch() is True
+
+    journal.begin_native_epoch("ep-2")
+    journal.bind_native_session("ep-2", "sid-2")
+    assert journal.bound_epoch() == ("ep-2", "sid-2", None, 1)
+
+
+@pytest.mark.asyncio
+async def test_resume_chosen_when_advertised_keeps_epoch_and_skips_replay(tmp_path: Path) -> None:
+    conv_id = "conv_resume_ok"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="resumable",
+        session_id="orig-sid-42",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [{"op": "chunk", "text": "turn1-reply"}, {"op": "done"}],
+            [{"op": "chunk", "text": "turn2-reply"}, {"op": "done"}],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req1 = _make_turn_request(
+            "first message",
+            instructions="SYSTEM INSTRUCTIONS DO NOT REPLAY",
+        )
+        await adapter.run_turn(req1, _make_ctx(conv_id, "resp_1", ctx_gen="ctx-1"))
+        first_bound = journal.bound_epoch()
+        assert first_bound is not None
+        orig_epoch, orig_sid, orig_ctx_gen, seq_after_t1 = first_bound
+        assert orig_sid == "orig-sid-42"
+        assert orig_ctx_gen == "ctx-1"
+        assert seq_after_t1 >= 2
+
+        # Simulate executor discard (reap/abandonment).
+        assert adapter._executor is not None
+        old_executor = adapter._executor
+        adapter._abandon_executor(old_executor)
+        assert adapter._executor is None
+        await adapter._prepare_turn_retry()
+
+        # Turn 2 carries prior conversation messages + instructions in request.input,
+        # and a fresh action-origin context generation — resume must keep orig_epoch,
+        # keep orig_ctx_gen, use session/resume, and NOT replay turn 1 text or system prompt.
+        req2 = _make_turn_request(
+            [
+                _msg_item("user", "first message"),
+                _msg_item("assistant", "turn1-reply"),
+                _msg_item("user", "second message"),
+            ],
+            instructions="SYSTEM INSTRUCTIONS DO NOT REPLAY",
+        )
+        await adapter.run_turn(req2, _make_ctx(conv_id, "resp_2", ctx_gen="ctx-2"))
+        assert len(created) == 2
+        resumed_ex = created[1]
+        assert resumed_ex._session_id == "orig-sid-42"
+        assert resumed_ex._native_epoch == orig_epoch
+        assert resumed_ex._native_context_generation == "ctx-1"
+        assert resumed_ex.extension_relay_ready() is True
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f and f["method"] != "session/cancel"]
+    assert methods == [
+        "initialize",
+        "session/new",
+        "session/prompt",
+        "initialize",
+        "session/resume",
+        "session/prompt",
+    ]
+    resume_frames = [f for f in frames if f.get("method") == "session/resume"]
+    assert len(resume_frames) == 1
+    assert resume_frames[0]["params"] == {
+        "sessionId": "orig-sid-42",
+        "cwd": str(tmp_path),
+        "mcpServers": [],
+    }
+    prompts = [f for f in frames if f.get("method") == "session/prompt"]
+    assert len(prompts) == 2
+    assert prompts[1]["params"]["sessionId"] == "orig-sid-42"
+    turn2_text = prompts[1]["params"]["prompt"][0]["text"]
+    assert turn2_text == "second message"
+    assert "first message" not in turn2_text
+    assert "turn1-reply" not in turn2_text
+    assert "SYSTEM INSTRUCTIONS" not in turn2_text
+
+
+@pytest.mark.asyncio
+async def test_unadvertised_resume_refuses_immediately_with_session_lost(tmp_path: Path) -> None:
+    conv_id = "conv_unadvertised"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-1")
+
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="older_agent",
+        session_id="fresh-sid-should-never-happen",
+        extension_ack=_EXT_ACK,
+        prompt_steps=[{"op": "done"}],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    try:
+        with pytest.raises(InnerExecutorError) as exc_info:
+            await adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "resp_2"))
+        assert exc_info.value.code == "acp_extension_session_lost"
+        assert exc_info.value.remediation is None
+    finally:
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f]
+    # Only one initialize attempt — no retry, no session/resume, and never session/new.
+    assert methods == ["initialize"]
+
+
+@pytest.mark.asyncio
+async def test_transient_resume_failures_retry_with_backoff_then_succeed(tmp_path: Path) -> None:
+    conv_id = "conv_transient_ok"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-retry")
+
+    # Exits immediately on the first 2 launches, succeeds on launch 3.
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="flaky_start",
+        session_id="orig-sid-retry",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        fail_start_count=2,
+        prompt_steps=[{"op": "chunk", "text": "recovered"}, {"op": "done"}],
+    )
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.1, 0.25))
+    orig_factory = adapter._executor_factory
+
+    def _wrapped_factory() -> AcpExecutor:
+        ex = orig_factory()
+        ex._resume_sleep = _fake_sleep  # type: ignore[attr-defined]
+        return ex
+
+    adapter._executor_factory = _wrapped_factory
+    acker = _start_journal_acker(journal)
+    try:
+        await adapter.run_turn(_make_turn_request("after crash"), _make_ctx(conv_id, "resp_2"))
+        assert created[0]._session_id == "orig-sid-retry"
+        assert created[0]._native_epoch == "ep-1"
+        assert sleep_calls == [0.1, 0.25]
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f]
+    assert "session/new" not in methods
+    assert "session/resume" in methods
+    assert "session/prompt" in methods
+
+
+@pytest.mark.asyncio
+async def test_definitive_jsonrpc_resume_refusal_fails_immediately_with_session_lost(
+    tmp_path: Path,
+) -> None:
+    conv_id = "conv_refused"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-gone")
+
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="refuse_resume",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        resume_error={"code": -32004, "message": "Session state not found"},
+        prompt_steps=[{"op": "done"}],
+    )
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.1, 0.25))
+    orig_factory = adapter._executor_factory
+
+    def _wrapped_factory() -> AcpExecutor:
+        ex = orig_factory()
+        ex._resume_sleep = _fake_sleep  # type: ignore[attr-defined]
+        return ex
+
+    adapter._executor_factory = _wrapped_factory
+    try:
+        with pytest.raises(InnerExecutorError) as exc_info:
+            await adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "resp_2"))
+        assert exc_info.value.code == "acp_extension_session_lost"
+        assert exc_info.value.remediation is None
+        assert "session/resume was attempted" in str(exc_info.value)
+        assert "Session state not found" in str(exc_info.value)
+        # Definitive JSON-RPC refusal must NOT retry.
+        assert sleep_calls == []
+    finally:
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f]
+    assert methods == ["initialize", "session/resume"]
+
+
+@pytest.mark.asyncio
+async def test_exhausted_transient_retries_fail_with_session_lost(tmp_path: Path) -> None:
+    conv_id = "conv_exhausted"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-exhaust")
+
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="always_crash_on_resume",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        fail_before_resume_count=5,
+        prompt_steps=[{"op": "done"}],
+    )
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.1, 0.25))
+    orig_factory = adapter._executor_factory
+
+    def _wrapped_factory() -> AcpExecutor:
+        ex = orig_factory()
+        ex._resume_sleep = _fake_sleep  # type: ignore[attr-defined]
+        return ex
+
+    adapter._executor_factory = _wrapped_factory
+    try:
+        with pytest.raises(InnerExecutorError) as exc_info:
+            await adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "resp_2"))
+        assert exc_info.value.code == "acp_extension_session_lost"
+        assert exc_info.value.remediation is None
+        assert "session/resume was attempted" in str(exc_info.value)
+        assert sleep_calls == [0.1, 0.25]
+    finally:
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    resume_frames = [f for f in frames if f.get("method") == "session/resume"]
+    assert len(resume_frames) == 3
+    assert not any(f.get("method") == "session/new" for f in frames)
+
+
+@pytest.mark.asyncio
+async def test_inflight_turn_ends_cleanly_on_process_kill_before_next_turn_resumes(
+    tmp_path: Path,
+) -> None:
+    conv_id = "conv_inflight_kill"
+    journal = _make_journal(tmp_path, conv_id)
+    pid_path = tmp_path / "agent.pid"
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="inflight_kill",
+        session_id="orig-sid-inflight",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        pid_path=pid_path,
+        turns=[
+            [{"op": "chunk", "text": "t1"}, {"op": "done"}],
+            [{"op": "chunk", "text": "partial"}, {"op": "sleep", "seconds": 30.0}, {"op": "done"}],
+            [{"op": "chunk", "text": "t3-resumed"}, {"op": "done"}],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        # Turn 1 binds orig-sid-inflight.
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "resp_1"))
+        pid1 = int(pid_path.read_text(encoding="utf-8").strip())
+
+        # Start Turn 2; wait until partial chunk arrives, then SIGKILL the agent mid-turn.
+        ctx2 = _make_ctx(conv_id, "resp_2")
+        turn2_task = asyncio.create_task(adapter.run_turn(_make_turn_request("turn 2"), ctx2))
+        while ctx2._event_queue.empty():
+            await asyncio.sleep(0.01)
+        os.kill(pid1, signal.SIGKILL)
+
+        with pytest.raises((InnerExecutorError, RuntimeError)):
+            await asyncio.wait_for(turn2_task, timeout=5.0)
+
+        # Turn 2 terminated cleanly and abandoned the dead executor BEFORE any resume ran.
+        assert adapter._executor is None
+        frames_after_t2 = _read_wire_log(log_path)
+        assert not any(f.get("method") == "session/resume" for f in frames_after_t2)
+
+        # Turn 3 spawns a new agent process and resumes orig-sid-inflight.
+        await adapter._prepare_turn_retry()
+        await adapter.run_turn(_make_turn_request("turn 3"), _make_ctx(conv_id, "resp_3"))
+        pid2 = int(pid_path.read_text(encoding="utf-8").strip())
+        assert pid2 != pid1
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-inflight"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    assert [
+        f["method"] for f in frames if f.get("method") in ("session/new", "session/resume")
+    ] == [
+        "session/new",
+        "session/resume",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_reap_keeps_capabilities_and_resumes_next_turn(tmp_path: Path) -> None:
+    conv_id = "conv_watchdog"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="watchdog_reap",
+        session_id="orig-sid-wd",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [{"op": "chunk", "text": "t1"}, {"op": "done"}],
+            [{"op": "sleep", "seconds": 30.0}, {"op": "done"}],
+            [{"op": "chunk", "text": "after-reap"}, {"op": "done"}],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "resp_1"))
+        caps_before = await adapter.session_report_capabilities(conv_id)
+        assert caps_before is not None
+        assert EXTENSION_RELAY_FEATURE in caps_before["features"]
+        bound_epoch = caps_before["native_epoch"]
+        assert isinstance(bound_epoch, str) and bound_epoch
+
+        # Simulate harness watchdog reaping an in-flight Turn 2 via cancellation.
+        turn2_task = asyncio.create_task(
+            adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "resp_2"))
+        )
+        await asyncio.sleep(0.05)
+        turn2_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn2_task
+        assert adapter._executor is None
+
+        # Capabilities MUST stay available after _abandon_executor so the runner does
+        # not hit 404 -> acp_session_reports_unavailable before Turn 3 can resume.
+        caps_after_reap = await adapter.session_report_capabilities(conv_id)
+        assert caps_after_reap is not None
+        assert caps_after_reap["native_epoch"] == bound_epoch
+        assert caps_after_reap["epoch_ordinal"] == caps_before["epoch_ordinal"]
+        assert EXTENSION_RELAY_FEATURE in caps_after_reap["features"]
+
+        await adapter._prepare_turn_retry()
+        # Turn 3 resumes the same session id and epoch.
+        await adapter.run_turn(_make_turn_request("turn 3"), _make_ctx(conv_id, "resp_3"))
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-wd"
+        assert created[1]._native_epoch == bound_epoch
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    resume_frames = [f for f in frames if f.get("method") == "session/resume"]
+    assert len(resume_frames) == 1
+    assert resume_frames[0]["params"]["sessionId"] == "orig-sid-wd"
+
+
+@pytest.mark.asyncio
+async def test_replacement_runner_fresh_disk_resumes_from_server_session_id(
+    tmp_path: Path,
+) -> None:
+    conv_id = "conv_fresh_runner"
+    # Fresh empty journal simulates a replacement runner with clean disk.
+    fresh_journal = _make_journal(tmp_path, conv_id, subdir="fresh_journal")
+    assert fresh_journal.bound_epoch() is None
+
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="fresh_runner",
+        session_id="should-not-use-new-id",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        prompt_steps=[{"op": "chunk", "text": "resumed on new runner"}, {"op": "done"}],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, fresh_journal)
+    acker = _start_journal_acker(fresh_journal)
+    try:
+        req = _make_turn_request(
+            [
+                _msg_item("user", "old turn"),
+                _msg_item("assistant", "old reply"),
+                _msg_item("user", "new turn on replacement runner"),
+            ],
+            resume_session_id="persisted-root-sid-99",
+        )
+        await adapter.run_turn(req, _make_ctx(conv_id, "resp_rep"))
+        assert created[0]._session_id == "persisted-root-sid-99"
+        bound = fresh_journal.bound_epoch()
+        assert bound is not None
+        assert bound[1] == "persisted-root-sid-99"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f]
+    assert methods == ["initialize", "session/resume", "session/prompt"]
+    assert frames[1]["params"]["sessionId"] == "persisted-root-sid-99"
+    assert frames[2]["params"]["prompt"][0]["text"] == "new turn on replacement runner"
+
+
+@pytest.mark.asyncio
+async def test_attach_runner_body_injects_persisted_root_session_id_and_sanitizes(
+    tmp_path: Path,
+) -> None:
+    db_uri = f"sqlite:///{tmp_path / 'resume_settings.db'}"
+    store = SqlAlchemyConversationStore(
+        db_uri,
+        artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+    )
+    settings = AcpSessionSettings(extensions=_EXT_GRANT, config_desired={})
+    conv = store.create_conversation(
+        runner_id="runner-1",
+        acp_session_settings=settings.to_dict(),
+    )
+    # Before any root association is persisted, _omnigent_acp_resume_session_id is omitted
+    # and any client-spoofed value is stripped.
+    body_t1: dict[str, Any] = {RUNNER_ACP_RESUME_SESSION_ID_KEY: "spoofed-sid"}
+    headers_t1 = await attach_runner_body_acp_settings(body_t1, store, conv.id)
+    assert headers_t1 == {ACP_SESSION_SETTINGS_HEADER: "1"}
+    assert RUNNER_ACP_RESUME_SESSION_ID_KEY not in body_t1
+
+    # Once a root association is persisted, attach_runner_body_acp_settings injects it.
+    conn_id = hashlib.sha256(f"conn:{conv.id}".encode()).hexdigest()[:32]
+    attempt_id = store.prepare_acp_report_connection_attempt(
+        conv.id, "runner-1", "owner@example.test", conn_id
+    )
+    store.admit_acp_report_connection(
+        attempt_id,
+        SimpleNamespace(
+            runner_id="runner-1",
+            owner="owner@example.test",
+            server_connection_id=conn_id,
+            superseded=False,
+        ),
+    )
+    journal_id = hashlib.sha256(f"j:{conv.id}".encode()).hexdigest()[:32]
+    store.admit_acp_report_owner(conv.id, attempt_id, 1, journal_id)
+    store.activate_acp_report_epoch(conv.id, attempt_id, 1, journal_id, "ep-1", 1)
+    operation = {"observation": {"extension_negotiation": {}}}
+    payload_hash = hashlib.sha256(
+        json.dumps({"sequence": 1, "operation": operation}, sort_keys=True).encode()
+    ).hexdigest()
+    store.apply_acp_session_report(
+        root_conversation_id=conv.id,
+        connection_admission_id=attempt_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=1,
+        epoch_ordinal=1,
+        native_epoch="ep-1",
+        ingress_sequence=1,
+        source_id=acp_standard_report_source_id("srv-1", conv.id, "ep-1", 1),
+        payload_hash=payload_hash,
+        context_generation="ctx-1",
+        root_native_session_id="persisted-root-sid",
+        target_session_id="persisted-root-sid",
+        parent_session_id=None,
+        conversation_id=conv.id,
+        kind="observation.patch",
+        operation=operation,
+    )
+
+    body_t2: dict[str, Any] = {RUNNER_ACP_RESUME_SESSION_ID_KEY: "spoofed-sid"}
+    headers_t2 = await attach_runner_body_acp_settings(body_t2, store, conv.id)
+    assert headers_t2 == {ACP_SESSION_SETTINGS_HEADER: "1"}
+    assert body_t2[RUNNER_ACP_RESUME_SESSION_ID_KEY] == "persisted-root-sid"
+
+    # Runner sanitization strips untrusted resume key and caches trusted server key.
+    cache: dict[str, dict[str, Any]] = {}
+    untrusted = {
+        RUNNER_ACP_RESUME_SESSION_ID_KEY: "evil",
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+    sanitize_runner_acp_event({}, cache, conv.id, untrusted)
+    assert RUNNER_ACP_RESUME_SESSION_ID_KEY not in untrusted
+    assert conv.id not in cache
+
+    trusted = dict(body_t2)
+    sanitize_runner_acp_event({ACP_SESSION_SETTINGS_HEADER: "1"}, cache, conv.id, trusted)
+    assert cache[conv.id][RUNNER_ACP_RESUME_SESSION_ID_KEY] == "persisted-root-sid"
+
+
+def test_runner_report_unavailable_payload_maps_opted_to_session_lost() -> None:
+    opted_cache = {"s1": {"_omnigent_acp_extensions": ["com.example/demo@1"]}}
+    opted_resp = runner_report_unavailable_payload(opted_cache, "s1", {}, "channel closed")
+    assert opted_resp["error"] == "acp_extension_session_lost"
+    assert "resume was attempted" in opted_resp["detail"]
+
+    body_opted = {"_omnigent_acp_extensions": ["com.example/demo@1"]}
+    opted_resp2 = runner_report_unavailable_payload({}, "s2", body_opted, "channel closed")
+    assert opted_resp2["error"] == "acp_extension_session_lost"
+
+    plain_resp = runner_report_unavailable_payload({}, "s3", {}, "channel closed")
+    assert plain_resp == {"error": "acp_session_reports_unavailable", "detail": "channel closed"}
+
+
+def test_continuity_guard_blocks_session_new_for_resume_session_id() -> None:
+    from omnigent.inner.acp_negotiation import build_session_extension_policy
+
+    policy = build_session_extension_policy(
+        requested=_EXT_GRANT,
+        allowed=_EXT_GRANT,
+        observed=True,
+        report_features=_RELAY_REPORT_FEATURES,
+    )
+    with pytest.raises(AcpExtensionError) as exc_info:
+        require_session_continuity(None, policy, resume_session_id="orig-sid")
+    assert exc_info.value.code == "acp_extension_session_lost"
+    assert exc_info.value.remediation is None
+
+
+@pytest.mark.asyncio
+async def test_non_opted_session_unchanged_creates_fresh_session_and_replays(
+    tmp_path: Path,
+) -> None:
+    conv_id = "conv_non_opted"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="non_opted",
+        session_id="plain-sid",
+        resume_capability={},
+        turns=[
+            [{"op": "chunk", "text": "plain-1"}, {"op": "done"}],
+            [{"op": "chunk", "text": "plain-2"}, {"op": "done"}],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, acp_extensions=())
+    try:
+        await adapter.run_turn(_make_turn_request("hello", opted=False), _make_ctx(conv_id, "r1"))
+        assert adapter._executor is not None
+        adapter._abandon_executor(adapter._executor)
+        await adapter._prepare_turn_retry()
+        req2 = _make_turn_request(
+            [
+                _msg_item("user", "hello"),
+                _msg_item("assistant", "plain-1"),
+                _msg_item("user", "followup"),
+            ],
+            opted=False,
+        )
+        await adapter.run_turn(req2, _make_ctx(conv_id, "r2"))
+    finally:
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f]
+    assert "session/resume" not in methods
+    assert methods.count("session/new") == 2
+    prompts = [f for f in frames if f.get("method") == "session/prompt"]
+    assert "hello" in prompts[1]["params"]["prompt"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_idle_process_kill_between_turns_abandons_and_resumes(tmp_path: Path) -> None:
+    conv_id = "conv_idle_kill"
+    journal = _make_journal(tmp_path, conv_id)
+    pid_path = tmp_path / "idle_agent.pid"
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="idle_kill",
+        session_id="orig-sid-idle",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        pid_path=pid_path,
+        turns=[
+            [{"op": "chunk", "text": "t1-ok"}, {"op": "done"}],
+            [{"op": "chunk", "text": "t2-resumed"}, {"op": "done"}],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "r1"))
+        pid1 = int(pid_path.read_text(encoding="utf-8").strip())
+        assert adapter._executor is not None
+        # Kill the agent subprocess while idle between turns without calling _abandon_executor.
+        os.kill(pid1, signal.SIGKILL)
+        proc = adapter._executor._proc  # type: ignore[attr-defined]
+        assert proc is not None
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+        # Give stdout reader a moment to observe EOF.
+        await asyncio.sleep(0.05)
+
+        req2 = _make_turn_request(
+            [
+                _msg_item("user", "turn 1"),
+                _msg_item("assistant", "t1-ok"),
+                _msg_item("user", "turn 2 after idle death"),
+            ]
+        )
+        await adapter.run_turn(req2, _make_ctx(conv_id, "r2"))
+        pid2 = int(pid_path.read_text(encoding="utf-8").strip())
+        assert pid2 != pid1
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-idle"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f and f["method"] != "session/cancel"]
+    assert methods == [
+        "initialize",
+        "session/new",
+        "session/prompt",
+        "initialize",
+        "session/resume",
+        "session/prompt",
+    ]
+    prompts = [f for f in frames if f.get("method") == "session/prompt"]
+    assert prompts[1]["params"]["prompt"][0]["text"] == "turn 2 after idle death"
