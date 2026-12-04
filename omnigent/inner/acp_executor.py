@@ -2915,7 +2915,6 @@ class AcpExecutor(Executor):
         self._reset_session_state()
         self._config_option_ids.clear()
         self._model_config_option_id = None
-        self._advertised_model_values = ()
         self._active_model = None
         preserved_events: list[_AcpJsonObject] = []
         while not self._queue.empty():
@@ -3498,6 +3497,7 @@ class AcpExecutor(Executor):
         self._root_tool_call_scopes.clear()
         self._extension_negotiation_committed = False  # acp-ext: relay
         _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
+        self._advertised_model_values = ()
         self._initial_model = None
         self._system_prompt_sent = False
         self._tool_names.clear()

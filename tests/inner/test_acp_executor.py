@@ -33,9 +33,11 @@ from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, _to_acp_mcp_servers
 from omnigent.inner.acp_executor import (
     AcpAgentConfig,
     AcpExecutor,
+    _AcpModelSwitchError,
     _is_auth_required_error,
     _resolve_cwd,
     _unattended_auth_method_id,
+    extract_model_config_option,
 )
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
@@ -3509,6 +3511,146 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+def test_extract_model_config_option_flat_grouped_and_partial_echo() -> None:
+    """``extract_model_config_option`` handles flat, grouped, and partial echoes."""
+    flat = [
+        {
+            "id": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    assert extract_model_config_option(flat) == ("model", "model-a", ("model-a", "model-b"))
+
+    grouped = [
+        {
+            "id": "llm",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"group": "Fast", "options": [{"value": "model-a"}]},
+                {"group": "Large", "options": [{"value": "model-b"}, {"value": "model-c"}]},
+            ],
+        }
+    ]
+    assert extract_model_config_option(grouped) == (
+        "llm",
+        "model-b",
+        ("model-a", "model-b", "model-c"),
+    )
+
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options(flat)
+    assert ex._advertised_model_values == ("model-a", "model-b")
+    # A partial echo without "options" must preserve previously advertised values.
+    assert ex._note_config_options([{"id": "model", "currentValue": "model-b"}]) == "model-b"
+    assert ex._advertised_model_values == ("model-a", "model-b")
+
+    # Session reset clears advertised values.
+    ex._reset_session_state()
+    assert ex._advertised_model_values == ()
+
+
+@pytest.mark.asyncio
+async def test_uncurated_advertising_agent_live_switch_and_invalid_rejection() -> None:
+    """Uncurated agents advertising model options switch live and reject invalid picks."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._proc = Mock(returncode=None)
+    reader_task = Mock(done=Mock(return_value=False))
+    ex._reader_task = reader_task
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._system_prompt_sent = True
+    ex._handle_session_update(_model_option("model-a", "model-a", "model-b"))
+
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def ok_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict:
+        rpc_calls.append((method, params))
+        return {"result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}}
+
+    ex._rpc = ok_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("s1", "model-b")
+    assert ex._active_model == "model-b"
+    assert rpc_calls == [
+        (
+            "session/set_config_option",
+            {"sessionId": "s1", "configId": "model", "value": "model-b"},
+        )
+    ]
+
+    # Invalid pick rejects before RPC and keeps session + active model intact.
+    rpc_calls.clear()
+    ex._send = AsyncMock()  # type: ignore[assignment]
+    events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-invalid"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].retryable is True
+    assert events[0].preserve_session is True
+    assert "model-invalid" in events[0].message
+    assert rpc_calls == []
+    ex._send.assert_not_awaited()
+    assert ex._active_model == "model-b"
+    assert ex._model_switch_supported is True
+
+    # RPC rejection for an advertising agent raises without latching off.
+    ex._rpc = AsyncMock(return_value={"error": {"code": -32000, "message": "temporary failure"}})  # type: ignore[assignment]
+    with pytest.raises(_AcpModelSwitchError):
+        await ex._apply_model_override("s1", "model-a")
+    assert ex._model_switch_supported is True
+    assert ex._active_model == "model-b"
+
+    # Mismatched echo for an advertising agent raises without latching off.
+    ex._rpc = AsyncMock(
+        return_value={"result": {"configOptions": [{"id": "model", "currentValue": "model-b"}]}}
+    )  # type: ignore[assignment]
+    with pytest.raises(_AcpModelSwitchError):
+        await ex._apply_model_override("s1", "model-a")
+    assert ex._model_switch_supported is True
+    assert ex._active_model == "model-b"
+
+
+@pytest.mark.asyncio
+async def test_opted_session_without_model_option_rejects_switch_preserving_session() -> None:
+    """Opted sessions without a model option reject model changes without dying."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._proc = Mock(returncode=None)
+    ex._reader_task = Mock(done=Mock(return_value=False))
+    ex._initialized = True
+    ex._session_id = "s-opted"
+    ex._system_prompt_sent = True
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+    ex._send = AsyncMock()  # type: ignore[assignment]
+
+    events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-b"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].retryable is True
+    assert events[0].preserve_session is True
+    ex._rpc.assert_not_awaited()
+    ex._send.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

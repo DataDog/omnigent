@@ -2800,3 +2800,262 @@ async def test_shutdown_during_spawn_leaves_no_live_process(
         await _cancel_pending(get_task, shutdown_task)
         # Idempotent if the test already shut down; still safe if it failed early.
         await manager.shutdown()
+
+
+def _fake_acp_entry(
+    tmp_path: Path,
+    *,
+    transport: httpx.AsyncBaseTransport,
+    model: str | None = "model-a",
+    acp_config: dict[str, str] | None = None,
+    returncode: int | None = None,
+    create_socket_file: bool = True,
+    acp_opted_session: bool = False,
+    socket_name: str = "conv-test.sock",
+) -> _SubprocessEntry:
+    from types import SimpleNamespace
+
+    from omnigent.runtime.harnesses.process_manager import _HarnessEndpoint
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sock = tmp_path / socket_name
+    if create_socket_file:
+        sock.write_text("")
+    entry = _SubprocessEntry(
+        process=SimpleNamespace(pid=4242, returncode=returncode),
+        client=httpx.AsyncClient(transport=transport, base_url="http://harness.local"),
+        endpoint=_HarnessEndpoint(socket_path=sock),
+        harness="acp",
+        model=model,
+        acp_config=acp_config or {"HARNESS_ACP_COMMAND": "fake-acp"},
+    )
+    entry.acp_opted_session = acp_opted_session
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("payload", "expect_cached_opted"),
+    [
+        ({"advertises_model_option": True, "opted_session": False}, False),
+        ({"advertises_model_option": False, "opted_session": True}, True),
+    ],
+)
+async def test_acp_model_change_skips_respawn_when_live_or_opted(
+    tmp_path: Path,
+    payload: dict[str, bool],
+    expect_cached_opted: bool,
+) -> None:
+    """An ACP subprocess advertising a model option or opted session skips respawn."""
+    probed: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        probed.append(request.url.path)
+        return httpx.Response(200, json=payload)
+
+    manager = HarnessProcessManager(tmp_parent=tmp_path)
+    manager._started = True
+    entry = _fake_acp_entry(manager.instance_dir, transport=httpx.MockTransport(handler))
+    manager.instance_dir.mkdir(parents=True, exist_ok=True)
+    assert entry.endpoint.socket_path is not None
+    entry.endpoint.socket_path.write_text("")
+    manager._entries["conv_acp"] = entry
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock()
+    manager._close_entry = close_mock  # type: ignore[method-assign]
+    manager._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    try:
+        client = await manager.get_client(
+            "conv_acp",
+            "acp",
+            env={"HARNESS_ACP_COMMAND": "fake-acp", "HARNESS_ACP_MODEL": "model-b"},
+        )
+        assert client is entry.client
+        assert probed == ["/v1/sessions/conv_acp/model-switch-capabilities"]
+        close_mock.assert_not_awaited()
+        spawn_mock.assert_not_awaited()
+        assert entry.acp_opted_session is expect_cached_opted
+    finally:
+        await entry.client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload"),
+    [
+        (200, {"advertises_model_option": False, "opted_session": False}),
+        (404, {"detail": "not found"}),
+    ],
+)
+async def test_acp_model_change_respawns_when_not_advertising_and_not_opted(
+    tmp_path: Path,
+    status_code: int,
+    payload: dict[str, Any],
+) -> None:
+    """Non-advertising, non-opted ACP sessions keep the model-change respawn path."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json=payload)
+
+    manager = HarnessProcessManager(tmp_parent=tmp_path)
+    manager._started = True
+    manager.instance_dir.mkdir(parents=True, exist_ok=True)
+    old_entry = _fake_acp_entry(manager.instance_dir, transport=httpx.MockTransport(handler))
+    new_entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
+        model="model-b",
+    )
+    manager._entries["conv_acp"] = old_entry
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock(return_value=new_entry)
+    manager._close_entry = close_mock  # type: ignore[method-assign]
+    manager._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    try:
+        client = await manager.get_client(
+            "conv_acp",
+            "acp",
+            env={"HARNESS_ACP_COMMAND": "fake-acp", "HARNESS_ACP_MODEL": "model-b"},
+        )
+        assert client is new_entry.client
+        close_mock.assert_awaited_once_with(old_entry)
+        spawn_mock.assert_awaited_once()
+    finally:
+        await old_entry.client.aclose()
+        await new_entry.client.aclose()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [httpx.ReadTimeout("probe timeout"), httpx.ConnectError("transient error")],
+)
+@pytest.mark.parametrize("known_via", ["cached", "env"])
+async def test_acp_model_change_probe_failure_preserves_live_opted_session(
+    tmp_path: Path,
+    exc: Exception,
+    known_via: str,
+) -> None:
+    """A probe timeout/error against a live opted ACP session never SIGTERMs/respawns."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    manager = HarnessProcessManager(tmp_parent=tmp_path)
+    manager._started = True
+    manager.instance_dir.mkdir(parents=True, exist_ok=True)
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
+    if known_via == "env":
+        acp_cfg["HARNESS_ACP_EXTENSIONS"] = "com.example/test@1"
+    entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
+        acp_config=acp_cfg,
+        acp_opted_session=(known_via == "cached"),
+    )
+    manager._entries["conv_opted"] = entry
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock()
+    manager._close_entry = close_mock  # type: ignore[method-assign]
+    manager._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    try:
+        client = await manager.get_client(
+            "conv_opted",
+            "acp",
+            env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+        )
+        assert client is entry.client
+        close_mock.assert_not_awaited()
+        spawn_mock.assert_not_awaited()
+    finally:
+        await entry.client.aclose()
+
+
+@pytest.mark.parametrize("case", ["non-opted-timeout", "opted-dead-socket", "opted-exited"])
+async def test_acp_model_change_probe_failure_respawns_non_opted_or_dead_session(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Non-opted probe timeouts, vanished sockets, and exited processes still respawn."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("probe timeout")
+
+    manager = HarnessProcessManager(tmp_parent=tmp_path)
+    manager._started = True
+    manager.instance_dir.mkdir(parents=True, exist_ok=True)
+    is_opted = case != "non-opted-timeout"
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
+    if is_opted:
+        acp_cfg["HARNESS_ACP_EXTENSIONS"] = "com.example/test@1"
+    old_entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
+        acp_config=acp_cfg,
+        acp_opted_session=is_opted,
+        create_socket_file=(case != "opted-dead-socket"),
+        returncode=(1 if case == "opted-exited" else None),
+    )
+    new_entry = _fake_acp_entry(
+        manager.instance_dir,
+        transport=httpx.MockTransport(handler),
+        model="model-b",
+        acp_config=acp_cfg,
+        socket_name="conv-new.sock",
+    )
+    manager._entries["conv_dead"] = old_entry
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock(return_value=new_entry)
+    manager._close_entry = close_mock  # type: ignore[method-assign]
+    manager._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    try:
+        client = await manager.get_client(
+            "conv_dead",
+            "acp",
+            env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+        )
+        assert client is new_entry.client
+        close_mock.assert_awaited_once_with(old_entry)
+        spawn_mock.assert_awaited_once()
+    finally:
+        await old_entry.client.aclose()
+        await new_entry.client.aclose()
+
+
+async def test_model_switch_capabilities_scaffold_auth_and_adapter_reporting() -> None:
+    """The scaffold route enforces auth + conversation binding and reflects executor state."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    executor = AcpExecutor(AcpAgentConfig(command="fake-acp"))
+    adapter = ExecutorAdapter(lambda: executor, harness_label="ACP")
+    app = adapter.build()
+    app.state.conversation_id = "conv_cap"
+    app.state.harness_auth_token = "secret-tok"
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://harness.local") as client:
+        # Auth enforced.
+        unauth = await client.get("/v1/sessions/conv_cap/model-switch-capabilities")
+        assert unauth.status_code == 401
+        headers = {"Authorization": "Bearer secret-tok"}
+        # Wrong conversation rejected.
+        wrong = await client.get(
+            "/v1/sessions/conv_other/model-switch-capabilities", headers=headers
+        )
+        assert wrong.status_code == 404
+        # Before executor initialization: both false.
+        before = await client.get(
+            "/v1/sessions/conv_cap/model-switch-capabilities", headers=headers
+        )
+        assert before.status_code == 200
+        assert before.json() == {"advertises_model_option": False, "opted_session": False}
+        # After executor advertises a model option and opts into extensions.
+        adapter._executor = executor
+        executor._note_config_options(
+            [{"id": "model", "currentValue": "m1", "options": [{"value": "m1"}, {"value": "m2"}]}]
+        )
+        executor._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+        after = await client.get(
+            "/v1/sessions/conv_cap/model-switch-capabilities", headers=headers
+        )
+        assert after.status_code == 200
+        assert after.json() == {"advertises_model_option": True, "opted_session": True}
