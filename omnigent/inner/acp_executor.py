@@ -90,6 +90,7 @@ from omnigent.inner.acp_subagents import (
     SubAgentStart,
     read_subagent_events,
 )
+from omnigent.inner.acp_text_identity import TextIdentityTracker  # acp-ext: message-identity
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -599,6 +600,7 @@ class AcpExecutor(Executor):
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
+        self._text_identity = TextIdentityTracker()  # acp-ext: message-identity
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._standard_associations: dict[str, _StandardSessionAssociation] = {}
@@ -3505,7 +3507,8 @@ class AcpExecutor(Executor):
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
             if text:
-                events.append(TextChunk(text=text))
+                chunk = self._text_identity.build(text, update, self._ext_policy)
+                events.append(chunk)  # acp-ext: message-identity
         elif update_type == _UPDATE_AGENT_THOUGHT_CHUNK:
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
@@ -3858,6 +3861,7 @@ class AcpExecutor(Executor):
         When ``omnigent_mcp`` is ``False`` the relay is disabled, so the schemas
         serve no purpose and are discarded immediately rather than stored.
         """
+        self._text_identity.reset()  # acp-ext: message-identity
         if self._report_failure is not None:
             yield ExecutorError(
                 message=(

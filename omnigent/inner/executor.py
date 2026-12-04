@@ -215,6 +215,8 @@ class TextChunk(ExecutorEvent):
     """
 
     text: str
+    message_id: str | None = None  # acp-ext: message-identity
+    meta: dict[str, Any] | None = None  # acp-ext: message-identity
 
 
 @dataclass

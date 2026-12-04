@@ -90,6 +90,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.inner import acp_text_identity as _acp_tid  # acp-ext: message-identity
 
 # Terminal turn-lifecycle event types. Any of these clears the
 # conversation's in-flight entry: the turn is over, so its streamed
@@ -138,7 +139,9 @@ class _InFlightTurn:
 
     response_id: str | None = None
     response: dict[str, Any] | None = None
-    parts: list[str] = field(default_factory=list)
+    parts: _acp_tid.InFlightTextBuffer = field(
+        default_factory=_acp_tid.InFlightTextBuffer
+    )  # acp-ext: message-identity
 
 
 # Per-conversation mapping of conversation_id → in-flight turn text.
@@ -362,7 +365,14 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
         if not isinstance(delta, str):
             return event
         message_id = event.get("message_id")
-        if isinstance(message_id, str) and message_id:
+        with _lock:  # acp-ext: message-identity
+            turn = _inflight.get(conversation_id)
+            use_native = _acp_tid.is_native_message_delta(
+                event,
+                has_active_response=turn is not None and turn.response_id is not None,
+                has_acp_identity=turn is not None and turn.parts.has_acp_identity,
+            )
+        if use_native and isinstance(message_id, str):
             index = event.get("index")
             final = bool(event.get("final"))
             with _lock:
@@ -426,7 +436,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                 # replays it without a response.created envelope.
                 entry = _InFlightTurn()
                 _inflight[conversation_id] = entry
-            entry.parts.append(delta)
+            entry.parts.append(event, delta)  # acp-ext: message-identity
         return event
 
     if event_type == "response.output_item.done":
@@ -435,6 +445,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
             text = _committed_message_text(item)
             if text is not None:
                 with _lock:
+                    if (
+                        turn := _inflight.get(conversation_id)
+                    ) is not None:  # acp-ext: message-identity
+                        turn.parts.clear_if_matches(text)
                     messages = _native_inflight.get(conversation_id, {})
                     exact_id = next(
                         (
@@ -568,8 +582,8 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         entry = _inflight.get(conversation_id)
         if entry is None:
             return []
-        text = "".join(entry.parts)
-        if not text:
+        delta_events = entry.parts.replay_events()  # acp-ext: message-identity
+        if not delta_events:
             # Only replay once there is actual text to recover. This
             # scopes the fix to the bug (lost in-flight text) and keeps
             # the index inert for harnesses that emit lifecycle events
@@ -583,7 +597,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                     "response": copy.deepcopy(entry.response),
                 }
             )
-        events.append({"type": "response.output_text.delta", "delta": text})
+        events.extend(delta_events)  # acp-ext: message-identity
         return events
 
 
