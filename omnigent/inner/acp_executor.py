@@ -652,7 +652,6 @@ class AcpExecutor(Executor):
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
-        self._context_window: int | None = None
         self._usage_tracker = _acp_usage.AcpUsageTracker()
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
@@ -3361,7 +3360,7 @@ class AcpExecutor(Executor):
 
     def max_context_tokens(self) -> int | None:
         """Return the agent's reported context-window size, if observed yet."""
-        return self._context_window
+        return self._usage_tracker.context_window
 
     @staticmethod
     def _usage_from_result(result: _AcpJsonObject) -> dict[str, Any] | None:
@@ -3381,21 +3380,7 @@ class AcpExecutor(Executor):
         ``cache_read_input_tokens`` is the key the rest of the stack already
         speaks, so it renders without any UI change.
         """
-        usage = result.get("usage")
-        if not isinstance(usage, dict):
-            return None
-        out: dict[str, Any] = {}
-        for acp_key, omni_key in (
-            ("inputTokens", "input_tokens"),
-            ("outputTokens", "output_tokens"),
-            ("totalTokens", "total_tokens"),
-            ("cachedReadTokens", "cache_read_input_tokens"),
-            ("cachedWriteTokens", "cache_creation_input_tokens"),
-        ):
-            value = usage.get(acp_key)
-            if isinstance(value, int) and not isinstance(value, bool):
-                out[omni_key] = value
-        return out or None
+        return _acp_usage.extract_result_usage(result)
 
     def _usage_with_active_model(self, result: _AcpJsonObject) -> dict[str, Any] | None:
         """Usage from the result, tagged with the active model for cost attribution.
@@ -3411,8 +3396,7 @@ class AcpExecutor(Executor):
         :param result: The ACP ``session/prompt`` result object.
         :returns: The usage dict (with ``model`` when known), or ``None``.
         """
-        usage = self._usage_from_result(result)
-        return self._usage_tracker.finalize_turn_usage(result, usage, self._active_model)
+        return self._usage_tracker.finalize_turn(result, self._active_model, self._ext_policy)
 
     def _is_bridge_tool_call(self, name: str, update: _AcpJsonObject) -> bool:
         """True when this tool call reaches Omnigent through the MCP bridge.
@@ -3461,7 +3445,6 @@ class AcpExecutor(Executor):
         self._bridge_tool_aliases = frozenset()
         self._noted_config_option_updates.clear()
         self._usage_tracker.reset()
-        self._context_window = None
         _acp_cfg.reset(self)  # acp-ext: config-options
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
@@ -3604,10 +3587,7 @@ class AcpExecutor(Executor):
         elif update_type == _UPDATE_SESSION_INFO:
             events.append(TurnLiveness())
         elif update_type == _UPDATE_USAGE:
-            self._usage_tracker.observe_usage_update(update)
-            size = update.get("size")
-            if isinstance(size, int) and size > 0:
-                self._context_window = size
+            self._usage_tracker.observe_usage_update(update, self._ext_policy)
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             if not _acp_cfg.consume_noted(self, update):  # acp-ext: config-options

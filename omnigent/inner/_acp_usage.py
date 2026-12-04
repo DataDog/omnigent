@@ -15,6 +15,11 @@ _ACP_TOKEN_KEYS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _is_opted_in(policy: Any) -> bool:
+    """Return True when the ACP session opted in to negotiated extensions."""
+    return bool(policy is not None and getattr(policy, "grants", None))
+
+
 def _valid_usd_amount(value: object) -> float | None:
     """Return a finite non-negative non-bool float, or ``None``."""
     if (
@@ -37,13 +42,18 @@ def extract_usd_cost(raw_cost: object) -> float | None:
     return _valid_usd_amount(raw_cost.get("amount"))
 
 
-def extract_result_usage(result: Mapping[str, Any]) -> dict[str, Any] | None:
+def extract_result_usage(
+    result: Mapping[str, Any],
+    *,
+    include_cost: bool = True,
+) -> dict[str, Any] | None:
     """Map an ACP ``session/prompt`` ``result.usage`` dict to Omnigent usage keys.
 
     Reads camelCase token counters (``inputTokens``, ``outputTokens``,
     ``totalTokens``, ``cachedReadTokens``, ``cachedWriteTokens``) and optional
-    authoritative USD cost (``costUsd`` or ``cost: {amount, currency: "USD"}``).
-    Returns ``None`` when no recognized usage field is present.
+    authoritative USD cost (``costUsd`` or ``cost: {amount, currency: "USD"}``)
+    when ``include_cost`` is enabled. Returns ``None`` when no recognized usage
+    field is present.
     """
     usage = result.get("usage")
     if not isinstance(usage, Mapping):
@@ -53,11 +63,12 @@ def extract_result_usage(result: Mapping[str, Any]) -> dict[str, Any] | None:
         value = usage.get(acp_key)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             out[omni_key] = value
-    explicit_cost = _valid_usd_amount(usage.get("costUsd"))
-    if explicit_cost is None:
-        explicit_cost = extract_usd_cost(usage.get("cost"))
-    if explicit_cost is not None:
-        out["cost_usd"] = explicit_cost
+    if include_cost:
+        explicit_cost = _valid_usd_amount(usage.get("costUsd"))
+        if explicit_cost is None:
+            explicit_cost = extract_usd_cost(usage.get("cost"))
+        if explicit_cost is not None:
+            out["cost_usd"] = explicit_cost
     return out or None
 
 
@@ -67,7 +78,7 @@ class AcpUsageTracker:
     def __init__(self) -> None:
         self.context_window: int | None = None
         self.context_used: int | None = None
-        self._last_reported_cost_usd: float | None = None
+        self._accounted_cost_usd: float = 0.0
         self._pending_cost_usd: float | None = None
         self._context_observed_this_turn: bool = False
 
@@ -75,57 +86,70 @@ class AcpUsageTracker:
         """Clear all per-session usage observations on session reset/restart."""
         self.context_window = None
         self.context_used = None
-        self._last_reported_cost_usd = None
+        self._accounted_cost_usd = 0.0
         self._pending_cost_usd = None
         self._context_observed_this_turn = False
 
-    def observe_usage_update(self, update: Mapping[str, Any]) -> int | None:
-        """Record ``size``, ``used``, and optional cumulative USD ``cost``."""
+    def observe_usage_update(
+        self,
+        update: Mapping[str, Any],
+        policy: Any = None,
+    ) -> int | None:
+        """Record validated ``size`` for all sessions and cost/fill for opted sessions."""
         size = update.get("size")
         if isinstance(size, int) and not isinstance(size, bool) and size > 0:
             self.context_window = size
-        used = update.get("used")
-        if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
-            self.context_used = used
-            self._context_observed_this_turn = True
-        cost = extract_usd_cost(update.get("cost"))
-        if cost is not None:
-            self._pending_cost_usd = cost
+        if _is_opted_in(policy):
+            used = update.get("used")
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                self.context_used = used
+                self._context_observed_this_turn = True
+            cost = extract_usd_cost(update.get("cost"))
+            if cost is not None:
+                self._pending_cost_usd = cost
         return self.context_window
 
-    def finalize_turn_usage(
+    def finalize_turn(
         self,
         result: Mapping[str, Any],
-        base_usage: dict[str, Any] | None = None,
         active_model: str | None = None,
+        policy: Any = None,
     ) -> dict[str, Any] | None:
         """Compose the turn's usage dict from ``result.usage`` and ``usage_update``.
 
-        Converts cumulative USD cost from ``usage_update`` into a non-negative
-        per-turn delta when ``result.usage`` does not already carry an explicit
-        cost, while always advancing the cumulative baseline so subsequent turns
-        never double-count prior spend.
+        Non-opted sessions preserve legacy accounting: only ``result.usage`` token
+        counters (plus ``active_model`` when known) are returned. Opted sessions
+        additionally fold in ``usage_update`` context fill/window and reconcile
+        explicit ``result.usage`` USD cost with cumulative ``usage_update`` USD
+        cost so mixed-source turns never double-count spend.
         """
-        extracted = extract_result_usage(result)
-        usage: dict[str, Any] | None
-        if base_usage is not None:
-            merged = dict(base_usage)
-            if extracted is not None and "cost_usd" in extracted and "cost_usd" not in merged:
-                merged["cost_usd"] = extracted["cost_usd"]
-            usage = merged
-        else:
-            usage = extracted
-        cost_delta: float | None = None
-        if self._pending_cost_usd is not None:
-            observed = self._pending_cost_usd
+        opted = _is_opted_in(policy)
+        usage = extract_result_usage(result, include_cost=opted)
+        if not opted:
             self._pending_cost_usd = None
-            prev = self._last_reported_cost_usd or 0.0
-            self._last_reported_cost_usd = observed
-            if observed >= prev:
-                cost_delta = observed - prev
+            self._context_observed_this_turn = False
+            if usage is not None and active_model and "model" not in usage:
+                usage["model"] = active_model
+            return usage
 
+        observed = self._pending_cost_usd
+        self._pending_cost_usd = None
         context_observed = self._context_observed_this_turn
         self._context_observed_this_turn = False
+
+        explicit_cost = usage.get("cost_usd") if usage is not None else None
+        cost_delta: float | None = None
+        if isinstance(explicit_cost, float):
+            # Reconcile accounted spend so any later cumulative usage_update
+            # emits only the remaining delta above what this turn already billed.
+            accounted = self._accounted_cost_usd + explicit_cost
+            if observed is not None:
+                accounted = max(accounted, observed)
+            self._accounted_cost_usd = accounted
+        elif observed is not None:
+            if observed >= self._accounted_cost_usd:
+                cost_delta = observed - self._accounted_cost_usd
+                self._accounted_cost_usd = observed
 
         if usage is None:
             if cost_delta is None and not context_observed:
