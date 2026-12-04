@@ -979,6 +979,15 @@ class _ReadinessDeadlineExpired(TimeoutError):
     """Internal TimeoutError subclass marking that the outer readiness deadline expired."""
 
 
+def transient_client_errors() -> tuple[type[BaseException], ...]:
+    """Return transient client/spawn error types retriable for opted ACP sessions."""
+    import httpx
+
+    from omnigent.runtime.harnesses.process_manager import HarnessSpawnStartupError
+
+    return (httpx.TransportError, OSError, TimeoutError, HarnessSpawnStartupError)
+
+
 async def within_deadline(
     deadline: float,
     awaitable: Awaitable[_DeadlineResultT],
@@ -1085,7 +1094,7 @@ async def retry_report_subscriber_transport(
                 process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
                 loop=loop,
             )
-        except (httpx.TransportError, OSError, TimeoutError) as client_exc:
+        except transient_client_errors() as client_exc:
             last_exc = client_exc
             generation_before = generation_after
             continue
@@ -1202,6 +1211,7 @@ async def _acquire_stream_client(
     """Acquire a harness client within *deadline*, retrying transient spawn/transport errors."""
     import httpx
 
+    transient = transient_client_errors()
     attempt = 0
     while True:
         try:
@@ -1210,7 +1220,7 @@ async def _acquire_stream_client(
                 manager.get_client(session_id, harness_name, env=spawn_env),
                 loop=loop,
             )
-        except (httpx.TransportError, OSError, TimeoutError) as exc:
+        except transient as exc:
             remaining = deadline - loop.time()
             if (
                 isinstance(exc, _ReadinessDeadlineExpired)
@@ -1279,7 +1289,7 @@ async def acquire_prestream_client(
             delays=retry_delays,
         )
         return deadline, client, None
-    except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, *transient_client_errors()) as exc:
         _logger.error(
             "ACP session-report channel is unavailable for %s",
             session_id,
@@ -1328,6 +1338,9 @@ async def ensure_stream_report_subscriber(
     terminal ``response.failed`` SSE event instead of crashing the ASGI body.
     """
     import httpx
+
+    if not _is_opted_acp_harness(cache, session_id, body, harness_name):
+        return await manager.get_client(session_id, harness_name, env=spawn_env), None
 
     env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
     loop = asyncio.get_running_loop()

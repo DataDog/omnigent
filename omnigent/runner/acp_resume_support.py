@@ -146,7 +146,7 @@ class RunnerAcpReportSupport:
                     pending_any.task, deadline=deadline, loop=loop, session_id=session_id
                 )
                 continue
-            except (httpx.TransportError, OSError, TimeoutError) as exc:
+            except _acp.transient_client_errors() as exc:
                 harness_client = await retry.retry(
                     exc, generation_before, expected_generation, harness_client
                 )
@@ -261,6 +261,9 @@ class RunnerAcpReportSupport:
         turn_input_identity: Mapping[str, object] | None,
     ) -> tuple[httpx.AsyncClient, bytes | None]:
         """Reacquire client + report subscriber inside a live proxy stream."""
+        if not _acp._is_opted_acp_harness(self._acp_cfg, conv_id, body, harness_name):
+            return await manager.get_client(conv_id, harness_name, env=spawn_env), None
+
         stream_client, err = await _acp.ensure_stream_report_subscriber(
             manager,
             self._ensure_subscriber_impl,
