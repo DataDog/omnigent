@@ -596,6 +596,9 @@ class AcpExecutor(Executor):
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
+        self._resume_supported: bool = False  # acp-ext: continuity
+        self._resume_target: Any = None
+        self._expected_resume_session_id: str | None = None
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._standard_associations: dict[str, _StandardSessionAssociation] = {}
@@ -844,6 +847,7 @@ class AcpExecutor(Executor):
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._image_supported = False
+        self._resume_supported = False  # acp-ext: continuity
         self._authenticated = False
         self._auth_advertisement = {}
         env = self._build_spawn_env()
@@ -2421,9 +2425,13 @@ class AcpExecutor(Executor):
         self._auth_advertisement = result if isinstance(result, dict) else {}
         if self._ext_policy is not None:  # acp-ext: negotiation
             from omnigent.inner.acp_negotiation import check_ack
+            from omnigent.inner.acp_resume import supports_session_resume
 
             self._extension_negotiation = check_ack(result, self._ext_policy)
-        self._session_reports_negotiated = self._session_reports_enabled  # acp-ext: sink-decouple
+            self._resume_supported = supports_session_resume(result)
+        self._session_reports_negotiated = (  # acp-ext: sink-decouple
+            self._session_reports_enabled and self._resume_target is None
+        )
         self._initialized = True
 
     async def _authenticate(self, method_id: str) -> None:
@@ -2480,7 +2488,12 @@ class AcpExecutor(Executor):
         if self._ext_policy is not None:  # acp-ext: continuity
             from omnigent.inner.acp_negotiation import require_session_continuity
 
-            await asyncio.to_thread(require_session_continuity, sink, self._ext_policy)
+            await asyncio.to_thread(
+                require_session_continuity,
+                sink,
+                self._ext_policy,
+                resume_session_id=self._expected_resume_session_id,
+            )
         native_epoch = secrets.token_urlsafe(24) if sink is not None else None
         if sink is not None and native_epoch is not None:
             await self._call_report_sink(sink.begin_native_epoch, native_epoch)
@@ -3871,10 +3884,19 @@ class AcpExecutor(Executor):
 
         try:
             await self._await_abnormal_exit_tasks()
-            if self._proc is None or self._proc.returncode is not None:
-                await self._start_process()
-            await self._ensure_initialized()
-            session_id = await self._ensure_session()
+            from omnigent.inner.acp_resume import (  # acp-ext: continuity
+                resolve_executor_resume_target,
+                start_and_resume_session,
+            )
+
+            resume_target = await resolve_executor_resume_target(self)
+            if resume_target is not None:
+                session_id = await start_and_resume_session(self, resume_target)
+            else:
+                if self._proc is None or self._proc.returncode is not None:
+                    await self._start_process()
+                await self._ensure_initialized()
+                session_id = await self._ensure_session()
         except AcpExtensionError as exc:  # acp-ext: negotiation
             yield ExecutorError(
                 message=str(exc), code=exc.code, remediation=exc.remediation, retryable=False
