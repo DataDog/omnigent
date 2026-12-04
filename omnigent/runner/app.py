@@ -1617,6 +1617,7 @@ def create_runner_app(
     _ingest_cond: dict[str, asyncio.Condition] = {}
     # Server pending IDs owned by each session's current turn, including injections.
     _turn_pending_ids: dict[str, set[str]] = {}
+    _turn_live_model_switch: dict[str, tuple[str | None, httpx.AsyncClient]] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     # Desynced conversations; cleared when a fresh turn binds.
@@ -6026,6 +6027,16 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
+        _live_switch = _turn_live_model_switch.pop(conv_id, None)
+        settle_live_model = getattr(process_manager, "settle_live_model_switch", None)
+        if settle_live_model is not None and _live_switch is not None:
+            _target_model, _turn_client = _live_switch
+            settle_live_model(
+                conv_id,
+                succeeded=error is None and not cancelled and not sign_in_hold,
+                target_model=_target_model,
+                client=_turn_client,
+            )
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
         # compact, or the turn failed before/without streaming). Clear the
@@ -8161,6 +8172,12 @@ def create_runner_app(
                 ),
             )
 
+        _acp_req_model = (
+            spawn_env.get("HARNESS_ACP_MODEL")
+            if isinstance(spawn_env, Mapping) and harness_name == "acp"
+            else None
+        )
+        _turn_live_model_switch[conv_id] = (_acp_req_model, client)
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
         _turn_spec: object | None = None
@@ -8381,6 +8398,7 @@ def create_runner_app(
                     spawn_env if isinstance(spawn_env, Mapping) else {},
                     harness_name,
                 )
+                _turn_live_model_switch[conv_id] = (_acp_req_model, stream_client)
             _action_generation = (
                 process_manager.get_session_report_subscriber_generation(conv_id)
                 if process_manager is not None

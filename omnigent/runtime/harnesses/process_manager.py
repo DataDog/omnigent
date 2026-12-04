@@ -545,6 +545,7 @@ class _SubprocessEntry:
         self.process_exit_watcher: asyncio.Task[None] | None = None
         self.process_exit_expected = False
         self.acp_opted_session = acp_opted_session
+        self.live_model_switch_targets: set[str] = set()
 
 
 _MODEL_SWITCH_CAPABILITIES_TIMEOUT_S = 2.0
@@ -1088,17 +1089,23 @@ class HarnessProcessManager:
                 # and harnesses in the live-config set instead apply it in-session.
                 requested_model = (env or {}).get(_model_env_key(harness))
                 if requested_model is not None and requested_model != entry.model:
-                    if harness == "acp" and await self._acp_supports_live_model_switch(
+                    if harness == "acp" and requested_model in getattr(
+                        entry, "live_model_switch_targets", ()
+                    ):
+                        pass
+                    elif harness == "acp" and await self._acp_supports_live_model_switch(
                         conversation_id, entry
                     ):
-                        _logger.info(
-                            "harness %s for conversation %s: model changed %r -> %r; "
-                            "applying in-session",
-                            harness,
-                            conversation_id,
-                            entry.model,
-                            requested_model,
-                        )
+                        if entry.model != requested_model:
+                            _logger.info(
+                                "harness %s for conversation %s: model changed %r -> %r; "
+                                "applying in-session",
+                                harness,
+                                conversation_id,
+                                entry.model,
+                                requested_model,
+                            )
+                            entry.live_model_switch_targets.add(requested_model)
                     else:
                         _logger.info(
                             "harness %s for conversation %s: model changed %r -> %r; respawning",
@@ -1282,7 +1289,54 @@ class HarnessProcessManager:
             return False
         if opted:
             entry.acp_opted_session = True
+        active_model = payload.get("active_model")
+        if isinstance(active_model, str) and active_model:
+            entry.model = active_model
+            getattr(entry, "live_model_switch_targets", set()).discard(active_model)
+        if (
+            not (advertises or opted)
+            and known_opted
+            and self._entry_process_and_socket_alive(entry)
+        ):
+            _logger.warning(
+                "Contradictory ACP model-switch capability payload (%s/%s) for live opted "
+                "session %s; rejecting switch without respawn",
+                advertises,
+                opted,
+                conversation_id,
+            )
+            raise LiveModelSwitchProbeError(
+                "Contradictory ACP model-switch probe payload for opted session; "
+                "retry without respawning."
+            )
         return advertises or opted
+
+    def settle_live_model_switch(
+        self,
+        conversation_id: str,
+        *,
+        succeeded: bool,
+        target_model: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        """Commit or discard a pending in-session model switch for the finished turn."""
+        entry = self._entries.get(conversation_id)
+        if entry is None:
+            return
+        if client is not None and entry.client is not client:
+            return
+        targets: set[str] | None = getattr(entry, "live_model_switch_targets", None)
+        if targets is None:
+            return
+        if target_model is None:
+            if succeeded and len(targets) == 1:
+                entry.model = next(iter(targets))
+            targets.clear()
+            return
+        was_pending = target_model in targets
+        targets.discard(target_model)
+        if succeeded and was_pending:
+            entry.model = target_model
 
     def get_session_report_subscriber_generation(self, conversation_id: str) -> str | None:
         """Return the generation minted for this live report-enabled harness.

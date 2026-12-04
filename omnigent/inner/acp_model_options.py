@@ -13,29 +13,35 @@ _CONFIG_OPTION_MODEL = "model"
 
 def extract_model_config_option(
     options: object,
+    *,
+    known_option_id: str | None = None,
 ) -> tuple[str | None, str | None, tuple[str, ...] | None]:
     """Extract ``(option_id, current_value, advertised_values)`` from ACP ``configOptions``.
 
-    An option literally named ``model`` wins over the first option with
-    ``category == "model"``. Supports both flat select options
-    (``[{"value": ...}]``) and grouped select options
-    (``[{"group": ..., "options": [{"value": ...}]}]``). Returns ``None`` for
-    ``advertised_values`` when the ``"options"`` key is absent so partial
-    echoes do not erase previously advertised values.
+    Precedence: an option literally named ``model``, then the first option with
+    ``category == "model"``, then an option matching *known_option_id* (for
+    partial echoes that omit ``category``). Supports both flat and grouped
+    select options. Returns ``None`` for ``advertised_values`` when ``"options"``
+    is absent so partial echoes do not erase previously advertised values.
     """
     if not isinstance(options, list):
         return None, None, None
-    model_option: dict[str, object] | None = None
+    literal_match: dict[str, object] | None = None
+    category_match: dict[str, object] | None = None
+    known_match: dict[str, object] | None = None
     for opt in options:
         if not isinstance(opt, dict):
             continue
         opt_id = opt.get("id")
         if not isinstance(opt_id, str):
             continue
-        if opt_id == _CONFIG_OPTION_MODEL or (
-            model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
-        ):
-            model_option = opt
+        if opt_id == _CONFIG_OPTION_MODEL:
+            literal_match = opt
+        elif category_match is None and opt.get("category") == _CONFIG_OPTION_MODEL:
+            category_match = opt
+        elif known_match is None and known_option_id is not None and opt_id == known_option_id:
+            known_match = opt
+    model_option = literal_match or category_match or known_match
     if model_option is None:
         return None, None, None
     option_id = model_option["id"]

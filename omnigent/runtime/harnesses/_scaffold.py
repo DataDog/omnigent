@@ -1563,7 +1563,7 @@ class HarnessApp:
         The base implementation is a no-op.
         """
 
-    def live_model_switch_capabilities(self) -> dict[str, bool]:
+    def live_model_switch_capabilities(self) -> dict[str, object]:
         """Report whether this live harness supports in-session model switching."""
         return {"advertises_model_option": False, "opted_session": False}
 
