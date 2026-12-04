@@ -951,32 +951,378 @@ async def test_cancel_abandon_preserves_report_capabilities_and_resumes_next_tur
 
 @pytest.mark.asyncio
 async def test_await_cancel_grace_lets_acp_turn_unwind_cleanly_and_bounds_wedged_turns() -> None:
-    # Clean ACP unwind completes inside grace without forcing cancellation.
+    opted_cache = {"s_opted": {"_omnigent_acp_extensions": ["com.example/demo@1"]}}
+
+    # Clean opted ACP unwind completes inside grace without forcing cancellation.
     async def _quick_unwind() -> str:
         await asyncio.sleep(0.02)
         return "cancelled"
 
     quick = asyncio.create_task(_quick_unwind())
-    await await_cancel_grace(quick, harness="acp:demo", desynced=False, timeout=0.5)
+    await await_cancel_grace(
+        quick,
+        cache=opted_cache,
+        session_id="s_opted",
+        harness="acp:demo",
+        desynced=False,
+        timeout=0.5,
+    )
     assert quick.done()
     assert not quick.cancelled()
 
-    # Wedged ACP turn times out cleanly at the bounded grace window.
+    # Wedged opted ACP turn times out cleanly at the bounded grace window.
     wedged = asyncio.create_task(asyncio.sleep(10.0))
     try:
-        await await_cancel_grace(wedged, harness="acp:demo", desynced=False, timeout=0.05)
+        await await_cancel_grace(
+            wedged,
+            cache=opted_cache,
+            session_id="s_opted",
+            harness="acp:demo",
+            desynced=False,
+            timeout=0.05,
+        )
         assert not wedged.done()
     finally:
         wedged.cancel()
         await asyncio.gather(wedged, return_exceptions=True)
 
-    # Non-ACP and desynced turns return immediately without waiting.
+    # Non-opted ACP, non-ACP, and desynced turns bypass grace immediately.
     other = asyncio.create_task(asyncio.sleep(10.0))
     try:
-        await await_cancel_grace(other, harness="claude-sdk", desynced=False, timeout=5.0)
+        await asyncio.wait_for(
+            await_cancel_grace(
+                other,
+                cache={},
+                session_id="s_plain",
+                harness="acp:demo",
+                desynced=False,
+                timeout=5.0,
+            ),
+            timeout=0.2,
+        )
         assert not other.done()
-        await await_cancel_grace(other, harness="acp:demo", desynced=True, timeout=5.0)
+        await asyncio.wait_for(
+            await_cancel_grace(
+                other,
+                cache=opted_cache,
+                session_id="s_opted",
+                harness="claude-sdk",
+                desynced=False,
+                timeout=5.0,
+            ),
+            timeout=0.2,
+        )
+        assert not other.done()
+        await asyncio.wait_for(
+            await_cancel_grace(
+                other,
+                cache=opted_cache,
+                session_id="s_opted",
+                harness="acp:demo",
+                desynced=True,
+                timeout=5.0,
+            ),
+            timeout=0.2,
+        )
         assert not other.done()
     finally:
         other.cancel()
         await asyncio.gather(other, return_exceptions=True)
+
+
+def test_runner_response_failed_preserves_acp_extension_session_lost_code() -> None:
+    from fastapi.responses import JSONResponse
+
+    from omnigent.runner.app import (
+        _harness_error_response_error,
+        _normalize_turn_error,
+        _response_failed_payload,
+    )
+
+    opted_cache = {"s1": {"_omnigent_acp_extensions": ["com.example/demo@1"]}}
+    opted_body = runner_report_unavailable_payload(
+        opted_cache, "s1", {}, "report subscriber channel closed"
+    )
+    opted_resp = JSONResponse(status_code=503, content=opted_body)
+    opted_err = _harness_error_response_error(opted_resp)
+    assert opted_err["code"] == "acp_extension_session_lost"
+    assert "resume was attempted" in opted_err["message"]
+
+    failed_event = _response_failed_payload(
+        {**opted_err, "undelivered": True},
+        source="harness",
+        input_identity={"client_request_id": "req-1"},
+    )
+    assert failed_event["type"] == "response.failed"
+    failed_err = failed_event["error"]
+    assert isinstance(failed_err, dict) and failed_err["code"] == "acp_extension_session_lost"
+    failed_resp = failed_event["response"]
+    assert (
+        isinstance(failed_resp, dict)
+        and isinstance(failed_resp["error"], dict)
+        and failed_resp["error"]["code"] == "acp_extension_session_lost"
+    )
+    assert _normalize_turn_error(opted_err)["code"] == "acp_extension_session_lost"
+
+    # Plain non-opted sessions still project runner_error.
+    plain_body = runner_report_unavailable_payload({}, "s2", {}, "channel closed")
+    plain_err = _harness_error_response_error(JSONResponse(status_code=503, content=plain_body))
+    assert "code" not in plain_err
+    assert _normalize_turn_error(plain_err)["code"] == "runner_error"
+
+
+@pytest.mark.asyncio
+async def test_persisted_root_lookup_fault_fails_closed_and_paginates(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.acp_session_settings import attach_runner_body_acp_settings
+    from omnigent.stores.conversation_store import PagedList
+
+    opted_settings = {"extensions": ["com.example/demo@1"], "observed": True}
+
+    # 1. Lookup exception fails closed instead of omitting _omnigent_acp_resume_session_id.
+    class _FaultyStore:
+        def get_acp_session_settings(self, _sid: str) -> dict[str, Any]:
+            return opted_settings
+
+        def get_latest_root_acp_session_id(self, _sid: str) -> str | None:
+            raise RuntimeError("sqlite database is locked")
+
+    runner_dispatched = False
+    body: dict[str, Any] = {}
+    with pytest.raises(RuntimeError, match="sqlite database is locked"):
+        await attach_runner_body_acp_settings(body, _FaultyStore(), "conv_fault")  # type: ignore[arg-type]
+        runner_dispatched = True
+    assert not runner_dispatched
+    assert RUNNER_ACP_RESUME_SESSION_ID_KEY not in body
+
+    # 2. Pagination fallback scans past a non-root page 1 to find the root on page 2.
+    class _PaginatedStore:
+        def get_acp_session_settings(self, _sid: str) -> dict[str, Any]:
+            return opted_settings
+
+        def list_acp_session_associations(
+            self, _sid: str, *, after: str | None = None
+        ) -> PagedList[dict[str, Any]]:
+            if after is None:
+                return PagedList(
+                    data=[
+                        {
+                            "native_epoch": "ep-1",
+                            "native_session_id": "child-1",
+                            "parent_native_session_id": "root-on-page-2",
+                        }
+                    ],
+                    first_id='["ep-1","child-1"]',
+                    last_id='["ep-1","child-1"]',
+                    has_more=True,
+                )
+            return PagedList(
+                data=[
+                    {
+                        "native_epoch": "ep-1",
+                        "native_session_id": "root-on-page-2",
+                        "parent_native_session_id": None,
+                    }
+                ],
+                first_id='["ep-1","root-on-page-2"]',
+                last_id='["ep-1","root-on-page-2"]',
+                has_more=False,
+            )
+
+    body2: dict[str, Any] = {}
+    await attach_runner_body_acp_settings(body2, _PaginatedStore(), "conv_paged")  # type: ignore[arg-type]
+    assert body2[RUNNER_ACP_RESUME_SESSION_ID_KEY] == "root-on-page-2"
+
+    # 3. Store with no lookup capability fails closed for opted sessions.
+    no_lookup = SimpleNamespace(get_acp_session_settings=lambda _sid: opted_settings)
+    with pytest.raises(RuntimeError, match="authoritatively verify"):
+        await attach_runner_body_acp_settings({}, no_lookup, "conv_nolookup")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_resume_fails_closed_when_prior_teardown_fails_or_returns_false(
+    tmp_path: Path,
+) -> None:
+    conv_id = "conv_bad_teardown"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="bad_teardown",
+        session_id="orig-sid-td",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "t1"}, {"op": "done"}]],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "r1"))
+        assert adapter._executor is not None
+        await adapter._executor.close()
+        adapter._executor = None
+
+        # Case A: already-completed cleanup task returned False (teardown timed out/failed).
+        async def _return_false() -> bool:
+            return False
+
+        done_false = asyncio.create_task(_return_false())
+        await done_false
+        adapter._abandoned_executor_cleanup = done_false
+        with pytest.raises(InnerExecutorError) as exc_a:
+            await adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "r2"))
+        assert exc_a.value.code == "acp_extension_session_lost"
+        assert exc_a.value.remediation is None
+        assert len(created) == 1
+
+        # Case B: in-flight cleanup task raises an exception.
+        async def _raise_err() -> bool:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("close hung")
+
+        adapter._abandoned_executor_cleanup = asyncio.create_task(_raise_err())
+        with pytest.raises(InnerExecutorError) as exc_b:
+            await adapter.run_turn(_make_turn_request("turn 3"), _make_ctx(conv_id, "r3"))
+        assert exc_b.value.code == "acp_extension_session_lost"
+        assert len(created) == 1
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    assert not any(f.get("method") == "session/resume" for f in frames)
+
+
+@pytest.mark.asyncio
+async def test_resume_auth_refusal_and_post_resume_setup_failure_do_not_retry(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.acp_resume import ResumeTarget, start_and_resume_session
+
+    # Case A: authenticate JSON-RPC refusal must NOT trigger a second process or resume.
+    start_calls_a = 0
+    resume_calls_a = 0
+    auth_calls_a = 0
+    sleeps_a: list[float] = []
+
+    class _AuthRefuseExecutor:
+        _config = type("Cfg", (), {"name": "demo"})()
+        _cwd = "/tmp"
+        _proc = None
+        _pending: dict[Any, Any] = {}
+        _queue: asyncio.Queue[Any] = asyncio.Queue()
+        _initialized = False
+        _session_reports_negotiated = False
+        _resume_supported = True
+        _authenticated = False
+        _auth_advertisement: dict[str, Any] = {
+            "authMethods": [{"id": "cached_token", "name": "Cached token"}],
+            "_meta": {"defaultAuthMethodId": "cached_token"},
+        }
+        _report_failure = None
+
+        def _session_mcp_servers(self) -> list[Any]:
+            return []
+
+        async def _start_process(self) -> None:
+            nonlocal start_calls_a
+            start_calls_a += 1
+            self._proc = type("Proc", (), {"returncode": None, "stdin": None})()
+
+        async def _ensure_initialized(self) -> None:
+            self._initialized = True
+            self._resume_supported = True
+
+        async def _rpc(
+            self, method: str, params: dict[str, Any], *, timeout: float
+        ) -> dict[str, Any]:
+            nonlocal resume_calls_a, auth_calls_a
+            if method == "session/resume":
+                resume_calls_a += 1
+                return {"error": {"code": -32000, "message": "Authentication required"}}
+            if method == "authenticate":
+                auth_calls_a += 1
+                return {"error": {"code": -32001, "message": "invalid token"}}
+            raise AssertionError(f"unexpected RPC {method}")
+
+    async def _rec_sleep_a(delay: float) -> None:
+        sleeps_a.append(delay)
+
+    with pytest.raises(AcpExtensionError) as exc_a:
+        await start_and_resume_session(
+            _AuthRefuseExecutor(),
+            ResumeTarget(session_id="orig-auth-sid"),
+            max_attempts=3,
+            backoff_seconds=(0.01, 0.02),
+            sleep=_rec_sleep_a,
+        )
+    assert exc_a.value.code == "acp_extension_session_lost"
+    assert "authenticate" in str(exc_a.value).lower()
+    assert exc_a.value.remediation is None
+    assert start_calls_a == 1
+    assert resume_calls_a == 1
+    assert auth_calls_a == 1
+    assert sleeps_a == []
+
+    # Case B: post-resume journal binding failure must NOT retry or resend session/resume.
+    start_calls_b = 0
+    resume_calls_b = 0
+    sleeps_b: list[float] = []
+
+    class _PostResumeFailExecutor:
+        _config = type("Cfg", (), {"name": "demo"})()
+        _cwd = "/tmp"
+        _proc = None
+        _pending: dict[Any, Any] = {}
+        _queue: asyncio.Queue[Any] = asyncio.Queue()
+        _initialized = False
+        _session_reports_negotiated = False
+        _resume_supported = True
+        _authenticated = False
+        _auth_advertisement: dict[str, Any] = {}
+        _report_failure = None
+        _session_report_sink = type("Sink", (), {"begin_native_epoch": object()})()
+        _active_session_action_origin = None
+        _call_report_sink = AsyncMock(side_effect=OSError("disk full"))
+
+        def _session_mcp_servers(self) -> list[Any]:
+            return []
+
+        async def _start_process(self) -> None:
+            nonlocal start_calls_b
+            start_calls_b += 1
+            self._proc = type("Proc", (), {"returncode": None, "stdin": None})()
+
+        async def _ensure_initialized(self) -> None:
+            self._initialized = True
+            self._resume_supported = True
+
+        async def _rpc(
+            self, method: str, params: dict[str, Any], *, timeout: float
+        ) -> dict[str, Any]:
+            nonlocal resume_calls_b
+            assert method == "session/resume"
+            resume_calls_b += 1
+            return {"result": {"sessionId": "orig-post-sid"}}
+
+    async def _rec_sleep_b(delay: float) -> None:
+        sleeps_b.append(delay)
+
+    with pytest.raises(AcpExtensionError) as exc_b:
+        await start_and_resume_session(
+            _PostResumeFailExecutor(),
+            ResumeTarget(session_id="orig-post-sid"),
+            max_attempts=3,
+            backoff_seconds=(0.01, 0.02),
+            sleep=_rec_sleep_b,
+        )
+    assert exc_b.value.code == "acp_extension_session_lost"
+    assert "disk full" in str(exc_b.value)
+    assert exc_b.value.remediation is None
+    assert start_calls_b == 1
+    assert resume_calls_b == 1
+    assert sleeps_b == []
