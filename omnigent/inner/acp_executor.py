@@ -2458,10 +2458,16 @@ class AcpExecutor(Executor):
             self._warn_initialize_failed(str(message))
             raise RuntimeError(f"ACP initialize failed: {message}")
         result = resp.get("result") or {}
+        agent_capabilities = result.get("agentCapabilities") if isinstance(result, dict) else None
+        prompt_caps = (
+            agent_capabilities.get("promptCapabilities", {})
+            if isinstance(agent_capabilities, dict)
+            else {}
+        )
+        self._image_supported = bool(prompt_caps.get("image"))
         self._prompt_capabilities = _acp_prompt.parse_prompt_capabilities(
             result
         )  # acp-ext: prompt-blocks
-        self._image_supported = self._prompt_capabilities.image
         # Stash the advertised auth methods but do NOT authenticate here:
         # sending an unsolicited ``authenticate`` would change the handshake
         # for every agent that advertises methods informationally (or is

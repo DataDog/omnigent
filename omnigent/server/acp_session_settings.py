@@ -633,10 +633,13 @@ async def validate_opted_acp_event_content(
     content: object,
     *,
     file_store: Any = None,
+    event_type: str = "message",
 ) -> bool:
     """Validate message blocks for an opted-ACP session; return False for non-opted sessions."""
     if not await is_opted_acp_session(conversation_store, session_id):
         return False
+    if event_type != "message" and content is None:
+        return True
 
     from omnigent.inner.acp_prompt_blocks import validate_opted_acp_message_blocks
     from omnigent.inner.native_attachments import DELIVERY_KEY

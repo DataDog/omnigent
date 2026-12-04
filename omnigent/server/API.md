@@ -1614,16 +1614,26 @@ without flattening or duplication:
 - The agent's advertised `promptCapabilities` are journaled into
   `acp_session_observation.prompt_capabilities` (`{"image": bool, "embeddedContext": bool, "audio": bool}`)
   after `initialize`.
-- Once `prompt_capabilities` is observed, `POST /v1/sessions/{session_id}/events`
-  synchronously rejects unadvertised or unsupported block types with HTTP `422`
-  (`acp_prompt_capability_unsupported`) without persisting a user item or
-  sending `session/prompt`. Before the first `initialize` completes, the
-  executor enforces the same capability gate right after `initialize` and
-  fails the turn with `acp_prompt_capability_unsupported` (`undelivered: true`,
-  preserving the live session) without sending `session/prompt`.
-- Attachments exceeding **25 MiB (`26,214,400` bytes)** are rejected with HTTP
-  `413` (`attachment_too_large`) on both `POST /v1/sessions/{session_id}/resources/files`
-  and inline payloads in `POST /v1/sessions/{session_id}/events`.
+- **Warm turns (after `initialize`)**: once `prompt_capabilities` is observed,
+  `POST /v1/sessions/{session_id}/events` synchronously rejects unadvertised or
+  unsupported attachment block types with HTTP `422`
+  (`acp_prompt_capability_unsupported`) before persisting any user item,
+  emitting `session.input.consumed`, or sending `session/prompt`.
+- **Cold first turn (before `initialize`)**: `POST /v1/sessions/{session_id}/events`
+  accepts the event (`202`), and the executor enforces capabilities right after
+  `initialize` (before `session/prompt`), emitting `response.failed` with
+  `code: "acp_prompt_capability_unsupported"` (`undelivered: true`, preserving
+  the live session) and sending zero `session/prompt` frames.
+- **Size limits**: `POST /v1/sessions/{session_id}/resources/files` enforces a
+  uniform **25 MiB (`26,214,400` bytes)** per-attachment cap (returning HTTP
+  `413` `attachment_too_large` above that limit), and the event validator and
+  executor enforce the same 25 MiB decoded-byte cap on any attachment that
+  reaches them. Inline base64 `data:` URIs sent directly in
+  `POST /v1/sessions/{session_id}/events` are additionally bounded by the route's
+  existing **10 MiB (`10,485,760` bytes)** HTTP request-body limit (HTTP `400`,
+  roughly ~7.5 MiB raw after base64 expansion); files larger than ~7.5 MiB raw
+  must be uploaded via `POST /v1/sessions/{session_id}/resources/files` and
+  referenced by `file_id`.
 - Non-opted ACP sessions and non-ACP harnesses retain their existing upload,
   validation, and prompt behavior unchanged.
 
