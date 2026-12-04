@@ -4365,4 +4365,61 @@ async def test_config_option_update_does_not_block_event_loop_while_journal_lock
     assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
 
 
+@pytest.mark.asyncio
+async def test_category_model_picker_partial_echo_without_category_rejects_mismatch() -> None:
+    """A partial echo for a category-based model picker omitting category catches rejection."""
+    from types import SimpleNamespace
+
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp"))
+    ex._proc = SimpleNamespace(returncode=None)  # type: ignore[assignment]
+    ex._reader_task = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
+    ex._initialized = True
+    ex._session_id = "sess-cat-picker"
+    ex._note_config_options(
+        [
+            {
+                "id": "llm",
+                "category": "model",
+                "currentValue": "model-a",
+                "options": [{"value": "model-a"}, {"value": "model-b"}],
+            }
+        ]
+    )
+    assert ex._model_config_option_id == "llm"
+    assert ex._active_model == "model-a"
+    rpc_methods: list[str] = []
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        rpc_methods.append(method)
+        if method == "session/set_config_option":
+            assert params == {
+                "sessionId": "sess-cat-picker",
+                "configId": "llm",
+                "value": "model-b",
+            }
+            # Agent echoes id='llm' with old model-a and omits category/options.
+            return {"result": {"configOptions": [{"id": "llm", "currentValue": "model-a"}]}}
+        raise AssertionError(f"unexpected RPC {method}")
+
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    events = [
+        ev
+        async for ev in ex.run_turn(
+            [{"role": "user", "content": "hello"}],
+            [],
+            "",
+            config=ExecutorConfig(model="model-b"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].retryable is True
+    assert events[0].preserve_session is True
+    assert "model-a" in events[0].message and "model-b" in events[0].message
+    assert rpc_methods == ["session/set_config_option"]
+    assert ex._active_model == "model-a"
+    assert ex._advertised_model_values == ("model-a", "model-b")
+    assert ex._model_switch_supported is True
+
+
 # ---------------------------------------------------------------------------

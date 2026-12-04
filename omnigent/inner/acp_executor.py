@@ -3697,28 +3697,18 @@ class AcpExecutor(Executor):
             preserve_unlisted=preserve_unlisted,
         )
         self._observed_config_options_seq += 1
-        model_option: _AcpJsonObject | None = None
         for opt in options:
-            if not isinstance(opt, dict):
-                continue
-            opt_id = opt.get("id")
-            if not isinstance(opt_id, str):
-                continue
-            self._config_option_ids.add(opt_id)
-            # An option literally named ``model`` wins; otherwise the first one
-            # in the model category, so several matches resolve deterministically.
-            if opt_id == _CONFIG_OPTION_MODEL or (
-                model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
-            ):
-                model_option = opt
-        if model_option is None:
+            if isinstance(opt, dict) and isinstance(opt.get("id"), str):
+                self._config_option_ids.add(opt["id"])
+        option_id, current, advertised = extract_model_config_option(
+            options, known_option_id=self._model_config_option_id
+        )
+        if option_id is None:
             return None
-        self._model_config_option_id = model_option["id"]
-        _, _, advertised = extract_model_config_option([model_option])
+        self._model_config_option_id = option_id
         if advertised is not None:
             self._advertised_model_values = advertised
-        current = model_option.get("currentValue")
-        if not isinstance(current, str) or not current:
+        if current is None:
             return None
         self._active_model = current
         return current
@@ -3847,7 +3837,11 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else None
         )
-        await _acp_cfg.after_model_override(self, session_id, result)  # acp-ext: config-options
+        if echoed_model is None:
+            self._active_model = model
+        await _acp_cfg.after_model_override(  # acp-ext: config-options
+            self, session_id, result, fallback_model=(model if echoed_model is None else None)
+        )
         if not self._observation_enabled and isinstance(raw_opts, list):
             await maybe_journal_root_config_options(
                 self,
@@ -3855,9 +3849,7 @@ class AcpExecutor(Executor):
                 self._last_observed_config_options,
                 config_options_seq=self._observed_config_options_seq,
             )
-        if echoed_model is None:
-            self._active_model = model
-        elif strict and echoed_model != model:
+        if echoed_model is not None and strict and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )

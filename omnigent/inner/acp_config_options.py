@@ -15,7 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from omnigent.acp_extensions import advertised_option_values, find_config_option
-from omnigent.inner.acp_model_options import merge_config_options_for_observation
+from omnigent.inner.acp_model_options import (
+    extract_model_config_option,
+    merge_config_options_for_observation,
+)
 from omnigent.inner.acp_port import AcpClientPort
 
 _logger = logging.getLogger(__name__)
@@ -64,6 +67,7 @@ class ConfigOptionState:
     session_epoch: int = 0
     wire_seq: int = 0
     options_seq: int = 0
+    last_model_seq: int = -1
     last_ordered_reply: tuple[int, int] | None = None
     startup_ready: bool = False
     pending_startup_updates: list[tuple[list[dict[str, Any]], Mapping[str, Any]]] = field(
@@ -83,6 +87,7 @@ class ConfigOptionState:
         seq: int,
         *,
         preserve_unlisted: bool = False,
+        known_model_id: str | None = None,
     ) -> list[dict[str, Any]] | None:
         """Store *options* if *seq* is not older than current state.
 
@@ -93,6 +98,7 @@ class ConfigOptionState:
             return None
         if seq < self.options_seq:
             return None
+        model_opt_id, _, _ = extract_model_config_option(options, known_option_id=known_model_id)
         if preserve_unlisted:
             merged = merge_config_options_for_observation(
                 self.options,
@@ -103,10 +109,13 @@ class ConfigOptionState:
                 return None
             self.options = merged
             self.options_seq = seq
+            if model_opt_id is not None:
+                self.last_model_seq = max(self.last_model_seq, seq)
             return merged
         copied = [dict(opt) if isinstance(opt, dict) else opt for opt in options]
         self.options = copied
         self.options_seq = seq
+        self.last_model_seq = max(self.last_model_seq, seq)
         return copied
 
     def note(
@@ -114,17 +123,56 @@ class ConfigOptionState:
         options: object,
         *,
         preserve_unlisted: bool = False,
+        known_model_id: str | None = None,
     ) -> list[dict[str, Any]] | None:
         """Store *options* at the next wire sequence."""
         if not isinstance(options, list):
             return None
-        return self.note_at(options, self.next_wire_seq(), preserve_unlisted=preserve_unlisted)
+        return self.note_at(
+            options,
+            self.next_wire_seq(),
+            preserve_unlisted=preserve_unlisted,
+            known_model_id=known_model_id,
+        )
+
+    def note_model_value(
+        self,
+        model: str,
+        seq: int,
+        *,
+        known_model_id: str | None = None,
+    ) -> bool:
+        """Update the cached model option value after a no-echo model switch."""
+        if self.options is None or seq < self.last_model_seq:
+            return False
+        model_opt_id, _, _ = extract_model_config_option(
+            self.options, known_option_id=known_model_id
+        )
+        if model_opt_id is None:
+            return False
+        updated: list[dict[str, Any]] = []
+        changed = False
+        for opt in self.options:
+            if isinstance(opt, dict) and opt.get("id") == model_opt_id:
+                entry = dict(opt)
+                entry["currentValue"] = model
+                updated.append(entry)
+                changed = True
+            else:
+                updated.append(dict(opt) if isinstance(opt, dict) else opt)
+        if not changed:
+            return False
+        self.options = updated
+        self.options_seq = max(self.options_seq, seq)
+        self.last_model_seq = max(self.last_model_seq, seq)
+        return True
 
     def reset_session(self) -> None:
         """Invalidate in-flight live applies and clear per-session state, keeping desired."""
         self.session_epoch += 1
         self.options = None
         self.options_seq = 0
+        self.last_model_seq = -1
         self.last_ordered_reply = None
         self.startup_ready = False
         self.pending_startup_updates.clear()
@@ -225,9 +273,12 @@ async def _dispatch_ordered_set_rpc(
         if record_reply_for_result and isinstance(result, Mapping):
             state.last_ordered_reply = (id(result), seq)
         echoed = result.get("configOptions") if isinstance(result, Mapping) else None
-        noted = state.note_at(echoed, seq, preserve_unlisted=True)
-        if noted is not None and on_echo is not None:
-            on_echo(noted)
+        known_model_id = getattr(port, "_model_config_option_id", None)
+        noted = state.note_at(echoed, seq, preserve_unlisted=True, known_model_id=known_model_id)
+        if noted is not None and isinstance(echoed, list) and on_echo is not None:
+            # Pass only the raw echoed options so unlisted cached values (such as a
+            # stale model entry) never overwrite the executor's live _active_model.
+            on_echo(echoed)
 
     port._rpc_id += 1
     req_id = port._rpc_id
@@ -374,9 +425,10 @@ async def _run_set_rpc(
     if wire_reply_seq is None:
         result = response.get("result")
         echoed = result.get("configOptions") if isinstance(result, Mapping) else None
-        noted = state.note(echoed, preserve_unlisted=True)
-        if noted is not None and on_echo is not None:
-            on_echo(noted)
+        known_model_id = getattr(port, "_model_config_option_id", None)
+        noted = state.note(echoed, preserve_unlisted=True, known_model_id=known_model_id)
+        if noted is not None and isinstance(echoed, list) and on_echo is not None:
+            on_echo(echoed)
     return "applied"
 
 
@@ -711,7 +763,13 @@ async def after_session_new(executor: Any, result: object) -> None:
         )
 
 
-async def after_model_override(executor: Any, session_id: str, result: object) -> None:
+async def after_model_override(
+    executor: Any,
+    session_id: str,
+    result: object,
+    *,
+    fallback_model: str | None = None,
+) -> None:
     """Journal echoed ``configOptions`` from warm ``_apply_model_override`` when observed."""
     if not getattr(executor, "_observation_enabled", False):
         return
@@ -720,19 +778,34 @@ async def after_model_override(executor: Any, session_id: str, result: object) -
     if not _session_matches(executor, state, session_id, epoch):
         return
     echoed = result.get("configOptions") if isinstance(result, Mapping) else None
-    if not isinstance(echoed, list):
-        return
     reply_seq: int | None = None
     if state.last_ordered_reply is not None and state.last_ordered_reply[0] == id(result):
         reply_seq = state.last_ordered_reply[1]
         state.last_ordered_reply = None
-    if reply_seq is not None:
-        # Reply was already stamped at reader arrival; keep any newer agent_update.
-        state.note_at(echoed, reply_seq, preserve_unlisted=True)
-        if state.options is not None and state.options_seq > reply_seq:
-            executor._note_config_options(state.options)
-    else:
-        state.note(echoed, preserve_unlisted=True)
+    known_model_id = getattr(executor, "_model_config_option_id", None)
+    has_echoed_list = isinstance(echoed, list)
+    if not has_echoed_list and fallback_model is None:
+        return
+    updated_fallback = False
+    if has_echoed_list:
+        if reply_seq is not None:
+            # Reply was already stamped at reader arrival; keep any newer agent_update.
+            state.note_at(echoed, reply_seq, preserve_unlisted=True, known_model_id=known_model_id)
+            if state.options is not None and state.last_model_seq > reply_seq:
+                executor._note_config_options(state.options)
+        else:
+            state.note(echoed, preserve_unlisted=True, known_model_id=known_model_id)
+    if fallback_model is not None:
+        target_seq = reply_seq if reply_seq is not None else state.next_wire_seq()
+        if reply_seq is not None and state.last_model_seq > reply_seq:
+            if state.options is not None:
+                executor._note_config_options(state.options)
+        else:
+            updated_fallback = state.note_model_value(
+                fallback_model, target_seq, known_model_id=known_model_id
+            )
+    if not has_echoed_list and not updated_fallback:
+        return
     if state.options is None or not executor.report_identity_ready():
         return
     async with state.journal_lock:
