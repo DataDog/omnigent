@@ -2518,12 +2518,20 @@ def register_resources_routes(
             FILESYSTEM_DELIVERY,
             INLINE_DELIVERY,
             filesystem_attachment_capability,
+            requires_filesystem,
             uses_filesystem_delivery,
         )
         from omnigent.runtime.content_resolver import (
+            _COMPRESSIBLE_IMAGE_MIMES,
+            MAX_ATTACHMENT_UPLOAD_BYTES,
+            ImageCompressionError,
+            _resolve_content_type,
             attachment_delivery,
             attachment_text_type_for_extension,
             attachment_upload_limit,
+            compress_image_attachment,
+            image_filename_for_content_type,
+            image_needs_compression,
         )
         from omnigent.server.acp_session_settings import is_opted_acp_session
 
@@ -2546,45 +2554,56 @@ def register_resources_routes(
 
         filesystem_sources: list[StoredFile] = []
         dest_metadata_by_id: dict[str, dict[str, Any] | None] = {}
+        dest_content_type_by_id: dict[str, str | None] = {}
+        normalize_image_ids: set[str] = set()
         for stored in sources:
             dest_meta = _copied_source_metadata(stored)
             dest_metadata_by_id[stored.id] = dest_meta
+            dest_content_type_by_id[stored.id] = stored.content_type
             if dest_is_opted_acp:
                 continue
             had_inline_override = (
                 isinstance(stored.source_metadata, dict)
                 and stored.source_metadata.get(DELIVERY_KEY) == INLINE_DELIVERY
             )
-            needs_fs = bool(
-                stored.filename and uses_filesystem_delivery(stored.filename, dest_meta)
-            ) or (
-                had_inline_override
-                and attachment_delivery(stored.filename, stored.content_type, copy_policy)
-                == FILESYSTEM_DELIVERY
-            )
-            if needs_fs:
-                filesystem_sources.append(stored)
-                if had_inline_override:
+            if had_inline_override:
+                # Re-classify opted ACP uploads using the destination's configured policy
+                # without falling back to default filesystem extensions when disabled.
+                delivery = attachment_delivery(stored.filename, stored.content_type, copy_policy)
+                if delivery == FILESYSTEM_DELIVERY:
+                    filesystem_sources.append(stored)
                     dest_metadata_by_id[stored.id] = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-            elif had_inline_override:
-                # Opted ACP sources allow arbitrary types inline; non-opted destinations
-                # must still enforce standard upload MIME allowlists and size caps.
-                stored_ct = stored.content_type or "application/octet-stream"
-                allowed_limit = attachment_upload_limit(stored_ct)
-                if allowed_limit is None:
-                    ext_type = attachment_text_type_for_extension(stored.filename)
-                    if ext_type is not None:
-                        allowed_limit = attachment_upload_limit(ext_type)
-                if allowed_limit is None:
-                    raise HTTPException(
-                        status_code=415,
-                        detail=_unsupported_attachment_detail(stored_ct, copy_policy),
+                    dest_content_type_by_id[stored.id] = _resolve_content_type(
+                        "application/octet-stream", stored.filename
                     )
-                if stored.bytes > allowed_limit:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File exceeds maximum size ({allowed_limit} bytes).",
-                    )
+                else:
+                    stored_ct = stored.content_type or "application/octet-stream"
+                    if stored.filename and requires_filesystem(stored.filename):
+                        stored_ct = _resolve_content_type(
+                            "application/octet-stream", stored.filename
+                        )
+                    allowed_limit = attachment_upload_limit(stored_ct)
+                    if allowed_limit is None and stored.filename:
+                        ext_type = attachment_text_type_for_extension(stored.filename)
+                        if ext_type is not None:
+                            stored_ct = ext_type
+                            allowed_limit = attachment_upload_limit(stored_ct)
+                    if allowed_limit is None:
+                        raise HTTPException(
+                            status_code=415,
+                            detail=_unsupported_attachment_detail(stored_ct, copy_policy),
+                        )
+                    max_bytes = min(allowed_limit, MAX_ATTACHMENT_UPLOAD_BYTES)
+                    if stored.bytes > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File exceeds maximum size ({max_bytes} bytes).",
+                        )
+                    dest_content_type_by_id[stored.id] = stored_ct
+                    if stored_ct in _COMPRESSIBLE_IMAGE_MIMES:
+                        normalize_image_ids.add(stored.id)
+            elif stored.filename and uses_filesystem_delivery(stored.filename, dest_meta):
+                filesystem_sources.append(stored)
         if filesystem_sources:
             await _require_filesystem_attachment_support(
                 request,
@@ -2612,13 +2631,36 @@ def register_resources_routes(
             try:
                 for stored in sources:
                     content = artifact_store.get(stored.blob_key or stored.id)
+                    filename = stored.filename
+                    content_type = dest_content_type_by_id[stored.id]
+                    dest_meta = dest_metadata_by_id[stored.id]
+                    if (
+                        stored.id in normalize_image_ids
+                        and content_type is not None
+                        and image_needs_compression(len(content), content_type)
+                    ):
+                        async with _get_image_compression_gate():
+                            try:
+                                compressed, resolved_type, source_dims = await asyncio.to_thread(
+                                    compress_image_attachment, content, content_type
+                                )
+                            except ImageCompressionError as exc:
+                                raise HTTPException(status_code=413, detail=str(exc)) from exc
+                        if resolved_type != content_type and filename:
+                            filename = image_filename_for_content_type(filename, resolved_type)
+                        content, content_type = compressed, resolved_type
+                        if source_dims:
+                            meta_dict = dict(dest_meta) if isinstance(dest_meta, dict) else {}
+                            meta_dict["width"] = source_dims[0]
+                            meta_dict["height"] = source_dims[1]
+                            dest_meta = meta_dict
                     new = file_store.create(
                         session_id=session_id,
-                        filename=stored.filename,
-                        bytes=stored.bytes,
-                        content_type=stored.content_type,
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
                         # Preserve destination-scoped delivery and transform metadata.
-                        source_metadata=dest_metadata_by_id[stored.id],
+                        source_metadata=dest_meta,
                     )
                     created.append(new.id)
                     artifact_store.put(new.id, content)
@@ -2650,6 +2692,8 @@ def register_resources_routes(
                             new_id,
                             exc_info=True,
                         )
+                if isinstance(exc, HTTPException):
+                    raise
                 raise OmnigentError(
                     "Failed to copy files into destination session",
                     code=ErrorCode.INTERNAL_ERROR,
