@@ -94,12 +94,14 @@ class RunnerAcpReportSupport:
         harness_name: str,
         *,
         expected_generation: str | None = None,
+        deadline: float | None = None,
     ) -> httpx.AsyncClient:
         process_manager = self._process_manager
         if process_manager is None:
             return harness_client
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._wait_seconds()
+        if deadline is None:
+            deadline = loop.time() + self._wait_seconds()
         retry = _acp.SubscriberRetry(
             process_manager, session_id, harness_name, spawn_env, deadline
         )
@@ -226,7 +228,9 @@ class RunnerAcpReportSupport:
         try:
             ready_client = await _acp.bound_subscriber(
                 deadline,
-                self._ensure_subscriber_impl(conv_id, client, env_map, harness_name),
+                self._ensure_subscriber_impl(
+                    conv_id, client, env_map, harness_name, deadline=deadline
+                ),
             )
         except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
             _logger.error(
