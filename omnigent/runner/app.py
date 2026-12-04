@@ -8110,6 +8110,15 @@ def create_runner_app(
                     conv_id,
                     _server_reporting_supported,
                 )
+                set_acp_opted = getattr(manager, "set_acp_opted_session", None)
+                if set_acp_opted is not None:
+                    await set_acp_opted(
+                        conv_id,
+                        bool(
+                            body.get("_omnigent_acp_extensions")
+                            or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
+                        ),
+                    )
             client = await manager.get_client(conv_id, harness_name, env=spawn_env)
         except RuntimeError as exc:
             return JSONResponse(

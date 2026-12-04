@@ -336,6 +336,17 @@ class _FakeProcessManager:
         """Accept the opt-in; this fake never starts a report-enabled harness."""
         del conversation_id, enabled
 
+    async def set_acp_opted_session(self, conversation_id: str, enabled: bool) -> None:
+        """Record per-session ACP extension opt-in for runner tests."""
+        opted = getattr(self, "acp_opted_sessions", None)
+        if opted is None:
+            opted = {}
+            self.acp_opted_sessions = opted
+        if enabled:
+            opted[conversation_id] = True
+        else:
+            opted.pop(conversation_id, None)
+
     def get_session_report_runtime_incarnation(self, conversation_id: str) -> int | None:
         """Return no incarnation because this fake has no report-enabled harness."""
         del conversation_id
