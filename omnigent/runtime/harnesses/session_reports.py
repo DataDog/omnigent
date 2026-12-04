@@ -247,6 +247,18 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalConflict("native epoch was not started")
             return state.journal_id, binding.epoch_ordinal
 
+    def bound_epoch(self) -> tuple[str, str, str | None, int] | None:  # acp-ext: continuity
+        """Return latest bound (epoch, session_id, context_generation, next_seq)."""
+        if not self.path.exists():
+            return None
+        with self._locked() as state:
+            epochs = state.native_epochs
+            bound = [(b.epoch_ordinal, e, b) for e, b in epochs.items() if b.native_session_id]
+            if not bound:
+                return None
+            _, ep, b = max(bound)
+            return ep, str(b.native_session_id), b.context_generation, b.next_ingress_sequence
+
     def has_bound_epoch(self) -> bool:  # acp-ext: continuity
         """Return whether any native epoch in this journal bound a native session id."""
         if not self.path.exists():
