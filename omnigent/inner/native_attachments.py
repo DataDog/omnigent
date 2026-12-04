@@ -700,6 +700,7 @@ async def resolve_file_id_block(
     *,
     session_id: str,
     client: httpx.AsyncClient,
+    preserve_acp_metadata: bool = False,
 ) -> tuple[dict[str, object], dict[str, int] | None] | None:
     """
     Fetch a ``file_id`` attachment's bytes and inline them as a data URI.
@@ -772,6 +773,8 @@ async def resolve_file_id_block(
     content_type = content_type.split(";", 1)[0]
     encoded = base64.b64encode(content_resp.content).decode("ascii")
     new_block = {k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY)}
+    if preserve_acp_metadata:
+        new_block["_acp_file_id"] = file_id
     stored_name = meta.get("name")
     if isinstance(stored_name, str) and stored_name:
         # The stored name decides delivery. The block's own filename comes from

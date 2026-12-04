@@ -2375,6 +2375,7 @@ class AcpSessionObservation(BaseModel):
     extension_negotiation: Any | None = None
     config_option_desired: dict[str, str] | None = None
     config_option_results: dict[str, str] | None = None
+    prompt_capabilities: dict[str, bool] | None = None
     transport_unconfirmed: Literal[True] = True
 
     @model_serializer(mode="wrap")
@@ -2392,6 +2393,7 @@ class AcpSessionObservation(BaseModel):
             "extension_negotiation",
             "config_option_desired",
             "config_option_results",
+            "prompt_capabilities",
         ):
             if name not in self.model_fields_set:
                 data.pop(name, None)

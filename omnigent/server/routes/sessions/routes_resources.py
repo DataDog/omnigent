@@ -2054,6 +2054,58 @@ def register_resources_routes(
             image_filename_for_content_type,
             image_needs_compression,
         )
+        from omnigent.server.acp_session_settings import (
+            is_opted_acp_session,
+            read_opted_acp_upload,
+            resolve_opted_acp_upload_content_type,
+        )
+
+        # Opted ACP sessions use a uniform 25 MiB cap with byte-for-byte preservation.
+        if await is_opted_acp_session(conversation_store, session_id):
+            content_type = resolve_opted_acp_upload_content_type(file.content_type, file.filename)
+            content = await read_opted_acp_upload(file)
+            stored = file_store.create(
+                session_id=session_id,
+                filename=file.filename,
+                bytes=len(content),
+                content_type=content_type,
+                source_metadata=None,
+            )
+            try:
+                artifact_store.put(stored.id, content)
+            except Exception as exc:
+                try:
+                    file_store.delete(stored.id, session_id=session_id)
+                except Exception:
+                    _logger.warning(
+                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
+                        session_id,
+                        stored.id,
+                        exc_info=True,
+                    )
+                try:
+                    artifact_store.delete(stored.id)
+                except Exception:
+                    _logger.warning(
+                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
+                        session_id,
+                        stored.id,
+                        exc_info=True,
+                    )
+                raise OmnigentError(
+                    "Failed to upload file. Please try again.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
+            resource = _stored_file_to_resource(session_id, stored)
+            _publish_and_persist_resource_event(
+                session_id,
+                "session.resource.created",
+                resource_id=stored.id,
+                resource_type="file",
+                conversation_store=conversation_store,
+                resource=resource,
+            )
+            return resource
 
         # Validate the type and limits before buffering the file.
         content_type = _resolve_content_type(
