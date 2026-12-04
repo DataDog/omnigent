@@ -3222,7 +3222,9 @@ async def test_acp_live_model_switch_probes_once_and_updates_entry_model_only_on
     assert entry.model == "model-a"
 
     # A failed/rejected switch does NOT update entry.model and clears the pending target.
-    mgr.settle_live_model_switch("conv_single_probe", succeeded=False)
+    mgr.settle_live_model_switch(
+        "conv_single_probe", succeeded=False, target_model="model-b", client=c1
+    )
     assert entry.model == "model-a"
     # Reverting to model-a requires zero probes.
     await mgr.get_client(
@@ -3235,7 +3237,9 @@ async def test_acp_live_model_switch_probes_once_and_updates_entry_model_only_on
         "conv_single_probe", "acp", env={**base_env, "HARNESS_ACP_MODEL": "model-b"}
     )
     assert probe_calls == 2
-    mgr.settle_live_model_switch("conv_single_probe", succeeded=True)
+    mgr.settle_live_model_switch(
+        "conv_single_probe", succeeded=True, target_model="model-b", client=c1
+    )
     assert entry.model == "model-b"
     # Subsequent turns on model-b short-circuit with zero additional probes.
     await mgr.get_client(
@@ -3382,3 +3386,160 @@ async def test_acp_contradictory_false_false_probe_rejects_live_known_opted_with
         spawn_mock.assert_not_awaited()
     finally:
         await entry.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acp_contradictory_false_false_probe_does_not_mutate_entry_model(
+    tmp_path: Path,
+) -> None:
+    """Contradictory false/false probe with active_model must not mutate entry.model."""
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    probe_calls = 0
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal probe_calls
+        probe_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "advertises_model_option": False,
+                "opted_session": False,
+                "active_model": "model-b",
+            },
+        )
+
+    mgr = HarnessProcessManager(tmp_parent=tmp_path)
+    mgr._started = True
+    mgr.instance_dir.mkdir(parents=True, exist_ok=True)
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
+    entry = _fake_acp_entry(
+        mgr.instance_dir,
+        transport=httpx.MockTransport(_handler),
+        model="model-a",
+        acp_config=acp_cfg,
+    )
+    mgr._entries["conv_no_mutate"] = entry
+    await mgr.set_acp_opted_session("conv_no_mutate", True)
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock()
+    mgr._close_entry = close_mock  # type: ignore[method-assign]
+    mgr._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    try:
+        for _ in range(2):
+            with pytest.raises(LiveModelSwitchProbeError) as exc_info:
+                await mgr.get_client(
+                    "conv_no_mutate",
+                    "acp",
+                    env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+                )
+            assert exc_info.value.retryable is True
+            assert entry.model == "model-a"
+        assert probe_calls == 2
+        close_mock.assert_not_awaited()
+        spawn_mock.assert_not_awaited()
+    finally:
+        await entry.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acp_settle_live_model_switch_with_none_target_is_noop(
+    tmp_path: Path,
+) -> None:
+    """Settling with target_model=None must not commit an unrelated staged model switch."""
+
+    def _probe(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"advertises_model_option": True, "opted_session": True},
+        )
+
+    mgr = HarnessProcessManager(tmp_parent=tmp_path)
+    mgr._started = True
+    mgr.instance_dir.mkdir(parents=True, exist_ok=True)
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
+    entry = _fake_acp_entry(
+        mgr.instance_dir,
+        transport=httpx.MockTransport(_probe),
+        model="model-a",
+        acp_config=acp_cfg,
+    )
+    mgr._entries["conv_none_target"] = entry
+    try:
+        client = await mgr.get_client(
+            "conv_none_target",
+            "acp",
+            env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+        )
+        assert entry.model == "model-a"
+        mgr.settle_live_model_switch(
+            "conv_none_target", succeeded=True, target_model=None, client=client
+        )
+        assert entry.model == "model-a"
+        assert "model-b" in entry.live_model_switch_targets
+    finally:
+        await entry.client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_active_model", [["model-b"], "", "   ", None])
+async def test_acp_model_switch_malformed_active_model_rejects_live_opted_without_mutation(
+    tmp_path: Path,
+    bad_active_model: object,
+) -> None:
+    """Malformed active_model in a positive probe rejects without mutating entry state."""
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "advertises_model_option": True,
+                "opted_session": True,
+                "active_model": bad_active_model,
+            },
+        )
+
+    mgr = HarnessProcessManager(tmp_parent=tmp_path)
+    mgr._started = True
+    mgr.instance_dir.mkdir(parents=True, exist_ok=True)
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
+    entry = _fake_acp_entry(
+        mgr.instance_dir,
+        transport=httpx.MockTransport(_handler),
+        model="model-a",
+        acp_config=acp_cfg,
+    )
+    mgr._entries["conv_bad_active"] = entry
+    await mgr.set_acp_opted_session("conv_bad_active", True)
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock()
+    mgr._close_entry = close_mock  # type: ignore[method-assign]
+    mgr._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    non_opted = _fake_acp_entry(
+        mgr.instance_dir,
+        transport=httpx.MockTransport(_handler),
+        model="model-a",
+        acp_config=acp_cfg,
+        socket_name="conv-non-opted.sock",
+    )
+    try:
+        with pytest.raises(LiveModelSwitchProbeError) as exc_info:
+            await mgr.get_client(
+                "conv_bad_active",
+                "acp",
+                env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+            )
+        assert exc_info.value.retryable is True
+        assert entry.model == "model-a"
+        assert entry.live_model_switch_targets == set()
+        close_mock.assert_not_awaited()
+        spawn_mock.assert_not_awaited()
+
+        # Non-opted entry returns False without mutating acp_opted_session or model.
+        assert await mgr._acp_supports_live_model_switch("conv_non_opted", non_opted) is False
+        assert non_opted.acp_opted_session is False
+        assert non_opted.model == "model-a"
+    finally:
+        await entry.client.aclose()
+        await non_opted.client.aclose()
