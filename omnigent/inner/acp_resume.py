@@ -217,32 +217,32 @@ async def resolve_executor_resume_target(executor: Any) -> ResumeTarget | None:
 
 
 async def confirm_process_exit(proc: Any, *, terminate_timeout: float = 2.0) -> bool:
-    """Terminate/kill *proc* and return True only when exit is confirmed."""
+    """Terminate/kill *proc* and return True only when ``proc.returncode`` is observed."""
     if proc is None or getattr(proc, "returncode", None) is not None:
         return True
-    terminate_sent = False
+    term_wait = False
     try:
         _proc.terminate_tree(proc)
-        terminate_sent = True
+        term_wait = True
     except ProcessLookupError:
-        return True
+        term_wait = True
     except Exception:  # noqa: BLE001
         pass
-    if terminate_sent:
+    if term_wait:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
         if getattr(proc, "returncode", None) is not None:
             return True
 
-    kill_sent = False
+    kill_wait = False
     try:
         _proc.kill_tree(proc)
-        kill_sent = True
+        kill_wait = True
     except ProcessLookupError:
-        return True
+        kill_wait = True
     except Exception:  # noqa: BLE001
         pass
-    if kill_sent:
+    if kill_wait:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=1.0)
     return getattr(proc, "returncode", None) is not None
@@ -279,7 +279,8 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> bool:
             with contextlib.suppress(Exception):
                 proc.stdin.close()
         exited = await confirm_process_exit(proc, terminate_timeout=2.0)
-        executor._proc = None
+        if exited:
+            executor._proc = None
 
     executor._initialized = False
     executor._session_reports_negotiated = False
