@@ -28,6 +28,11 @@ _logger = logging.getLogger(__name__)
 AGENT_METHOD_SESSION_RESUME = "session/resume"
 DEFAULT_RESUME_MAX_ATTEMPTS = 3
 DEFAULT_RESUME_BACKOFF_SECONDS: tuple[float, ...] = (0.25, 0.75)
+_TRANSIENT_RESUME_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    TimeoutError,
+    EOFError,
+)
 
 
 @dataclass(frozen=True)
@@ -211,8 +216,40 @@ async def resolve_executor_resume_target(executor: Any) -> ResumeTarget | None:
     return None
 
 
-async def _cleanup_failed_resume_attempt(executor: Any) -> None:
-    """Tear down a failed startup/resume subprocess and reset pre-bind latches."""
+async def confirm_process_exit(proc: Any, *, terminate_timeout: float = 2.0) -> bool:
+    """Terminate/kill *proc* and return True only when exit is confirmed."""
+    if proc is None or getattr(proc, "returncode", None) is not None:
+        return True
+    terminate_sent = False
+    try:
+        _proc.terminate_tree(proc)
+        terminate_sent = True
+    except ProcessLookupError:
+        return True
+    except Exception:  # noqa: BLE001
+        pass
+    if terminate_sent:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
+        if getattr(proc, "returncode", None) is not None:
+            return True
+
+    kill_sent = False
+    try:
+        _proc.kill_tree(proc)
+        kill_sent = True
+    except ProcessLookupError:
+        return True
+    except Exception:  # noqa: BLE001
+        pass
+    if kill_sent:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+    return getattr(proc, "returncode", None) is not None
+
+
+async def _cleanup_failed_resume_attempt(executor: Any) -> bool:
+    """Tear down a failed startup/resume subprocess and return whether exit was confirmed."""
     pending = list(executor._pending.values())
     executor._pending.clear()
     for fut in pending:
@@ -235,21 +272,13 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> None:
                 await task
             setattr(executor, attr, None)
 
+    exited = True
     proc = executor._proc
     if proc is not None:
         if proc.stdin is not None:
             with contextlib.suppress(Exception):
                 proc.stdin.close()
-        if proc.returncode is None:
-            with contextlib.suppress(Exception):
-                _proc.terminate_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:  # noqa: BLE001
-                with contextlib.suppress(Exception):
-                    _proc.kill_tree(proc)
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        exited = await confirm_process_exit(proc, terminate_timeout=2.0)
         executor._proc = None
 
     executor._initialized = False
@@ -258,6 +287,7 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> None:
     executor._authenticated = False
     executor._auth_advertisement = {}
     executor._report_failure = None
+    return exited
 
 
 async def _authenticate_and_retry_resume(
@@ -415,9 +445,15 @@ async def start_and_resume_session(
         except asyncio.CancelledError:
             await _cleanup_failed_resume_attempt(executor)
             raise
-        except Exception as exc:
-            await _cleanup_failed_resume_attempt(executor)
+        except _TRANSIENT_RESUME_ERRORS as exc:
+            exited = await _cleanup_failed_resume_attempt(executor)
             if attempt + 1 < attempts:
+                if not exited:
+                    raise session_lost_error(
+                        "prior ACP subprocess exit could not be confirmed before retry: "
+                        f"{describe_exception(exc)}",
+                        attempted_resume=True,
+                    ) from exc
                 delay = delays[min(attempt, len(delays) - 1)] if delays else 0.0
                 _logger.warning(
                     "acp[%s] session/resume attempt %d/%d failed transiently (%s); "
@@ -433,6 +469,12 @@ async def start_and_resume_session(
                 continue
             raise session_lost_error(
                 f"resume failed after {attempts} attempt(s): {describe_exception(exc)}",
+                attempted_resume=True,
+            ) from exc
+        except Exception as exc:
+            await _cleanup_failed_resume_attempt(executor)
+            raise session_lost_error(
+                f"ACP handshake failed before session/resume: {describe_exception(exc)}",
                 attempted_resume=True,
             ) from exc
 

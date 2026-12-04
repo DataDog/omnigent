@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -1326,3 +1327,164 @@ async def test_resume_auth_refusal_and_post_resume_setup_failure_do_not_retry(
     assert start_calls_b == 1
     assert resume_calls_b == 1
     assert sleeps_b == []
+
+
+@pytest.mark.asyncio
+async def test_teardown_unconfirmed_process_exit_blocks_resume_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import _proc as inner_proc
+    from omnigent.inner.acp_resume import ResumeTarget, start_and_resume_session
+
+    def _fail_signal(_proc_obj: Any) -> None:
+        raise OSError("Operation not permitted")
+
+    # Case A: AcpExecutor.close() fails closed when terminate_tree & kill_tree raise OSError
+    # and returncode stays None, so _safe_interrupt returns False and adapter refuses resume.
+    conv_id = "conv_unconfirmed_exit"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="unconfirmed_exit",
+        session_id="orig-sid-unconfirmed",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "t1"}, {"op": "done"}]],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    real_proc = None
+    try:
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "r1"))
+        assert adapter._executor is not None
+        real_proc = adapter._executor._proc  # type: ignore[attr-defined]
+        assert real_proc is not None and real_proc.returncode is None
+
+        monkeypatch.setattr(inner_proc, "terminate_tree", _fail_signal)
+        monkeypatch.setattr(inner_proc, "kill_tree", _fail_signal)
+        adapter._abandon_executor(adapter._executor)
+        assert adapter._abandoned_executor_cleanup is not None
+        teardown_ok = await adapter._abandoned_executor_cleanup
+        assert teardown_ok is False
+
+        with pytest.raises(InnerExecutorError) as exc_a:
+            await adapter.run_turn(_make_turn_request("turn 2"), _make_ctx(conv_id, "r2"))
+        assert exc_a.value.code == "acp_extension_session_lost"
+        assert exc_a.value.remediation is None
+        assert len(created) == 1
+    finally:
+        monkeypatch.undo()
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        if real_proc is not None and real_proc.returncode is None:
+            with contextlib.suppress(Exception):
+                inner_proc.kill_tree(real_proc)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(real_proc.wait(), timeout=2.0)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    assert not any(f.get("method") == "session/resume" for f in frames)
+
+    # Case B: retry loop must not launch attempt 2 if attempt 1 process exit is unconfirmed.
+    monkeypatch.setattr(inner_proc, "terminate_tree", _fail_signal)
+    monkeypatch.setattr(inner_proc, "kill_tree", _fail_signal)
+    start_calls = 0
+    sleeps: list[float] = []
+
+    class _StubbornProc:
+        returncode: int | None = None
+        stdin = None
+
+        async def wait(self) -> int:
+            await asyncio.sleep(10.0)
+            return 0
+
+    class _StubbornExecutor:
+        _config = type("Cfg", (), {"name": "demo"})()
+        _cwd = "/tmp"
+        _proc: Any = None
+        _pending: dict[Any, Any] = {}
+        _queue: asyncio.Queue[Any] = asyncio.Queue()
+        _initialized = False
+        _session_reports_negotiated = False
+        _resume_supported = False
+        _authenticated = False
+        _auth_advertisement: dict[str, Any] = {}
+        _report_failure = None
+
+        async def _start_process(self) -> None:
+            nonlocal start_calls
+            start_calls += 1
+            self._proc = _StubbornProc()
+
+        async def _ensure_initialized(self) -> None:
+            raise EOFError("premature eof")
+
+    async def _rec_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with pytest.raises(AcpExtensionError) as exc_b:
+        await start_and_resume_session(
+            _StubbornExecutor(),
+            ResumeTarget(session_id="orig-stubborn-sid"),
+            max_attempts=3,
+            backoff_seconds=(0.01, 0.02),
+            sleep=_rec_sleep,
+        )
+    assert exc_b.value.code == "acp_extension_session_lost"
+    assert "exit could not be confirmed" in str(exc_b.value)
+    assert exc_b.value.remediation is None
+    assert start_calls == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_resume_definitive_initialize_rejection_does_not_retry() -> None:
+    from omnigent.inner.acp_resume import ResumeTarget, start_and_resume_session
+
+    start_calls = 0
+    init_calls = 0
+    sleeps: list[float] = []
+
+    class _InitRejectExecutor:
+        _config = type("Cfg", (), {"name": "demo"})()
+        _cwd = "/tmp"
+        _proc = None
+        _pending: dict[Any, Any] = {}
+        _queue: asyncio.Queue[Any] = asyncio.Queue()
+        _initialized = False
+        _session_reports_negotiated = False
+        _resume_supported = False
+        _authenticated = False
+        _auth_advertisement: dict[str, Any] = {}
+        _report_failure = None
+
+        async def _start_process(self) -> None:
+            nonlocal start_calls
+            start_calls += 1
+            self._proc = type("Proc", (), {"returncode": 0, "stdin": None})()
+
+        async def _ensure_initialized(self) -> None:
+            nonlocal init_calls
+            init_calls += 1
+            raise RuntimeError("ACP initialize failed: Unsupported protocol version")
+
+    async def _rec_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with pytest.raises(AcpExtensionError) as exc_info:
+        await start_and_resume_session(
+            _InitRejectExecutor(),
+            ResumeTarget(session_id="orig-init-reject-sid"),
+            max_attempts=3,
+            backoff_seconds=(0.01, 0.02),
+            sleep=_rec_sleep,
+        )
+    assert exc_info.value.code == "acp_extension_session_lost"
+    assert "Unsupported protocol version" in str(exc_info.value)
+    assert exc_info.value.remediation is None
+    assert start_calls == 1
+    assert init_calls == 1
+    assert sleeps == []

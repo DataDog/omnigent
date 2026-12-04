@@ -4566,15 +4566,25 @@ class AcpExecutor(Executor):
                 self._os_environment.close()
             self._os_environment = None
         if self._proc:
+            proc = self._proc
             with contextlib.suppress(Exception):
-                self._proc.stdin.close()  # type: ignore[union-attr]
-            try:
-                # Tree-aware: the handle is the sandbox launcher, not the
-                # agent it forked. A bare terminate() orphans the agent.
-                _proc.terminate_tree(self._proc)
-                await asyncio.wait_for(self._proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
-            except Exception:  # noqa: BLE001
-                with contextlib.suppress(Exception):
-                    _proc.kill_tree(self._proc)
-            finally:
+                proc.stdin.close()  # type: ignore[union-attr]
+            if self._ext_policy is not None:  # acp-ext: continuity
+                from omnigent.inner.acp_resume import confirm_process_exit
+
                 self._proc = None
+                if not await confirm_process_exit(
+                    proc, terminate_timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
+                ):
+                    raise RuntimeError("ACP subprocess exit could not be confirmed during close")
+            else:
+                try:
+                    # Tree-aware: the handle is the sandbox launcher, not the
+                    # agent it forked. A bare terminate() orphans the agent.
+                    _proc.terminate_tree(proc)
+                    await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001
+                    with contextlib.suppress(Exception):
+                        _proc.kill_tree(proc)
+                finally:
+                    self._proc = None
