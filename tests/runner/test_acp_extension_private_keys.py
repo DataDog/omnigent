@@ -108,6 +108,35 @@ class _ReportCapableProcessManager(_FakeProcessManager):
     def __init__(self, harness_client: Any) -> None:
         super().__init__(harness_client)
         self._report_generations: dict[str, str] = {}
+        self.fail_next_get_client_oserrors = 0
+        self.delay_next_get_client_s = 0.0
+        self.injected_get_client_oserrors = 0
+        self.get_client_cancelled = False
+        self.stream_get_client_calls = 0
+        self.track_stream_get_client = False
+
+    async def get_client(
+        self,
+        session_id: str,
+        harness: str,
+        *,
+        env: dict[str, str] | None = None,
+    ) -> Any:
+        if self.track_stream_get_client:
+            self.stream_get_client_calls += 1
+        if self.delay_next_get_client_s > 0:
+            delay = self.delay_next_get_client_s
+            self.delay_next_get_client_s = 0.0
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                self.get_client_cancelled = True
+                raise
+        if self.fail_next_get_client_oserrors > 0:
+            self.fail_next_get_client_oserrors -= 1
+            self.injected_get_client_oserrors += 1
+            raise OSError("transient stream-phase harness spawn failure")
+        return await super().get_client(session_id, harness, env=env)
 
     async def set_session_report_opt_in(self, session_id: str, enabled: bool) -> None:
         if enabled:
@@ -1828,6 +1857,154 @@ async def test_stream_phase_report_subscriber_failure_emits_response_failed_sess
             assert "resume" in event_payload["response"]["error"]["message"].lower()
             assert harness.capabilities_cancelled is True
             assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["transient_retry", "exhausted_oserror", "slow_timeout"])
+async def test_stream_phase_get_client_retry_exhaustion_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Stream-phase get_client() retries transient OSError and bounds exhaustion/timeout."""
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    _set_report_recovery_wait_seconds(app, 0.05 if mode == "slow_timeout" else 1.0)
+    session_id = f"sess_stream_get_client_{mode}"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            orig_ensure_stream = acp_ext_mod.ensure_stream_report_subscriber
+            stream_phase_entered = False
+
+            async def _arm_stream_get_client(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stream_phase_entered
+                stream_phase_entered = True
+                manager.track_stream_get_client = True
+                if mode == "transient_retry":
+                    manager.fail_next_get_client_oserrors = 1
+                elif mode == "exhausted_oserror":
+                    manager.fail_next_get_client_oserrors = 5
+                elif mode == "slow_timeout":
+                    manager.delay_next_get_client_s = 0.4
+                try:
+                    return await orig_ensure_stream(*args, **kwargs)
+                finally:
+                    manager.track_stream_get_client = False
+
+            monkeypatch.setattr(
+                acp_ext_mod, "ensure_stream_report_subscriber", _arm_stream_get_client
+            )
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert stream_phase_entered is True
+            assert turn2.status_code == 200, turn2.text
+
+            if mode == "transient_retry":
+                assert "event: response.completed" in turn2.text, turn2.text
+                assert manager.injected_get_client_oserrors == 1
+                # 2 client-acquisition attempts (1 OSError + retry) + 1 subscriber lock lookup.
+                assert manager.stream_get_client_calls == 3
+                assert len(harness.posted_bodies) == 2
+            else:
+                assert "event: response.failed" in turn2.text, turn2.text
+                data_lines = [
+                    line.removeprefix("data: ").strip()
+                    for line in turn2.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert len(data_lines) == 1, turn2.text
+                event_payload = json.loads(data_lines[0])
+                assert event_payload["type"] == "response.failed"
+                assert event_payload["response"]["status"] == "failed"
+                assert event_payload["response"]["error"]["code"] == "acp_extension_session_lost"
+                assert event_payload["error"]["code"] == "acp_extension_session_lost"
+                assert "resume" in event_payload["response"]["error"]["message"].lower()
+                assert len(harness.posted_bodies) == 1
+                if mode == "exhausted_oserror":
+                    assert manager.injected_get_client_oserrors == 3
+                    assert manager.stream_get_client_calls == 3
+                else:
+                    assert manager.get_client_cancelled is True
+                    assert manager.stream_get_client_calls == 1
         finally:
             harness.release_poll.set()
             await client.delete(f"/v1/sessions/{session_id}")
