@@ -108,7 +108,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 if TYPE_CHECKING:
     from omnigent.inner.acp_executor import AcpExecutor
@@ -137,6 +137,7 @@ class _ScriptedAgentRuntime:
             self._turns = [list(spec.get("prompt_steps") or [])]
 
         self._io_lock = threading.Lock()
+        self._log_fh: TextIO | None = None
         self._state_lock = threading.RLock()
         self._state_cond = threading.Condition(self._state_lock)
         self._shutdown = False
@@ -178,19 +179,41 @@ class _ScriptedAgentRuntime:
         counter_path.write_text(str(seen + 1), encoding="utf-8")
         return seen
 
-    def _log_frame(self, direction: str, raw: str) -> None:
-        record = {"t": round(time.monotonic() - self._start, 4), "dir": direction, "raw": raw}
-        line = json.dumps(record, separators=(",", ":")) + "\n"
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._log_path.open("a", encoding="utf-8") as log_fh:
-            log_fh.write(line)
-            log_fh.flush()
+    def _ensure_log_fh_locked(self) -> TextIO:
+        if self._log_fh is None:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_fh = self._log_path.open("a", encoding="utf-8")
+        return self._log_fh
 
-    def _send(self, obj: dict[str, Any]) -> None:
+    def _log_frames_locked(self, direction: str, raws: list[str]) -> None:
+        log_fh = self._ensure_log_fh_locked()
+        timestamp = round(time.monotonic() - self._start, 4)
+        payload = "".join(
+            json.dumps({"t": timestamp, "dir": direction, "raw": raw}, separators=(",", ":"))
+            + "\n"
+            for raw in raws
+        )
+        log_fh.write(payload)
+        log_fh.flush()
+
+    def _flush_outbound(self, outbound: list[str]) -> None:
+        if not outbound:
+            return
+        batch = list(outbound)
+        outbound.clear()
+        with self._io_lock:
+            self._log_frames_locked("out", batch)
+            sys.stdout.write("".join(f"{raw}\n" for raw in batch))
+            sys.stdout.flush()
+
+    def _send(self, obj: dict[str, Any], *, outbound: list[str] | None = None) -> None:
         raw = json.dumps(obj, separators=(",", ":"))
+        if outbound is not None:
+            outbound.append(raw)
+            return
         with self._io_lock:
             if self._log_outbound:
-                self._log_frame("out", raw)
+                self._log_frames_locked("out", [raw])
             sys.stdout.write(raw + "\n")
             sys.stdout.flush()
 
@@ -355,6 +378,34 @@ class _ScriptedAgentRuntime:
 
         self._send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": updated}})
 
+    def _run_steps(
+        self,
+        steps: list[dict[str, Any]],
+        prompt_id: Any,
+        sid: str,
+        *,
+        turn_num: int | None,
+        notif_baseline: dict[str, int],
+    ) -> None:
+        # Coalesce consecutive immediate outbound frames into one pipe write so
+        # adjacent requests (e.g. permission + queued follow-up request) reach
+        # the client together before any blocking step or cancellation races.
+        outbound: list[str] = []
+        try:
+            for step in steps:
+                if self._shutdown:
+                    return
+                self._run_step(
+                    step,
+                    prompt_id,
+                    sid,
+                    turn_num=turn_num,
+                    notif_baseline=notif_baseline,
+                    outbound=outbound,
+                )
+        finally:
+            self._flush_outbound(outbound)
+
     def _run_step(
         self,
         step: dict[str, Any],
@@ -363,6 +414,7 @@ class _ScriptedAgentRuntime:
         *,
         turn_num: int | None,
         notif_baseline: dict[str, int],
+        outbound: list[str],
     ) -> None:
         op = step["op"]
         if op == "chunk":
@@ -379,7 +431,8 @@ class _ScriptedAgentRuntime:
                     "jsonrpc": "2.0",
                     "method": "session/update",
                     "params": {"sessionId": sid, "update": update},
-                }
+                },
+                outbound=outbound,
             )
         elif op == "config_option_update":
             options = copy.deepcopy(step["config_options"])
@@ -396,7 +449,8 @@ class _ScriptedAgentRuntime:
                             "configOptions": options,
                         },
                     },
-                }
+                },
+                outbound=outbound,
             )
         elif op == "request":
             params = dict(step.get("params") or {})
@@ -408,7 +462,8 @@ class _ScriptedAgentRuntime:
                     "id": step["id"],
                     "method": step["method"],
                     "params": params,
-                }
+                },
+                outbound=outbound,
             )
         elif op == "extension_request":
             params = {
@@ -427,7 +482,8 @@ class _ScriptedAgentRuntime:
                     "id": step["id"],
                     "method": step["method"],
                     "params": params,
-                }
+                },
+                outbound=outbound,
             )
         elif op == "elicitation":
             params = {
@@ -447,7 +503,8 @@ class _ScriptedAgentRuntime:
                     "id": step["id"],
                     "method": "elicitation/create",
                     "params": params,
-                }
+                },
+                outbound=outbound,
             )
         elif op == "cancel_request":
             self._send(
@@ -455,7 +512,8 @@ class _ScriptedAgentRuntime:
                     "jsonrpc": "2.0",
                     "method": "$/cancel_request",
                     "params": {"requestId": step["request_id"]},
-                }
+                },
+                outbound=outbound,
             )
         elif op == "permission":
             options = step.get("options") or [
@@ -476,14 +534,17 @@ class _ScriptedAgentRuntime:
                         },
                         "options": options,
                     },
-                }
+                },
+                outbound=outbound,
             )
         elif op == "wait_replies":
+            self._flush_outbound(outbound)
             needed = set(step["ids"])
             with self._state_cond:
                 while not self._shutdown and not needed.issubset(self._received_reply_ids):
                     self._state_cond.wait(timeout=0.05)
         elif op == "wait_notification":
+            self._flush_outbound(outbound)
             target = step["method"]
             after_turn_start = bool(step.get("after_turn_start", False))
             base_count = notif_baseline.get(target, 0)
@@ -496,10 +557,12 @@ class _ScriptedAgentRuntime:
                         break
                     self._state_cond.wait(timeout=0.05)
         elif op == "wait_file":
+            self._flush_outbound(outbound)
             target_path = Path(step["path"])
             while not self._shutdown and not target_path.exists():
                 time.sleep(0.01)
         elif op == "touch_file":
+            self._flush_outbound(outbound)
             marker = Path(step["path"])
             marker.parent.mkdir(parents=True, exist_ok=True)
             content = step.get("content", "")
@@ -529,7 +592,8 @@ class _ScriptedAgentRuntime:
                             },
                         },
                     },
-                }
+                },
+                outbound=outbound,
             )
         elif op == "done":
             result_obj: dict[str, Any] = {"stopReason": step.get("stop_reason", "end_turn")}
@@ -540,7 +604,10 @@ class _ScriptedAgentRuntime:
                     if self._active_prompt_replied:
                         return
                     self._active_prompt_replied = True
-            self._send({"jsonrpc": "2.0", "id": prompt_id, "result": result_obj})
+            self._send(
+                {"jsonrpc": "2.0", "id": prompt_id, "result": result_obj}, outbound=outbound
+            )
+            self._flush_outbound(outbound)
             if turn_num is not None:
                 self._schedule_between_turns(turn_num, sid)
         elif op == "prompt_error":
@@ -555,13 +622,18 @@ class _ScriptedAgentRuntime:
                     if self._active_prompt_replied:
                         return
                     self._active_prompt_replied = True
-            self._send({"jsonrpc": "2.0", "id": prompt_id, "error": err_obj})
+            self._send({"jsonrpc": "2.0", "id": prompt_id, "error": err_obj}, outbound=outbound)
+            self._flush_outbound(outbound)
         elif op == "sleep":
+            self._flush_outbound(outbound)
             time.sleep(float(step["seconds"]))
         elif op == "exit":
+            self._flush_outbound(outbound)
             code = int(step.get("code", 0))
             with self._io_lock:
                 sys.stdout.flush()
+                if self._log_fh is not None:
+                    self._log_fh.flush()
             os._exit(code)
 
     def _schedule_between_turns(self, completed_turn: int, sid: str) -> None:
@@ -595,16 +667,13 @@ class _ScriptedAgentRuntime:
                     return
                 with self._state_lock:
                     baseline = dict(self._notification_counts)
-                for step in _steps:
-                    if self._shutdown:
-                        return
-                    self._run_step(
-                        step,
-                        None,
-                        _sid,
-                        turn_num=None,
-                        notif_baseline=baseline,
-                    )
+                self._run_steps(
+                    _steps,
+                    None,
+                    _sid,
+                    turn_num=None,
+                    notif_baseline=baseline,
+                )
 
             thread = threading.Thread(target=_run_bg, daemon=True)
             self._bg_threads.append(thread)
@@ -616,16 +685,13 @@ class _ScriptedAgentRuntime:
             if item is None:
                 return
             turn_num, prompt_id, sid, steps, notif_baseline = item
-            for step in steps:
-                if self._shutdown:
-                    return
-                self._run_step(
-                    step,
-                    prompt_id,
-                    sid,
-                    turn_num=turn_num,
-                    notif_baseline=notif_baseline,
-                )
+            self._run_steps(
+                steps,
+                prompt_id,
+                sid,
+                turn_num=turn_num,
+                notif_baseline=notif_baseline,
+            )
 
     def run(self) -> None:
         pid_file = self._spec.get("pid_file") or self._spec.get("pid_path")
@@ -651,7 +717,7 @@ class _ScriptedAgentRuntime:
                 if not raw.strip():
                     continue
                 with self._io_lock:
-                    self._log_frame("in", raw)
+                    self._log_frames_locked("in", [raw])
                 msg = json.loads(raw)
                 mid = msg.get("id")
                 method = msg.get("method")
@@ -711,16 +777,13 @@ class _ScriptedAgentRuntime:
                             _sid: str = cancel_sid,
                             _baseline: dict[str, int] = cancel_baseline,
                         ) -> None:
-                            for step in _steps:
-                                if self._shutdown:
-                                    return
-                                self._run_step(
-                                    step,
-                                    _pid,
-                                    _sid,
-                                    turn_num=None,
-                                    notif_baseline=_baseline,
-                                )
+                            self._run_steps(
+                                _steps,
+                                _pid,
+                                _sid,
+                                turn_num=None,
+                                notif_baseline=_baseline,
+                            )
 
                         cancel_thread = threading.Thread(target=_run_cancel, daemon=True)
                         self._bg_threads.append(cancel_thread)
@@ -733,6 +796,10 @@ class _ScriptedAgentRuntime:
             self._worker.join(timeout=1.0)
             for thread in self._bg_threads:
                 thread.join(timeout=1.0)
+            with self._io_lock:
+                if self._log_fh is not None:
+                    self._log_fh.close()
+                    self._log_fh = None
 
 
 def run_scripted_agent_cli(argv: list[str] | None = None) -> int:
