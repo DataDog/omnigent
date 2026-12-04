@@ -38,6 +38,7 @@ ACP_SESSION_SETTINGS_KEY = "_omnigent_acp_session_settings_v1"
 # Private runner-body keys stripped from client input and populated by the server.
 RUNNER_ACP_EXTENSIONS_KEY = "_omnigent_acp_extensions"
 RUNNER_ACP_INITIAL_CONFIG_OPTIONS_KEY = "_omnigent_acp_initial_config_options"
+RUNNER_ACP_RESUME_SESSION_ID_KEY = "_omnigent_acp_resume_session_id"
 _PRIVATE_ACP_KEY_PREFIX = "_omnigent_acp_"
 
 CONFIG_OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
@@ -376,6 +377,69 @@ async def _load_acp_session_settings(
     return raw if isinstance(raw, dict) else None
 
 
+async def _load_persisted_root_acp_session_id(
+    conversation_store: Any,
+    session_id: str,
+) -> str | None:
+    """Authoritatively look up the persisted root ACP ``sessionId``; fail closed on read error."""
+    direct_fn = getattr(conversation_store, "get_latest_root_acp_session_id", None)
+    if callable(direct_fn):
+        try:
+            direct = await asyncio.to_thread(direct_fn, session_id)
+        except NotImplementedError:
+            pass
+        else:
+            if direct is None:
+                return None
+            if isinstance(direct, str) and direct:
+                return direct
+            raise RuntimeError("Persisted ACP root session lookup returned an invalid session id")
+
+    list_fn = getattr(conversation_store, "list_acp_session_associations", None)
+    if not callable(list_fn):
+        raise RuntimeError(
+            "Conversation store cannot authoritatively verify persisted ACP sessions"
+        )
+    roots: list[Mapping[str, Any]] = []
+    after: str | None = None
+    seen_cursors: set[str] = set()
+    while True:
+        page = (
+            await asyncio.to_thread(list_fn, session_id)
+            if after is None
+            else await asyncio.to_thread(list_fn, session_id, after=after)
+        )
+        items = getattr(page, "data", None)
+        if not isinstance(items, list):
+            raise RuntimeError("Persisted ACP association lookup returned malformed page data")
+        for item in items:
+            if (
+                isinstance(item, Mapping)
+                and item.get("parent_native_session_id") is None
+                and isinstance(item.get("native_session_id"), str)
+                and item["native_session_id"]
+            ):
+                roots.append(item)
+        if not getattr(page, "has_more", False):
+            break
+        next_cursor = getattr(page, "last_id", None)
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            raise RuntimeError("Persisted ACP association pagination cursor is missing or cyclic")
+        seen_cursors.add(next_cursor)
+        after = next_cursor
+    if not roots:
+        return None
+    roots.sort(
+        key=lambda item: (
+            str(item.get("last_reported_at") or ""),
+            str(item.get("state_observed_at") or ""),
+            str(item.get("native_epoch") or ""),
+            str(item.get("native_session_id") or ""),
+        )
+    )
+    return str(roots[-1]["native_session_id"])
+
+
 async def attach_runner_body_acp_settings(
     runner_body: dict[str, Any],
     conversation_store: ConversationStore,
@@ -386,9 +450,14 @@ async def attach_runner_body_acp_settings(
 
     strip_private_acp_keys(runner_body)
     raw = await _load_acp_session_settings(conversation_store, session_id)
-    private_keys = runner_body_private_keys(AcpSessionSettings.from_dict(raw))
+    settings = AcpSessionSettings.from_dict(raw)
+    private_keys = runner_body_private_keys(settings)
     if not private_keys:
         return None
+    if settings is not None and settings.is_opted:
+        resume_sid = await _load_persisted_root_acp_session_id(conversation_store, session_id)
+        if resume_sid is not None:
+            private_keys[RUNNER_ACP_RESUME_SESSION_ID_KEY] = resume_sid
     runner_body.update(private_keys)
     return {ACP_SESSION_SETTINGS_HEADER: "1"}
 

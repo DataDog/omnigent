@@ -230,6 +230,10 @@ class _ScriptedAgentRuntime:
             if isinstance(explicit_acks, dict):
                 for ns, entry in explicit_acks.items():
                     ack_meta[ns] = copy.deepcopy(entry)
+            top_level_ack = self._spec.get("extension_ack")
+            if isinstance(top_level_ack, dict):
+                for ns, entry in top_level_ack.items():
+                    ack_meta[ns] = copy.deepcopy(entry)
             if ack_meta:
                 existing_meta = agent_caps.get("_meta")
                 merged_meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
@@ -237,6 +241,8 @@ class _ScriptedAgentRuntime:
                 agent_caps["_meta"] = merged_meta
         else:
             agent_caps.pop("_meta", None)
+        if "resume_capability" in self._spec:
+            agent_caps["sessionCapabilities"] = {"resume": self._spec.get("resume_capability")}
 
         self._send(
             {
@@ -259,6 +265,35 @@ class _ScriptedAgentRuntime:
             if self._config_options is not None:
                 result["configOptions"] = copy.deepcopy(self._config_options)
         self._send({"jsonrpc": "2.0", "id": mid, "result": result})
+
+    def _consume_fail_counter(self, limit: int) -> bool:
+        fail_state_path = self._spec.get("fail_state_path")
+        if not isinstance(fail_state_path, str) or not fail_state_path or limit <= 0:
+            return False
+        state_file = Path(fail_state_path)
+        try:
+            seen = int(state_file.read_text(encoding="utf-8").strip() or 0)
+        except FileNotFoundError:
+            seen = 0
+        state_file.write_text(str(seen + 1), encoding="utf-8")
+        return seen < limit
+
+    def _handle_session_resume(self, mid: Any, params: dict[str, Any]) -> None:
+        if self._consume_fail_counter(int(self._spec.get("fail_before_resume_count", 0))):
+            sys.exit(1)
+        resume_error = self._spec.get("resume_error")
+        if resume_error is not None:
+            self._send({"jsonrpc": "2.0", "id": mid, "error": copy.deepcopy(resume_error)})
+            return
+        resume_sid_override = self._spec.get("resume_session_id")
+        resumed_sid = (
+            str(resume_sid_override)
+            if resume_sid_override is not None
+            else str(params.get("sessionId") or self._session_id)
+        )
+        with self._state_lock:
+            self._active_sid = resumed_sid
+        self._send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": resumed_sid}})
 
     def _handle_set_config_option(self, mid: Any, params: dict[str, Any]) -> None:
         cfg_spec = self._spec.get("config_options") or {}
@@ -630,11 +665,13 @@ class _ScriptedAgentRuntime:
             )
 
     def run(self) -> None:
-        pid_file = self._spec.get("pid_file")
+        pid_file = self._spec.get("pid_file") or self._spec.get("pid_path")
         if isinstance(pid_file, str) and pid_file:
             p = Path(pid_file)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(str(os.getpid()), encoding="utf-8")
+        if self._consume_fail_counter(int(self._spec.get("fail_start_count", 0))):
+            sys.exit(1)
 
         self._worker.start()
         try:
@@ -653,6 +690,8 @@ class _ScriptedAgentRuntime:
                     self._handle_initialize(mid, params)
                 elif method == "session/new":
                     self._handle_session_new(mid)
+                elif method == "session/resume":
+                    self._handle_session_resume(mid, params)
                 elif method == "session/set_config_option":
                     self._handle_set_config_option(mid, params)
                 elif method == "session/prompt":
@@ -957,25 +996,27 @@ class ScriptedAcpAgent:
             await asyncio.sleep(0.01)
 
 
-def make_scripted_acp_agent(
+def build_scripted_acp_command(
     tmp_path: Path,
     *,
     name: str = "ScriptedTest",
     prompt_steps: list[dict[str, Any]] | None = None,
     turns: list[list[dict[str, Any]]] | None = None,
     session_id: str = "scripted-session-1",
-    fs_delegation: bool = False,
     initialize: dict[str, Any] | None = None,
     session_new: dict[str, Any] | None = None,
     config_options: dict[str, Any] | None = None,
     between_turns: list[dict[str, Any]] | None = None,
     on_cancel: list[dict[str, Any]] | None = None,
-    acp_extensions: tuple[str, ...] = (),
-    standard_subagents: bool = True,
-) -> ScriptedAcpAgent:
-    """Create an :class:`AcpExecutor` backed by a hermetic scripted fake agent."""
-    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-
+    extension_ack: dict[str, dict[str, Any]] | None = None,
+    resume_capability: Any = ...,
+    resume_error: dict[str, Any] | None = None,
+    resume_session_id: str | None = None,
+    fail_start_count: int = 0,
+    fail_before_resume_count: int = 0,
+    pid_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Write a scripted fake ACP agent to *tmp_path* and return ``(cmd, log_path)``."""
     spec: dict[str, Any] = {"session_id": session_id}
     if turns is not None:
         spec["turns"] = turns
@@ -991,11 +1032,73 @@ def make_scripted_acp_agent(
         spec["between_turns"] = between_turns
     if on_cancel is not None:
         spec["on_cancel"] = on_cancel
+    if extension_ack is not None:
+        spec["extension_ack"] = extension_ack
+    if resume_capability is not ...:
+        spec["resume_capability"] = resume_capability
+    if resume_error is not None:
+        spec["resume_error"] = resume_error
+    if resume_session_id is not None:
+        spec["resume_session_id"] = resume_session_id
+    if fail_start_count > 0 or fail_before_resume_count > 0:
+        spec["fail_state_path"] = str(tmp_path / f"scripted_fail_{name}.txt")
+        spec["fail_start_count"] = fail_start_count
+        spec["fail_before_resume_count"] = fail_before_resume_count
+    if pid_path is not None:
+        spec["pid_path"] = str(pid_path)
 
     files = write_scripted_agent_spec(tmp_path, name=name, spec=spec)
+    return files.command, files.log_path
+
+
+def make_scripted_acp_agent(
+    tmp_path: Path,
+    *,
+    name: str = "ScriptedTest",
+    prompt_steps: list[dict[str, Any]] | None = None,
+    turns: list[list[dict[str, Any]]] | None = None,
+    session_id: str = "scripted-session-1",
+    fs_delegation: bool = False,
+    initialize: dict[str, Any] | None = None,
+    session_new: dict[str, Any] | None = None,
+    config_options: dict[str, Any] | None = None,
+    between_turns: list[dict[str, Any]] | None = None,
+    on_cancel: list[dict[str, Any]] | None = None,
+    extension_ack: dict[str, dict[str, Any]] | None = None,
+    resume_capability: Any = ...,
+    resume_error: dict[str, Any] | None = None,
+    resume_session_id: str | None = None,
+    fail_start_count: int = 0,
+    fail_before_resume_count: int = 0,
+    pid_path: Path | None = None,
+    acp_extensions: tuple[str, ...] = (),
+    standard_subagents: bool = True,
+) -> ScriptedAcpAgent:
+    """Create an :class:`AcpExecutor` backed by a hermetic scripted fake agent."""
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name=name,
+        prompt_steps=prompt_steps,
+        turns=turns,
+        session_id=session_id,
+        initialize=initialize,
+        session_new=session_new,
+        config_options=config_options,
+        between_turns=between_turns,
+        on_cancel=on_cancel,
+        extension_ack=extension_ack,
+        resume_capability=resume_capability,
+        resume_error=resume_error,
+        resume_session_id=resume_session_id,
+        fail_start_count=fail_start_count,
+        fail_before_resume_count=fail_before_resume_count,
+        pid_path=pid_path,
+    )
     executor = AcpExecutor(
         AcpAgentConfig(
-            command=files.command,
+            command=cmd,
             name=name,
             omnigent_mcp=False,
             acp_extensions=acp_extensions,
@@ -1005,7 +1108,7 @@ def make_scripted_acp_agent(
     )
     if fs_delegation:
         executor._fs_delegation = True
-    return ScriptedAcpAgent(executor=executor, log_path=files.log_path)
+    return ScriptedAcpAgent(executor=executor, log_path=log_path)
 
 
 if __name__ == "__main__":

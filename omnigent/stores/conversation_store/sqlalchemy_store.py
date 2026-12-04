@@ -4896,6 +4896,27 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError("ACP canonical tool entity operation kind is invalid")
         return binding, item_type
 
+    def get_latest_root_acp_session_id(  # acp-ext: session-settings
+        self, root_conversation_id: str
+    ) -> str | None:
+        """Return the latest persisted root native ACP ``sessionId``, or ``None`` if absent."""
+        with self._conv_session("get_latest_root_acp_session_id") as session:
+            return session.scalar(
+                select(SqlAcpSessionAssociation.native_session_id)
+                .where(
+                    SqlAcpSessionAssociation.workspace_id == current_workspace_id(),
+                    SqlAcpSessionAssociation.root_conversation_id == root_conversation_id,
+                    SqlAcpSessionAssociation.parent_native_session_id.is_(None),
+                )
+                .order_by(
+                    SqlAcpSessionAssociation.last_reported_at.desc(),
+                    SqlAcpSessionAssociation.state_observed_at.desc(),
+                    SqlAcpSessionAssociation.native_epoch.desc(),
+                    SqlAcpSessionAssociation.native_session_id.desc(),
+                )
+                .limit(1)
+            )
+
     def get_acp_session_association(
         self, root_conversation_id: str, native_epoch: str, native_session_id: str
     ) -> dict[str, Any] | None:

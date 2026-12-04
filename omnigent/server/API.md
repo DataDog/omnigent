@@ -1600,8 +1600,10 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
 | `acp_extension_not_permitted` | executor | Session requested a namespace not permitted by the executing host's ACP agent config |
 | `acp_extension_relay_unavailable` | executor / runner | Server or runner does not advertise `acp-extension-relay-v1` (or kill switch is off) |
 | `acp_extension_not_acknowledged` | executor | ACP agent's `initialize` response lacked a valid version ack for a granted namespace; no `session/new` was sent |
-| `acp_extension_session_lost` | executor / adapter | Opted ACP session ended after binding an epoch; starting a fresh native epoch is refused |
+| `acp_extension_session_lost` | executor / adapter / runner | Single fatal code when an opted ACP session cannot resume its persisted `sessionId`: the agent does not advertise `agentCapabilities.sessionCapabilities.resume`, `session/resume` returned a JSON-RPC refusal, bounded transient startup retries were exhausted, or opted report-channel recovery failed after a watchdog reap (detail notes when `session/resume` was attempted; emitted with no continue hint) |
 | `acp_extension_delivery_failed` | executor / runner | Durable extension state delivery failed after the journal latched a fatal error |
+
+When an opted ACP session's executor is discarded, its agent/harness process restarts, a replacement runner takes over, or a harness watchdog reaps an in-flight turn, the in-flight turn terminates cleanly first and the next turn automatically sends ACP `session/resume` (`{ sessionId, cwd, mcpServers }`) with the persisted original `sessionId` and no conversation text replay whenever the agent advertises `agentCapabilities.sessionCapabilities.resume`. Transient process-start or connection failures retry automatically with bounded backoff; unadvertised resume, JSON-RPC refusal, or exhausted retries terminate with `acp_extension_session_lost` and never silently fork a fresh native epoch.
 
 ---
 
