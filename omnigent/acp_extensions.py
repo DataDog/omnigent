@@ -7,6 +7,7 @@ runner forwarding, and executor negotiation. Imports nothing from ``server/`` or
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 import logging
@@ -958,6 +959,27 @@ def runner_report_unavailable_payload(
             ),
         }
     return {"error": "acp_session_reports_unavailable", "detail": detail}
+
+
+_ACP_CANCEL_DRAIN_SECONDS = 1.5
+
+
+async def await_cancel_grace(
+    target: asyncio.Task[Any],
+    *,
+    harness: str | None,
+    desynced: bool,
+    timeout: float = _ACP_CANCEL_DRAIN_SECONDS,
+) -> None:
+    """Wait briefly for an ACP turn task to unwind cleanly after session/cancel."""
+    if (
+        desynced
+        or target.done()
+        or not isinstance(harness, str)
+        or (harness != "acp" and not harness.startswith("acp:"))
+    ):
+        return
+    await asyncio.wait({target}, timeout=timeout)
 
 
 report_res = acp_report_result

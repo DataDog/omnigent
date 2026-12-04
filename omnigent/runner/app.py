@@ -6314,6 +6314,11 @@ def create_runner_app(
             return
         if not drain or not _acp_elicit.pending(conv_id):
             await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            await _acp.await_cancel_grace(  # acp-ext: session-settings
+                target,
+                harness=_session_harness_name(conv_id),
+                desynced=not drain or conv_id in _desynced_sessions,
+            )
             await _cancel_active_turn(conv_id, expected_task=target)
             return
 
