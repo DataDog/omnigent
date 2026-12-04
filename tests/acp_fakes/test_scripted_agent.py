@@ -533,3 +533,42 @@ def test_deliberate_exit_flushes_and_exits_with_code(tmp_path: Path) -> None:
         assert chunk["params"]["update"]["content"]["text"] == "dying"
         exit_code = proc.wait(timeout=5.0)
         assert exit_code == 42
+
+
+def test_stdin_eof_exits_boundedly_when_stdout_pipe_is_full(tmp_path: Path) -> None:
+    """Closing stdin exits boundedly even if the worker is blocked on a full stdout pipe."""
+    # Emit >1 MiB across consecutive chunks so the OS stdout pipe buffer fills and
+    # blocks the worker thread while it holds _io_lock.
+    payload = "x" * 16_384
+    spec = {
+        "prompt_steps": [
+            *[{"op": "chunk", "text": payload} for _ in range(80)],
+            {"op": "done", "stop_reason": "end_turn"},
+        ]
+    }
+    with _spawn_scripted(tmp_path, "full-pipe-eof", spec) as (proc, files):
+        assert proc.stdin is not None and proc.stdout is not None
+        _init_and_new(proc)
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "scripted-session-1",
+                    "prompt": [{"type": "text", "text": "flood"}],
+                },
+            },
+        )
+        # Wait until the agent has logged the outbound batch and entered stdout.write().
+        poll_until(
+            lambda: any(m.get("method") == "session/update" for m in files.wire_log.sent()),
+            timeout_s=5.0,
+            interval_s=0.02,
+        )
+
+        # Leave stdout completely unread and close stdin; process must exit boundedly.
+        proc.stdin.close()
+        exit_code = proc.wait(timeout=4.0)
+        assert exit_code == 0
