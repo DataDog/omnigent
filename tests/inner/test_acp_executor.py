@@ -3816,7 +3816,7 @@ async def test_partial_switch_echo_preserves_observed_model_options() -> None:
 
     journaled: list[dict[str, Any]] = []
 
-    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool) -> None:
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool, **_kw: Any) -> None:
         del latch_on_failure
         journaled.append(obs)
 
@@ -3866,7 +3866,7 @@ async def test_config_option_update_catalog_and_unrelated_options_survive_partia
 
     journaled: list[dict[str, Any]] = []
 
-    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool) -> None:
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool, **_kw: Any) -> None:
         del latch_on_failure
         journaled.append(obs)
 
@@ -3993,7 +3993,7 @@ async def test_concurrent_config_option_update_during_journal_append_not_clobber
     release_switch = asyncio.Event()
     append_calls = 0
 
-    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool) -> None:
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool, **_kw: Any) -> None:
         nonlocal append_calls
         del latch_on_failure
         append_calls += 1
@@ -4064,6 +4064,143 @@ async def test_concurrent_config_option_update_during_journal_append_not_clobber
     by_id = {opt["id"]: opt for opt in latest}
     assert set(by_id) == {"model", "effort"}
     assert by_id["model"]["currentValue"] == "model-c"
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["currentValue"] == "low"
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+
+
+@pytest.mark.asyncio
+async def test_delayed_switch_writer_does_not_overwrite_newer_journaled_config_options() -> None:
+    """A switch writer delayed before acquiring the journal lock skips its stale snapshot."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.executor import SessionReportAppendResult, SessionReportRecord
+
+    class _RecordingSink(_TestSessionReportSink):
+        def __init__(self) -> None:
+            self.reports: list[SessionReport] = []
+
+        def append(self, report: SessionReport) -> SessionReportAppendResult:
+            self.reports.append(report)
+            return SessionReportAppendResult(
+                record=SessionReportRecord(
+                    sequence=len(self.reports),
+                    journal_id="j-order-test",
+                    native_epoch=report.native_epoch,
+                    epoch_ordinal=1,
+                    ingress_sequence=report.ingress_sequence,
+                    source_id=report.source_id,
+                    kind=report.kind,
+                    data=dict(report.data),
+                ),
+                inserted=True,
+            )
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    newer_update = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-order", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        return {"result": {}}
+
+    sink = _RecordingSink()
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._standard_subagents_enabled = True
+    ex._session_reports_negotiated = True
+    ex.set_session_report_sink(sink)
+    ex._initialized = True
+    ex._native_epoch = "epoch-order-test"
+    ex.bind_session_action_origin(
+        "a" * 32,
+        "test-agent",
+        "action-gen",
+        "ctx-order-test",
+        response_id="resp-order-test",
+    )
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+
+    pause_before_lock = asyncio.Event()
+    release_switch = asyncio.Event()
+    orig_append = ex._append_standard_report
+
+    async def _delayed_append(*args: Any, **kwargs: Any) -> str:
+        if kwargs.get("config_options_seq") == 2:
+            pause_before_lock.set()
+            await release_switch.wait()
+        return await orig_append(*args, **kwargs)
+
+    ex._append_standard_report = _delayed_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    assert len(sink.reports) == 1
+
+    # Start the model switch whose journal write (seq=2, stale [a, b]) is delayed
+    # before acquiring _report_append_lock.
+    switch_task = asyncio.create_task(ex._apply_model_override(sid, "model-b"))
+    await pause_before_lock.wait()
+
+    # Deliver a newer config_option_update adding model-c and effort through the
+    # real standard session/update dispatcher (seq=3).
+    handled = await ex._dispatch_session_report(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": newer_update,
+                },
+            },
+        }
+    )
+    assert handled is True
+    assert len(sink.reports) == 2
+
+    # Release the delayed switch writer; under the lock it must drop its stale seq=2 write.
+    release_switch.set()
+    await switch_task
+
+    # Immediately after both finish (before any follow-up switch), the latest journaled
+    # observation must still hold [model-a, model-b, model-c] and effort.
+    assert len(sink.reports) == 2
+    latest_opts = sink.reports[-1].data["operation"]["observation"]["config_options"]
+    by_id = {opt["id"]: opt for opt in latest_opts}
+    assert set(by_id) == {"model", "effort"}
+    assert by_id["model"]["currentValue"] == "model-b"
     assert by_id["model"]["options"] == [
         {"value": "model-a"},
         {"value": "model-b"},

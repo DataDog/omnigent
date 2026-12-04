@@ -189,6 +189,8 @@ async def maybe_journal_root_config_options(
     port: Any,
     policy: Any,
     config_options: list[dict[str, Any]] | None,
+    *,
+    config_options_seq: int | None = None,
 ) -> None:
     """Publish a pre-merged root ``config_options`` snapshot for opted ACP sessions."""
     if config_options is None:
@@ -198,8 +200,15 @@ async def maybe_journal_root_config_options(
     if not port.report_identity_ready():
         return
     try:
-        await port.append_root_observation(
-            {"config_options": config_options}, latch_on_failure=False
-        )
+        if config_options_seq is not None:
+            await port.append_root_observation(
+                {"config_options": config_options},
+                latch_on_failure=False,
+                config_options_seq=config_options_seq,
+            )
+        else:
+            await port.append_root_observation(
+                {"config_options": config_options}, latch_on_failure=False
+            )
     except Exception:
         logger.debug("Could not journal ACP root config_options", exc_info=True)

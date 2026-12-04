@@ -561,6 +561,7 @@ class AcpExecutor(Executor):
         self._model_config_option_id: str | None = None
         self._advertised_model_values: tuple[str, ...] = ()
         self._last_observed_config_options: list[dict[str, Any]] | None = None
+        self._observed_config_options_seq: int = 0
         self._initial_model: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
@@ -1270,6 +1271,12 @@ class AcpExecutor(Executor):
             references = self._tool_reference_operation(update)
             if self._active_prompt_request_id is None or self._active_prompt_response_received:
                 operations = self._standard_update_operations(outer_session_id, update)
+                config_options_seq = (
+                    self._observed_config_options_seq
+                    if update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                    and isinstance(update.get("configOptions"), list)
+                    else None
+                )
                 if references is not None:
                     operations.append(("tool.references", references))
                 call_id = update.get("toolCallId")
@@ -1281,11 +1288,24 @@ class AcpExecutor(Executor):
                         operations, call_id=call_id, response_id=root_scope[2]
                     )
                 for kind, normalized in operations:
-                    await self._append_standard_report(
-                        self._report_identity(outer_session_id, None),
-                        kind,
-                        normalized,
-                    )
+                    if (
+                        config_options_seq is not None
+                        and kind == "observation.patch"
+                        and isinstance(normalized.get("observation"), dict)
+                        and "config_options" in normalized["observation"]
+                    ):
+                        await self._append_standard_report(
+                            self._report_identity(outer_session_id, None),
+                            kind,
+                            normalized,
+                            config_options_seq=config_options_seq,
+                        )
+                    else:
+                        await self._append_standard_report(
+                            self._report_identity(outer_session_id, None),
+                            kind,
+                            normalized,
+                        )
                 return bool(operations)
 
             if update.get("sessionUpdate") not in {_UPDATE_TOOL_CALL, _UPDATE_TOOL_CALL_UPDATE}:
@@ -1385,9 +1405,15 @@ class AcpExecutor(Executor):
         *,
         action_origin: tuple[str, str | None, str, str] | None = None,
         latch_on_failure: bool = True,  # acp-ext: port
+        config_options_seq: int | None = None,
     ) -> str:
         def _locked() -> str:  # acp-ext: relay
             with self._report_append_lock:
+                if (
+                    config_options_seq is not None
+                    and config_options_seq < self._observed_config_options_seq
+                ):
+                    return ""
                 return self._append_standard_report_sync(
                     identity, kind, operation, action_origin, latch_on_failure
                 )
@@ -2280,7 +2306,11 @@ class AcpExecutor(Executor):
         await self._send({"jsonrpc": "2.0", "id": request_id, "error": err})
 
     async def append_root_observation(
-        self, observation: dict[str, Any], *, latch_on_failure: bool
+        self,
+        observation: dict[str, Any],
+        *,
+        latch_on_failure: bool,
+        config_options_seq: int | None = None,
     ) -> None:
         if self._session_id is None:
             raise RuntimeError("ACP root session is not bound")
@@ -2289,6 +2319,7 @@ class AcpExecutor(Executor):
             "observation.patch",
             {"observation": observation},
             latch_on_failure=latch_on_failure,
+            config_options_seq=config_options_seq,
         )
 
     def fail_report_delivery(self, exc: BaseException) -> None:
@@ -2581,7 +2612,10 @@ class AcpExecutor(Executor):
             self._note_session_models(result.get("models"))
             if isinstance(raw_opts, list):
                 await maybe_journal_root_config_options(
-                    self, self._ext_policy, self._last_observed_config_options
+                    self,
+                    self._ext_policy,
+                    self._last_observed_config_options,
+                    config_options_seq=self._observed_config_options_seq,
                 )
         if should_seed_launch_active_model(
             active_model=self._active_model,
@@ -3472,7 +3506,9 @@ class AcpExecutor(Executor):
         self._extension_negotiation_committed = False  # acp-ext: relay
         _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
         self._advertised_model_values = ()
-        self._last_observed_config_options = None
+        with self._report_append_lock:
+            self._last_observed_config_options = None
+            self._observed_config_options_seq += 1
         self._initial_model = None
         self._system_prompt_sent = False
         self._tool_names.clear()
@@ -3641,11 +3677,13 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
-        self._last_observed_config_options = merge_config_options_for_observation(
-            self._last_observed_config_options,
-            options,
-            preserve_unlisted=preserve_unlisted,
-        )
+        with self._report_append_lock:
+            self._last_observed_config_options = merge_config_options_for_observation(
+                self._last_observed_config_options,
+                options,
+                preserve_unlisted=preserve_unlisted,
+            )
+            self._observed_config_options_seq += 1
         model_option: _AcpJsonObject | None = None
         for opt in options:
             if not isinstance(opt, dict):
@@ -3788,7 +3826,10 @@ class AcpExecutor(Executor):
         )
         if isinstance(raw_opts, list):
             await maybe_journal_root_config_options(
-                self, self._ext_policy, self._last_observed_config_options
+                self,
+                self._ext_policy,
+                self._last_observed_config_options,
+                config_options_seq=self._observed_config_options_seq,
             )
         if echoed_model is None:
             self._active_model = model
@@ -4271,7 +4312,10 @@ class AcpExecutor(Executor):
                             and isinstance(update.get("configOptions"), list)
                         ):
                             await maybe_journal_root_config_options(
-                                self, self._ext_policy, self._last_observed_config_options
+                                self,
+                                self._ext_policy,
+                                self._last_observed_config_options,
+                                config_options_seq=self._observed_config_options_seq,
                             )
                     elif notification.get("id") is not None and notification.get("method"):
                         # Server-initiated request (session/request_permission / fs/*):
