@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 if TYPE_CHECKING:
     from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
 _logger = logging.getLogger(__name__)
 
@@ -1132,9 +1133,7 @@ async def _acquire_stream_client(
                     raise TimeoutError(
                         "Timed out waiting for ACP report subscriber readiness"
                     ) from exc
-                raise RuntimeError(
-                    f"ACP report subscriber client acquisition failed after retries: {exc}"
-                ) from exc
+                raise
             _logger.warning(
                 "Transient stream-phase harness client error for %s (attempt %d/%d); retrying: %s",
                 session_id,
@@ -1190,7 +1189,7 @@ async def acquire_prestream_client(
             delays=retry_delays,
         )
         return deadline, client, None
-    except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
         _logger.error(
             "ACP session-report channel is unavailable for %s",
             session_id,
@@ -1308,3 +1307,15 @@ cancel_grace = await_cancel_grace
 
 
 report_res = acp_report_result
+
+
+def runner_report_support(
+    core: tuple[Any, type[BaseException], Any],
+    tracking: tuple[dict[str, Any], dict[str, Any], Callable[[str, Mapping[str, object]], None]],
+    session_state: tuple[dict[str, Any], dict[str, dict[str, Any]], Callable[..., None], set[str]],
+    wait_seconds: Callable[[], float],
+) -> RunnerAcpReportSupport:
+    """Build a ``RunnerAcpReportSupport`` instance without extra imports in ``runner/app.py``."""
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)

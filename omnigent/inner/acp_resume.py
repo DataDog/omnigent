@@ -101,6 +101,61 @@ def attach_resume_target(executor: Any, target: ResumeTarget | None) -> None:
     executor._expected_resume_session_id = target.session_id
 
 
+def note_adapter_report_source(adapter: Any, executor: Any) -> None:
+    """Latch report-source and relay-feature support across executor abandonment."""
+    if executor is None or not adapter._supports_standard_report_source(executor):
+        return
+    adapter._standard_report_source_supported = True
+    if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
+        adapter._relay_feature_supported = True
+
+
+async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str, object] | None:
+    """Serve v3 report capabilities while an opted executor is abandoned awaiting resume."""
+    if journal is None:
+        return None
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+    from omnigent.runtime.harnesses.session_reports import SESSION_REPORT_FEATURES
+
+    assert adapter._session_report_subscriber_generation is not None
+    highest, acknowledged = await asyncio.to_thread(
+        journal.snapshot,
+        subscriber_generation=adapter._session_report_subscriber_generation,
+    )
+    source_status = adapter._session_report_status_payload(adapter._session_report_status())
+    bound = await asyncio.to_thread(journal.bound_epoch)
+    native_epoch = bound[0] if isinstance(bound, tuple) and bound else None
+    journal_id, epoch_ordinal = await asyncio.to_thread(journal.identity_for_epoch, native_epoch)
+    features = list(SESSION_REPORT_FEATURES)
+    if getattr(adapter, "_relay_feature_supported", False):
+        features.append(EXTENSION_RELAY_FEATURE)
+    return {
+        "protocol": "acp-session-reports",
+        "version": 3,
+        "features": features,
+        "subscriber_generation": adapter._session_report_subscriber_generation,
+        "journal_id": journal_id,
+        "native_epoch": native_epoch,
+        "epoch_ordinal": epoch_ordinal,
+        "highest_sequence": highest,
+        "acknowledged_sequence": acknowledged,
+        "source_status": source_status,
+    }
+
+
+async def prepare_adapter_executor(adapter: Any, request: Any) -> Any:
+    """Resolve any opted-session resume target and attach it to the adapter's executor."""
+    from omnigent.runtime.harnesses._executor_adapter import InnerExecutorError
+
+    try:
+        resume_target = await resolve_adapter_resume_target(adapter, request)
+    except AcpExtensionError as exc:
+        raise InnerExecutorError(str(exc), code=exc.code, remediation=exc.remediation) from exc
+    executor = adapter._ensure_executor()
+    attach_resume_target(executor, resume_target)
+    return executor
+
+
 async def resolve_adapter_resume_target(adapter: Any, request: Any) -> ResumeTarget | None:
     """Resolve the opted-session resume target for an adapter turn, if any.
 

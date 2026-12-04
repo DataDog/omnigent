@@ -119,7 +119,6 @@ class _ReportCapableProcessManager(_FakeProcessManager):
         self,
         session_id: str,
         harness: str,
-        *,
         env: dict[str, str] | None = None,
     ) -> Any:
         if self.track_stream_get_client:
@@ -1546,6 +1545,15 @@ def _set_report_recovery_wait_seconds(app: Any, seconds: float) -> None:
                     continue
                 if callable(value):
                     stack.append(value)
+                owner = getattr(value, "__self__", None)
+                if owner is not None and hasattr(owner, "__dict__"):
+                    for attr in vars(owner).values():
+                        if callable(attr):
+                            stack.append(attr)
+                elif hasattr(value, "__dict__"):
+                    for attr in vars(value).values():
+                        if callable(attr):
+                            stack.append(attr)
     assert found >= 1, "_ACP_REPORT_RECOVERY_WAIT_SECONDS closure cell not found"
 
 
