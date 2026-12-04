@@ -2039,6 +2039,7 @@ def register_resources_routes(
         from omnigent.inner.native_attachments import (
             DELIVERY_KEY,
             FILESYSTEM_DELIVERY,
+            INLINE_DELIVERY,
             filesystem_attachment_capability,
             requires_filesystem,
         )
@@ -2069,7 +2070,10 @@ def register_resources_routes(
                 filename=file.filename,
                 bytes=len(content),
                 content_type=content_type,
-                source_metadata=None,
+                source_metadata={
+                    DELIVERY_KEY: INLINE_DELIVERY,
+                    "content_type": content_type,
+                },
             )
             try:
                 artifact_store.put(stored.id, content)
