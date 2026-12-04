@@ -572,3 +572,61 @@ def test_stdin_eof_exits_boundedly_when_stdout_pipe_is_full(tmp_path: Path) -> N
         proc.stdin.close()
         exit_code = proc.wait(timeout=4.0)
         assert exit_code == 0
+
+
+def test_stdin_eof_exits_boundedly_with_multiple_blocked_between_turn_writers(
+    tmp_path: Path,
+) -> None:
+    """Multiple blocked between-turn writers share one bounded shutdown deadline on stdin EOF."""
+    payload = "x" * 16_384
+    trigger_file = tmp_path / "trigger_multi_flood"
+    started_files = [tmp_path / f"writer_started_{i}" for i in range(5)]
+    spec = {
+        "session_id": "multi-flood-session-1",
+        "turns": [[{"op": "done"}]],
+        "between_turns": [
+            {
+                "after_turn": 1,
+                "trigger_file": str(trigger_file),
+                "steps": [
+                    {"op": "touch_file", "path": str(started_file)},
+                    *[{"op": "chunk", "text": payload} for _ in range(80)],
+                ],
+            }
+            for started_file in started_files
+        ],
+    }
+    with _spawn_scripted(tmp_path, "multi-writer-full-pipe-eof", spec) as (proc, files):
+        assert proc.stdin is not None and proc.stdout is not None
+        _init_and_new(proc)
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "multi-flood-session-1",
+                    "prompt": [{"type": "text", "text": "done-only"}],
+                },
+            },
+        )
+        done = _read(proc)
+        assert done["id"] == 3
+
+        # Trigger all 5 between-turn writers concurrently and leave stdout unread.
+        trigger_file.write_text("go", encoding="utf-8")
+        poll_until(
+            lambda: (
+                all(path.exists() for path in started_files)
+                and any(m.get("method") == "session/update" for m in files.wire_log.sent())
+            ),
+            timeout_s=5.0,
+            interval_s=0.02,
+        )
+
+        # With 5 blocked writers, per-thread 1.0s joins would exceed 4.0s; a shared
+        # 1.0s deadline must exit cleanly well within timeout=4.0.
+        proc.stdin.close()
+        exit_code = proc.wait(timeout=4.0)
+        assert exit_code == 0
