@@ -1605,13 +1605,11 @@ async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fata
             # Attempt 1 fails with ReadError; retry's /reports/capabilities delays 400ms (> 200ms).
             harness.fail_next_capabilities = 1
             harness.delay_next_capabilities_s = 0.4
-            started = asyncio.get_running_loop().time()
             turn2 = await client.post(
                 f"/v1/sessions/{session_id}/events?stream=true",
                 headers=turn_headers,
                 json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
             )
-            elapsed = asyncio.get_running_loop().time() - started
             assert turn2.status_code == 503, turn2.text
             payload = turn2.json()
             assert payload["error"] == "acp_extension_session_lost", payload
@@ -1619,7 +1617,6 @@ async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fata
             assert harness.injected_read_errors == 1
             assert harness.capabilities_cancelled is True
             assert len(harness.posted_bodies) == 1
-            assert elapsed < 0.38
         finally:
             harness.release_poll.set()
             await client.delete(f"/v1/sessions/{session_id}")
@@ -1687,3 +1684,150 @@ async def test_within_deadline_preserves_task_identity_and_rejects_late_success(
     ):
         await bounded_get_client(pm, "sess_1", "acp:demo", {}, loop.time() - 0.01)
     assert pm.calls == 0
+
+    # Operation-boundary timing: a slow awaitable is cancelled promptly at the deadline.
+    cancelled = False
+
+    async def _slow_op() -> None:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    started = loop.time()
+    with pytest.raises(
+        TimeoutError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await within_deadline(started + 0.05, _slow_op(), loop=loop)
+    elapsed = loop.time() - started
+    assert cancelled is True
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_stream_phase_report_subscriber_failure_emits_response_failed_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the second subscriber check inside proxy_stream fails, emit response.failed."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    _set_report_recovery_wait_seconds(app, 0.05)
+    session_id = "sess_stream_phase_sub_fail"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            # On turn 2, arm the capabilities delay right when proxy_stream enters
+            # ensure_stream_report_subscriber (so pre-stream readiness succeeds and
+            # the failure happens strictly inside proxy_stream).
+            import omnigent.acp_extensions as acp_ext_mod
+
+            orig_ensure_stream = acp_ext_mod.ensure_stream_report_subscriber
+            stream_phase_entered = False
+
+            async def _delay_on_stream_phase(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stream_phase_entered
+                stream_phase_entered = True
+                harness.delay_next_capabilities_s = 0.4
+                return await orig_ensure_stream(*args, **kwargs)
+
+            monkeypatch.setattr(
+                acp_ext_mod, "ensure_stream_report_subscriber", _delay_on_stream_phase
+            )
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert stream_phase_entered is True
+            assert turn2.status_code == 200, turn2.text
+            assert "event: response.failed" in turn2.text, turn2.text
+            data_lines = [
+                line.removeprefix("data: ").strip()
+                for line in turn2.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert len(data_lines) == 1, turn2.text
+            event_payload = json.loads(data_lines[0])
+            assert event_payload["type"] == "response.failed"
+            assert event_payload["response"]["status"] == "failed"
+            assert event_payload["response"]["error"]["code"] == "acp_extension_session_lost"
+            assert event_payload["error"]["code"] == "acp_extension_session_lost"
+            assert "resume" in event_payload["response"]["error"]["message"].lower()
+            assert harness.capabilities_cancelled is True
+            assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")

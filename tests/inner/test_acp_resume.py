@@ -1665,3 +1665,176 @@ async def test_observation_only_policy_keeps_non_opted_close_behavior(
     # Observation-only non-opted session keeps best-effort close without raising.
     await ex.close()
     assert ex._proc is None
+
+
+@pytest.mark.asyncio
+async def test_resume_populates_config_options_journals_patch_and_reconciles_desired(
+    tmp_path: Path,
+) -> None:
+    """session/resume with configOptions + _meta (no sessionId) runs after_session_new."""
+    from omnigent.inner import acp_config_options as _acp_cfg
+
+    conv_id = "conv_resume_cfg"
+    journal = _make_journal(tmp_path, conv_id)
+    resumed_config_options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-alpha",
+            "options": [
+                {"value": "model-alpha", "name": "Alpha"},
+                {"value": "model-beta", "name": "Beta"},
+            ],
+        },
+        {
+            "id": "effort",
+            "name": "Effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": [
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+        {
+            "id": "interaction_mode",
+            "name": "Interaction mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "supervised",
+            "options": [
+                {"value": "supervised", "name": "Supervised"},
+                {"value": "autonomous", "name": "Autonomous"},
+            ],
+        },
+    ]
+    # Matches the exact piece B session/resume response shape: no sessionId,
+    # configOptions for model/effort/interaction_mode, and root _meta.
+    resume_result = {
+        "configOptions": resumed_config_options,
+        "_meta": {"com.datadog.vitrine/root": {"version": 1, "features": []}},
+    }
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="resume_cfg",
+        session_id="orig-sid-cfg",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        resume_result=resume_result,
+        turns=[
+            [{"op": "chunk", "text": "turn1"}, {"op": "done"}],
+            [{"op": "chunk", "text": "turn2-resumed"}, {"op": "done"}],
+            [{"op": "chunk", "text": "turn3-reconciled"}, {"op": "done"}],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    seen_records: dict[int, Any] = {}
+
+    async def _recording_acker() -> None:
+        while True:
+            page = await asyncio.to_thread(journal.get_after, 0, subscriber_generation="sub-1")
+            for rec in page.records:
+                seen_records[rec.sequence] = rec
+            if page.highest_sequence > 0:
+                await asyncio.to_thread(
+                    journal.ack, page.highest_sequence, subscriber_generation="sub-1"
+                )
+            await asyncio.sleep(0.01)
+
+    acker = asyncio.create_task(_recording_acker())
+    try:
+        # Turn 1 binds orig-sid-cfg.
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "r1"))
+        assert adapter._executor is not None
+        adapter._abandon_executor(adapter._executor)
+        await adapter._prepare_turn_retry()
+
+        # Turn 2 resumes with observed={} (no desired overrides): configOptions populated,
+        # startup_ready=True, root observation.patch journaled, and _meta accepted without error.
+        req2 = _make_turn_request("turn 2")
+        req2._acp_initial_config_options = {}
+        await adapter.run_turn(req2, _make_ctx(conv_id, "r2"))
+        for rec in journal.get_after(0, subscriber_generation="sub-1").records:
+            seen_records[rec.sequence] = rec
+        resumed_exec = adapter._executor
+        assert resumed_exec is not None
+        state2 = _acp_cfg.state_of(resumed_exec)
+        assert state2.startup_ready is True
+        assert state2.options == resumed_config_options
+        assert resumed_exec._active_model == "model-alpha"
+        assert resumed_exec._initial_model == "model-alpha"
+
+        obs_patches_after_t2 = [
+            rec.data["operation"]["observation"]
+            for _, rec in sorted(seen_records.items())
+            if rec.kind == "observation.patch"
+            and isinstance(rec.data.get("operation"), dict)
+            and isinstance(rec.data["operation"].get("observation"), dict)
+            and "config_options" in rec.data["operation"]["observation"]
+        ]
+        assert len(obs_patches_after_t2) == 1
+        assert obs_patches_after_t2[0]["config_options_source"] == "session_new"
+        assert obs_patches_after_t2[0]["config_options"] == resumed_config_options
+
+        # Turn 3 discards executor again and resumes with desired options set:
+        # desired options are reconciled via session/set_config_option and journaled.
+        adapter._abandon_executor(resumed_exec)
+        await adapter._prepare_turn_retry()
+        req3 = _make_turn_request("turn 3")
+        req3._acp_initial_config_options = {
+            "effort": "high",
+            "interaction_mode": "autonomous",
+        }
+        await adapter.run_turn(req3, _make_ctx(conv_id, "r3"))
+        for rec in journal.get_after(0, subscriber_generation="sub-1").records:
+            seen_records[rec.sequence] = rec
+        resumed_exec3 = adapter._executor
+        assert resumed_exec3 is not None
+        state3 = _acp_cfg.state_of(resumed_exec3)
+        assert state3.startup_ready is True
+        assert state3.results == {"effort": "applied", "interaction_mode": "applied"}
+        assert state3.options is not None
+        by_id = {opt["id"]: opt["currentValue"] for opt in state3.options}
+        assert by_id == {
+            "model": "model-alpha",
+            "effort": "high",
+            "interaction_mode": "autonomous",
+        }
+
+        obs_patches_after_t3 = [
+            rec.data["operation"]["observation"]
+            for _, rec in sorted(seen_records.items())
+            if rec.kind == "observation.patch"
+            and isinstance(rec.data.get("operation"), dict)
+            and isinstance(rec.data["operation"].get("observation"), dict)
+            and "config_options" in rec.data["operation"]["observation"]
+        ]
+        sources = [p["config_options_source"] for p in obs_patches_after_t3]
+        assert sources == ["session_new", "session_new", "set_config_option"]
+        assert obs_patches_after_t3[-1]["config_option_results"] == {
+            "effort": "applied",
+            "interaction_mode": "applied",
+        }
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    set_calls = [f for f in frames if f.get("method") == "session/set_config_option"]
+    assert [
+        (c["params"]["sessionId"], c["params"]["configId"], c["params"]["value"])
+        for c in set_calls
+    ] == [
+        ("orig-sid-cfg", "effort", "high"),
+        ("orig-sid-cfg", "interaction_mode", "autonomous"),
+    ]
+    assert [f.get("method") for f in frames if f.get("method") == "session/new"] == ["session/new"]
+    assert [f.get("method") for f in frames if f.get("method") == "session/resume"] == [
+        "session/resume",
+        "session/resume",
+    ]

@@ -3112,7 +3112,7 @@ def create_runner_app(
                     extra={"session_id": session_id},
                 )
 
-        transient_retries = 0  # acp-ext: session-settings
+        _sr = _acp.SubscriberRetry(process_manager, session_id, harness_name, spawn_env, deadline)
         while True:
             if loop.time() >= deadline:
                 raise RuntimeError("Timed out waiting for ACP report subscriber readiness")
@@ -3135,36 +3135,21 @@ def create_runner_app(
                 continue
 
             try:
-                attempt_coro = _ensure_acp_report_subscriber_once(
-                    session_id,
-                    harness_client,
-                    spawn_env,
-                    harness_name,
-                    expected_generation=expected_generation,
-                )
-                result = await _acp.within_deadline(  # acp-ext: session-settings
-                    deadline, attempt_coro
+                result = await _sr.run(  # acp-ext: session-settings
+                    _ensure_acp_report_subscriber_once(
+                        session_id,
+                        harness_client,
+                        spawn_env,
+                        harness_name,
+                        expected_generation=expected_generation,
+                    )
                 )
             except _AcpReportRecoveryPending as pending:
                 await _wait_for_recovery(pending.task)
                 continue
-            except (
-                httpx.TransportError,
-                OSError,
-                TimeoutError,
-            ) as exc:  # acp-ext: session-settings
-                transient_retries, harness_client = await _acp.retry_report_subscriber_transport(
-                    exc,
-                    attempt=transient_retries,
-                    deadline=deadline,
-                    loop=loop,
-                    session_id=session_id,
-                    harness_name=harness_name,
-                    spawn_env=spawn_env,
-                    process_manager=process_manager,
-                    generation_before=generation_before,
-                    expected_generation=expected_generation,
-                    harness_client=harness_client,
+            except (httpx.TransportError, OSError, TimeoutError) as exc:
+                harness_client = await _sr.retry(  # acp-ext: session-settings
+                    exc, generation_before, expected_generation, harness_client
                 )
                 continue
             except RuntimeError:
@@ -3174,9 +3159,7 @@ def create_runner_app(
                 if expected_generation is not None:
                     raise
                 if generation_after != generation_before:
-                    harness_client = await _acp.bounded_get_client(  # acp-ext: session-settings
-                        process_manager, session_id, harness_name, spawn_env, deadline
-                    )
+                    harness_client = await _sr.get_client()  # acp-ext: session-settings
                     continue
                 raise
 
@@ -3195,9 +3178,7 @@ def create_runner_app(
             ):
                 return result
             if expected_generation is None and generation_after != generation_before:
-                harness_client = await _acp.bounded_get_client(  # acp-ext: session-settings
-                    process_manager, session_id, harness_name, spawn_env, deadline
-                )
+                harness_client = await _sr.get_client()  # acp-ext: session-settings
                 continue
             raise RuntimeError("ACP report subscriber did not become capability-ready")
 
@@ -6293,13 +6274,8 @@ def create_runner_app(
         # and direct interrupt/stop callers rely on the forwarded interrupt
         # ending proxy_stream.
         if isinstance(target, asyncio.Task):
-            await _acp.await_cancel_grace(  # acp-ext: session-settings
-                target,
-                cache=_acp_cfg,
-                session_id=conv_id,
-                harness=_session_harness_name(conv_id),
-                desynced=conv_id in _desynced_sessions,
-            )
+            if conv_id not in _desynced_sessions:  # acp-ext: session-settings
+                await _acp.cancel_grace(target, _acp_cfg, conv_id, _session_harness_name(conv_id))
             await _cancel_active_turn(conv_id, expected_task=target)
 
     async def _resync_turn_state(
@@ -8414,13 +8390,17 @@ def create_runner_app(
             # MCP credentials. Action polling is independent of durable reports.
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
-                stream_client = await manager.get_client(conv_id, harness_name, env=spawn_env)
-                stream_client = await _ensure_acp_report_subscriber(
-                    conv_id,
-                    stream_client,
-                    spawn_env if isinstance(spawn_env, Mapping) else {},
-                    harness_name,
+                _sa = (manager, _ensure_acp_report_subscriber, conv_id, harness_name, spawn_env)
+                stream_client, _err = await _acp.ensure_stream_report_subscriber(
+                    *_sa, _acp_cfg, body, _client_safe_error_detail
                 )
+                if _err is not None:  # acp-ext: session-settings
+                    _publish_event(
+                        conv_id, _response_failed_payload(_err, input_identity=turn_input_identity)
+                    )
+                    _on_proxy_stream_end(conv_id, error=_err)
+                    yield _response_failed_event(_err, input_identity=turn_input_identity)
+                    return
                 _turn_live_model_switch[conv_id] = (_acp_req_model, stream_client)
             _action_generation = (
                 process_manager.get_session_report_subscriber_generation(conv_id)
