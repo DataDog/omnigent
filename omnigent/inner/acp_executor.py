@@ -2576,11 +2576,13 @@ class AcpExecutor(Executor):
         # otherwise leave it unknown until a later config_option_update, leaving the
         # server unable to attribute per-model token usage for the turn.
         if isinstance(result, dict):
-            self._note_config_options(result.get("configOptions"))
+            raw_opts = result.get("configOptions")
+            self._note_config_options(raw_opts)
             self._note_session_models(result.get("models"))
-            self._last_observed_config_options = await maybe_journal_root_config_options(
-                self, self._ext_policy, result.get("configOptions")
-            )
+            if isinstance(raw_opts, list):
+                await maybe_journal_root_config_options(
+                    self, self._ext_policy, self._last_observed_config_options
+                )
         if should_seed_launch_active_model(
             active_model=self._active_model,
             send_model_in_session_new=self._config.send_model_in_session_new,
@@ -3778,18 +3780,15 @@ class AcpExecutor(Executor):
         # overwrite an echoed value with the request, or a later turn would skip a
         # switch it should retry.
         result = response.get("result")
+        raw_opts = result.get("configOptions") if isinstance(result, dict) else None
         echoed_model = (
-            self._note_config_options(result.get("configOptions"), preserve_unlisted=True)
+            self._note_config_options(raw_opts, preserve_unlisted=True)
             if isinstance(result, dict)
             else None
         )
-        if isinstance(result, dict):
-            self._last_observed_config_options = await maybe_journal_root_config_options(
-                self,
-                self._ext_policy,
-                result.get("configOptions"),
-                previous=self._last_observed_config_options,
-                preserve_unlisted=True,
+        if isinstance(raw_opts, list):
+            await maybe_journal_root_config_options(
+                self, self._ext_policy, self._last_observed_config_options
             )
         if echoed_model is None:
             self._active_model = model
@@ -4269,14 +4268,10 @@ class AcpExecutor(Executor):
                         if (
                             isinstance(update, dict)
                             and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                            and isinstance(update.get("configOptions"), list)
                         ):
-                            self._last_observed_config_options = (
-                                await maybe_journal_root_config_options(
-                                    self,
-                                    self._ext_policy,
-                                    update.get("configOptions"),
-                                    previous=self._last_observed_config_options,
-                                )
+                            await maybe_journal_root_config_options(
+                                self, self._ext_policy, self._last_observed_config_options
                             )
                     elif notification.get("id") is not None and notification.get("method"):
                         # Server-initiated request (session/request_permission / fs/*):

@@ -3982,4 +3982,95 @@ async def test_config_option_update_catalog_and_unrelated_options_survive_partia
     assert by_id_2["effort"]["currentValue"] == "high"
 
 
+@pytest.mark.asyncio
+async def test_concurrent_config_option_update_during_journal_append_not_clobbered() -> None:
+    """Awaiting root observation journaling never writes back a stale config_options cache."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    journaled: list[dict[str, Any]] = []
+    pause_on_switch = asyncio.Event()
+    release_switch = asyncio.Event()
+    append_calls = 0
+
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool) -> None:
+        nonlocal append_calls
+        del latch_on_failure
+        append_calls += 1
+        if append_calls == 2:
+            pause_on_switch.set()
+            await release_switch.wait()
+        journaled.append(obs)
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    concurrent_update = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-race", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        return {"result": {}}
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._initialized = True
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    switch_task = asyncio.create_task(ex._apply_model_override(sid, "model-b"))
+    await pause_on_switch.wait()
+
+    # While the first switch's journal append is suspended, a newer config_option_update
+    # arrives adding model-c and effort.
+    ex._standard_update_operations(
+        sid,
+        {"sessionUpdate": "config_option_update", "configOptions": concurrent_update},
+    )
+    release_switch.set()
+    await switch_task
+
+    # Next partial switch echo must preserve model-c and effort rather than reverting to [a, b].
+    await ex._apply_model_override(sid, "model-c")
+    latest = journaled[-1]["config_options"]
+    by_id = {opt["id"]: opt for opt in latest}
+    assert set(by_id) == {"model", "effort"}
+    assert by_id["model"]["currentValue"] == "model-c"
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["currentValue"] == "low"
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+
+
 # ---------------------------------------------------------------------------
