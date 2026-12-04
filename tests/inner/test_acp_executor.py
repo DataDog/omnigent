@@ -3800,7 +3800,7 @@ async def test_curated_send_model_in_session_new_still_confirms_via_set_config_o
     )
     ex._initialized = True
     ex._rpc = _fake_rpc  # type: ignore[assignment]
-    sid = await ex._ensure_session("conv-curated")
+    sid = await ex._ensure_session()
     assert sid == "s-curated"
     assert ex._active_model is None
     await ex._apply_model_override(sid, "m1")
@@ -3847,7 +3847,7 @@ async def test_partial_switch_echo_preserves_observed_model_options() -> None:
     ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
     ex.append_root_observation = _fake_append  # type: ignore[method-assign]
 
-    sid = await ex._ensure_session("conv-partial")
+    sid = await ex._ensure_session()
     await ex._apply_model_override(sid, "model-b")
 
     assert len(journaled) == 2

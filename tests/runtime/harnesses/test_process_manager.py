@@ -3058,7 +3058,10 @@ async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_res
     """Malformed HTTP 200 probe payloads fail closed on live opted entries, respawn dead."""
     from types import SimpleNamespace
 
-    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+    from omnigent.runtime.harnesses.process_manager import (
+        LiveModelSwitchProbeError,
+        _acp_startup_config,
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/model-switch-capabilities"):
@@ -3085,7 +3088,7 @@ async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_res
             transport=httpx.MockTransport(handler), base_url="http://harness.local"
         ),
         model="model-a",
-        acp_startup_config=HarnessProcessManager._acp_startup_config(acp_cfg),
+        acp_startup_config=_acp_startup_config(acp_cfg),
         acp_opted_session=True,
     )
     manager._entries["conv_live"] = live_entry
@@ -3116,7 +3119,7 @@ async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_res
             transport=httpx.MockTransport(handler), base_url="http://harness.local"
         ),
         model="model-a",
-        acp_startup_config=HarnessProcessManager._acp_startup_config(acp_cfg),
+        acp_startup_config=_acp_startup_config(acp_cfg),
         acp_opted_session=True,
     )
     new_sock = tmp_path / "respawn_malformed.sock"
@@ -3129,7 +3132,7 @@ async def test_get_client_malformed_200_probe_payload_rejects_live_opted_and_res
             transport=httpx.MockTransport(handler), base_url="http://harness.local"
         ),
         model="model-b",
-        acp_startup_config=HarnessProcessManager._acp_startup_config(acp_cfg),
+        acp_startup_config=_acp_startup_config(acp_cfg),
     )
     manager._entries["conv_dead"] = dead_entry
     close_dead = AsyncMock()
