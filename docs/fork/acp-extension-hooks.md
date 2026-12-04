@@ -21,7 +21,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/inner/executor.py` | 10 | 0 | (reserved for I6) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
-| `omnigent/runner/app.py` | 60 | 16 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery/opted report fallback (`session-settings`), elicitation reconnect ledger (`elicitation-ledger`), live config option forward (`config-options`) |
+| `omnigent/runner/app.py` | 60 | 17 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery/cancel-grace/opted report fallback (`session-settings`), elicitation reconnect ledger (`elicitation-ledger`), live config option forward (`config-options`) |
 | `omnigent/runtime/harnesses/_executor_adapter.py` | 100 | 11 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard/resume/capabilities (`continuity`), opted `TurnComplete` forward barrier (`forward-barrier`), config options (`config-options`) |
 | `omnigent/runtime/harnesses/_scaffold.py` | 80 | 6 | `MessageEvent.to_create_request` private keys (`session-settings`), `AcpConfigOptionEvent` dispatch (`config-options`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 15 | 2 | `SessionReportJournal.bound_epoch` / `has_bound_epoch` (`continuity`) |

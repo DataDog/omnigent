@@ -93,6 +93,28 @@ for raw in sys.stdin:
                 },
             })
             time.sleep(30.0)
+        elif "WAIT_FOR_CANCEL" in text:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "started-turn-1"},
+                    },
+                },
+            })
+            for next_raw in sys.stdin:
+                next_line = next_raw.strip()
+                if not next_line:
+                    continue
+                next_msg = json.loads(next_line)
+                record(next_msg)
+                if next_msg.get("method") == "session/cancel":
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                    break
+            continue
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -180,6 +202,22 @@ def acp_resume_stack(
     wire_log = root / "wire.jsonl"
     pid_file = root / "agent.pid"
     agent_cmd = shlex.join([sys.executable, str(fake_agent), str(wire_log), str(pid_file)])
+    non_resumable_agent = root / "fake_non_resumable_agent.py"
+    non_resumable_agent.write_text(
+        _FAKE_RESUMABLE_AGENT.replace('"sessionCapabilities": {"resume": {}},', ""),
+        encoding="utf-8",
+    )
+    non_resumable_agent.chmod(0o755)
+    non_resumable_wire_log = root / "non_resumable_wire.jsonl"
+    non_resumable_pid_file = root / "non_resumable_agent.pid"
+    non_resumable_cmd = shlex.join(
+        [
+            sys.executable,
+            str(non_resumable_agent),
+            str(non_resumable_wire_log),
+            str(non_resumable_pid_file),
+        ]
+    )
     acp_yaml = yaml.safe_dump(
         {
             "acp": {
@@ -190,7 +228,14 @@ def acp_resume_stack(
                         "acp_extensions": [_EXT_GRANT],
                         "standard_subagents": False,
                         "omnigent_mcp": False,
-                    }
+                    },
+                    {
+                        "name": "InterruptibleDemo",
+                        "command": non_resumable_cmd,
+                        "acp_extensions": [_EXT_GRANT],
+                        "standard_subagents": False,
+                        "omnigent_mcp": False,
+                    },
                 ]
             }
         }
@@ -446,3 +491,92 @@ def test_opted_acp_session_resumes_after_mid_session_and_inflight_kills(
     assert final_resume[1]["msg"]["params"]["sessionId"] == _SESSION_ID
     assert final_prompts[-1]["msg"]["params"]["sessionId"] == _SESSION_ID
     assert final_prompts[-1]["msg"]["params"]["prompt"][0]["text"] == "turn four gamma"
+
+
+def test_opted_acp_turn_interrupt_sends_session_cancel_and_recovers(
+    acp_resume_stack: tuple[httpx.Client, str, Path, Path, Path],
+) -> None:
+    """Interrupting an opted ACP turn delivers session/cancel and Turn 2 recovers with no 404."""
+    client, runner_id, _wire_log, _pid_file, root = acp_resume_stack
+    wire_log = root / "non_resumable_wire.jsonl"
+    wire_before = len(_read_wire(wire_log))
+    agent = next(
+        a for a in client.get("/v1/agents").json()["data"] if a["name"] == "resumable-agent"
+    )
+    created = client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "acp:interruptibledemo",
+            "acp_extensions": [_EXT_GRANT],
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    attached = client.patch(f"/v1/sessions/{session_id}", json={"runner_id": runner_id})
+    assert attached.status_code == 200, attached.text
+
+    # Turn 1 blocks waiting for session/cancel after streaming an initial chunk.
+    sent1 = client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "WAIT_FOR_CANCEL"}],
+            },
+        },
+    )
+    assert sent1.status_code == 202, sent1.text
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        recent = _read_wire(wire_log)[wire_before:]
+        if any(e["msg"].get("method") == "session/prompt" for e in recent):
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Turn 1 prompt did not reach interruptible agent")
+
+    interrupt_resp = client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "interrupt"},
+    )
+    assert interrupt_resp.status_code == 202, interrupt_resp.text
+
+    # Wait until session returns to idle after cancellation.
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        snap = client.get(f"/v1/sessions/{session_id}").json()
+        if snap.get("status") == "idle":
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"Session did not settle idle after interrupt: {snap}")
+
+    # Turn 2 must succeed on the same session without 404 / acp_session_reports_unavailable.
+    sent2 = client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 2 after cancel"}],
+            },
+        },
+    )
+    assert sent2.status_code == 202, sent2.text
+    snap2 = _wait_for_turn_settled(client, session_id, min_assistant_messages=1)
+    assert snap2["status"] == "idle", (
+        f"{snap2.get('last_task_error')}\nRUNNER LOG:\n{(root / 'runner.log').read_text()[-2000:]}"
+    )
+    replies = [
+        item["data"]["content"][0]["text"]
+        for item in snap2["items"]
+        if item["type"] == "message" and item["data"].get("role") == "assistant"
+    ]
+    assert any("echo:turn 2 after cancel" in r for r in replies), replies
+    recent = _read_wire(wire_log)[wire_before:]
+    methods = [e["msg"].get("method") for e in recent]
+    assert methods.count("session/new") == 1
+    assert methods.count("session/cancel") >= 1
+    assert methods.count("session/prompt") == 2

@@ -16,6 +16,7 @@ import pytest
 from omnigent.acp_extensions import (
     ACP_SESSION_SETTINGS_HEADER,
     EXTENSION_RELAY_FEATURE,
+    await_cancel_grace,
     runner_report_unavailable_payload,
     sanitize_runner_acp_event,
 )
@@ -872,3 +873,110 @@ async def test_idle_process_kill_between_turns_abandons_and_resumes(tmp_path: Pa
     ]
     prompts = [f for f in frames if f.get("method") == "session/prompt"]
     assert prompts[1]["params"]["prompt"][0]["text"] == "turn 2 after idle death"
+
+
+@pytest.mark.asyncio
+async def test_cancel_abandon_preserves_report_capabilities_and_resumes_next_turn(
+    tmp_path: Path,
+) -> None:
+    """Abnormal cancel unwind preserves report capabilities and resumes on the next turn."""
+    conv_id = "conv_cancel_abandon"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="cancel_abandon",
+        session_id="orig-sid-cancel",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [{"op": "chunk", "text": "ok"}, {"op": "done"}],
+            [
+                {"op": "chunk", "text": "t2-started"},
+                {"op": "sleep", "seconds": 30.0},
+                {"op": "done"},
+            ],
+        ],
+    )
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        # Turn 1 binds orig-sid-cancel.
+        await adapter.run_turn(_make_turn_request("turn 1"), _make_ctx(conv_id, "r1"))
+        # Start Turn 2 and force-cancel it mid-flight (mirroring an SSE disconnect race).
+        ctx2 = _make_ctx(conv_id, "r2")
+        adapter._in_flight[ctx2.response_id] = ctx2
+        turn2 = asyncio.create_task(adapter.run_turn(_make_turn_request("turn 2"), ctx2))
+        while ctx2._event_queue.empty():
+            await asyncio.sleep(0.01)
+        assert adapter._executor is not None
+        await adapter._handle_interrupt_event()
+        turn2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn2, timeout=5.0)
+        # Executor was abandoned on abnormal cancel unwind.
+        assert adapter._executor is None
+
+        # Report capabilities must stay available (no HTTP 404 / acp_session_reports_unavailable).
+        caps = await adapter.session_report_capabilities(conv_id)
+        assert caps is not None
+        assert caps["protocol"] == "acp-session-reports"
+        assert EXTENSION_RELAY_FEATURE in caps["features"]
+        assert caps["native_epoch"] is not None
+
+        # Turn 3 awaits abandoned teardown and resumes the original session via session/resume.
+        await adapter.run_turn(_make_turn_request("turn 3 after cancel"), _make_ctx(conv_id, "r3"))
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-cancel"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+    frames = _read_wire_log(log_path)
+    methods = [f["method"] for f in frames if "method" in f and f["method"] != "session/cancel"]
+    assert methods == [
+        "initialize",
+        "session/new",
+        "session/prompt",
+        "session/prompt",
+        "initialize",
+        "session/resume",
+        "session/prompt",
+    ]
+    prompts = [f for f in frames if f.get("method") == "session/prompt"]
+    assert prompts[-1]["params"]["sessionId"] == "orig-sid-cancel"
+    assert prompts[-1]["params"]["prompt"][0]["text"] == "turn 3 after cancel"
+
+
+@pytest.mark.asyncio
+async def test_await_cancel_grace_lets_acp_turn_unwind_cleanly_and_bounds_wedged_turns() -> None:
+    # Clean ACP unwind completes inside grace without forcing cancellation.
+    async def _quick_unwind() -> str:
+        await asyncio.sleep(0.02)
+        return "cancelled"
+
+    quick = asyncio.create_task(_quick_unwind())
+    await await_cancel_grace(quick, harness="acp:demo", desynced=False, timeout=0.5)
+    assert quick.done()
+    assert not quick.cancelled()
+
+    # Wedged ACP turn times out cleanly at the bounded grace window.
+    wedged = asyncio.create_task(asyncio.sleep(10.0))
+    try:
+        await await_cancel_grace(wedged, harness="acp:demo", desynced=False, timeout=0.05)
+        assert not wedged.done()
+    finally:
+        wedged.cancel()
+        await asyncio.gather(wedged, return_exceptions=True)
+
+    # Non-ACP and desynced turns return immediately without waiting.
+    other = asyncio.create_task(asyncio.sleep(10.0))
+    try:
+        await await_cancel_grace(other, harness="claude-sdk", desynced=False, timeout=5.0)
+        assert not other.done()
+        await await_cancel_grace(other, harness="acp:demo", desynced=True, timeout=5.0)
+        assert not other.done()
+    finally:
+        other.cancel()
+        await asyncio.gather(other, return_exceptions=True)
