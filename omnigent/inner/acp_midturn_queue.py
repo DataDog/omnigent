@@ -20,6 +20,7 @@ import contextlib
 import contextvars
 import enum
 import logging
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
@@ -125,8 +126,13 @@ def _valid_message_id(value: object) -> str | None:
     return None
 
 
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
 def _is_valid_rfc3339_timestamp(value: object) -> bool:
-    if not isinstance(value, str) or not value or ("T" not in value and "t" not in value):
+    if not isinstance(value, str) or _RFC3339_RE.fullmatch(value) is None:
         return False
     try:
         parsed = datetime.fromisoformat(value)

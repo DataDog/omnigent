@@ -455,6 +455,36 @@ async def test_ack_validation_unknown_id_and_router_isolation(
                 "consumedAt": "2026-12-04T19:00:00",
             },
         },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00Z",
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "20261204T190000Z",
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": f"_{_NS}/user_message_consumed",
+            "params": {
+                "v": 1,
+                "sessionId": "sess-val",
+                "messageId": "item_ok",
+                "consumedAt": "2026-12-04T19:00:00+0000",
+            },
+        },
     ]
     with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_midturn_queue"):
         for bad in malformed_cases:
