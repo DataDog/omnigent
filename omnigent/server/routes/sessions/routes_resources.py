@@ -2514,16 +2514,77 @@ def register_resources_routes(
         # Files requiring filesystem tools entering a session pass the same checks as an upload,
         # held under the same lock, so a copy can't skip the harness or quotas.
         from omnigent.inner.native_attachments import (
+            DELIVERY_KEY,
+            FILESYSTEM_DELIVERY,
+            INLINE_DELIVERY,
             filesystem_attachment_capability,
             uses_filesystem_delivery,
         )
+        from omnigent.runtime.content_resolver import (
+            attachment_delivery,
+            attachment_text_type_for_extension,
+            attachment_upload_limit,
+        )
+        from omnigent.server.acp_session_settings import is_opted_acp_session
 
-        filesystem_sources = [
-            stored
-            for stored in sources
-            if stored.filename
-            and uses_filesystem_delivery(stored.filename, stored.source_metadata)
-        ]
+        dest_is_opted_acp = await is_opted_acp_session(conversation_store, session_id)
+        copy_policy = _filesystem_attachment_policy(request.app.state)
+
+        def _copied_source_metadata(stored: StoredFile) -> dict[str, Any] | None:
+            meta = stored.source_metadata
+            if dest_is_opted_acp:
+                merged = dict(meta) if isinstance(meta, dict) else {}
+                merged[DELIVERY_KEY] = INLINE_DELIVERY
+                merged["content_type"] = stored.content_type or "application/octet-stream"
+                return merged
+            if isinstance(meta, dict) and meta.get(DELIVERY_KEY) == INLINE_DELIVERY:
+                cleaned = {
+                    k: v for k, v in meta.items() if k not in (DELIVERY_KEY, "content_type")
+                }
+                return cleaned or None
+            return meta
+
+        filesystem_sources: list[StoredFile] = []
+        dest_metadata_by_id: dict[str, dict[str, Any] | None] = {}
+        for stored in sources:
+            dest_meta = _copied_source_metadata(stored)
+            dest_metadata_by_id[stored.id] = dest_meta
+            if dest_is_opted_acp:
+                continue
+            had_inline_override = (
+                isinstance(stored.source_metadata, dict)
+                and stored.source_metadata.get(DELIVERY_KEY) == INLINE_DELIVERY
+            )
+            needs_fs = bool(
+                stored.filename and uses_filesystem_delivery(stored.filename, dest_meta)
+            ) or (
+                had_inline_override
+                and attachment_delivery(stored.filename, stored.content_type, copy_policy)
+                == FILESYSTEM_DELIVERY
+            )
+            if needs_fs:
+                filesystem_sources.append(stored)
+                if had_inline_override:
+                    dest_metadata_by_id[stored.id] = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
+            elif had_inline_override:
+                # Opted ACP sources allow arbitrary types inline; non-opted destinations
+                # must still enforce standard upload MIME allowlists and size caps.
+                stored_ct = stored.content_type or "application/octet-stream"
+                allowed_limit = attachment_upload_limit(stored_ct)
+                if allowed_limit is None:
+                    ext_type = attachment_text_type_for_extension(stored.filename)
+                    if ext_type is not None:
+                        allowed_limit = attachment_upload_limit(ext_type)
+                if allowed_limit is None:
+                    raise HTTPException(
+                        status_code=415,
+                        detail=_unsupported_attachment_detail(stored_ct, copy_policy),
+                    )
+                if stored.bytes > allowed_limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds maximum size ({allowed_limit} bytes).",
+                    )
         if filesystem_sources:
             await _require_filesystem_attachment_support(
                 request,
@@ -2556,8 +2617,8 @@ def register_resources_routes(
                         filename=stored.filename,
                         bytes=stored.bytes,
                         content_type=stored.content_type,
-                        # Preserve transform metadata on copies.
-                        source_metadata=stored.source_metadata,
+                        # Preserve destination-scoped delivery and transform metadata.
+                        source_metadata=dest_metadata_by_id[stored.id],
                     )
                     created.append(new.id)
                     artifact_store.put(new.id, content)
