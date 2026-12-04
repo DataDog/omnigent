@@ -733,3 +733,123 @@ def test_copy_from_opted_acp_parent_normalizes_large_image_for_non_opted_child(
     assert opted_copied.bytes == len(large_png)
     assert opted_copied.content_type == "image/png"
     assert artifact_store.get(opted_copied.id) == large_png
+
+
+@pytest.mark.asyncio
+async def test_copy_from_opted_acp_parent_rolls_back_on_cancel_before_reading_gated_png(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canceling on the compression gate rolls back prior copies and never reads the PNG."""
+    import asyncio
+
+    from omnigent.server.routes.sessions import routes_resources
+
+    class _SpyArtifactStore(LocalArtifactStore):
+        def __init__(self, root: str) -> None:
+            super().__init__(root)
+            self.get_keys: list[str] = []
+            self.put_keys: list[str] = []
+
+        def get(self, key: str) -> bytes:
+            self.get_keys.append(key)
+            return super().get(key)
+
+        def put(self, key: str, data: bytes) -> None:
+            self.put_keys.append(key)
+            super().put(key, data)
+
+    class _HeldGate:
+        def __init__(self) -> None:
+            self.waiting = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def __aenter__(self) -> None:
+            self.waiting.set()
+            await self.release.wait()
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    artifact_store = _SpyArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(db_uri, artifact_store=artifact_store)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    agent_store.create(
+        agent_id=_AGENT_ID,
+        name="acp-copy-cancel-agent",
+        bundle_location=f"{_AGENT_ID}/bundle",
+    )
+
+    opted_parent = conv_store.create_conversation(
+        title="opted acp parent",
+        agent_id=_AGENT_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/attach@1",)).to_dict(),
+    )
+    non_opted_child = conv_store.create_conversation(
+        title="non-opted child",
+        agent_id=_AGENT_ID,
+        parent_conversation_id=opted_parent.id,
+    )
+
+    app = FastAPI()
+    app.include_router(
+        create_sessions_router(
+            conversation_store=conv_store,
+            agent_store=agent_store,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        ),
+        prefix="/v1",
+    )
+
+    large_png = _make_large_compressible_png()
+    assert image_needs_compression(len(large_png), "image/png")
+
+    held_gate = _HeldGate()
+    monkeypatch.setattr(routes_resources, "_get_image_compression_gate", lambda: held_gate)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        notes_up = await client.post(
+            f"/v1/sessions/{opted_parent.id}/resources/files",
+            files={"file": ("notes.txt", b"hello notes", "text/plain")},
+        )
+        assert notes_up.status_code == 201, notes_up.text
+        notes_id = notes_up.json()["id"]
+
+        png_up = await client.post(
+            f"/v1/sessions/{opted_parent.id}/resources/files",
+            files={"file": ("large.png", large_png, "image/png")},
+        )
+        assert png_up.status_code == 201, png_up.text
+        png_id = png_up.json()["id"]
+
+        artifact_store.get_keys.clear()
+        artifact_store.put_keys.clear()
+
+        copy_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{non_opted_child.id}/resources/files:copy",
+                json={"source_session_id": opted_parent.id, "file_ids": [notes_id, png_id]},
+            )
+        )
+        await asyncio.wait_for(held_gate.waiting.wait(), timeout=5.0)
+
+        # notes.txt has been copied already, while large.png has NOT been read before the gate.
+        assert notes_id in artifact_store.get_keys
+        assert png_id not in artifact_store.get_keys
+        mid_rows = file_store.list(session_id=non_opted_child.id, limit=10).data
+        assert len(mid_rows) == 1
+        copied_notes_id = mid_rows[0].id
+        assert artifact_store.exists(copied_notes_id)
+
+        copy_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await copy_task
+
+    # Cancellation rolled back the earlier notes.txt row and blob, and never read large.png.
+    assert file_store.list(session_id=non_opted_child.id, limit=10).data == []
+    assert not artifact_store.exists(copied_notes_id)
+    assert png_id not in artifact_store.get_keys
+    assert file_store.get(notes_id, session_id=opted_parent.id) is not None
+    assert file_store.get(png_id, session_id=opted_parent.id) is not None
