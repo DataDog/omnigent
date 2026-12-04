@@ -13,13 +13,14 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 if TYPE_CHECKING:
     from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
 _logger = logging.getLogger(__name__)
 
@@ -937,6 +938,17 @@ def is_acp_elicitation(elicitation_id: object) -> bool:
     return str(elicitation_id or "").startswith("elicit_acp_")
 
 
+def _has_opted_acp_extensions(
+    cache: Mapping[str, Mapping[str, Any]],
+    session_id: str,
+    body: Mapping[str, Any],
+) -> bool:
+    """Return True when *session_id* or *body* carries opted ACP extensions."""
+    return bool(body.get("_omnigent_acp_extensions")) or bool(
+        (cache.get(session_id) or {}).get("_omnigent_acp_extensions")
+    )
+
+
 def runner_report_unavailable_payload(
     cache: Mapping[str, Mapping[str, Any]],
     session_id: str,
@@ -944,10 +956,7 @@ def runner_report_unavailable_payload(
     detail: str,
 ) -> dict[str, str]:
     """Return fatal ``acp_extension_session_lost`` for opted sessions, else unavailable."""
-    is_opted = bool(body.get("_omnigent_acp_extensions")) or bool(
-        (cache.get(session_id) or {}).get("_omnigent_acp_extensions")
-    )
-    if is_opted:
+    if _has_opted_acp_extensions(cache, session_id, body):
         return {
             "error": "acp_extension_session_lost",
             "detail": (
@@ -959,15 +968,413 @@ def runner_report_unavailable_payload(
 
 
 _ACP_CANCEL_DRAIN_SECONDS = 1.5
+_REPORT_TRANSPORT_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.15)
+_DeadlineResultT = TypeVar("_DeadlineResultT")
+
+
+class _ReadinessDeadlineExpired(TimeoutError):
+    """Internal TimeoutError subclass marking that the outer readiness deadline expired."""
+
+
+async def within_deadline(
+    deadline: float,
+    awaitable: Awaitable[_DeadlineResultT],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+    as_runtime_error: bool = False,
+) -> _DeadlineResultT:
+    """Await *awaitable* in the current task, failing closed once *deadline* passes."""
+    active_loop = loop or asyncio.get_running_loop()
+    err_type: type[Exception] = RuntimeError if as_runtime_error else _ReadinessDeadlineExpired
+    if active_loop.time() >= deadline:
+        if hasattr(awaitable, "close"):
+            awaitable.close()  # type: ignore[union-attr]
+        raise err_type("Timed out waiting for ACP report subscriber readiness")
+    timeout_cm = asyncio.timeout_at(deadline)
+    try:
+        async with timeout_cm:
+            result = await awaitable
+    except TimeoutError as exc:
+        if timeout_cm.expired():
+            raise err_type("Timed out waiting for ACP report subscriber readiness") from exc
+        raise
+    if active_loop.time() >= deadline:
+        raise err_type("Timed out waiting for ACP report subscriber readiness")
+    return result
+
+
+async def bounded_get_client(
+    process_manager: Any,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Mapping[str, str],
+    deadline: float,
+) -> Any:
+    """Reacquire a harness client within the ACP report readiness deadline."""
+    loop = asyncio.get_running_loop()
+    if loop.time() >= deadline:
+        raise RuntimeError("Timed out waiting for ACP report subscriber readiness")
+    return await within_deadline(
+        deadline,
+        process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
+        loop=loop,
+        as_runtime_error=True,
+    )
+
+
+async def retry_report_subscriber_transport(
+    exc: BaseException,
+    *,
+    attempt: int,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Mapping[str, str],
+    process_manager: Any,
+    generation_before: str | None,
+    expected_generation: str | None,
+    harness_client: Any,
+    delays: Sequence[float] = _REPORT_TRANSPORT_RETRY_DELAYS,
+) -> tuple[int, Any]:
+    """Retry transient transport errors during ACP report-subscriber readiness."""
+    import httpx
+
+    def _raise_exhausted(err: BaseException) -> NoReturn:
+        if isinstance(err, httpx.HTTPError):
+            raise err
+        raise RuntimeError(f"ACP report subscriber transport failed after retries: {err}") from err
+
+    last_exc: BaseException = exc
+    while True:
+        generation_after = process_manager.get_session_report_subscriber_generation(session_id)
+        if expected_generation is not None and generation_after != expected_generation:
+            raise RuntimeError(
+                "ACP report recovery lost ownership of the replacement generation"
+            ) from last_exc
+        remaining = deadline - loop.time()
+        if (
+            isinstance(last_exc, _ReadinessDeadlineExpired)
+            or attempt >= len(delays)
+            or remaining <= 0
+        ):
+            _raise_exhausted(last_exc)
+        rotated = expected_generation is None and generation_after != generation_before
+        _logger.warning(
+            "Transient ACP report subscriber transport error for %s (attempt %d/%d); retrying: %s",
+            session_id,
+            attempt + 1,
+            len(delays) + 1,
+            last_exc,
+            extra={"session_id": session_id},
+        )
+        delay = delays[attempt]
+        attempt += 1
+        if not rotated:
+            await asyncio.sleep(min(delay, remaining))
+        if expected_generation is not None:
+            return attempt, harness_client
+        if loop.time() >= deadline:
+            _raise_exhausted(TimeoutError("Timed out waiting for ACP report subscriber readiness"))
+        try:
+            refreshed = await within_deadline(
+                deadline,
+                process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
+                loop=loop,
+            )
+        except (httpx.TransportError, OSError, TimeoutError) as client_exc:
+            last_exc = client_exc
+            generation_before = generation_after
+            continue
+        return attempt, refreshed
+
+
+async def retry_subscriber_err(
+    exc: BaseException,
+    attempt: int,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Mapping[str, str],
+    process_manager: Any,
+    generation_before: str | None,
+    expected_generation: str | None,
+    harness_client: Any,
+) -> tuple[int, Any]:
+    """Compact runner hook delegating to ``retry_report_subscriber_transport``."""
+    return await retry_report_subscriber_transport(
+        exc,
+        attempt=attempt,
+        deadline=deadline,
+        loop=loop,
+        session_id=session_id,
+        harness_name=harness_name,
+        spawn_env=spawn_env,
+        process_manager=process_manager,
+        generation_before=generation_before,
+        expected_generation=expected_generation,
+        harness_client=harness_client,
+    )
+
+
+class SubscriberRetry:
+    """Bounded deadline/retry coordinator for runner ACP report-subscriber startup."""
+
+    def __init__(
+        self,
+        process_manager: Any,
+        session_id: str,
+        harness_name: str,
+        spawn_env: Mapping[str, str],
+        deadline: float,
+    ) -> None:
+        self._process_manager = process_manager
+        self._session_id = session_id
+        self._harness_name = harness_name
+        self._spawn_env = spawn_env
+        self._deadline = deadline
+        self._attempts = 0
+
+    async def run(self, awaitable: Awaitable[_DeadlineResultT]) -> _DeadlineResultT:
+        """Await *awaitable* bounded by this coordinator's monotonic deadline."""
+        return await within_deadline(self._deadline, awaitable)
+
+    async def get_client(self) -> Any:
+        """Reacquire the harness client bounded by this coordinator's deadline."""
+        return await bounded_get_client(
+            self._process_manager,
+            self._session_id,
+            self._harness_name,
+            self._spawn_env,
+            self._deadline,
+        )
+
+    async def retry(
+        self,
+        exc: BaseException,
+        generation_before: str | None,
+        expected_generation: str | None,
+        harness_client: Any,
+    ) -> Any:
+        """Retry a transient subscriber transport error and return the active client."""
+        self._attempts, client = await retry_report_subscriber_transport(
+            exc,
+            attempt=self._attempts,
+            deadline=self._deadline,
+            loop=asyncio.get_running_loop(),
+            session_id=self._session_id,
+            harness_name=self._harness_name,
+            spawn_env=self._spawn_env,
+            process_manager=self._process_manager,
+            generation_before=generation_before,
+            expected_generation=expected_generation,
+            harness_client=harness_client,
+        )
+        return client
+
+
+def _is_opted_acp_harness(
+    cache: Mapping[str, Mapping[str, Any]],
+    session_id: str,
+    body: Mapping[str, Any],
+    harness_name: str,
+) -> bool:
+    """Return True when *session_id* is an opted ACP session."""
+    return (
+        harness_name == "acp" or harness_name.startswith("acp:")
+    ) and _has_opted_acp_extensions(cache, session_id, body)
+
+
+async def _acquire_stream_client(
+    manager: Any,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Any,
+    *,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    delays: Sequence[float],
+) -> Any:
+    """Acquire a harness client within *deadline*, retrying transient spawn/transport errors."""
+    import httpx
+
+    attempt = 0
+    while True:
+        try:
+            return await within_deadline(
+                deadline,
+                manager.get_client(session_id, harness_name, env=spawn_env),
+                loop=loop,
+            )
+        except (httpx.TransportError, OSError, TimeoutError) as exc:
+            remaining = deadline - loop.time()
+            if (
+                isinstance(exc, _ReadinessDeadlineExpired)
+                or attempt >= len(delays)
+                or remaining <= 0
+            ):
+                if isinstance(exc, httpx.HTTPError):
+                    raise
+                if isinstance(exc, _ReadinessDeadlineExpired) or remaining <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for ACP report subscriber readiness"
+                    ) from exc
+                raise
+            _logger.warning(
+                "Transient stream-phase harness client error for %s (attempt %d/%d); retrying: %s",
+                session_id,
+                attempt + 1,
+                len(delays) + 1,
+                exc,
+                extra={"session_id": session_id},
+            )
+            delay = delays[attempt]
+            attempt += 1
+            await asyncio.sleep(min(delay, remaining))
+            if loop.time() >= deadline:
+                raise TimeoutError(
+                    "Timed out waiting for ACP report subscriber readiness"
+                ) from exc
+
+
+async def acquire_prestream_client(
+    manager: Any,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Any,
+    cache: Mapping[str, Mapping[str, Any]],
+    body: Mapping[str, Any],
+    format_detail: Callable[..., str],
+    readiness_timeout: float,
+    *,
+    delays: Sequence[float] | None = None,
+) -> tuple[float | None, Any, dict[str, str] | None]:
+    """Acquire the pre-stream harness client, bounding/retrying opted ACP sessions.
+
+    Non-opted sessions call ``manager.get_client`` directly with no retry or
+    deadline override so existing ``harness_spawn_failed`` behavior is unchanged.
+    Opted ACP sessions share one monotonic deadline across client acquisition
+    and report-subscriber readiness.
+    """
+    import httpx
+
+    if not _is_opted_acp_harness(cache, session_id, body, harness_name):
+        return None, await manager.get_client(session_id, harness_name, env=spawn_env), None
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + readiness_timeout
+    retry_delays = _REPORT_TRANSPORT_RETRY_DELAYS if delays is None else delays
+    try:
+        client = await _acquire_stream_client(
+            manager,
+            session_id,
+            harness_name,
+            spawn_env,
+            deadline=deadline,
+            loop=loop,
+            delays=retry_delays,
+        )
+        return deadline, client, None
+    except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+        _logger.error(
+            "ACP session-report channel is unavailable for %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return (
+            deadline,
+            None,
+            runner_report_unavailable_payload(
+                cache,
+                session_id,
+                body,
+                format_detail(exc, context="ACP session reporting"),
+            ),
+        )
+
+
+async def bound_subscriber(
+    deadline: float | None,
+    awaitable: Awaitable[_DeadlineResultT],
+) -> _DeadlineResultT:
+    """Await subscriber readiness, enforcing *deadline* when set for an opted session."""
+    if deadline is None:
+        return await awaitable
+    return await within_deadline(deadline, awaitable, as_runtime_error=True)
+
+
+async def ensure_stream_report_subscriber(
+    manager: Any,
+    ensure_subscriber: Callable[[str, Any, Mapping[str, str], str], Awaitable[Any]],
+    session_id: str,
+    harness_name: str,
+    spawn_env: Any,
+    cache: Mapping[str, Mapping[str, Any]],
+    body: Mapping[str, Any],
+    format_detail: Callable[..., str],
+    readiness_timeout: float,
+    *,
+    delays: Sequence[float] | None = None,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Reacquire harness client and report subscriber inside a live proxy stream.
+
+    Returns ``(client, None)`` on success or ``(None, error_dict)`` when
+    reacquisition or subscriber readiness fails so the stream can emit a
+    terminal ``response.failed`` SSE event instead of crashing the ASGI body.
+    """
+    import httpx
+
+    env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + readiness_timeout
+    retry_delays = _REPORT_TRANSPORT_RETRY_DELAYS if delays is None else delays
+    try:
+        client = await _acquire_stream_client(
+            manager,
+            session_id,
+            harness_name,
+            spawn_env,
+            deadline=deadline,
+            loop=loop,
+            delays=retry_delays,
+        )
+        ready_client = await within_deadline(
+            deadline,
+            ensure_subscriber(session_id, client, env_map, harness_name),
+            loop=loop,
+            as_runtime_error=True,
+        )
+        return ready_client, None
+    except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
+        _logger.error(
+            "ACP session-report channel is unavailable during stream for %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        payload = runner_report_unavailable_payload(
+            cache,
+            session_id,
+            body,
+            format_detail(exc, context="ACP session reporting"),
+        )
+        return None, {
+            "code": payload["error"],
+            "message": payload["detail"],
+            "type": payload["error"],
+            "undelivered": True,
+        }
 
 
 async def await_cancel_grace(
     target: asyncio.Task[Any],
-    *,
     cache: Mapping[str, Mapping[str, Any]],
     session_id: str,
     harness: str | None,
-    desynced: bool,
+    desynced: bool = False,
+    *,
     timeout: float = _ACP_CANCEL_DRAIN_SECONDS,
 ) -> None:
     """Wait briefly for an opted ACP turn task to unwind cleanly after session/cancel."""
@@ -983,4 +1390,19 @@ async def await_cancel_grace(
     await asyncio.wait({target}, timeout=timeout)
 
 
+cancel_grace = await_cancel_grace
+
+
 report_res = acp_report_result
+
+
+def runner_report_support(
+    core: tuple[Any, type[BaseException], Any],
+    tracking: tuple[dict[str, Any], dict[str, Any], Callable[[str, Mapping[str, object]], None]],
+    session_state: tuple[dict[str, Any], dict[str, dict[str, Any]], Callable[..., None], set[str]],
+    wait_seconds: Callable[[], float],
+) -> RunnerAcpReportSupport:
+    """Build a ``RunnerAcpReportSupport`` instance without extra imports in ``runner/app.py``."""
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)

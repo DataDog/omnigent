@@ -156,7 +156,17 @@ class _ScriptedAgentRuntime:
         # config_option_update, and session/set_config_option.
         session_new_cfg = (spec.get("session_new") or {}).get("config_options")
         cfg_spec_initial = (spec.get("config_options") or {}).get("initial")
-        initial_options = session_new_cfg if session_new_cfg is not None else cfg_spec_initial
+        resume_result_spec = spec.get("resume_result")
+        resume_cfg = (
+            resume_result_spec.get("configOptions")
+            if isinstance(resume_result_spec, dict)
+            else None
+        )
+        initial_options = (
+            session_new_cfg
+            if session_new_cfg is not None
+            else (cfg_spec_initial if cfg_spec_initial is not None else resume_cfg)
+        )
         self._config_options: list[dict[str, Any]] | None = (
             copy.deepcopy(initial_options) if isinstance(initial_options, list) else None
         )
@@ -284,6 +294,17 @@ class _ScriptedAgentRuntime:
         resume_error = self._spec.get("resume_error")
         if resume_error is not None:
             self._send({"jsonrpc": "2.0", "id": mid, "error": copy.deepcopy(resume_error)})
+            return
+        resume_result = self._spec.get("resume_result")
+        if isinstance(resume_result, dict):
+            resumed_sid = (
+                resume_result["sessionId"]
+                if isinstance(resume_result.get("sessionId"), str)
+                else str(params.get("sessionId") or self._session_id)
+            )
+            with self._state_lock:
+                self._active_sid = resumed_sid
+            self._send({"jsonrpc": "2.0", "id": mid, "result": copy.deepcopy(resume_result)})
             return
         resume_sid_override = self._spec.get("resume_session_id")
         resumed_sid = (
@@ -1012,6 +1033,7 @@ def build_scripted_acp_command(
     resume_capability: Any = ...,
     resume_error: dict[str, Any] | None = None,
     resume_session_id: str | None = None,
+    resume_result: dict[str, Any] | None = None,
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
@@ -1040,6 +1062,8 @@ def build_scripted_acp_command(
         spec["resume_error"] = resume_error
     if resume_session_id is not None:
         spec["resume_session_id"] = resume_session_id
+    if resume_result is not None:
+        spec["resume_result"] = resume_result
     if fail_start_count > 0 or fail_before_resume_count > 0:
         spec["fail_state_path"] = str(tmp_path / f"scripted_fail_{name}.txt")
         spec["fail_start_count"] = fail_start_count
@@ -1068,6 +1092,7 @@ def make_scripted_acp_agent(
     resume_capability: Any = ...,
     resume_error: dict[str, Any] | None = None,
     resume_session_id: str | None = None,
+    resume_result: dict[str, Any] | None = None,
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
@@ -1092,6 +1117,7 @@ def make_scripted_acp_agent(
         resume_capability=resume_capability,
         resume_error=resume_error,
         resume_session_id=resume_session_id,
+        resume_result=resume_result,
         fail_start_count=fail_start_count,
         fail_before_resume_count=fail_before_resume_count,
         pid_path=pid_path,

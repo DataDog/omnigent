@@ -6160,6 +6160,12 @@ def create_runner_app(
         except RuntimeError:
             pass
 
+    _s1 = (_ensure_acp_report_subscriber_once, _AcpReportRecoveryPending, process_manager)
+    _s2 = (_acp_report_recovery_tasks, _acp_report_readiness_barriers, _publish_event)
+    _s3 = (_acp_session_report_subscribers, _acp_cfg, _on_proxy_stream_end, _desynced_sessions)
+    _acp_r = _acp.runner_report_support(_s1, _s2, _s3, lambda: _ACP_REPORT_RECOVERY_WAIT_SECONDS)
+    _ensure_acp_report_subscriber = _acp_r.ensure_subscriber  # acp-ext: session-settings
+
     async def _cancel_active_turn(
         conv_id: str, expected_task: asyncio.Task[None] | None = None
     ) -> bool:
@@ -6299,13 +6305,7 @@ def create_runner_app(
             return
         if not drain or not _acp_elicit.pending(conv_id):
             await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
-            await _acp.await_cancel_grace(  # acp-ext: session-settings
-                target,
-                cache=_acp_cfg,
-                session_id=conv_id,
-                harness=_session_harness_name(conv_id),
-                desynced=conv_id in _desynced_sessions,
-            )
+            await _acp_r.grace(target, conv_id, _session_harness_name)  # acp-ext: session-settings
             await _cancel_active_turn(conv_id, expected_task=target)
             return
 
@@ -8272,7 +8272,10 @@ def create_runner_app(
                             or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
                         ),
                     )
-            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+            _ra = (manager, conv_id, harness_name, spawn_env, body)
+            client, _pe = await _acp_r.prestream(*_ra)
+            if _pe is not None:  # acp-ext: session-settings
+                return JSONResponse(status_code=503, content=_pe)
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8524,7 +8527,10 @@ def create_runner_app(
             # MCP credentials. Action polling is independent of durable reports.
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
-                stream_client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+                stream_client, _fe = await _acp_r.stream(*_ra, turn_input_identity)
+                if _fe is not None:  # acp-ext: session-settings
+                    yield _fe
+                    return
                 stream_client = await _ensure_acp_report_subscriber(
                     conv_id,
                     stream_client,
