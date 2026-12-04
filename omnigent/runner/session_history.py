@@ -247,6 +247,8 @@ def build_session_history(
                         "id": item.get("id"),
                     }
                 )
+                if isinstance(item.get("acp_meta"), dict):  # acp-ext: prompt-meta
+                    result[-1]["acp_meta"] = item["acp_meta"]
             elif item_type == "function_call":
                 result.append(
                     {

@@ -4250,6 +4250,11 @@ class AcpExecutor(Executor):
             )
 
         try:
+            prompt_meta: dict[str, Any] = {_META_INPUT_ITEM_ID: input_item_id}
+            if self._ext_policy is not None and self._ext_policy.grants:  # acp-ext: prompt-meta
+                from omnigent.acp_extensions import build_prompt_meta
+
+                prompt_meta = build_prompt_meta(prompt_meta, messages, self._ext_policy.grants)
             await self._send(
                 {
                     "jsonrpc": "2.0",
@@ -4258,7 +4263,7 @@ class AcpExecutor(Executor):
                     "params": {
                         "sessionId": session_id,
                         "prompt": prompt_blocks,
-                        "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                        "_meta": prompt_meta,
                     },
                 }
             )
