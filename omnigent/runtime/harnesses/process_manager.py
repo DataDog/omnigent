@@ -1275,7 +1275,12 @@ class HarnessProcessManager:
             return False
         advertises = payload.get("advertises_model_option")
         opted = payload.get("opted_session")
-        if not isinstance(advertises, bool) or not isinstance(opted, bool):
+        has_active_model = "active_model" in payload
+        raw_active_model = payload.get("active_model")
+        active_model_invalid = has_active_model and not (
+            isinstance(raw_active_model, str) and bool(raw_active_model.strip())
+        )
+        if not isinstance(advertises, bool) or not isinstance(opted, bool) or active_model_invalid:
             if known_opted and self._entry_process_and_socket_alive(entry):
                 _logger.warning(
                     "Malformed ACP model-switch capability payload for live opted "
@@ -1303,10 +1308,9 @@ class HarnessProcessManager:
             return False
         if opted:
             entry.acp_opted_session = True
-        active_model = payload.get("active_model")
-        if isinstance(active_model, str) and active_model:
-            entry.model = active_model
-            getattr(entry, "live_model_switch_targets", set()).discard(active_model)
+        if has_active_model and isinstance(raw_active_model, str):
+            entry.model = raw_active_model
+            getattr(entry, "live_model_switch_targets", set()).discard(raw_active_model)
         return True
 
     def settle_live_model_switch(

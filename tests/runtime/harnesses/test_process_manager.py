@@ -3479,3 +3479,67 @@ async def test_acp_settle_live_model_switch_with_none_target_is_noop(
         assert "model-b" in entry.live_model_switch_targets
     finally:
         await entry.client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_active_model", [["model-b"], "", "   ", None])
+async def test_acp_model_switch_malformed_active_model_rejects_live_opted_without_mutation(
+    tmp_path: Path,
+    bad_active_model: object,
+) -> None:
+    """Malformed active_model in a positive probe rejects without mutating entry state."""
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "advertises_model_option": True,
+                "opted_session": True,
+                "active_model": bad_active_model,
+            },
+        )
+
+    mgr = HarnessProcessManager(tmp_parent=tmp_path)
+    mgr._started = True
+    mgr.instance_dir.mkdir(parents=True, exist_ok=True)
+    acp_cfg = {"HARNESS_ACP_COMMAND": "fake-acp"}
+    entry = _fake_acp_entry(
+        mgr.instance_dir,
+        transport=httpx.MockTransport(_handler),
+        model="model-a",
+        acp_config=acp_cfg,
+    )
+    mgr._entries["conv_bad_active"] = entry
+    await mgr.set_acp_opted_session("conv_bad_active", True)
+    close_mock = AsyncMock()
+    spawn_mock = AsyncMock()
+    mgr._close_entry = close_mock  # type: ignore[method-assign]
+    mgr._spawn_entry = spawn_mock  # type: ignore[method-assign]
+    non_opted = _fake_acp_entry(
+        mgr.instance_dir,
+        transport=httpx.MockTransport(_handler),
+        model="model-a",
+        acp_config=acp_cfg,
+        socket_name="conv-non-opted.sock",
+    )
+    try:
+        with pytest.raises(LiveModelSwitchProbeError) as exc_info:
+            await mgr.get_client(
+                "conv_bad_active",
+                "acp",
+                env={**acp_cfg, "HARNESS_ACP_MODEL": "model-b"},
+            )
+        assert exc_info.value.retryable is True
+        assert entry.model == "model-a"
+        assert entry.live_model_switch_targets == set()
+        close_mock.assert_not_awaited()
+        spawn_mock.assert_not_awaited()
+
+        # Non-opted entry returns False without mutating acp_opted_session or model.
+        assert await mgr._acp_supports_live_model_switch("conv_non_opted", non_opted) is False
+        assert non_opted.acp_opted_session is False
+        assert non_opted.model == "model-a"
+    finally:
+        await entry.client.aclose()
+        await non_opted.client.aclose()
