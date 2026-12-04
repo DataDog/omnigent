@@ -940,6 +940,17 @@ def is_acp_elicitation(elicitation_id: object) -> bool:
     return str(elicitation_id or "").startswith("elicit_acp_")
 
 
+def _has_opted_acp_extensions(
+    cache: Mapping[str, Mapping[str, Any]],
+    session_id: str,
+    body: Mapping[str, Any],
+) -> bool:
+    """Return True when *session_id* or *body* carries opted ACP extensions."""
+    return bool(body.get("_omnigent_acp_extensions")) or bool(
+        (cache.get(session_id) or {}).get("_omnigent_acp_extensions")
+    )
+
+
 def runner_report_unavailable_payload(
     cache: Mapping[str, Mapping[str, Any]],
     session_id: str,
@@ -947,10 +958,7 @@ def runner_report_unavailable_payload(
     detail: str,
 ) -> dict[str, str]:
     """Return fatal ``acp_extension_session_lost`` for opted sessions, else unavailable."""
-    is_opted = bool(body.get("_omnigent_acp_extensions")) or bool(
-        (cache.get(session_id) or {}).get("_omnigent_acp_extensions")
-    )
-    if is_opted:
+    if _has_opted_acp_extensions(cache, session_id, body):
         return {
             "error": "acp_extension_session_lost",
             "detail": (
@@ -1160,23 +1168,16 @@ class SubscriberRetry:
         return client
 
 
-_DEFAULT_REPORT_READINESS_WAIT_SECONDS = 60.0
-
-
-def _readiness_wait_seconds(ensure_subscriber: Any) -> float:
-    """Read `_ACP_REPORT_RECOVERY_WAIT_SECONDS` from *ensure_subscriber*'s closure when present."""
-    code = getattr(ensure_subscriber, "__code__", None)
-    closure = getattr(ensure_subscriber, "__closure__", None)
-    if code is not None and closure:
-        for name, cell in zip(code.co_freevars, closure, strict=False):
-            if name == "_ACP_REPORT_RECOVERY_WAIT_SECONDS":
-                try:
-                    value = cell.cell_contents
-                except ValueError:
-                    break
-                if isinstance(value, (int, float)) and value > 0:
-                    return float(value)
-    return _DEFAULT_REPORT_READINESS_WAIT_SECONDS
+def _is_opted_acp_harness(
+    cache: Mapping[str, Mapping[str, Any]],
+    session_id: str,
+    body: Mapping[str, Any],
+    harness_name: str,
+) -> bool:
+    """Return True when *session_id* is an opted ACP session."""
+    return (
+        harness_name == "acp" or harness_name.startswith("acp:")
+    ) and _has_opted_acp_extensions(cache, session_id, body)
 
 
 async def _acquire_stream_client(
@@ -1229,6 +1230,73 @@ async def _acquire_stream_client(
                 ) from exc
 
 
+async def acquire_prestream_client(
+    manager: Any,
+    session_id: str,
+    harness_name: str,
+    spawn_env: Any,
+    cache: Mapping[str, Mapping[str, Any]],
+    body: Mapping[str, Any],
+    format_detail: Callable[..., str],
+    readiness_timeout: float,
+    *,
+    delays: Sequence[float] | None = None,
+) -> tuple[float | None, Any, dict[str, str] | None]:
+    """Acquire the pre-stream harness client, bounding/retrying opted ACP sessions.
+
+    Non-opted sessions call ``manager.get_client`` directly with no retry or
+    deadline override so existing ``harness_spawn_failed`` behavior is unchanged.
+    Opted ACP sessions share one monotonic deadline across client acquisition
+    and report-subscriber readiness.
+    """
+    import httpx
+
+    if not _is_opted_acp_harness(cache, session_id, body, harness_name):
+        return None, await manager.get_client(session_id, harness_name, env=spawn_env), None
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + readiness_timeout
+    retry_delays = _REPORT_TRANSPORT_RETRY_DELAYS if delays is None else delays
+    try:
+        client = await _acquire_stream_client(
+            manager,
+            session_id,
+            harness_name,
+            spawn_env,
+            deadline=deadline,
+            loop=loop,
+            delays=retry_delays,
+        )
+        return deadline, client, None
+    except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
+        _logger.error(
+            "ACP session-report channel is unavailable for %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return (
+            deadline,
+            None,
+            runner_report_unavailable_payload(
+                cache,
+                session_id,
+                body,
+                format_detail(exc, context="ACP session reporting"),
+            ),
+        )
+
+
+async def bound_subscriber(
+    deadline: float | None,
+    awaitable: Awaitable[_DeadlineResultT],
+) -> _DeadlineResultT:
+    """Await subscriber readiness, enforcing *deadline* when set for an opted session."""
+    if deadline is None:
+        return await awaitable
+    return await within_deadline(deadline, awaitable, as_runtime_error=True)
+
+
 async def ensure_stream_report_subscriber(
     manager: Any,
     ensure_subscriber: Callable[[str, Any, Mapping[str, str], str], Awaitable[Any]],
@@ -1238,8 +1306,8 @@ async def ensure_stream_report_subscriber(
     cache: Mapping[str, Mapping[str, Any]],
     body: Mapping[str, Any],
     format_detail: Callable[..., str],
+    readiness_timeout: float,
     *,
-    readiness_timeout: float | None = None,
     delays: Sequence[float] | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Reacquire harness client and report subscriber inside a live proxy stream.
@@ -1252,12 +1320,7 @@ async def ensure_stream_report_subscriber(
 
     env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
     loop = asyncio.get_running_loop()
-    wait_seconds = (
-        readiness_timeout
-        if readiness_timeout is not None
-        else _readiness_wait_seconds(ensure_subscriber)
-    )
-    deadline = loop.time() + wait_seconds
+    deadline = loop.time() + readiness_timeout
     retry_delays = _REPORT_TRANSPORT_RETRY_DELAYS if delays is None else delays
     try:
         client = await _acquire_stream_client(

@@ -2008,3 +2008,177 @@ async def test_stream_phase_get_client_retry_exhaustion_and_timeout(
         finally:
             harness.release_poll.set()
             await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["transient_retry", "exhausted_oserror", "slow_timeout"])
+async def test_prestream_opted_get_client_retry_exhaustion_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Pre-stream opted get_client() retries transient OSError and maps exhaustion/timeout."""
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    _set_report_recovery_wait_seconds(app, 0.05 if mode == "slow_timeout" else 1.0)
+    session_id = f"sess_prestream_get_client_{mode}"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            manager.track_stream_get_client = True
+            if mode == "transient_retry":
+                manager.fail_next_get_client_oserrors = 1
+            elif mode == "exhausted_oserror":
+                manager.fail_next_get_client_oserrors = 5
+            elif mode == "slow_timeout":
+                manager.delay_next_get_client_s = 0.4
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+
+            if mode == "transient_retry":
+                assert turn2.status_code == 200, turn2.text
+                assert "event: response.completed" in turn2.text, turn2.text
+                assert manager.injected_get_client_oserrors == 1
+                assert len(harness.posted_bodies) == 2
+            else:
+                assert turn2.status_code == 503, turn2.text
+                payload = turn2.json()
+                assert payload["error"] == "acp_extension_session_lost", payload
+                assert "resume" in payload["detail"].lower(), payload
+                assert len(harness.posted_bodies) == 1
+                if mode == "exhausted_oserror":
+                    assert manager.injected_get_client_oserrors == 3
+                    assert manager.stream_get_client_calls == 3
+                else:
+                    assert manager.get_client_cancelled is True
+                    assert manager.stream_get_client_calls == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_ensure_stream_report_subscriber_explicit_timeout_survives_functools_wraps() -> None:
+    """Explicit readiness_timeout governs even when ensure_subscriber is wrapped."""
+    import functools
+
+    from omnigent.acp_extensions import ensure_stream_report_subscriber
+
+    _ACP_REPORT_RECOVERY_WAIT_SECONDS = 60.0
+    cancelled = False
+
+    async def _raw_ensure_subscriber(
+        _sid: str, _client: Any, _env: Mapping[str, str], _harness: str
+    ) -> Any:
+        nonlocal cancelled
+        _ = _ACP_REPORT_RECOVERY_WAIT_SECONDS
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return _client
+
+    @functools.wraps(_raw_ensure_subscriber)
+    async def _wrapped_ensure_subscriber(
+        sid: str, client: Any, env: Mapping[str, str], harness: str
+    ) -> Any:
+        return await _raw_ensure_subscriber(sid, client, env, harness)
+
+    class _InstantManager:
+        async def get_client(self, _sid: str, _harness: str, *, env: Any = None) -> object:
+            del env
+            return "client-ok"
+
+    client, err = await ensure_stream_report_subscriber(
+        _InstantManager(),
+        _wrapped_ensure_subscriber,
+        "sess_wrapped",
+        "acp:demo",
+        {},
+        {"sess_wrapped": {"_omnigent_acp_extensions": ["com.example/demo@1"]}},
+        {"_omnigent_acp_extensions": ["com.example/demo@1"]},
+        lambda exc, *, context="": f"{context}: {exc}",
+        readiness_timeout=0.05,
+        delays=(0.01, 0.01),
+    )
+    assert client is None
+    assert cancelled is True
+    assert err is not None
+    assert err["code"] == "acp_extension_session_lost"
+    assert "resume" in err["message"].lower()

@@ -3156,15 +3156,14 @@ def create_runner_app(
                 continue
 
             try:
-                result = await _sr.run(  # acp-ext: session-settings
-                    _ensure_acp_report_subscriber_once(
-                        session_id,
-                        harness_client,
-                        spawn_env,
-                        harness_name,
-                        expected_generation=expected_generation,
-                    )
+                _res_coro = _ensure_acp_report_subscriber_once(
+                    session_id,
+                    harness_client,
+                    spawn_env,
+                    harness_name,
+                    expected_generation=expected_generation,
                 )
+                result = await _sr.run(_res_coro)  # acp-ext: session-settings
             except _AcpReportRecoveryPending as pending:
                 await _wait_for_recovery(pending.task)
                 continue
@@ -8288,7 +8287,12 @@ def create_runner_app(
                             or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
                         ),
                     )
-            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+            _pargs = (manager, conv_id, harness_name, spawn_env, _acp_cfg, body)
+            _dl, client, _perr = await _acp.acquire_prestream_client(
+                *_pargs, _client_safe_error_detail, _ACP_REPORT_RECOVERY_WAIT_SECONDS
+            )
+            if _perr is not None:  # acp-ext: session-settings
+                return JSONResponse(status_code=503, content=_perr)
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8298,12 +8302,13 @@ def create_runner_app(
                 },
             )
         try:
-            client = await _ensure_acp_report_subscriber(
+            _sub_coro = _ensure_acp_report_subscriber(
                 conv_id,
                 client,
                 spawn_env if isinstance(spawn_env, Mapping) else {},
                 harness_name,
             )
+            client = await _acp.bound_subscriber(_dl, _sub_coro)  # acp-ext: session-settings
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             _logger.error(
                 "ACP session-report channel is unavailable for %s",
@@ -8541,8 +8546,9 @@ def create_runner_app(
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
                 _sa = (manager, _ensure_acp_report_subscriber, conv_id, harness_name, spawn_env)
+                _wt = _ACP_REPORT_RECOVERY_WAIT_SECONDS
                 stream_client, _err = await _acp.ensure_stream_report_subscriber(
-                    *_sa, _acp_cfg, body, _client_safe_error_detail
+                    *_sa, _acp_cfg, body, _client_safe_error_detail, readiness_timeout=_wt
                 )
                 if _err is not None:  # acp-ext: session-settings
                     _publish_event(
