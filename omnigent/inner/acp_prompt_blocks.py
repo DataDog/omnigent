@@ -73,9 +73,9 @@ class AcpPromptCapabilities:
         if not isinstance(raw, Mapping):
             return None
         return cls(
-            image=bool(raw.get("image")),
-            embedded_context=bool(raw.get("embeddedContext")),
-            audio=bool(raw.get("audio")),
+            image=raw.get("image") is True,
+            embedded_context=raw.get("embeddedContext") is True,
+            audio=raw.get("audio") is True,
         )
 
 
@@ -90,9 +90,9 @@ def parse_prompt_capabilities(initialize_result: object) -> AcpPromptCapabilitie
     if not isinstance(prompt_caps, Mapping):
         return AcpPromptCapabilities()
     return AcpPromptCapabilities(
-        image=bool(prompt_caps.get("image")),
-        embedded_context=bool(prompt_caps.get("embeddedContext")),
-        audio=bool(prompt_caps.get("audio")),
+        image=prompt_caps.get("image") is True,
+        embedded_context=prompt_caps.get("embeddedContext") is True,
+        audio=prompt_caps.get("audio") is True,
     )
 
 

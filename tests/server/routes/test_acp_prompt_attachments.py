@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -17,10 +19,23 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner.acp_prompt_blocks import ACP_ATTACHMENT_MAX_BYTES, ACP_SOURCE_FILE_ID_KEY
+from omnigent.inner.acp_prompt_blocks import (
+    ACP_ATTACHMENT_MAX_BYTES,
+    ACP_SOURCE_FILE_ID_KEY,
+    AcpPromptCapabilities,
+    build_acp_prompt_blocks,
+)
 from omnigent.inner.acp_standard_subagents import acp_standard_report_source_id
+from omnigent.inner.native_attachments import (
+    DELIVERY_KEY,
+    INLINE_DELIVERY,
+    resolve_file_id_block,
+)
 from omnigent.runtime import session_stream
-from omnigent.runtime.content_resolver import _resolve_message_content
+from omnigent.runtime.content_resolver import (
+    _resolve_message_content,
+    image_needs_compression,
+)
 from omnigent.server.acp_session_settings import AcpSessionSettings
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -31,14 +46,12 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 _AGENT_ID = "087b7cb7ac30abf4debfaa578d052ec6"
 
 
-def _make_large_compressible_png(width: int = 2400, height: int = 2400) -> bytes:
-    """Create a real high-res PNG that exceeds the legacy image compression threshold."""
-    img = Image.new("RGB", (width, height))
-    # Deterministic noisy pixels so PNG compression stays well above the legacy 5 MiB resize cap.
-    raw = bytes(((i * 37 + (i >> 8) * 17) & 0xFF) for i in range(width * height * 3))
-    img.frombytes(raw)
+def _make_large_compressible_png(width: int = 1150, height: int = 1150) -> bytes:
+    """Create a valid PNG that genuinely crosses image_needs_compression."""
+    raw = os.urandom(width * height * 3)
+    img = Image.frombytes("RGB", (width, height), raw)
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img.save(buf, format="PNG", compress_level=0)
     return buf.getvalue()
 
 
@@ -171,7 +184,10 @@ def test_opted_acp_upload_exact_25_mib_boundary_and_413_error_code(
     stored = file_store.get(file_id)
     assert stored is not None
     assert stored.bytes == ACP_ATTACHMENT_MAX_BYTES
-    assert stored.source_metadata is None
+    assert stored.source_metadata == {
+        DELIVERY_KEY: INLINE_DELIVERY,
+        "content_type": "application/octet-stream",
+    }
     assert (
         hashlib.sha256(artifact_store.get(file_id)).hexdigest()
         == hashlib.sha256(exact_payload).hexdigest()
@@ -186,14 +202,49 @@ def test_opted_acp_upload_exact_25_mib_boundary_and_413_error_code(
     assert resp_over.status_code == 413
     assert resp_over.json()["error"]["code"] == ErrorCode.ATTACHMENT_TOO_LARGE
 
+    # Inline data URIs on POST /events remain bounded by the 10 MiB HTTP request body limit,
+    # whereas referencing the uploaded 25 MiB file_id passes event validation.
+    inline_over_10mib = base64.b64encode(b"B" * (8 * 1024 * 1024)).decode()
+    resp_inline_body = client.post(
+        f"/v1/sessions/{opted_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "filename": "large-inline.bin",
+                        "file_data": f"data:application/octet-stream;base64,{inline_over_10mib}",
+                    }
+                ],
+            },
+        },
+    )
+    assert resp_inline_body.status_code == 400
+    assert "10 MiB" in resp_inline_body.text
+
+    resp_by_ref = client.post(
+        f"/v1/sessions/{opted_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_file", "file_id": file_id}],
+            },
+        },
+    )
+    assert resp_by_ref.status_code == 202, resp_by_ref.text
+
 
 def test_opted_acp_upload_preserves_png_and_json_bytes_while_non_opted_unchanged(
     acp_upload_env: tuple[Any, ...],
 ) -> None:
     client, _conv_store, file_store, artifact_store, opted_id, plain_id = acp_upload_env
 
-    # Large high-res PNG bypasses lossy compression on opted ACP sessions (byte-for-byte SHA-256).
-    png_bytes = _make_large_compressible_png(1600, 1600)
+    # Large PNG crosses image_needs_compression yet bypasses compression on opted ACP.
+    png_bytes = _make_large_compressible_png()
+    assert image_needs_compression(len(png_bytes), "image/png")
     png_resp = client.post(
         f"/v1/sessions/{opted_id}/resources/files",
         files={"file": ("diagram.png", png_bytes, "image/png")},
@@ -203,7 +254,10 @@ def test_opted_acp_upload_preserves_png_and_json_bytes_while_non_opted_unchanged
     png_stored = file_store.get(png_id)
     assert png_stored is not None
     assert png_stored.content_type == "image/png"
-    assert png_stored.source_metadata is None
+    assert png_stored.source_metadata == {
+        DELIVERY_KEY: INLINE_DELIVERY,
+        "content_type": "image/png",
+    }
     assert (
         hashlib.sha256(artifact_store.get(png_id)).hexdigest()
         == hashlib.sha256(png_bytes).hexdigest()
@@ -336,3 +390,114 @@ def test_opted_acp_events_422_leaves_no_persisted_item_and_no_input_consumed(
     }
     assert body["items"] == []
     assert not any(ev.get("type") == "session.input.consumed" for ev in published)
+
+
+def test_opted_acp_structured_slash_command_without_content_succeeds(
+    acp_upload_env: tuple[Any, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import sessions as sessions_facade
+
+    monkeypatch.setattr(sessions_facade, "_load_agent_spec_for_session", lambda *a, **k: None)
+    client, conv_store, _file_store, _artifact_store, opted_id, _plain_id = acp_upload_env
+    _seed_observed_prompt_capabilities(
+        conv_store,
+        opted_id,
+        {"image": False, "embeddedContext": False, "audio": False},
+    )
+
+    # Structured slash_command has no content field: passes opted ACP validation
+    # (never rejected with 400 invalid_input) and reaches runner dispatch.
+    resp = client.post(
+        f"/v1/sessions/{opted_id}/events",
+        json={
+            "type": "slash_command",
+            "data": {"kind": "skill", "name": "review", "arguments": "HEAD~1"},
+        },
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+
+    # A slash_command that DOES include content with an unadvertised attachment still gets 422.
+    bad_resp = client.post(
+        f"/v1/sessions/{opted_id}/events",
+        json={
+            "type": "slash_command",
+            "data": {
+                "kind": "skill",
+                "name": "review",
+                "arguments": "",
+                "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+            },
+        },
+    )
+    assert bad_resp.status_code == 422
+    assert bad_resp.json()["error"]["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+
+
+@pytest.mark.asyncio
+async def test_opted_acp_zip_resolution_and_runner_fallback_mime_preservation(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    client, _conv_store, file_store, artifact_store, opted_id, _plain_id = acp_upload_env
+
+    # Default-filesystem extension (.zip) uploads as inline ACP and resolves cleanly on server.
+    zip_bytes = b"PK\x03\x04fake-zip-bytes"
+    zip_resp = client.post(
+        f"/v1/sessions/{opted_id}/resources/files",
+        files={"file": ("bundle.zip", zip_bytes, "application/zip")},
+    )
+    assert zip_resp.status_code == 201, zip_resp.text
+    zip_id = zip_resp.json()["id"]
+    zip_stored = file_store.get(zip_id)
+    assert zip_stored is not None
+    assert zip_stored.source_metadata == {
+        DELIVERY_KEY: INLINE_DELIVERY,
+        "content_type": "application/zip",
+    }
+    zip_resolved = _resolve_message_content(
+        [{"type": "input_file", "file_id": zip_id}],
+        file_store,
+        artifact_store,
+        session_id=opted_id,
+        preserve_acp_metadata=True,
+    )
+    assert zip_resolved[0][ACP_SOURCE_FILE_ID_KEY] == zip_id
+    assert zip_resolved[0]["file_data"].startswith("data:application/zip;base64,")
+
+    # Runner fallback resolution preserves stored application/json MIME even for .bin filename.
+    json_bytes = b'{"fixture": true}\n'
+    bin_resp = client.post(
+        f"/v1/sessions/{opted_id}/resources/files",
+        files={"file": ("fixture.bin", json_bytes, "application/json")},
+    )
+    assert bin_resp.status_code == 201, bin_resp.text
+    bin_id = bin_resp.json()["id"]
+
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_http:
+        fallback_result = await resolve_file_id_block(
+            {"type": "input_file", "file_id": bin_id},
+            session_id=opted_id,
+            client=async_http,
+            preserve_acp_metadata=True,
+        )
+    assert fallback_result is not None
+    resolved_block, _notice = fallback_result
+    assert resolved_block[ACP_SOURCE_FILE_ID_KEY] == bin_id
+    assert resolved_block["file_data"].startswith("data:application/json;base64,")
+
+    acp_blocks = build_acp_prompt_blocks(
+        [resolved_block],
+        AcpPromptCapabilities(embedded_context=True),
+    )
+    assert acp_blocks == [
+        {
+            "type": "resource",
+            "resource": {
+                "uri": f"omnigent://files/{bin_id}/fixture.bin",
+                "mimeType": "application/json",
+                "text": json_bytes.decode("utf-8"),
+            },
+        }
+    ]
