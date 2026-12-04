@@ -1287,29 +1287,27 @@ class HarnessProcessManager:
                     "retry without respawning."
                 )
             return False
+        if not (advertises or opted):
+            if known_opted and self._entry_process_and_socket_alive(entry):
+                _logger.warning(
+                    "Contradictory ACP model-switch capability payload (%s/%s) for live opted "
+                    "session %s; rejecting switch without respawn",
+                    advertises,
+                    opted,
+                    conversation_id,
+                )
+                raise LiveModelSwitchProbeError(
+                    "Contradictory ACP model-switch probe payload for opted session; "
+                    "retry without respawning."
+                )
+            return False
         if opted:
             entry.acp_opted_session = True
         active_model = payload.get("active_model")
         if isinstance(active_model, str) and active_model:
             entry.model = active_model
             getattr(entry, "live_model_switch_targets", set()).discard(active_model)
-        if (
-            not (advertises or opted)
-            and known_opted
-            and self._entry_process_and_socket_alive(entry)
-        ):
-            _logger.warning(
-                "Contradictory ACP model-switch capability payload (%s/%s) for live opted "
-                "session %s; rejecting switch without respawn",
-                advertises,
-                opted,
-                conversation_id,
-            )
-            raise LiveModelSwitchProbeError(
-                "Contradictory ACP model-switch probe payload for opted session; "
-                "retry without respawning."
-            )
-        return advertises or opted
+        return True
 
     def settle_live_model_switch(
         self,
@@ -1328,10 +1326,7 @@ class HarnessProcessManager:
         targets: set[str] | None = getattr(entry, "live_model_switch_targets", None)
         if targets is None:
             return
-        if target_model is None:
-            if succeeded and len(targets) == 1:
-                entry.model = next(iter(targets))
-            targets.clear()
+        if not target_model:
             return
         was_pending = target_model in targets
         targets.discard(target_model)
