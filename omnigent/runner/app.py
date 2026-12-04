@@ -8155,10 +8155,12 @@ def create_runner_app(
             )
             return JSONResponse(
                 status_code=503,
-                content={
-                    "error": "acp_session_reports_unavailable",
-                    "detail": _client_safe_error_detail(exc, context="ACP session reporting"),
-                },
+                content=_acp.runner_report_unavailable_payload(  # acp-ext: session-settings
+                    _acp_cfg,
+                    conv_id,
+                    body,
+                    _client_safe_error_detail(exc, context="ACP session reporting"),
+                ),
             )
 
         _acp_req_model = (
