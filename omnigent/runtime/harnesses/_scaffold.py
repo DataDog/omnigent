@@ -1560,6 +1560,10 @@ class HarnessApp:
         The base implementation is a no-op.
         """
 
+    def live_model_switch_capabilities(self) -> dict[str, object]:
+        """Report whether this live harness supports in-session model switching."""
+        return {"advertises_model_option": False, "opted_session": False}
+
     def supports_live_mcp_control(self) -> bool:
         """Whether this harness reports and reconnects its own MCP connections."""
         return False
@@ -1809,6 +1813,12 @@ class HarnessApp:
             # 204; declaring response_model=None disables OpenAPI
             # introspection that would otherwise reject the
             # heterogeneous return type.
+            response_model=None,
+        )
+        router.add_api_route(
+            "/sessions/{conversation_id}/model-switch-capabilities",
+            self._get_model_switch_capabilities,
+            methods=["GET"],
             response_model=None,
         )
         router.add_api_route(
@@ -2159,6 +2169,16 @@ class HarnessApp:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         return None
+
+    async def _get_model_switch_capabilities(
+        self, conversation_id: str, request: Request
+    ) -> Response:
+        """Handle ``GET /v1/sessions/{conversation_id}/model-switch-capabilities``."""
+        denied = self._check_auth(request)
+        if denied is not None:
+            return denied
+        self._check_conversation_id(request, conversation_id)
+        return JSONResponse(self.live_model_switch_capabilities())
 
     async def _get_live_mcp_status(self, conversation_id: str, request: Request) -> Response:
         """Handle ``GET /v1/sessions/{conversation_id}/mcp-status``."""

@@ -6021,6 +6021,11 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
+        settle_live_model = getattr(process_manager, "settle_live_model_switch", None)
+        if settle_live_model is not None:
+            settle_live_model(
+                conv_id, succeeded=error is None and not cancelled and not sign_in_hold
+            )
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
         # compact, or the turn failed before/without streaming). Clear the
@@ -8107,6 +8112,15 @@ def create_runner_app(
                     conv_id,
                     _server_reporting_supported,
                 )
+                set_acp_opted = getattr(manager, "set_acp_opted_session", None)
+                if set_acp_opted is not None:
+                    await set_acp_opted(
+                        conv_id,
+                        bool(
+                            body.get("_omnigent_acp_extensions")
+                            or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
+                        ),
+                    )
             client = await manager.get_client(conv_id, harness_name, env=spawn_env)
         except RuntimeError as exc:
             return JSONResponse(

@@ -81,6 +81,10 @@ class _FakeProcessManager:
         """Accept the opt-in; this fake never starts a report-enabled harness."""
         del conversation_id, enabled
 
+    async def set_acp_opted_session(self, conversation_id: str, enabled: bool) -> None:
+        """Accept per-session ACP extension opt-in."""
+        del conversation_id, enabled
+
     def get_session_report_subscriber_generation(self, conversation_id: str) -> str | None:
         """Return no generation because this fake has no report-enabled harness."""
         del conversation_id

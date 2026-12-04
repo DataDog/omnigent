@@ -62,7 +62,7 @@ for line in sys.stdin:
                     {"modelId": value} for value in ("model-a", "model-b", "model-c")
                 ],
             }
-        else:
+        elif protocol == "config":
             result["configOptions"] = model_options()
     elif method == "session/set_model" and protocol == "catalog":
         assert params["sessionId"] == session_id
@@ -207,3 +207,182 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
     assert [switch[model_field] for switch in switches] == expected_switches
     assert len({switch["sessionId"] for switch in switches}) == 1
     assert sum(r.get("method") == "session/prompt" for r in requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_uncurated_acp_advertising_model_option_switches_live_and_rejects_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uncurated ACP agents advertising a model option switch live and reject invalid picks."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({}))
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ACP_AGENT)
+    record_path = tmp_path / "requests.jsonl"
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-acp-uncurated",
+        instructions="Test agent",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={
+                "harness": "acp:fake",
+                "acp_agent": {
+                    "name": "Fake ACP",
+                    "command": shlex.join(
+                        [sys.executable, str(script), str(record_path), "config"]
+                    ),
+                    "send_model": True,
+                    "omnigent_mcp": False,
+                },
+            },
+        ),
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="acp-pm-", dir="/tmp" if sys.platform != "win32" else None
+    ) as socket_root:
+        manager = HarnessProcessManager(tmp_parent=Path(socket_root))
+        await manager.start(sweep_orphans=False)
+        try:
+            env1 = _build_spawn_env_from_spec(spec, "acp", model_override="model-a")
+            assert "HARNESS_ACP_MODEL_LIST" not in env1
+            client1 = await manager.get_client("conv_uncurated", "acp", env=env1)
+            pid1 = manager._entries["conv_uncurated"].process.pid
+            r1 = await client1.post(
+                "/v1/sessions/conv_uncurated/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-acp-uncurated",
+                    "content": "Turn 1",
+                    "model_override": "model-a",
+                },
+            )
+            r1.raise_for_status()
+            assert "event: response.completed" in r1.text
+            assert "turn=1;model=model-a" in r1.text
+
+            # Valid mid-session switch: same harness PID and same ACP process/session.
+            env2 = _build_spawn_env_from_spec(spec, "acp", model_override="model-b")
+            client2 = await manager.get_client("conv_uncurated", "acp", env=env2)
+            assert client2 is client1
+            assert manager._entries["conv_uncurated"].process.pid == pid1
+            r2 = await client2.post(
+                "/v1/sessions/conv_uncurated/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-acp-uncurated",
+                    "content": "Turn 2",
+                    "model_override": "model-b",
+                },
+            )
+            r2.raise_for_status()
+            assert "event: response.completed" in r2.text
+            assert "turn=2;model=model-b" in r2.text
+
+            # Invalid model rejected cleanly without killing the session or sending prompt.
+            env_bad = _build_spawn_env_from_spec(spec, "acp", model_override="model-invalid")
+            client_bad = await manager.get_client("conv_uncurated", "acp", env=env_bad)
+            assert client_bad is client1
+            assert manager._entries["conv_uncurated"].process.pid == pid1
+            r_bad = await client_bad.post(
+                "/v1/sessions/conv_uncurated/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-acp-uncurated",
+                    "content": "Bad turn",
+                    "model_override": "model-invalid",
+                },
+            )
+            r_bad.raise_for_status()
+            assert "event: response.failed" in r_bad.text
+            assert "ACP model selection failed" in r_bad.text
+            assert "No prompt was sent" in r_bad.text
+
+            # Follow-up valid switch still succeeds on the exact same process and session.
+            env3 = _build_spawn_env_from_spec(spec, "acp", model_override="model-c")
+            client3 = await manager.get_client("conv_uncurated", "acp", env=env3)
+            assert client3 is client1
+            assert manager._entries["conv_uncurated"].process.pid == pid1
+            r3 = await client3.post(
+                "/v1/sessions/conv_uncurated/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-acp-uncurated",
+                    "content": "Turn 3",
+                    "model_override": "model-c",
+                },
+            )
+            r3.raise_for_status()
+            assert "event: response.completed" in r3.text
+            assert "turn=3;model=model-c" in r3.text
+        finally:
+            await manager.shutdown()
+
+    requests = [json.loads(line) for line in record_path.read_text().splitlines()]
+    assert len({request["pid"] for request in requests}) == 1
+    assert sum(r.get("method") == "session/new" for r in requests) == 1
+    assert sum(r.get("method") == "session/prompt" for r in requests) == 3
+    switches = [r["params"] for r in requests if r.get("method") == "session/set_config_option"]
+    assert [s["value"] for s in switches] == ["model-b", "model-c"]
+    assert len({s["sessionId"] for s in switches}) == 1
+
+
+@pytest.mark.asyncio
+async def test_uncurated_acp_without_model_option_keeps_respawn_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An uncurated ACP agent that does not advertise a model option still respawns."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({}))
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ACP_AGENT)
+    record_path = tmp_path / "requests.jsonl"
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-acp-no-model-opt",
+        instructions="Test agent",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={
+                "harness": "acp:fake",
+                "acp_agent": {
+                    "name": "Fake ACP",
+                    "command": shlex.join([sys.executable, str(script), str(record_path), "none"]),
+                    "send_model": True,
+                    "omnigent_mcp": False,
+                },
+            },
+        ),
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="acp-pm-", dir="/tmp" if sys.platform != "win32" else None
+    ) as socket_root:
+        manager = HarnessProcessManager(tmp_parent=Path(socket_root))
+        await manager.start(sweep_orphans=False)
+        try:
+            env1 = _build_spawn_env_from_spec(spec, "acp", model_override="model-a")
+            client1 = await manager.get_client("conv_respawn", "acp", env=env1)
+            pid1 = manager._entries["conv_respawn"].process.pid
+            r1 = await client1.post(
+                "/v1/sessions/conv_respawn/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-acp-no-model-opt",
+                    "content": "Turn 1",
+                    "model_override": "model-a",
+                },
+            )
+            r1.raise_for_status()
+            assert "turn=1;model=model-a" in r1.text
+
+            env2 = _build_spawn_env_from_spec(spec, "acp", model_override="model-b")
+            client2 = await manager.get_client("conv_respawn", "acp", env=env2)
+            assert client2 is not client1
+            assert manager._entries["conv_respawn"].process.pid != pid1
+        finally:
+            await manager.shutdown()

@@ -3627,6 +3627,7 @@ def register_core_routes(
                     conv_for_model,
                     None if clear_model else model_override,
                     agent_store,
+                    conversation_store,
                 )
 
         # Cost-control switch: ``"off"`` is a real stored value here,

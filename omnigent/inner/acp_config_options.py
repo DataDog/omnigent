@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from omnigent.acp_extensions import advertised_option_values, find_config_option
+from omnigent.inner.acp_model_options import merge_config_options_for_observation
 from omnigent.inner.acp_port import AcpClientPort
 
 _logger = logging.getLogger(__name__)
@@ -76,22 +77,48 @@ class ConfigOptionState:
         self.wire_seq += 1
         return self.wire_seq
 
-    def note_at(self, options: object, seq: int) -> list[dict[str, Any]] | None:
-        """Store a verbatim copy of *options* if *seq* is not older than current state."""
+    def note_at(
+        self,
+        options: object,
+        seq: int,
+        *,
+        preserve_unlisted: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        """Store *options* if *seq* is not older than current state.
+
+        When *preserve_unlisted* is True (``session/set_config_option`` echoes),
+        merge with existing state so unlisted sibling options and omitted
+        ``options`` arrays are preserved."""
         if not isinstance(options, list):
             return None
         if seq < self.options_seq:
             return None
+        if preserve_unlisted:
+            merged = merge_config_options_for_observation(
+                self.options,
+                options,
+                preserve_unlisted=True,
+            )
+            if merged is None:
+                return None
+            self.options = merged
+            self.options_seq = seq
+            return merged
         copied = [dict(opt) if isinstance(opt, dict) else opt for opt in options]
         self.options = copied
         self.options_seq = seq
         return copied
 
-    def note(self, options: object) -> list[dict[str, Any]] | None:
-        """Store a verbatim copy of *options* at the next wire sequence."""
+    def note(
+        self,
+        options: object,
+        *,
+        preserve_unlisted: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        """Store *options* at the next wire sequence."""
         if not isinstance(options, list):
             return None
-        return self.note_at(options, self.next_wire_seq())
+        return self.note_at(options, self.next_wire_seq(), preserve_unlisted=preserve_unlisted)
 
     def reset_session(self) -> None:
         """Invalidate in-flight live applies and clear per-session state, keeping desired."""
@@ -198,7 +225,7 @@ async def _dispatch_ordered_set_rpc(
         if record_reply_for_result and isinstance(result, Mapping):
             state.last_ordered_reply = (id(result), seq)
         echoed = result.get("configOptions") if isinstance(result, Mapping) else None
-        noted = state.note_at(echoed, seq)
+        noted = state.note_at(echoed, seq, preserve_unlisted=True)
         if noted is not None and on_echo is not None:
             on_echo(noted)
 
@@ -347,7 +374,7 @@ async def _run_set_rpc(
     if wire_reply_seq is None:
         result = response.get("result")
         echoed = result.get("configOptions") if isinstance(result, Mapping) else None
-        noted = state.note(echoed)
+        noted = state.note(echoed, preserve_unlisted=True)
         if noted is not None and on_echo is not None:
             on_echo(noted)
     return "applied"
@@ -701,11 +728,11 @@ async def after_model_override(executor: Any, session_id: str, result: object) -
         state.last_ordered_reply = None
     if reply_seq is not None:
         # Reply was already stamped at reader arrival; keep any newer agent_update.
-        state.note_at(echoed, reply_seq)
+        state.note_at(echoed, reply_seq, preserve_unlisted=True)
         if state.options is not None and state.options_seq > reply_seq:
             executor._note_config_options(state.options)
     else:
-        state.note(echoed)
+        state.note(echoed, preserve_unlisted=True)
     if state.options is None or not executor.report_identity_ready():
         return
     async with state.journal_lock:
