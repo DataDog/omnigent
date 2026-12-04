@@ -112,6 +112,10 @@ async def resolve_adapter_resume_target(adapter: Any, request: Any) -> ResumeTar
         and getattr(adapter._executor, "_session_id", None) is not None
     ):
         return None
+    cleanup = getattr(adapter, "_abandoned_executor_cleanup", None)
+    if cleanup is not None and not cleanup.done():
+        with contextlib.suppress(Exception):
+            await asyncio.shield(cleanup)
 
     target: ResumeTarget | None = None
     journal = adapter._session_report_journal
