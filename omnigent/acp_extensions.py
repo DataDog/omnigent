@@ -897,6 +897,10 @@ _REPORT_TRANSPORT_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.15)
 _DeadlineResultT = TypeVar("_DeadlineResultT")
 
 
+class _ReadinessDeadlineExpired(TimeoutError):
+    """Internal TimeoutError subclass marking that the outer readiness deadline expired."""
+
+
 async def within_deadline(
     deadline: float,
     awaitable: Awaitable[_DeadlineResultT],
@@ -906,7 +910,7 @@ async def within_deadline(
 ) -> _DeadlineResultT:
     """Await *awaitable* in the current task, failing closed once *deadline* passes."""
     active_loop = loop or asyncio.get_running_loop()
-    err_type: type[Exception] = RuntimeError if as_runtime_error else TimeoutError
+    err_type: type[Exception] = RuntimeError if as_runtime_error else _ReadinessDeadlineExpired
     if active_loop.time() >= deadline:
         if hasattr(awaitable, "close"):
             awaitable.close()  # type: ignore[union-attr]
@@ -974,7 +978,11 @@ async def retry_report_subscriber_transport(
                 "ACP report recovery lost ownership of the replacement generation"
             ) from last_exc
         remaining = deadline - loop.time()
-        if attempt >= len(delays) or remaining <= 0:
+        if (
+            isinstance(last_exc, _ReadinessDeadlineExpired)
+            or attempt >= len(delays)
+            or remaining <= 0
+        ):
             _raise_exhausted(last_exc)
         rotated = expected_generation is None and generation_after != generation_before
         _logger.warning(
@@ -1126,10 +1134,14 @@ async def _acquire_stream_client(
             )
         except (httpx.TransportError, OSError, TimeoutError) as exc:
             remaining = deadline - loop.time()
-            if attempt >= len(delays) or remaining <= 0:
+            if (
+                isinstance(exc, _ReadinessDeadlineExpired)
+                or attempt >= len(delays)
+                or remaining <= 0
+            ):
                 if isinstance(exc, httpx.HTTPError):
                     raise
-                if remaining <= 0:
+                if isinstance(exc, _ReadinessDeadlineExpired) or remaining <= 0:
                     raise TimeoutError(
                         "Timed out waiting for ACP report subscriber readiness"
                     ) from exc
