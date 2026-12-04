@@ -112,6 +112,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+    TurnLiveness,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -188,6 +189,7 @@ _UPDATE_TOOL_CALL = "tool_call"
 _UPDATE_TOOL_CALL_UPDATE = "tool_call_update"
 _UPDATE_USAGE = "usage_update"
 _UPDATE_CONFIG_OPTION = "config_option_update"
+_UPDATE_SESSION_INFO = "session_info_update"
 
 # ACP ``session/set_config_option`` — the standard warm-switch method. The
 # option id for the model, and the param name the agent expects (``configId``,
@@ -203,6 +205,7 @@ _CONFIG_OPTION_MODEL = "model"
 _AGENT_METHOD_SET_MODEL = "session/set_model"
 
 # ACP tool-call lifecycle statuses (the terminal ones close a tool card).
+_TOOL_STATUS_IN_PROGRESS = "in_progress"
 _TOOL_STATUS_COMPLETED = "completed"
 _TOOL_STATUS_FAILED = "failed"
 
@@ -3595,6 +3598,10 @@ class AcpExecutor(Executor):
                         metadata=metadata,
                     )
                 )
+            elif status == _TOOL_STATUS_IN_PROGRESS:
+                events.append(TurnLiveness())
+        elif update_type == _UPDATE_SESSION_INFO:
+            events.append(TurnLiveness())
         elif update_type == _UPDATE_USAGE:
             size = update.get("size")
             if isinstance(size, int) and size > 0:
@@ -4302,6 +4309,7 @@ class AcpExecutor(Executor):
                     if activity_waiter.done():
                         activity_waiter = asyncio.create_task(activity_event.wait())
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                    yield TurnLiveness()
                     continue
 
                 if activity_waiter.done():
