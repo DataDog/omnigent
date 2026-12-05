@@ -22,6 +22,7 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    ValidationInfo,
     field_serializer,
     field_validator,
     model_serializer,
@@ -1529,8 +1530,14 @@ class SessionEventInput(BaseModel):
 
     @field_validator("data")
     @classmethod
-    def reject_framework_blocks(cls, data: dict[str, Any]) -> dict[str, Any]:
-        reject_authored_framework_notices(data)
+    def reject_framework_blocks(cls, data: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        # acp-ext: prompt-meta — opaque client acp_meta is namespace-filtered later.
+        checked = (
+            {k: v for k, v in data.items() if k != "acp_meta"}
+            if info.data.get("type") == "message" and data.get("role") == "user"
+            else data
+        )
+        reject_authored_framework_notices(checked)
         return data
 
 
@@ -3596,6 +3603,7 @@ class SessionMessageItem(_SessionItemCommon):
     acp_session_message: AcpSessionMessage | None = None
     acp_agent_identity: Literal["unknown"] | None = None
     startup_options: StartupInputOptions | None = None
+    acp_meta: dict[str, Any] | None = None  # acp-ext: prompt-meta
 
     @field_serializer("acp_session_message")
     def preserve_explicit_acp_participants(
@@ -4245,6 +4253,32 @@ class SessionBackgroundTasksEvent(_SSEEventBase):
     background_tasks: list[BackgroundTaskInfo] = Field(default_factory=list)
 
 
+class SessionAcpConfigOptionsEvent(_SSEEventBase):  # acp-ext: config-options
+    """Live ACP session config options update for ACP-observed sessions.
+
+    Category: **transient** (SSE-only, not client-postable).
+    """
+
+    type: Literal["session.acp_config_options"]
+    conversation_id: str
+    source: Literal["session_new", "set_config_option", "agent_update"]
+    config_options: list[dict[str, Any]]
+    results: (
+        dict[
+            str,
+            Literal["applied", "already_set", "unknown_option", "unknown_value", "rejected"],
+        ]
+        | None
+    ) = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_results(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("results") is None:
+            data.pop("results", None)
+        return data
+
+
 class SessionAgentChangedEvent(_SSEEventBase):
     """
     The session's bound agent changed.
@@ -4717,6 +4751,8 @@ class OutputTextDeltaEvent(_SSEEventBase):
     :param index: 0-based chunk order within the message, e.g. ``3``.
         Used to suppress repeated chunks; ``None`` for in-process streaming.
     :param final: Optional provider completion marker for the message.
+    :param acp_meta: Filtered ACP ``_meta`` keys attached on ``message_id`` switches
+        in extension-opted sessions. Omitted when absent.
     """
 
     type: Literal["response.output_text.delta"]
@@ -4724,6 +4760,9 @@ class OutputTextDeltaEvent(_SSEEventBase):
     message_id: str | None = None
     index: int | None = None
     final: bool | None = None
+    acp_meta: dict[str, Any] | None = Field(  # acp-ext: message-identity
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ToolOutputDeltaEvent(_SSEEventBase):
@@ -5707,6 +5746,7 @@ ServerStreamEvent = Annotated[
     | SessionSandboxStatusEvent
     | SessionMcpStartupEvent
     | SessionModelOptionsEvent
+    | SessionAcpConfigOptionsEvent  # acp-ext: config-options
     | SessionInputConsumedEvent
     | SessionInterruptedEvent
     | SessionCreatedEvent

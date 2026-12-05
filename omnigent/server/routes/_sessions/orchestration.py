@@ -10381,7 +10381,8 @@ async def _relay_runner_stream_once(
                     # so buffering them here would double-persist. Guard on
                     # non-empty str (like inflight_text.record_publish) so a
                     # malformed delta can't break the later "".join(text_acc).
-                    if evt_type == "response.output_text.delta" and not event.get("message_id"):
+                    # acp-ext: message-identity
+                    if evt_type == "response.output_text.delta" and event.get("index") is None:
                         _delta = event.get("delta")
                         if isinstance(_delta, str) and _delta:
                             text_acc.append(_delta)
@@ -14405,7 +14406,12 @@ def _resolve_harness_impl_is_acp(conv: Conversation, agent_store: AgentStore | N
 
 
 def _validate_acp_spec_models(
-    spec: AgentSpec, model_override: str | None = None, harness_override: str | None = None
+    spec: AgentSpec,
+    model_override: str | None = None,
+    harness_override: str | None = None,
+    *,
+    conversation_id: str | None = None,
+    conversation_store: ConversationStore | None = None,
 ) -> None:
     """Validate portable model choices; the runner validates its local ACP default.
 
@@ -14431,10 +14437,17 @@ def _validate_acp_spec_models(
             default_model = embedded.get("model")
     validate_acp_model(spec, default_model)
     validate_acp_model(spec, model_override)
+    if conversation_id is not None and conversation_store is not None:
+        from omnigent.server.acp_session_settings import validate_observed_acp_model
+
+        validate_observed_acp_model(spec, model_override, conversation_id, conversation_store)
 
 
 def _validate_session_model_selection(
-    conv: Conversation, model: str | None, agent_store: AgentStore
+    conv: Conversation,
+    model: str | None,
+    agent_store: AgentStore,
+    conversation_store: ConversationStore | None = None,
 ) -> None:
     """Validate a model mutation against the resolved harness and current provider config.
 
@@ -14485,7 +14498,13 @@ def _validate_session_model_selection(
             code=ErrorCode.INVALID_INPUT,
         )
     if harness == "acp":
-        _validate_acp_spec_models(selection_spec, model, conv.harness_override)
+        _validate_acp_spec_models(
+            selection_spec,
+            model,
+            conv.harness_override,
+            conversation_id=conv.id,
+            conversation_store=conversation_store,
+        )
 
 
 async def _load_acp_model_options(

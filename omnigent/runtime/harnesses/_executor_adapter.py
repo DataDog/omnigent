@@ -61,6 +61,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     TurnCancelled,
     TurnComplete,
+    TurnLiveness,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
@@ -430,6 +431,28 @@ class ExecutorAdapter(HarnessApp):
         finally:
             self._callback_ctx.reset(token)
 
+    def live_model_switch_capabilities(self) -> dict[str, object]:
+        """Report whether the live executor can switch models without respawning."""
+        executor = self._executor
+        ext_policy = getattr(executor, "_ext_policy", None) if executor is not None else None
+        opted_session = bool(self._opted_epoch_seen or (ext_policy and ext_policy.grants))
+        advertises_model_option = bool(
+            executor is not None
+            and getattr(executor, "_model_switch_supported", False)
+            and (
+                getattr(executor, "_model_config_option_id", None) is not None
+                or bool(getattr(executor, "_session_model_ids", ()))
+            )
+        )
+        payload: dict[str, object] = {
+            "advertises_model_option": advertises_model_option,
+            "opted_session": opted_session,
+        }
+        active_model = getattr(executor, "_active_model", None) if executor is not None else None
+        if isinstance(active_model, str) and active_model:
+            payload["active_model"] = active_model
+        return payload
+
     async def session_report_capabilities(self, conversation_id: str) -> dict[str, object] | None:
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
@@ -603,6 +626,15 @@ class ExecutorAdapter(HarnessApp):
                 raise InnerExecutorError(
                     str(exc), code=exc.code, remediation=exc.remediation
                 ) from exc
+        set_desired = getattr(
+            executor, "set_desired_config_options", None
+        )  # acp-ext: config-options
+        if (
+            request._acp_initial_config_options
+            and getattr(executor, "_session_id", None) is None
+            and callable(set_desired)
+        ):
+            set_desired(request._acp_initial_config_options)
         action_origin_token = ctx._session_action_origin_token
         bind_action_origin = getattr(executor, "bind_session_action_origin", None)
         if callable(bind_action_origin):
@@ -1044,6 +1076,14 @@ class ExecutorAdapter(HarnessApp):
         self._abandoned_executor_cleanup = cleanup
         self._bg_tasks.add(cleanup)
         cleanup.add_done_callback(self._bg_tasks.discard)
+
+    async def _handle_acp_config_option_event(self, body: Any) -> Response:
+        request_opt = getattr(
+            self._executor, "request_config_option", None
+        )  # acp-ext: config-options
+        if callable(request_opt):
+            request_opt(body.config_id, body.value)
+        return Response(status_code=204)
 
     async def _handle_interrupt_event(self) -> Response:
         """Cancel the turn and drop the inner executor session synchronously.
@@ -1685,6 +1725,8 @@ class ExecutorAdapter(HarnessApp):
                 OutputTextDeltaEvent(
                     type="response.output_text.delta",
                     delta=event.text,
+                    message_id=event.message_id,  # acp-ext: message-identity
+                    acp_meta=event.meta,  # acp-ext: message-identity
                 )
             )
         elif isinstance(event, ReasoningChunk):
@@ -1944,6 +1986,8 @@ class ExecutorAdapter(HarnessApp):
                     arguments=_serialize_args(event.args),
                 )
             )
+        elif isinstance(event, TurnLiveness):
+            ctx.note_liveness()
         # ExecutorError handled by the caller (re-raises so the
         # scaffold can build a response.failed terminal event).
 
@@ -2348,6 +2392,8 @@ def _extract_role_keyed_messages(
         # must not make an older user message look like the initiating item.
         if is_initiating_user:
             message["input_item_id"] = item.get("id")
+            if isinstance(item.get("acp_meta"), dict):  # acp-ext: prompt-meta
+                message["acp_meta"] = item["acp_meta"]
         messages.append(message)
     return messages
 

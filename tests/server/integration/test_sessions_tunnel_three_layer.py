@@ -128,6 +128,10 @@ class FakeProcessManager:
         """Accept the opt-in; the echo harness never reports ACP sessions."""
         del conversation_id, enabled
 
+    async def set_acp_opted_session(self, conversation_id: str, enabled: bool) -> None:
+        """Accept per-session ACP extension opt-in; echo harness is non-ACP."""
+        del conversation_id, enabled
+
     def get_session_report_subscriber_generation(self, conversation_id: str) -> str | None:
         """Return no generation because the echo harness never reports."""
         del conversation_id

@@ -664,3 +664,48 @@ async def test_multipart_ignores_server_acp_default(
         files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
     )
     assert response.status_code == 201, response.text
+
+
+async def test_uncurated_acp_patch_validates_against_observed_config_options(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uncurated ACP PATCH validates against observed model options without mutating on 400."""
+    session_id = await _session(client, provider=None)
+    store = get_conversation_store()
+    observed = {
+        "source_current": True,
+        "last_ingress_sequence": 1,
+        "config_options": [
+            {
+                "id": "model",
+                "currentValue": "model-alpha",
+                "options": [{"value": "model-alpha"}, {"value": "model-beta"}],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        type(store),
+        "get_acp_session_observation",
+        lambda _self, cid: observed if cid == session_id else None,
+    )
+
+    ok = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "model-beta", "silent": True}
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["model_override"] == "model-beta"
+
+    bad = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "model-bogus", "silent": True}
+    )
+    assert bad.status_code == 400, bad.text
+    assert "advertised model options" in bad.text
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.model_override == "model-beta"
+
+    reset = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "default", "silent": True}
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["model_override"] is None

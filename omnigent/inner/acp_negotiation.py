@@ -223,7 +223,7 @@ def configure_adapter_acp_extensions(
     effective_features = report_features if journal is not None else None
     policy = enable(
         requested=requested or (),
-        observed=observed,
+        observed=observed and journal is not None,
         report_features=effective_features,
     )
     if (

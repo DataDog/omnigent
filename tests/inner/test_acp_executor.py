@@ -33,9 +33,11 @@ from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, _to_acp_mcp_servers
 from omnigent.inner.acp_executor import (
     AcpAgentConfig,
     AcpExecutor,
+    _AcpModelSwitchError,
     _is_auth_required_error,
     _resolve_cwd,
     _unattended_auth_method_id,
+    extract_model_config_option,
 )
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
@@ -57,6 +59,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     ToolCallStatus,
     TurnComplete,
+    TurnLiveness,
     describe_exception,
 )
 
@@ -976,7 +979,7 @@ async def test_root_tool_update_events_preserve_output_presence_after_content(
         )
         is False
     )
-    assert executor._handle_session_update(interim_update) == []
+    assert executor._handle_session_update(interim_update) == [TurnLiveness()]
     output_entity_id = acp_executor_module.acp_standard_tool_output_entity_id(call_id)
     initial_output_reports = [
         report for report in reports if report["operation"].get("entity_id") == output_entity_id
@@ -1223,15 +1226,35 @@ def test_usage_with_active_model_is_none_when_no_usage_reported() -> None:
     assert ex._usage_with_active_model({}) is None
 
 
-def test_in_progress_tool_update_emits_nothing() -> None:
+def test_in_progress_tool_update_emits_turn_liveness_only() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     ex._handle_session_update({"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "t"})
-    assert (
-        ex._handle_session_update(
-            {"sessionUpdate": "tool_call_update", "toolCallId": "c3", "status": "in_progress"}
-        )
-        == []
-    )
+    assert ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c3", "status": "in_progress"}
+    ) == [TurnLiveness()]
+    assert ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c3",
+            "status": "in_progress",
+            "_meta": {"com.datadog.vitrine.heartbeat": {"elapsedMs": 60000}},
+        }
+    ) == [TurnLiveness()]
+    # The in-progress heartbeat does not close the cached tool call.
+    assert ex._tool_names["c3"] == "t"
+
+
+def test_session_info_update_emits_turn_liveness() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    assert ex._handle_session_update(
+        {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"com.datadog.vitrine.heartbeat": {"elapsedMs": 60000}},
+        }
+    ) == [TurnLiveness()]
+    assert ex._handle_session_update(
+        {"sessionUpdate": "session_info_update", "title": "still running"}
+    ) == [TurnLiveness()]
 
 
 # ---------------------------------------------------------------------------
@@ -3509,6 +3532,894 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+def test_extract_model_config_option_flat_grouped_and_partial_echo() -> None:
+    """``extract_model_config_option`` handles flat, grouped, and partial echoes."""
+    flat = [
+        {
+            "id": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    assert extract_model_config_option(flat) == ("model", "model-a", ("model-a", "model-b"))
+
+    grouped = [
+        {
+            "id": "llm",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"group": "Fast", "options": [{"value": "model-a"}]},
+                {"group": "Large", "options": [{"value": "model-b"}, {"value": "model-c"}]},
+            ],
+        }
+    ]
+    assert extract_model_config_option(grouped) == (
+        "llm",
+        "model-b",
+        ("model-a", "model-b", "model-c"),
+    )
+
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options(flat)
+    assert ex._advertised_model_values == ("model-a", "model-b")
+    # A partial echo without "options" must preserve previously advertised values.
+    assert ex._note_config_options([{"id": "model", "currentValue": "model-b"}]) == "model-b"
+    assert ex._advertised_model_values == ("model-a", "model-b")
+
+    # Session reset clears advertised values.
+    ex._reset_session_state()
+    assert ex._advertised_model_values == ()
+
+
+@pytest.mark.asyncio
+async def test_uncurated_advertising_agent_live_switch_and_invalid_rejection() -> None:
+    """Uncurated agents advertising model options switch live and reject invalid picks."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._proc = Mock(returncode=None)
+    reader_task = Mock(done=Mock(return_value=False))
+    ex._reader_task = reader_task
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._system_prompt_sent = True
+    ex._handle_session_update(_model_option("model-a", "model-a", "model-b"))
+
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def ok_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict:
+        rpc_calls.append((method, params))
+        return {"result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}}
+
+    ex._rpc = ok_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("s1", "model-b")
+    assert ex._active_model == "model-b"
+    assert rpc_calls == [
+        (
+            "session/set_config_option",
+            {"sessionId": "s1", "configId": "model", "value": "model-b"},
+        )
+    ]
+
+    # Invalid pick rejects before RPC and keeps session + active model intact.
+    rpc_calls.clear()
+    ex._send = AsyncMock()  # type: ignore[assignment]
+    events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-invalid"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].retryable is True
+    assert events[0].preserve_session is True
+    assert "model-invalid" in events[0].message
+    assert rpc_calls == []
+    ex._send.assert_not_awaited()
+    assert ex._active_model == "model-b"
+    assert ex._model_switch_supported is True
+
+    # RPC rejection for an advertising agent raises without latching off.
+    ex._rpc = AsyncMock(return_value={"error": {"code": -32000, "message": "temporary failure"}})  # type: ignore[assignment]
+    with pytest.raises(_AcpModelSwitchError):
+        await ex._apply_model_override("s1", "model-a")
+    assert ex._model_switch_supported is True
+    assert ex._active_model == "model-b"
+
+    # Mismatched echo for an advertising agent raises without latching off.
+    ex._rpc = AsyncMock(
+        return_value={"result": {"configOptions": [{"id": "model", "currentValue": "model-b"}]}}
+    )  # type: ignore[assignment]
+    with pytest.raises(_AcpModelSwitchError):
+        await ex._apply_model_override("s1", "model-a")
+    assert ex._model_switch_supported is True
+    assert ex._active_model == "model-b"
+
+
+@pytest.mark.asyncio
+async def test_opted_session_without_model_option_rejects_switch_preserving_session() -> None:
+    """Opted sessions without a model option reject model changes without dying."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._proc = Mock(returncode=None)
+    ex._reader_task = Mock(done=Mock(return_value=False))
+    ex._initialized = True
+    ex._session_id = "s-opted"
+    ex._system_prompt_sent = True
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+    ex._send = AsyncMock()  # type: ignore[assignment]
+
+    events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "hi"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-b"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].retryable is True
+    assert events[0].preserve_session is True
+    ex._rpc.assert_not_awaited()
+    ex._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fresh_opted_no_picker_keeps_launch_model_rejects_mid_switch() -> None:
+    """Fresh opted no-picker session succeeds on turn 1 and rejects a later model switch."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="x",
+            model="model-a",
+            send_model_in_session_new=True,
+            omnigent_mcp=False,
+        )
+    )
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._proc = Mock(returncode=None)
+    ex._reader_task = Mock(done=Mock(return_value=False))
+    ex._initialized = True
+
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict:
+        rpc_calls.append((method, params))
+        if method == "session/new":
+            return {"result": {"sessionId": "s-launch"}}
+        return {"error": {"code": -32601, "message": "not supported"}}
+
+    sent_prompts: list[dict[str, Any]] = []
+
+    async def fake_send(payload: dict[str, Any]) -> None:
+        sent_prompts.append(payload)
+        fut = ex._pending.pop(payload["id"])
+        fut.set_result({"id": payload["id"], "result": {"stopReason": "end_turn"}})
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    ex._send = fake_send  # type: ignore[assignment]
+
+    # Turn 1 with configured launch model succeeds and sends session/prompt.
+    turn1_events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "turn 1"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-a"),
+        )
+    ]
+    assert not any(isinstance(ev, ExecutorError) for ev in turn1_events)
+    assert len(sent_prompts) == 1
+    assert any(m == "session/new" and p.get("model") == "model-a" for m, p in rpc_calls)
+    assert not any(m == "session/set_config_option" for m, _ in rpc_calls)
+    assert ex._active_model == "model-a"
+
+    # Mid-session switch to model-b is rejected cleanly without sending session/prompt.
+    turn2_events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "turn 2"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-b"),
+        )
+    ]
+    assert len(turn2_events) == 1
+    assert isinstance(turn2_events[0], ExecutorError)
+    assert turn2_events[0].retryable is True
+    assert turn2_events[0].preserve_session is True
+    assert len(sent_prompts) == 1
+    assert ex._active_model == "model-a"
+
+    # Follow-up turn staying on model-a still succeeds on the same session.
+    turn3_events = [
+        event
+        async for event in ex.run_turn(
+            [{"role": "user", "content": "turn 3"}],
+            [],
+            "sys",
+            config=ExecutorConfig(model="model-a"),
+        )
+    ]
+    assert not any(isinstance(ev, ExecutorError) for ev in turn3_events)
+    assert len(sent_prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_explicit_pick_removed_from_advertised_options_rejected_even_when_active() -> None:
+    """Explicit pick removed from advertised options is rejected even if active."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._session_id = "s1"
+    ex._handle_session_update(_model_option("model-a", "model-a", "model-b"))
+    assert ex._active_model == "model-a"
+    assert ex._advertised_model_values == ("model-a", "model-b")
+
+    # Agent updates advertised options to drop model-a while currentValue stays model-a.
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "model-a",
+                "options": [{"value": "model-b"}],
+            }
+        ]
+    )
+    assert ex._active_model == "model-a"
+    assert ex._advertised_model_values == ("model-b",)
+
+    rpc_mock = AsyncMock()
+    ex._rpc = rpc_mock  # type: ignore[assignment]
+    with pytest.raises(_AcpModelSwitchError, match="model-a"):
+        await ex._apply_model_override("s1", "model-a")
+    rpc_mock.assert_not_awaited()
+
+    # Switching to the still-advertised model-b works, and repeating model-b short-circuits.
+    ex._rpc = AsyncMock(
+        return_value={"result": {"configOptions": [{"id": "model", "currentValue": "model-b"}]}}
+    )  # type: ignore[assignment]
+    await ex._apply_model_override("s1", "model-b")
+    assert ex._active_model == "model-b"
+    ex._rpc.assert_awaited_once()
+    await ex._apply_model_override("s1", "model-b")
+    ex._rpc.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_curated_send_model_in_session_new_still_confirms_via_set_config_option() -> None:
+    """Curated sessions returning only sessionId must still run set_config_option."""
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        rpc_calls.append((method, params))
+        if method == "session/new":
+            return {"result": {"sessionId": "s-curated"}}
+        if method == "session/set_config_option":
+            return {"result": {"configOptions": [{"id": "model", "currentValue": "m1"}]}}
+        return {"result": {}}
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="x",
+            model="m1",
+            available_models=("m1", "m2"),
+            send_model_in_session_new=True,
+            omnigent_mcp=False,
+        )
+    )
+    ex._initialized = True
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    sid = await ex._ensure_session()
+    assert sid == "s-curated"
+    assert ex._active_model is None
+    await ex._apply_model_override(sid, "m1")
+    assert [m for m, _ in rpc_calls] == ["session/new", "session/set_config_option"]
+    assert ex._active_model == "m1"
+
+
+@pytest.mark.asyncio
+async def test_partial_switch_echo_preserves_observed_model_options() -> None:
+    """A currentValue-only switch echo preserves prior advertised options when journaling."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    journaled: list[dict[str, Any]] = []
+
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool, **_kw: Any) -> None:
+        del latch_on_failure
+        journaled.append(obs)
+
+    full_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    partial_echo = [
+        {"id": "model", "currentValue": "model-b"},
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        del params
+        if method == "session/new":
+            return {"result": {"sessionId": "s-partial", "configOptions": full_options}}
+        if method == "session/set_config_option":
+            return {"result": {"configOptions": partial_echo}}
+        return {"result": {}}
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._initialized = True
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    await ex._apply_model_override(sid, "model-b")
+
+    assert len(journaled) == 2
+    after_switch = journaled[-1]["config_options"]
+    assert len(after_switch) == 1
+    assert after_switch[0]["currentValue"] == "model-b"
+    assert after_switch[0]["category"] == "model"
+    assert after_switch[0]["options"] == [{"value": "model-a"}, {"value": "model-b"}]
+
+
+@pytest.mark.asyncio
+async def test_config_option_update_catalog_and_unrelated_options_survive_partial_echo() -> None:
+    """config_option_update refreshes snapshot; partial echoes keep catalog & siblings."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    journaled: list[dict[str, Any]] = []
+
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool, **_kw: Any) -> None:
+        del latch_on_failure
+        journaled.append(obs)
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    updated_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+        {
+            "id": "interaction_mode",
+            "currentValue": "ask",
+            "options": [{"value": "ask"}, {"value": "auto"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-cfg-upd", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        return {"result": {}}
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._initialized = True
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    assert ex._advertised_model_values == ("model-a", "model-b")
+
+    # Between-turns root config_option_update expands model catalog and adds effort/mode.
+    ops = ex._standard_update_operations(
+        sid,
+        {"sessionUpdate": "config_option_update", "configOptions": updated_options},
+    )
+    assert ops and ops[0][0] == "observation.patch"
+    assert ex._advertised_model_values == ("model-a", "model-b", "model-c")
+
+    # Partial switch echo updates model currentValue without losing [a,b,c] or siblings.
+    await ex._apply_model_override(sid, "model-b")
+    after_switch = journaled[-1]["config_options"]
+    by_id = {opt["id"]: opt for opt in after_switch}
+    assert set(by_id) == {"model", "effort", "interaction_mode"}
+    assert by_id["model"]["currentValue"] == "model-b"
+    assert by_id["model"]["category"] == "model"
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["currentValue"] == "low"
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+    assert by_id["interaction_mode"]["currentValue"] == "ask"
+
+    # In-turn config_option_update via _handle_session_update also refreshes cached snapshot.
+    in_turn_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+                {"value": "model-d"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+    ex._handle_session_update(
+        {"sessionUpdate": "config_option_update", "configOptions": in_turn_options}
+    )
+    assert ex._advertised_model_values == ("model-a", "model-b", "model-c", "model-d")
+    await ex._apply_model_override(sid, "model-d")
+    after_second = journaled[-1]["config_options"]
+    by_id_2 = {opt["id"]: opt for opt in after_second}
+    assert set(by_id_2) == {"model", "effort"}
+    assert by_id_2["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+        {"value": "model-d"},
+    ]
+    assert by_id_2["effort"]["currentValue"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_config_option_update_during_journal_append_not_clobbered() -> None:
+    """Awaiting root observation journaling never writes back a stale config_options cache."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    journaled: list[dict[str, Any]] = []
+    pause_on_switch = asyncio.Event()
+    release_switch = asyncio.Event()
+    append_calls = 0
+
+    async def _fake_append(obs: dict[str, Any], *, latch_on_failure: bool, **_kw: Any) -> None:
+        nonlocal append_calls
+        del latch_on_failure
+        append_calls += 1
+        if append_calls == 2:
+            pause_on_switch.set()
+            await release_switch.wait()
+        journaled.append(obs)
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    concurrent_update = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-race", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        return {"result": {}}
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._initialized = True
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    ex.report_identity_ready = lambda: True  # type: ignore[method-assign]
+    ex.append_root_observation = _fake_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    switch_task = asyncio.create_task(ex._apply_model_override(sid, "model-b"))
+    await pause_on_switch.wait()
+
+    # While the first switch's journal append is suspended, a newer config_option_update
+    # arrives adding model-c and effort.
+    ex._standard_update_operations(
+        sid,
+        {"sessionUpdate": "config_option_update", "configOptions": concurrent_update},
+    )
+    release_switch.set()
+    await switch_task
+
+    # Next partial switch echo must preserve model-c and effort rather than reverting to [a, b].
+    await ex._apply_model_override(sid, "model-c")
+    latest = journaled[-1]["config_options"]
+    by_id = {opt["id"]: opt for opt in latest}
+    assert set(by_id) == {"model", "effort"}
+    assert by_id["model"]["currentValue"] == "model-c"
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["currentValue"] == "low"
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+
+
+@pytest.mark.asyncio
+async def test_delayed_switch_writer_does_not_overwrite_newer_journaled_config_options() -> None:
+    """A switch writer delayed before acquiring the journal lock skips its stale snapshot."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.executor import SessionReportAppendResult, SessionReportRecord
+
+    class _RecordingSink(_TestSessionReportSink):
+        def __init__(self) -> None:
+            self.reports: list[SessionReport] = []
+
+        def append(self, report: SessionReport) -> SessionReportAppendResult:
+            self.reports.append(report)
+            return SessionReportAppendResult(
+                record=SessionReportRecord(
+                    sequence=len(self.reports),
+                    journal_id="j-order-test",
+                    native_epoch=report.native_epoch,
+                    epoch_ordinal=1,
+                    ingress_sequence=report.ingress_sequence,
+                    source_id=report.source_id,
+                    kind=report.kind,
+                    data=dict(report.data),
+                ),
+                inserted=True,
+            )
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    newer_update = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-b",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "session/new":
+            return {"result": {"sessionId": "s-order", "configOptions": initial_options}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        return {"result": {}}
+
+    sink = _RecordingSink()
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._standard_subagents_enabled = True
+    ex._session_reports_negotiated = True
+    ex.set_session_report_sink(sink)
+    ex._initialized = True
+    ex._native_epoch = "epoch-order-test"
+    ex.bind_session_action_origin(
+        "a" * 32,
+        "test-agent",
+        "action-gen",
+        "ctx-order-test",
+        response_id="resp-order-test",
+    )
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+
+    pause_before_lock = asyncio.Event()
+    release_switch = asyncio.Event()
+    orig_append = ex._append_standard_report
+
+    async def _delayed_append(*args: Any, **kwargs: Any) -> str:
+        if kwargs.get("config_options_seq") == 2:
+            pause_before_lock.set()
+            await release_switch.wait()
+        return await orig_append(*args, **kwargs)
+
+    ex._append_standard_report = _delayed_append  # type: ignore[method-assign]
+
+    sid = await ex._ensure_session()
+    assert len(sink.reports) == 1
+
+    # Start the model switch whose journal write (seq=2, stale [a, b]) is delayed
+    # before acquiring _report_append_lock.
+    switch_task = asyncio.create_task(ex._apply_model_override(sid, "model-b"))
+    await pause_before_lock.wait()
+
+    # Deliver a newer config_option_update adding model-c and effort through the
+    # real standard session/update dispatcher (seq=3).
+    handled = await ex._dispatch_session_report(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": newer_update,
+                },
+            },
+        }
+    )
+    assert handled is True
+    assert len(sink.reports) == 2
+
+    # Release the delayed switch writer; under the lock it must drop its stale seq=2 write.
+    release_switch.set()
+    await switch_task
+
+    # Immediately after both finish (before any follow-up switch), the latest journaled
+    # observation must still hold [model-a, model-b, model-c] and effort.
+    assert len(sink.reports) == 2
+    latest_opts = sink.reports[-1].data["operation"]["observation"]["config_options"]
+    by_id = {opt["id"]: opt for opt in latest_opts}
+    assert set(by_id) == {"model", "effort"}
+    assert by_id["model"]["currentValue"] == "model-b"
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["currentValue"] == "low"
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+
+
+@pytest.mark.asyncio
+async def test_config_option_update_does_not_block_event_loop_while_journal_lock_held() -> None:
+    """_note_config_options stays lock-free while _report_append_lock is held on a worker."""
+    import threading
+
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.executor import SessionReportAppendResult, SessionReportRecord
+
+    class _RecordingSink(_TestSessionReportSink):
+        def __init__(self) -> None:
+            self.reports: list[SessionReport] = []
+
+        def append(self, report: SessionReport) -> SessionReportAppendResult:
+            self.reports.append(report)
+            return SessionReportAppendResult(
+                record=SessionReportRecord(
+                    sequence=len(self.reports),
+                    journal_id="j-nonblock-test",
+                    native_epoch=report.native_epoch,
+                    epoch_ordinal=1,
+                    ingress_sequence=report.ingress_sequence,
+                    source_id=report.source_id,
+                    kind=report.kind,
+                    data=dict(report.data),
+                ),
+                inserted=True,
+            )
+
+    initial_options = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a"}, {"value": "model-b"}],
+        }
+    ]
+    newer_update = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "model-a",
+            "options": [
+                {"value": "model-a"},
+                {"value": "model-b"},
+                {"value": "model-c"},
+            ],
+        },
+        {
+            "id": "effort",
+            "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        del params
+        if method == "session/new":
+            return {"result": {"sessionId": "s-nonblock", "configOptions": initial_options}}
+        return {"result": {}}
+
+    sink = _RecordingSink()
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._standard_subagents_enabled = True
+    ex._session_reports_negotiated = True
+    ex.set_session_report_sink(sink)
+    ex._initialized = True
+    ex._native_epoch = "epoch-nonblock-test"
+    ex.bind_session_action_origin(
+        "a" * 32,
+        "test-agent",
+        "action-gen",
+        "ctx-nonblock-test",
+        response_id="resp-nonblock-test",
+    )
+    ex._ext_policy = SessionExtensionPolicy(grants=to_grants(("com.example/test@1",)))
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+
+    sid = await ex._ensure_session()
+    assert len(sink.reports) == 1
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_journal_lock() -> None:
+        with ex._report_append_lock:
+            lock_held.set()
+            release_lock.wait(timeout=10.0)
+
+    holder = threading.Thread(target=_hold_journal_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+
+    try:
+        # Dispatch a config_option_update while the worker thread holds _report_append_lock.
+        dispatch_task = asyncio.create_task(
+            ex._dispatch_session_report(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": newer_update,
+                        },
+                    },
+                }
+            )
+        )
+        # The event loop must continue making prompt progress without waiting for the lock.
+        tick_ran = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.01, tick_ran.set)
+        await asyncio.wait_for(tick_ran.wait(), timeout=1.0)
+        assert ex._advertised_model_values == ("model-a", "model-b", "model-c")
+        assert not dispatch_task.done()
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    handled = await asyncio.wait_for(dispatch_task, timeout=2.0)
+    assert handled is True
+    assert len(sink.reports) == 2
+    latest_opts = sink.reports[-1].data["operation"]["observation"]["config_options"]
+    by_id = {opt["id"]: opt for opt in latest_opts}
+    assert set(by_id) == {"model", "effort"}
+    assert by_id["model"]["options"] == [
+        {"value": "model-a"},
+        {"value": "model-b"},
+        {"value": "model-c"},
+    ]
+    assert by_id["effort"]["options"] == [{"value": "low"}, {"value": "high"}]
+
+
+@pytest.mark.asyncio
+async def test_category_model_picker_partial_echo_without_category_rejects_mismatch() -> None:
+    """A partial echo for a category-based model picker omitting category catches rejection."""
+    from types import SimpleNamespace
+
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp"))
+    ex._proc = SimpleNamespace(returncode=None)  # type: ignore[assignment]
+    ex._reader_task = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
+    ex._initialized = True
+    ex._session_id = "sess-cat-picker"
+    ex._note_config_options(
+        [
+            {
+                "id": "llm",
+                "category": "model",
+                "currentValue": "model-a",
+                "options": [{"value": "model-a"}, {"value": "model-b"}],
+            }
+        ]
+    )
+    assert ex._model_config_option_id == "llm"
+    assert ex._active_model == "model-a"
+    rpc_methods: list[str] = []
+
+    async def _fake_rpc(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        rpc_methods.append(method)
+        if method == "session/set_config_option":
+            assert params == {
+                "sessionId": "sess-cat-picker",
+                "configId": "llm",
+                "value": "model-b",
+            }
+            # Agent echoes id='llm' with old model-a and omits category/options.
+            return {"result": {"configOptions": [{"id": "llm", "currentValue": "model-a"}]}}
+        raise AssertionError(f"unexpected RPC {method}")
+
+    ex._rpc = _fake_rpc  # type: ignore[assignment]
+    events = [
+        ev
+        async for ev in ex.run_turn(
+            [{"role": "user", "content": "hello"}],
+            [],
+            "",
+            config=ExecutorConfig(model="model-b"),
+        )
+    ]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].retryable is True
+    assert events[0].preserve_session is True
+    assert "model-a" in events[0].message and "model-b" in events[0].message
+    assert rpc_methods == ["session/set_config_option"]
+    assert ex._active_model == "model-a"
+    assert ex._advertised_model_values == ("model-a", "model-b")
+    assert ex._model_switch_supported is True
 
 
 # ---------------------------------------------------------------------------

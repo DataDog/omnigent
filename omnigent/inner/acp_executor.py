@@ -64,10 +64,19 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
+from omnigent.inner import acp_config_options as _acp_cfg  # acp-ext: config-options
 from omnigent.inner import acp_extension_relay as _acp_relay  # acp-ext: relay
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_model_options import (
+    check_advertised_model_pick,
+    extract_model_config_option,
+    maybe_journal_root_config_options,
+    merge_config_options_for_observation,
+    resolve_model_switch_policy,
+    should_seed_launch_active_model,
+)
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
     ACP_TOOL_OUTPUT_METADATA_KEY,
@@ -89,6 +98,7 @@ from omnigent.inner.acp_subagents import (
     SubAgentStart,
     read_subagent_events,
 )
+from omnigent.inner.acp_text_identity import TextIdentityTracker  # acp-ext: message-identity
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -110,6 +120,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+    TurnLiveness,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -186,6 +197,7 @@ _UPDATE_TOOL_CALL = "tool_call"
 _UPDATE_TOOL_CALL_UPDATE = "tool_call_update"
 _UPDATE_USAGE = "usage_update"
 _UPDATE_CONFIG_OPTION = "config_option_update"
+_UPDATE_SESSION_INFO = "session_info_update"
 
 # ACP ``session/set_config_option`` — the standard warm-switch method. The
 # option id for the model, and the param name the agent expects (``configId``,
@@ -201,6 +213,7 @@ _CONFIG_OPTION_MODEL = "model"
 _AGENT_METHOD_SET_MODEL = "session/set_model"
 
 # ACP tool-call lifecycle statuses (the terminal ones close a tool card).
+_TOOL_STATUS_IN_PROGRESS = "in_progress"
 _TOOL_STATUS_COMPLETED = "completed"
 _TOOL_STATUS_FAILED = "failed"
 
@@ -513,6 +526,8 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
+    set_desired_config_options, request_config_option = _acp_cfg.METHODS  # acp-ext: config-options
+
     def __init__(
         self,
         config: AcpAgentConfig,
@@ -551,6 +566,9 @@ class AcpExecutor(Executor):
         self._config_option_ids: set[str] = set()
         self._active_model: str | None = None
         self._model_config_option_id: str | None = None
+        self._advertised_model_values: tuple[str, ...] = ()
+        self._last_observed_config_options: list[dict[str, Any]] | None = None
+        self._observed_config_options_seq: int = 0
         self._initial_model: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
@@ -593,6 +611,7 @@ class AcpExecutor(Executor):
         self._extension_negotiation: dict[str, dict[str, Any]] | None = (
             None  # acp-ext: negotiation
         )
+        self._text_identity = TextIdentityTracker()  # acp-ext: message-identity
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._standard_associations: dict[str, _StandardSessionAssociation] = {}
@@ -1250,6 +1269,8 @@ class AcpExecutor(Executor):
             )
             return True
 
+        if self._observation_enabled and await _acp_cfg.on_update(self, message):
+            return False  # acp-ext: config-options
         if not self._standard_subagents_enabled:
             return False
         self._require_standard_report_channel()
@@ -1260,6 +1281,12 @@ class AcpExecutor(Executor):
             references = self._tool_reference_operation(update)
             if self._active_prompt_request_id is None or self._active_prompt_response_received:
                 operations = self._standard_update_operations(outer_session_id, update)
+                config_options_seq = (
+                    self._observed_config_options_seq
+                    if update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                    and isinstance(update.get("configOptions"), list)
+                    else None
+                )
                 if references is not None:
                     operations.append(("tool.references", references))
                 call_id = update.get("toolCallId")
@@ -1271,11 +1298,24 @@ class AcpExecutor(Executor):
                         operations, call_id=call_id, response_id=root_scope[2]
                     )
                 for kind, normalized in operations:
-                    await self._append_standard_report(
-                        self._report_identity(outer_session_id, None),
-                        kind,
-                        normalized,
-                    )
+                    if (
+                        config_options_seq is not None
+                        and kind == "observation.patch"
+                        and isinstance(normalized.get("observation"), dict)
+                        and "config_options" in normalized["observation"]
+                    ):
+                        await self._append_standard_report(
+                            self._report_identity(outer_session_id, None),
+                            kind,
+                            normalized,
+                            config_options_seq=config_options_seq,
+                        )
+                    else:
+                        await self._append_standard_report(
+                            self._report_identity(outer_session_id, None),
+                            kind,
+                            normalized,
+                        )
                 return bool(operations)
 
             if update.get("sessionUpdate") not in {_UPDATE_TOOL_CALL, _UPDATE_TOOL_CALL_UPDATE}:
@@ -1375,9 +1415,15 @@ class AcpExecutor(Executor):
         *,
         action_origin: tuple[str, str | None, str, str] | None = None,
         latch_on_failure: bool = True,  # acp-ext: port
+        config_options_seq: int | None = None,
     ) -> str:
         def _locked() -> str:  # acp-ext: relay
             with self._report_append_lock:
+                if (
+                    config_options_seq is not None
+                    and config_options_seq < self._observed_config_options_seq
+                ):
+                    return ""
                 return self._append_standard_report_sync(
                     identity, kind, operation, action_origin, latch_on_failure
                 )
@@ -1933,10 +1979,13 @@ class AcpExecutor(Executor):
             observation = {key: value for key, value in update.items() if key != "sessionUpdate"}
             return [("observation.patch", {"observation": {"usage": observation}})]
         if update_type == _UPDATE_CONFIG_OPTION:
+            config_options = update.get("configOptions")
+            if session_id == self._session_id:
+                self._note_config_options(config_options)
             return [
                 (
                     "observation.patch",
-                    {"observation": {"config_options": update.get("configOptions")}},
+                    {"observation": {"config_options": config_options}},
                 )
             ]
         if update_type == "session_info_update":
@@ -2267,7 +2316,11 @@ class AcpExecutor(Executor):
         await self._send({"jsonrpc": "2.0", "id": request_id, "error": err})
 
     async def append_root_observation(
-        self, observation: dict[str, Any], *, latch_on_failure: bool
+        self,
+        observation: dict[str, Any],
+        *,
+        latch_on_failure: bool,
+        config_options_seq: int | None = None,
     ) -> None:
         if self._session_id is None:
             raise RuntimeError("ACP root session is not bound")
@@ -2276,6 +2329,7 @@ class AcpExecutor(Executor):
             "observation.patch",
             {"observation": observation},
             latch_on_failure=latch_on_failure,
+            config_options_seq=config_options_seq,
         )
 
     def fail_report_delivery(self, exc: BaseException) -> None:
@@ -2563,8 +2617,26 @@ class AcpExecutor(Executor):
         # otherwise leave it unknown until a later config_option_update, leaving the
         # server unable to attribute per-model token usage for the turn.
         if isinstance(result, dict):
-            self._note_config_options(result.get("configOptions"))
+            raw_opts = result.get("configOptions")
+            self._note_config_options(raw_opts)
             self._note_session_models(result.get("models"))
+            if not self._observation_enabled and isinstance(raw_opts, list):
+                await maybe_journal_root_config_options(
+                    self,
+                    self._ext_policy,
+                    self._last_observed_config_options,
+                    config_options_seq=self._observed_config_options_seq,
+                )
+        await _acp_cfg.after_session_new(self, result)  # acp-ext: config-options
+        if should_seed_launch_active_model(
+            active_model=self._active_model,
+            send_model_in_session_new=self._config.send_model_in_session_new,
+            config_model=self._config.model,
+            available_models=self._config.available_models,
+            opted=bool(self._ext_policy and self._ext_policy.grants),
+            has_picker=bool(self._model_config_option_id or self._session_model_ids),
+        ):
+            self._active_model = self._config.model
         self._initial_model = self._active_model
         return self._session_id
 
@@ -3444,12 +3516,16 @@ class AcpExecutor(Executor):
         self._root_tool_call_scopes.clear()
         self._extension_negotiation_committed = False  # acp-ext: relay
         _acp_relay.reset_router(self._agent_request_router)  # acp-ext: reader-dispatch
+        self._advertised_model_values = ()
+        self._last_observed_config_options = None
+        self._observed_config_options_seq += 1
         self._initial_model = None
         self._system_prompt_sent = False
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
         self._noted_config_option_updates.clear()
+        _acp_cfg.reset(self)  # acp-ext: config-options
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
@@ -3495,7 +3571,8 @@ class AcpExecutor(Executor):
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
             if text:
-                events.append(TextChunk(text=text))
+                chunk = self._text_identity.build(text, update, self._ext_policy)
+                events.append(chunk)  # acp-ext: message-identity
         elif update_type == _UPDATE_AGENT_THOUGHT_CHUNK:
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
@@ -3585,17 +3662,24 @@ class AcpExecutor(Executor):
                         metadata=metadata,
                     )
                 )
+            elif status == _TOOL_STATUS_IN_PROGRESS:
+                events.append(TurnLiveness())
+        elif update_type == _UPDATE_SESSION_INFO:
+            events.append(TurnLiveness())
         elif update_type == _UPDATE_USAGE:
             size = update.get("size")
             if isinstance(size, int) and size > 0:
                 self._context_window = size
 
         elif update_type == _UPDATE_CONFIG_OPTION:
-            self._note_config_options(update.get("configOptions"))
+            if not _acp_cfg.consume_noted(self, update):  # acp-ext: config-options
+                self._note_config_options(update.get("configOptions"))
 
         return events
 
-    def _note_config_options(self, options: object) -> str | None:
+    def _note_config_options(
+        self, options: object, *, preserve_unlisted: bool = False
+    ) -> str | None:
         """Record which session config options the agent exposes, and their values.
 
         ACP agents advertise settable options (``mode``, ``model``, …) via
@@ -3610,28 +3694,40 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
-        model_option: _AcpJsonObject | None = None
+        self._last_observed_config_options = merge_config_options_for_observation(
+            self._last_observed_config_options,
+            options,
+            preserve_unlisted=preserve_unlisted,
+        )
+        self._observed_config_options_seq += 1
         for opt in options:
-            if not isinstance(opt, dict):
-                continue
-            opt_id = opt.get("id")
-            if not isinstance(opt_id, str):
-                continue
-            self._config_option_ids.add(opt_id)
-            # An option literally named ``model`` wins; otherwise the first one
-            # in the model category, so several matches resolve deterministically.
-            if opt_id == _CONFIG_OPTION_MODEL or (
-                model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
-            ):
-                model_option = opt
-        if model_option is None:
+            if isinstance(opt, dict) and isinstance(opt.get("id"), str):
+                self._config_option_ids.add(opt["id"])
+        option_id, current, advertised = extract_model_config_option(
+            options, known_option_id=self._model_config_option_id
+        )
+        if option_id is None:
             return None
-        self._model_config_option_id = model_option["id"]
-        current = model_option.get("currentValue")
-        if not isinstance(current, str) or not current:
+        self._model_config_option_id = option_id
+        if advertised is not None:
+            self._advertised_model_values = advertised
+        if current is None:
             return None
         self._active_model = current
         return current
+
+    async def _send_set_config_option(
+        self, session_id: str, config_id: str, value: str
+    ) -> _AcpJsonObject:
+        """Send an ACP ``session/set_config_option`` RPC and return the raw response."""
+        return await self._rpc(
+            _AGENT_METHOD_SET_CONFIG_OPTION,
+            {
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": value,
+            },
+        )
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -3654,6 +3750,7 @@ class AcpExecutor(Executor):
             default_model = self._config.model
         elif not default_model:
             default_model = self._initial_model
+        explicit_model = model
         model = model or default_model
         if not model:
             return
@@ -3662,10 +3759,28 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"Model {model!r} is not in this ACP agent's configured model list."
             )
+        advertised_err = check_advertised_model_pick(
+            available=available,
+            advertised=self._advertised_model_values,
+            model=model,
+            explicit_model=explicit_model,
+            active_model=self._active_model,
+        )
+        if advertised_err is not None:
+            raise _AcpModelSwitchError(advertised_err)
         if model == self._active_model:
             return
+        strict, no_picker_check, fallback_active = resolve_model_switch_policy(
+            available=available,
+            advertised=self._advertised_model_values,
+            opted=bool(self._ext_policy and self._ext_policy.grants),
+            has_picker=bool(self._session_model_ids or self._model_config_option_id is not None),
+            has_prompted=self._system_prompt_sent,
+            config_model=self._config.model,
+            model=model,
+        )
         if not self._model_switch_supported:
-            if available:
+            if strict:
                 raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
             return
         # An agent that returned a model catalog from ``session/new`` selects
@@ -3676,12 +3791,14 @@ class AcpExecutor(Executor):
             await self._set_model_via_catalog(session_id, model)
             return
         # Before the first config update, the RPC response determines support.
-        if self._config_option_ids and self._model_config_option_id is None:
-            if available:
+        if (self._config_option_ids or no_picker_check) and self._model_config_option_id is None:
+            if strict:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
                 )
             self._model_switch_supported = False
+            if fallback_active is not None:
+                self._active_model = fallback_active
             logger.info(
                 "acp[%s] agent exposes no %r config option; leaving model as-is",
                 self._config.name,
@@ -3689,21 +3806,20 @@ class AcpExecutor(Executor):
             )
             return
 
-        response = await self._rpc(
-            _AGENT_METHOD_SET_CONFIG_OPTION,
-            {
-                "sessionId": session_id,
-                "configId": self._model_config_option_id or _CONFIG_OPTION_MODEL,
-                "value": model,
-            },
+        response = await self._send_set_config_option(
+            session_id,
+            self._model_config_option_id or _CONFIG_OPTION_MODEL,
+            model,
         )
         if "error" in response:
-            if available:
+            if strict:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
                 )
             self._model_switch_supported = False
+            if fallback_active is not None:
+                self._active_model = fallback_active
             logger.warning(
                 "acp[%s] model switch to %s rejected (%s); continuing on the current model",
                 self._config.name,
@@ -3718,14 +3834,25 @@ class AcpExecutor(Executor):
         # overwrite an echoed value with the request, or a later turn would skip a
         # switch it should retry.
         result = response.get("result")
+        raw_opts = result.get("configOptions") if isinstance(result, dict) else None
         echoed_model = (
-            self._note_config_options(result.get("configOptions"))
+            self._note_config_options(raw_opts, preserve_unlisted=True)
             if isinstance(result, dict)
             else None
         )
         if echoed_model is None:
             self._active_model = model
-        elif available and echoed_model != model:
+        await _acp_cfg.after_model_override(  # acp-ext: config-options
+            self, session_id, result, fallback_model=(model if echoed_model is None else None)
+        )
+        if not self._observation_enabled and isinstance(raw_opts, list):
+            await maybe_journal_root_config_options(
+                self,
+                self._ext_policy,
+                self._last_observed_config_options,
+                config_options_seq=self._observed_config_options_seq,
+            )
+        if echoed_model is not None and strict and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )
@@ -3754,7 +3881,7 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
-            if self._config.available_models:
+            if self._config.available_models or (self._ext_policy and self._ext_policy.grants):
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -3832,6 +3959,7 @@ class AcpExecutor(Executor):
         When ``omnigent_mcp`` is ``False`` the relay is disabled, so the schemas
         serve no purpose and are discarded immediately rather than stored.
         """
+        self._text_identity.reset()  # acp-ext: message-identity
         if self._report_failure is not None:
             yield ExecutorError(
                 message=(
@@ -3873,7 +4001,11 @@ class AcpExecutor(Executor):
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if (
+                self._config.available_models
+                or self._advertised_model_values
+                or isinstance(exc, _AcpModelSwitchError)
+            ):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None
@@ -4118,6 +4250,11 @@ class AcpExecutor(Executor):
             )
 
         try:
+            prompt_meta: dict[str, Any] = {_META_INPUT_ITEM_ID: input_item_id}
+            if self._ext_policy is not None and self._ext_policy.grants:  # acp-ext: prompt-meta
+                from omnigent.acp_extensions import build_prompt_meta
+
+                prompt_meta = build_prompt_meta(prompt_meta, messages, self._ext_policy.grants)
             await self._send(
                 {
                     "jsonrpc": "2.0",
@@ -4126,7 +4263,7 @@ class AcpExecutor(Executor):
                     "params": {
                         "sessionId": session_id,
                         "prompt": prompt_blocks,
-                        "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                        "_meta": prompt_meta,
                     },
                 }
             )
@@ -4194,6 +4331,18 @@ class AcpExecutor(Executor):
                             if isinstance(event, TextChunk):
                                 accumulated_text.append(event.text)
                             yield event
+                        if (
+                            not self._observation_enabled
+                            and isinstance(update, dict)
+                            and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                            and isinstance(update.get("configOptions"), list)
+                        ):
+                            await maybe_journal_root_config_options(
+                                self,
+                                self._ext_policy,
+                                self._last_observed_config_options,
+                                config_options_seq=self._observed_config_options_seq,
+                            )
                     elif notification.get("id") is not None and notification.get("method"):
                         # Server-initiated request (session/request_permission / fs/*):
                         # routes through policy + elicitation. Blocks while the human decides.
@@ -4274,6 +4423,7 @@ class AcpExecutor(Executor):
                     if activity_waiter.done():
                         activity_waiter = asyncio.create_task(activity_event.wait())
                     deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                    yield TurnLiveness()
                     continue
 
                 if activity_waiter.done():

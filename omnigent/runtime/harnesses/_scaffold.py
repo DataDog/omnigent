@@ -598,6 +598,14 @@ class DurableAskEvent(BaseModel):
     call_id: str
 
 
+class AcpConfigOptionEvent(BaseModel):  # acp-ext: config-options
+    """Downward ACP config option update event."""
+
+    type: Literal["acp_config_option"]
+    config_id: str
+    value: str
+
+
 # Discriminated union of every downward event the harness accepts on
 # ``POST /v1/sessions/{conversation_id}/events``. FastAPI / Pydantic
 # v2 dispatches by the ``type`` field at request-validation time;
@@ -609,7 +617,8 @@ InboundEventRequest = Annotated[
     | ToolResultEvent
     | ApprovalEvent
     | PolicyVerdictEvent
-    | DurableAskEvent,
+    | DurableAskEvent
+    | AcpConfigOptionEvent,  # acp-ext: config-options
     Field(discriminator="type"),
 ]
 
@@ -821,6 +830,16 @@ class TurnContext:
         ):
             self._hold_idle_watchdog()
         self._event_queue.put_nowait(event)
+
+    def note_liveness(self) -> None:
+        """Record agent liveness without emitting an SSE or transcript event.
+
+        Resets the per-turn idle watchdog and extends its progress-aware
+        absolute ceiling while a guarded turn is in flight. Safe no-op once
+        the turn ends or when the idle watchdog is disabled.
+        """
+        if self._reset_idle_watchdog is not None:
+            self._reset_idle_watchdog()
 
     async def dispatch_tool(
         self,
@@ -1545,6 +1564,10 @@ class HarnessApp:
         The base implementation is a no-op.
         """
 
+    def live_model_switch_capabilities(self) -> dict[str, object]:
+        """Report whether this live harness supports in-session model switching."""
+        return {"advertises_model_option": False, "opted_session": False}
+
     def supports_live_mcp_control(self) -> bool:
         """Whether this harness reports and reconnects its own MCP connections."""
         return False
@@ -1794,6 +1817,12 @@ class HarnessApp:
             # 204; declaring response_model=None disables OpenAPI
             # introspection that would otherwise reject the
             # heterogeneous return type.
+            response_model=None,
+        )
+        router.add_api_route(
+            "/sessions/{conversation_id}/model-switch-capabilities",
+            self._get_model_switch_capabilities,
+            methods=["GET"],
             response_model=None,
         )
         router.add_api_route(
@@ -2157,6 +2186,16 @@ class HarnessApp:
             )
         return None
 
+    async def _get_model_switch_capabilities(
+        self, conversation_id: str, request: Request
+    ) -> Response:
+        """Handle ``GET /v1/sessions/{conversation_id}/model-switch-capabilities``."""
+        denied = self._check_auth(request)
+        if denied is not None:
+            return denied
+        self._check_conversation_id(request, conversation_id)
+        return JSONResponse(self.live_model_switch_capabilities())
+
     async def _get_live_mcp_status(self, conversation_id: str, request: Request) -> Response:
         """Handle ``GET /v1/sessions/{conversation_id}/mcp-status``."""
         refused = self._live_mcp_request_error(request, conversation_id)
@@ -2321,6 +2360,8 @@ class HarnessApp:
             return await self._handle_policy_verdict_event(body)
         if isinstance(body, DurableAskEvent):
             return self._handle_durable_ask_event(body)
+        if isinstance(body, AcpConfigOptionEvent):  # acp-ext: config-options
+            return await self._handle_acp_config_option_event(body)
         # Pydantic's discriminated-union validator should reject
         # unknown variants before we reach this branch; if it ever
         # falls through, fail loud rather than silently no-op.
@@ -2328,6 +2369,12 @@ class HarnessApp:
             f"unsupported inbound event type {type(body).__name__!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+
+    async def _handle_acp_config_option_event(  # acp-ext: config-options
+        self, body: AcpConfigOptionEvent
+    ) -> Response:
+        del body
+        return Response(status_code=204)
 
     async def _handle_interrupt_event(self) -> Response:
         """

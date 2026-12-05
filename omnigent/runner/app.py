@@ -804,12 +804,15 @@ _GATED_COMPOSED_INSTRUCTION_HARNESSES = frozenset({"opencode-native", "hermes"})
 
 def _history_message_from_body(body: _JsonObject) -> _JsonObject:
     """Preserve the persisted initiating item when recording an incoming message."""
-    return {
+    item: _JsonObject = {
         "type": "message",
         "role": body.get("role", "user"),
         "content": body.get("content", []),
         "id": body.get("persisted_item_id"),
     }
+    if isinstance(body.get("acp_meta"), dict):  # acp-ext: prompt-meta
+        item["acp_meta"] = body["acp_meta"]
+    return item
 
 
 def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
@@ -1622,6 +1625,7 @@ def create_runner_app(
     _ingest_cond: dict[str, asyncio.Condition] = {}
     # Server pending IDs owned by each session's current turn, including injections.
     _turn_pending_ids: dict[str, set[str]] = {}
+    _turn_live_model_switch: dict[str, tuple[str | None, httpx.AsyncClient]] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     # Desynced conversations; cleared when a fresh turn binds.
@@ -6038,6 +6042,16 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
+        _live_switch = _turn_live_model_switch.pop(conv_id, None)
+        settle_live_model = getattr(process_manager, "settle_live_model_switch", None)
+        if settle_live_model is not None and _live_switch is not None:
+            _target_model, _turn_client = _live_switch
+            settle_live_model(
+                conv_id,
+                succeeded=error is None and not cancelled and not sign_in_hold,
+                target_model=_target_model,
+                client=_turn_client,
+            )
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
         # compact, or the turn failed before/without streaming). Clear the
@@ -8124,6 +8138,15 @@ def create_runner_app(
                     conv_id,
                     _server_reporting_supported,
                 )
+                set_acp_opted = getattr(manager, "set_acp_opted_session", None)
+                if set_acp_opted is not None:
+                    await set_acp_opted(
+                        conv_id,
+                        bool(
+                            body.get("_omnigent_acp_extensions")
+                            or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
+                        ),
+                    )
             client = await manager.get_client(conv_id, harness_name, env=spawn_env)
         except RuntimeError as exc:
             return JSONResponse(
@@ -8155,6 +8178,12 @@ def create_runner_app(
                 },
             )
 
+        _acp_req_model = (
+            spawn_env.get("HARNESS_ACP_MODEL")
+            if isinstance(spawn_env, Mapping) and harness_name == "acp"
+            else None
+        )
+        _turn_live_model_switch[conv_id] = (_acp_req_model, client)
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
         _turn_spec: object | None = None
@@ -8375,6 +8404,7 @@ def create_runner_app(
                     spawn_env if isinstance(spawn_env, Mapping) else {},
                     harness_name,
                 )
+                _turn_live_model_switch[conv_id] = (_acp_req_model, stream_client)
             _action_generation = (
                 process_manager.get_session_report_subscriber_generation(conv_id)
                 if process_manager is not None
@@ -10280,6 +10310,10 @@ def create_runner_app(
                 )
             return Response(status_code=204)
 
+        if body_type == "acp_config_option":  # acp-ext: config-options
+            return await _acp.fwd_cfg(
+                process_manager, conversation_id, body, _acp_cfg, _forward_harness_response
+            )
         if body_type == "model_change":
             harness = _session_harness_name(conversation_id)
             if harness in (

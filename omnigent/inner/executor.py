@@ -215,6 +215,8 @@ class TextChunk(ExecutorEvent):
     """
 
     text: str
+    message_id: str | None = None  # acp-ext: message-identity
+    meta: dict[str, Any] | None = None  # acp-ext: message-identity
 
 
 @dataclass
@@ -405,6 +407,15 @@ class SubAgentToolCall(ExecutorEvent):
     call_id: str
     name: str
     args: ToolArgs = field(default_factory=dict)
+
+
+@dataclass
+class TurnLiveness(ExecutorEvent):
+    """Agent-reported turn liveness with no user-visible output.
+
+    Resets the harness idle watchdog and extends its progress-aware
+    absolute ceiling without emitting SSE or transcript events.
+    """
 
 
 @dataclass
