@@ -2545,3 +2545,233 @@ async def test_opted_reconnect_split_db_compensation_preserves_subsequent_failur
     assert injected is True
     persisted_b = store.get_conversation(opted_b.id)
     assert persisted_b is not None and persisted_b.live_status == "failed"
+
+
+async def test_opted_reconnect_post_fence_cancel_preserves_queued_repair(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling retired tunnel B while restore_fut is queued must not cancel the repair."""
+    import concurrent.futures
+    import contextlib
+    from types import SimpleNamespace
+
+    from omnigent.runtime import session_stream
+    from omnigent.server import acp_session_settings, session_live_state
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    store = app.state.runner_router._conversation_store
+    registry = app.state.tunnel_registry
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+    store.set_session_live_status(opted.id, "running")
+    sessions._session_status_cache.pop(opted.id, None)
+    _session_active_response_cache.pop(opted.id, None)
+    session_live_state._last_status.pop(opted.id, None)
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, payload: dict[str, Any]) -> None:
+        if sid == opted.id:
+            published.append(dict(payload))
+        real_publish(sid, payload)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+
+    conn_b = registry.register(
+        _RUNNER_ID,
+        SimpleNamespace(),
+        SimpleNamespace(runner_id=_RUNNER_ID, connection_id="queued-b"),
+    )
+    conn_c: Any = None
+
+    writer_occupied = threading.Event()
+    release_writer = threading.Event()
+    restore_queued = asyncio.Event()
+    restore_futures: list[concurrent.futures.Future[Any]] = []
+    b_worker_succeeded = False
+    main_thread_id = threading.get_ident()
+    superseded_on_main = False
+
+    real_submit = session_live_state.submit
+    loop = asyncio.get_running_loop()
+
+    def spy_submit(op: str, fn: Any, *args: Any, **kwargs: Any) -> concurrent.futures.Future[Any]:
+        fut = real_submit(op, fn, *args, **kwargs)
+        if op == "restore_superseded_opted_live_status":
+            restore_futures.append(fut)
+            loop.call_soon_threadsafe(restore_queued.set)
+        return fut
+
+    monkeypatch.setattr(session_live_state, "submit", spy_submit)
+
+    real_settle_worker = acp_session_settings._settle_opted_live_status_if_owned
+
+    def spy_settle_worker(*args: Any, **kwargs: Any) -> bool:
+        nonlocal b_worker_succeeded
+        res = real_settle_worker(*args, **kwargs)
+        if res and not b_worker_succeeded:
+            b_worker_succeeded = True
+
+            # Occupy the ordered writer immediately behind B's committed write.
+            def hold_writer() -> None:
+                writer_occupied.set()
+                release_writer.wait(5.0)
+
+            real_submit("test_occupy_writer", hold_writer)
+        return res
+
+    monkeypatch.setattr(
+        acp_session_settings, "_settle_opted_live_status_if_owned", spy_settle_worker
+    )
+
+    real_check_fence = acp_session_settings._check_fence
+
+    def spy_check_fence(fence: Any) -> bool:
+        nonlocal conn_c, superseded_on_main
+        if (
+            b_worker_succeeded
+            and not superseded_on_main
+            and threading.get_ident() == main_thread_id
+        ):
+            superseded_on_main = True
+            # Supersede B with C right before B's post-worker fence check.
+            conn_c = registry.register(
+                _RUNNER_ID,
+                SimpleNamespace(),
+                SimpleNamespace(runner_id=_RUNNER_ID, connection_id="queued-c"),
+            )
+        return real_check_fence(fence)
+
+    monkeypatch.setattr(acp_session_settings, "_check_fence", spy_check_fence)
+
+    idle_resp = httpx.Response(201, json={"id": opted.id, "status": "idle"})
+    b_task = asyncio.create_task(
+        acp_session_settings.settle_opted_reconnect(
+            opted, idle_resp, store, connection=conn_b, tunnel_registry=registry
+        )
+    )
+    try:
+        assert await asyncio.to_thread(writer_occupied.wait, 5.0)
+        await asyncio.wait_for(restore_queued.wait(), budget(5))
+        assert len(restore_futures) == 1
+        restore_fut = restore_futures[0]
+        assert not restore_fut.done()
+
+        # Cancel retired tunnel B while restore_fut is still queued behind the busy writer.
+        b_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await b_task
+        assert not restore_fut.cancelled()
+
+        # Tunnel C arrives cold-cache with 201 idle and must wait for B's queued repair.
+        c_task = asyncio.create_task(
+            acp_session_settings.settle_opted_reconnect(
+                opted, idle_resp, store, connection=conn_c, tunnel_registry=registry
+            )
+        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(c_task), timeout=0.05)
+        assert not c_task.done()
+
+        # Release the writer so B's repair restores "running" and C settles with label + SSE.
+        release_writer.set()
+        assert await asyncio.wait_for(c_task, budget(5)) is True
+        assert restore_fut.done() and not restore_fut.cancelled()
+
+        persisted = store.get_conversation(opted.id)
+        assert persisted is not None
+        assert persisted.live_status == "failed"
+        assert persisted.labels.get("omnigent.last_task_error_code") == "runner_interrupted"
+        assert sessions._session_status_cache.get(opted.id) == "failed"
+        assert any(
+            ev.get("type") == "session.status"
+            and ev.get("status") == "failed"
+            and (ev.get("error") or {}).get("code") == "runner_interrupted"
+            for ev in published
+        )
+    finally:
+        release_writer.set()
+        if not b_task.done():
+            b_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await b_task
+        if conn_c is not None:
+            registry.deregister(_RUNNER_ID, conn_c)
+        registry.deregister(_RUNNER_ID, conn_b)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_set_session_live_status_non_opted_single_update_and_opted_clears_token(
+    tmp_path: Any,
+) -> None:
+    """Non-opted live-status writes stay a single UPDATE; opted writes clear the token."""
+    from sqlalchemy import event as sa_event
+    from sqlalchemy import select
+
+    from omnigent.acp_extensions import OPTED_SETTLEMENT_TOKEN_KEY
+    from omnigent.server import acp_session_settings
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+        SqlConversationMetadata,
+    )
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'single_update.db'}")
+    non_opted = store.create_conversation(runner_id=_RUNNER_ID)
+
+    statements: list[str] = []
+
+    def record_sql(
+        conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool
+    ) -> None:
+        sql = statement.strip().upper()
+        if sql.startswith(("SELECT", "UPDATE", "INSERT", "DELETE")):
+            statements.append(sql)
+
+    sa_event.listen(store._engine, "before_cursor_execute", record_sql)
+    try:
+        for status in ("running", "idle", "failed"):
+            statements.clear()
+            store.set_session_live_status(non_opted.id, status)
+            assert len(statements) == 1
+            assert statements[0].startswith("UPDATE")
+            assert not any(stmt.startswith("SELECT") for stmt in statements)
+    finally:
+        sa_event.remove(store._engine, "before_cursor_execute", record_sql)
+
+    persisted_non_opted = store.get_conversation(non_opted.id)
+    assert persisted_non_opted is not None and persisted_non_opted.live_status == "failed"
+
+    # Opted session with active settlement token clears token atomically on live-status write.
+    opted = store.create_conversation(
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+    store.set_session_live_status(opted.id, "running")
+    snap: dict[str, Any] = {}
+    assert acp_session_settings._settle_opted_live_status_if_owned(
+        store, opted.id, _RUNNER_ID, True, snapshot_out=snap
+    )
+    with store._session("test_check_token_before") as sess:
+        raw_before = sess.execute(
+            select(SqlConversationMetadata.session_state).where(
+                SqlConversationMetadata.id == opted.id
+            )
+        ).scalar_one()
+    assert raw_before is not None and OPTED_SETTLEMENT_TOKEN_KEY in raw_before
+
+    store.set_session_live_status(opted.id, "failed")
+    with store._session("test_check_token_after") as sess:
+        raw_after = sess.execute(
+            select(SqlConversationMetadata.session_state).where(
+                SqlConversationMetadata.id == opted.id
+            )
+        ).scalar_one()
+    assert raw_after is not None and OPTED_SETTLEMENT_TOKEN_KEY not in raw_after
+    assert store.get_acp_session_settings(opted.id) == {"extensions": ["com.example/ext@1"]}

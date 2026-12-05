@@ -1314,7 +1314,11 @@ async def settle_opted_reconnect(
                 settlement_snapshot.get("settlement_token"),
             )
             _track_in_flight_opted_settlement(session_id, restore_fut)
-            await asyncio.wrap_future(restore_fut)
+            wrapped_restore = asyncio.wrap_future(restore_fut)
+            wrapped_restore.add_done_callback(
+                lambda fut: fut.exception() if not fut.cancelled() else None
+            )
+            await asyncio.shield(wrapped_restore)
         else:
             restore_done: concurrent.futures.Future[None] = concurrent.futures.Future()
             _track_in_flight_opted_settlement(session_id, restore_done)
@@ -1335,7 +1339,11 @@ async def settle_opted_reconnect(
                     if not restore_done.done():
                         restore_done.set_result(None)
 
-            await asyncio.to_thread(_run_threaded_restore)
+            restore_task = asyncio.ensure_future(asyncio.to_thread(_run_threaded_restore))
+            restore_task.add_done_callback(
+                lambda fut: fut.exception() if not fut.cancelled() else None
+            )
+            await asyncio.shield(restore_task)
         return False
     if session_live_state.conversation_store() is conversation_store:
         session_live_state._last_status[session_id] = "failed"

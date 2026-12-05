@@ -513,6 +513,18 @@ def write_live_status(
     """Persist ``live_status`` and clear any pending opted-settlement write token."""
     from sqlalchemy import select, update
 
+    # Non-opted sessions without policy state stay a single-statement UPDATE.
+    fast_result = session.execute(
+        update(meta_model)
+        .where(
+            meta_model.workspace_id == workspace_id,
+            meta_model.id == conversation_id,
+            meta_model.session_state.is_(None),
+        )
+        .values(live_status=encoded_status)
+    )
+    if getattr(fast_result, "rowcount", 0) > 0:
+        return
     sel = select(meta_model.session_state).where(
         meta_model.workspace_id == workspace_id,
         meta_model.id == conversation_id,
