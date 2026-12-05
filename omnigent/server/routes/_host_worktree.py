@@ -68,15 +68,6 @@ def _redact_creation_env_value(value: Any) -> Any:
     return value
 
 
-def _contains_creation_env(value: Any) -> bool:
-    """Return True when value recursively contains a creation_env entry."""
-    if isinstance(value, Mapping):
-        return "creation_env" in value or any(_contains_creation_env(v) for v in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_creation_env(item) for item in value)
-    return isinstance(value, str) and '"creation_env"' in value
-
-
 def redact_creation_env_in_validation_errors(
     errors: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -117,21 +108,14 @@ def redacted_request_validation_response(_request: Any, exc: Any) -> Any:
 
 
 def format_redacted_validation_error(exc: Exception) -> str:
-    """Format a validation error string without echoing creation_env values."""
+    """Format a validation error string without echoing raw request input."""
     if isinstance(exc, ValidationError):
-        raw_errors = exc.errors(include_context=False)
-        mentions_env = any(
-            (isinstance(e.get("loc", ()), (list, tuple)) and "creation_env" in e.get("loc", ()))
-            or _contains_creation_env(e.get("input"))
-            for e in raw_errors
-        )
-        if mentions_env:
-            parts = []
-            for err in raw_errors:
-                loc = ".".join(str(part) for part in err.get("loc", ()))
-                msg = str(err.get("msg", "invalid value"))
-                parts.append(f"{loc}: {msg}" if loc else msg)
-            return "; ".join(parts)
+        parts = []
+        for err in exc.errors(include_url=False, include_input=False):
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            msg = str(err.get("msg", "invalid value"))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        return "; ".join(parts)
     return str(exc)
 
 
@@ -157,7 +141,7 @@ def validate_worktree_request_for_host(
     host_registry: HostRegistry | None,
     host_id: str,
     git: Any,
-) -> None:
+) -> dict[str, str] | None:
     """Validate git worktree options and host capability before host.stat."""
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.host.git_worktree import validate_worktree_options
@@ -175,6 +159,7 @@ def validate_worktree_request_for_host(
                 require_worktree_creation_env_support(host_conn, normalized_env)
             except WorktreeHostUnavailableError as exc:
                 raise OmnigentError(exc.message, code=ErrorCode.CONFLICT) from exc
+    return None if git.existing_worktree else normalized_env
 
 
 def validate_runner_git_options(git: Any, host_conn: HostConnection) -> None:

@@ -231,6 +231,7 @@ async def validate_workspace(
     workspace: str,
     spec_cwd: str | None,
     host_name_for_errors: str | None = None,
+    creation_env: dict[str, str] | None = None,
 ) -> str:
     """
     Run all session-create validation steps and return the
@@ -268,12 +269,16 @@ async def validate_workspace(
 
     display_host = host_name_for_errors or host_id
 
-    # Step 0: host must be online.
+    # Step 0: host must be online (and support creation_env if requested).
     host_conn = host_registry.get(host_id)
     if host_conn is None:
         raise WorkspaceValidationError(
             f"host '{display_host}' is offline; reconnect the host and try again"
         )
+    if creation_env:
+        from omnigent.server.routes._host_worktree import require_worktree_creation_env_support
+
+        require_worktree_creation_env_support(host_conn, creation_env)
 
     # Step 4: stat the workspace. Done before the boundary check so
     # a missing workspace surfaces directly (more useful error than

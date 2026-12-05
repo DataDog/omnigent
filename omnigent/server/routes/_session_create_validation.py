@@ -312,8 +312,10 @@ async def _canonical_workspace_or_invalid_input(
     workspace: str,
     spec_cwd: str | None,
     host_name: str | None,
+    creation_env: dict[str, str] | None = None,
 ) -> str:
     """Run the seven-step validation, mapping failures to ``INVALID_INPUT``."""
+    from omnigent.server.routes._host_worktree import WorktreeHostUnavailableError
     from omnigent.server.routes._workspace_validation import (
         WorkspaceValidationError,
         validate_workspace,
@@ -326,7 +328,13 @@ async def _canonical_workspace_or_invalid_input(
             workspace=workspace,
             spec_cwd=spec_cwd,
             host_name_for_errors=host_name,
+            creation_env=creation_env,
         )
+    except WorktreeHostUnavailableError as exc:
+        raise OmnigentError(
+            exc.message,
+            code=ErrorCode.CONFLICT,
+        ) from exc
     except WorkspaceValidationError as exc:
         raise OmnigentError(
             exc.message,
@@ -367,10 +375,11 @@ async def validate_existing_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    creation_env: dict[str, str] | None = None
     if git is not None:
         from omnigent.server.routes._host_worktree import validate_worktree_request_for_host
 
-        validate_worktree_request_for_host(
+        creation_env = validate_worktree_request_for_host(
             host_registry=host_registry,
             host_id=host_id,
             git=git,
@@ -403,6 +412,7 @@ async def validate_existing_host_workspace(
         workspace=workspace,
         spec_cwd=spec_cwd,
         host_name=host_name,
+        creation_env=creation_env,
     )
 
 
@@ -452,10 +462,11 @@ async def validate_uploaded_bundle_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    creation_env: dict[str, str] | None = None
     if git is not None:
         from omnigent.server.routes._host_worktree import validate_worktree_request_for_host
 
-        validate_worktree_request_for_host(
+        creation_env = validate_worktree_request_for_host(
             host_registry=host_registry,
             host_id=host_id,
             git=git,
@@ -466,4 +477,5 @@ async def validate_uploaded_bundle_host_workspace(
         workspace=workspace,
         spec_cwd=spec_cwd,
         host_name=host_name,
+        creation_env=creation_env,
     )

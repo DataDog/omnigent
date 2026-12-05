@@ -1010,14 +1010,90 @@ async def test_create_session_redacts_creation_env_in_schema_validation_errors(
     assert cap.create == []
 
 
+async def test_create_session_redacts_truncated_multipart_metadata_json(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """Truncated multipart JSON never echoes raw input even with unicode-escaped keys."""
+    cap = register_worktree_host()
+    resp = await client.post(
+        "/v1/sessions",
+        data={"metadata": '{"git":{"creatio\\u006e_env":"MARKER!"},'},
+        files={
+            "bundle": (
+                "agent.tar.gz",
+                build_agent_bundle("wt-truncated-mp-worker"),
+                "application/gzip",
+            )
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_input"
+    assert "MARKER!" not in resp.text
+    assert cap.stats == []
+    assert cap.create == []
+
+
+async def test_create_session_rejects_creation_env_when_host_downgrades_during_spec_load(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the host reconnects to an older daemon during agent_cache.load, no host.stat is sent."""
+    import threading
+
+    from omnigent.host.frames import CAP_WORKTREE_CREATION_ENV
+    from omnigent.runtime.agent_cache import AgentCache
+
+    register_worktree_host(capabilities=HOST_CAPABILITIES)
+    agent = await create_test_agent(client, name="wt-downgrade-race-agent")
+    older_caps = [c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
+    old_cap_box: list[_HostCapture] = []
+    loop = asyncio.get_running_loop()
+    original_load = AgentCache.load
+
+    def _swap_to_older_host_during_load(self: AgentCache, *args: Any, **kwargs: Any) -> Any:
+        if not old_cap_box:
+            swapped = threading.Event()
+
+            def _register_older() -> None:
+                old_cap_box.append(register_worktree_host(capabilities=older_caps))
+                swapped.set()
+
+            loop.call_soon_threadsafe(_register_older)
+            assert swapped.wait(timeout=5.0)
+        return original_load(self, *args, **kwargs)
+
+    monkeypatch.setattr(AgentCache, "load", _swap_to_older_host_during_load)
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/downgrade-race", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "conflict"
+    assert CAP_WORKTREE_CREATION_ENV in resp.json()["error"]["message"]
+    assert len(old_cap_box) == 1
+    assert old_cap_box[0].stats == []
+    assert old_cap_box[0].create == []
+
+
 async def test_create_session_real_host_handler_with_failing_post_checkout_hook(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Full server -> tunnel frame -> HostProcess._handle_create_worktree -> real git hook."""
     import os
+
+    monkeypatch.delenv("HUSKY", raising=False)
     import stat
     import subprocess
     from pathlib import Path
