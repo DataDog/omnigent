@@ -480,7 +480,7 @@ class ExecutorAdapter(HarnessApp):
             from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
 
             features.append(EXTENSION_RELAY_FEATURE)
-        return {
+        caps: dict[str, object] = {
             "protocol": "acp-session-reports",
             "version": 3,
             "features": features,
@@ -492,6 +492,18 @@ class ExecutorAdapter(HarnessApp):
             "acknowledged_sequence": acknowledged,
             "source_status": source_status,
         }
+        _, relay_count = self._session_report_poll_state()  # acp-ext: idle-exemption
+        if relay_count > 0:
+            caps["relay_activity_count"] = relay_count
+        return caps
+
+    def _session_report_poll_state(self) -> tuple[bool, int]:  # acp-ext: idle-exemption
+        from omnigent.inner.acp_extension_relay import router_relay_activity_count
+
+        executor = self._executor
+        if executor is None:
+            return True, 0
+        return False, router_relay_activity_count(getattr(executor, "_agent_request_router", None))
 
     async def read_session_reports(
         self,

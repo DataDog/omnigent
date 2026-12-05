@@ -53,6 +53,7 @@ ChildLookupCallback = Callable[[str], Awaitable[dict[str, dict[str, Any]]]]
 AssociationLookupCallback = Callable[[str], Awaitable[list[dict[str, Any]]]]
 ChildTerminalCallback = Callable[[str], Awaitable[None]]
 SourceFailureCallback = Callable[[str, str, str], Awaitable[None]]
+ExtensionActivityCallback = Callable[[str, str], Awaitable[None]]
 
 
 def acp_session_child_key(parent_id: str, native_epoch: str, native_session_id: str) -> str:
@@ -94,6 +95,7 @@ class AcpSessionReportSubscriber:
         lookup_associations: AssociationLookupCallback | None = None,
         child_terminal_callback: ChildTerminalCallback | None = None,
         source_failure_callback: SourceFailureCallback | None = None,
+        extension_activity_callback: ExtensionActivityCallback | None = None,
     ) -> None:
         self.parent_id = parent_id
         self._harness_client = harness_client
@@ -118,6 +120,7 @@ class AcpSessionReportSubscriber:
         self._recover_open_child = recover_open_child
         self._child_terminal_callback = child_terminal_callback
         self._source_failure_callback = source_failure_callback
+        self._extension_activity_callback = extension_activity_callback
         self._task: asyncio.Task[None] | None = None
         self._stopped = asyncio.Event()
         self._child_id_available = asyncio.Event()
@@ -142,6 +145,9 @@ class AcpSessionReportSubscriber:
         self._ready = False
         self._replaying_startup_prefix = False
         self._features: frozenset[str] = frozenset()
+        self._extension_session_active = False
+        self._last_relay_activity_count = 0
+        self._relay_activity_epoch: str | None = None
 
     @property
     def is_busy(self) -> bool:
@@ -517,6 +523,12 @@ class AcpSessionReportSubscriber:
             with contextlib.suppress(Exception):
                 await self._lease_callback(self.parent_id, child_key, False)
         self._active_children.clear()
+        self._extension_session_active = False
+        self._last_relay_activity_count = 0
+        self._relay_activity_epoch = None
+        if self._extension_activity_callback is not None:
+            with contextlib.suppress(Exception):
+                await self._extension_activity_callback(self.parent_id, "release")
         with contextlib.suppress(Exception):
             await self._publish_activity(False)
         self._ready = False
@@ -538,6 +550,9 @@ class AcpSessionReportSubscriber:
         if reactivating:
             self._historical_native_epochs.discard(native_epoch)
         self._native_epoch = native_epoch
+        if native_epoch is not None and native_epoch != self._relay_activity_epoch:
+            self._relay_activity_epoch = native_epoch
+            self._last_relay_activity_count = 0
         self._refresh_active_origins()
         await self._release_inactive_epoch_children()
         self._association_changed.set()
@@ -580,6 +595,8 @@ class AcpSessionReportSubscriber:
             f"/v1/sessions/{quote(self.parent_id, safe='')}/reports/capabilities",
             timeout=10.0,
         )
+        if response.status_code == 404:
+            await self._maybe_release_retired_extension_session(response)
         response.raise_for_status()
         value = response.json()
         if (
@@ -626,6 +643,7 @@ class AcpSessionReportSubscriber:
             if native_epoch == self._reactivation_epoch:
                 self._reactivation_epoch = None
         self._features = proven_features
+        await self._observe_relay_activity(value)
         return value
 
     async def _admit_delivery_owner(self, journal_id: str) -> None:
@@ -744,9 +762,12 @@ class AcpSessionReportSubscriber:
                     "subscriber_generation": self.generation,
                     "limit": _READ_LIMIT,
                     "wait_ms": wait_ms,
+                    "after_relay_activity": self._last_relay_activity_count,
                 },
                 timeout=wait_ms / 1000 + 10.0,
             )
+            if response.status_code == 404:
+                await self._maybe_release_retired_extension_session(response)
             response.raise_for_status()
             page = response.json()
             records = self._validate_page(page)
@@ -760,6 +781,8 @@ class AcpSessionReportSubscriber:
                 await self._forward_record(record)
                 self._read_through = sequence
             await self._ack_ready_prefix()
+            if isinstance(page, dict):
+                await self._observe_relay_activity(page)
             source_status = page.get("source_status") if isinstance(page, dict) else None
             if isinstance(source_status, dict) and source_status.get("state") == "failed":
                 self._mark_source_failed(source_status.get("error"))
@@ -939,6 +962,7 @@ class AcpSessionReportSubscriber:
             raise RuntimeError("server applied an ACP report to a different child conversation")
 
         await self._apply_observed_activity(record, child_key)
+        await self._apply_extension_activity(record, child_key)
         self._note_activity(self.parent_id)
         self._processed.add(sequence)
 
@@ -981,6 +1005,60 @@ class AcpSessionReportSubscriber:
         await self._lease_callback(self.parent_id, child_key, active)
         await self._activity_callback(self.parent_id, bool(self._active_children))
 
+    async def _apply_extension_activity(
+        self, record: Mapping[str, Any], child_key: str | None
+    ) -> None:
+        if (
+            self._extension_activity_callback is None
+            or child_key is not None
+            or record.get("kind") != "observation.patch"
+            or self._native_epoch is None
+            or record.get("native_epoch") != self._native_epoch
+        ):
+            return
+        operation = record["data"]["operation"]
+        observation = operation.get("observation") if isinstance(operation, Mapping) else None
+        if not isinstance(observation, Mapping):
+            return
+        negotiation = observation.get("extension_negotiation")
+        if isinstance(negotiation, Mapping) and negotiation:
+            self._extension_session_active = True
+            await self._extension_activity_callback(self.parent_id, "negotiated")
+            return
+        extensions = observation.get("extensions")
+        if isinstance(extensions, Mapping) and extensions:
+            await self._extension_activity_callback(self.parent_id, "relay")
+
+    async def _observe_relay_activity(self, payload: Mapping[str, Any]) -> None:
+        raw_count = payload.get("relay_activity_count")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            return
+        if raw_count <= self._last_relay_activity_count:
+            return
+        self._last_relay_activity_count = raw_count
+        if not self._extension_session_active:
+            return
+        if self._extension_activity_callback is not None:
+            await self._extension_activity_callback(self.parent_id, "relay")
+        if self._note_activity is not None:
+            self._note_activity(self.parent_id)
+
+    async def _maybe_release_retired_extension_session(self, response: httpx.Response) -> None:
+        """Release the extension idle lease when the harness confirms executor retirement."""
+        if not self._extension_session_active:
+            return
+        try:
+            body = response.json()
+        except ValueError:
+            return
+        if not isinstance(body, Mapping) or body.get("error") != "unsupported":
+            return
+        self._extension_session_active = False
+        self._last_relay_activity_count = 0
+        self._relay_activity_epoch = None
+        if self._extension_activity_callback is not None:
+            await self._extension_activity_callback(self.parent_id, "release")
+
     async def _ack_ready_prefix(self) -> None:
         through = self._acknowledged
         while through + 1 in self._processed:
@@ -1015,6 +1093,12 @@ class AcpSessionReportSubscriber:
             with contextlib.suppress(Exception):
                 await self._lease_callback(self.parent_id, child_key, False)
         self._active_children.clear()
+        self._extension_session_active = False
+        self._last_relay_activity_count = 0
+        self._relay_activity_epoch = None
+        if self._extension_activity_callback is not None:
+            with contextlib.suppress(Exception):
+                await self._extension_activity_callback(self.parent_id, "release")
         with contextlib.suppress(Exception):
             await self._activity_callback(self.parent_id, False)
         self._source_failure_reason = reason
