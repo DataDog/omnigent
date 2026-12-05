@@ -550,6 +550,8 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
+        if request._acp_extensions:
+            self._opted_session_requested = True
         # acp-ext: continuity
         if request._acp_extensions and (
             self._executor is None or getattr(self._executor, "_session_id", None) is None
@@ -1059,8 +1061,6 @@ class ExecutorAdapter(HarnessApp):
                 self._current_agent = None
                 self._current_client_tool_names = frozenset()
             # acp-ext: continuity
-            if request._acp_extensions:
-                self._opted_session_requested = True
             if request._acp_extensions and getattr(executor, "_session_id", None) is not None:
                 self._opted_epoch_seen = True
             # Detach before background cleanup so a continuation cannot reuse this executor.
