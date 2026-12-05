@@ -5180,12 +5180,7 @@ def create_app(
                             return
                         response.raise_for_status()
                         await _acp_ext.settle_opted_reconnect(  # acp-ext: session-settings
-                            conv,
-                            response,
-                            conversation_store,
-                            store_slots,
-                            connection,
-                            tunnel_registry,
+                            conv, response, conversation_store, store_slots, connection
                         )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.

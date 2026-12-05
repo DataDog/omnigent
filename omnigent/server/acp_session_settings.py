@@ -12,6 +12,7 @@ import asyncio
 import logging
 import re
 import time
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -744,6 +745,7 @@ class _LazyDisconnectedTurnCache:
 
 
 _disconnected_opted_turns = _LazyDisconnectedTurnCache()
+_tracked_registries: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _prune_expired_disconnected_turns(now: float) -> None:
@@ -812,6 +814,7 @@ def finish_opted_reconnect(runner_id: str, connection: Any) -> None:
 
 def track_opted_tunnels(tunnel_registry: Any) -> None:
     """Capture mid-turn state synchronously on tunnel disconnect and supersession."""
+    _tracked_registries.add(tunnel_registry)
     orig_register = tunnel_registry.register
     orig_deregister = tunnel_registry.deregister
 
@@ -847,9 +850,15 @@ def track_opted_tunnels(tunnel_registry: Any) -> None:
 
 
 def _is_current_connection(tunnel_registry: Any, runner_id: str | None, connection: Any) -> bool:
-    if tunnel_registry is None or connection is None or not runner_id:
+    if connection is None or not runner_id:
         return True
-    return tunnel_registry.get(runner_id) is connection
+    if getattr(connection, "superseded", False):
+        return False
+    if tunnel_registry is not None:
+        return tunnel_registry.get(runner_id) is connection
+    if not _tracked_registries:
+        return True
+    return any(reg.get(runner_id) is connection for reg in list(_tracked_registries))
 
 
 def _pop_disconnected_turn(
