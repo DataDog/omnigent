@@ -893,10 +893,74 @@ def test_undelivered_failure_history_cleanup_and_store_mark_failed(
     )
     assert [item["id"] for item in history] == ["item_ok"]
 
+    # A supplied persisted_item_id that is missing MUST NOT fall back to content matching
+    # and drop an earlier delivered user message that happens to share identical text.
+    assert not drop_undelivered_history_message(
+        {"code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, "undelivered": True},
+        history,
+        {
+            "persisted_item_id": "item_missing",
+            "content": [{"type": "input_text", "text": "ok"}],
+        },
+    )
+    assert [item["id"] for item in history] == ["item_ok"]
+
+    # When no persisted_item_id is supplied, trailing content match still drops the item.
+    history_no_id: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "retry me"}],
+        }
+    ]
+    assert drop_undelivered_history_message(
+        {"code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, "undelivered": True},
+        history_no_id,
+        {"content": [{"type": "input_text", "text": "retry me"}]},
+    )
+    assert history_no_id == []
+
+    # Ordinary failed responses (undelivered absent or False) are returned byte-for-byte untouched.
+    raw_ordinary = (
+        b'event: response.failed\ndata: {"type":"response.failed","error":{"code":"boom"}}\n\n'
+    )
+    ordinary_absent: dict[str, Any] = {"type": "response.failed", "error": {"code": "boom"}}
+    assert (
+        stamp_failed_persisted_item_id(
+            ordinary_absent, {"persisted_item_id": "item_bad"}, raw_ordinary
+        )
+        == raw_ordinary
+    )
+    assert "persisted_item_id" not in ordinary_absent
+
+    raw_false = b"raw-false-frame"
+    ordinary_false: dict[str, Any] = {
+        "type": "response.failed",
+        "response": {"error": {"code": "boom", "undelivered": False}},
+    }
+    assert (
+        stamp_failed_persisted_item_id(
+            ordinary_false, {"persisted_item_id": "item_bad"}, raw_false
+        )
+        == raw_false
+    )
+    assert "persisted_item_id" not in ordinary_false
+
+    # Undelivered failures (top-level or nested under response.error) stamp persisted_item_id.
     failed_ev: dict[str, Any] = {"type": "response.failed", "error": {"undelivered": True}}
     encoded = stamp_failed_persisted_item_id(failed_ev, {"persisted_item_id": "item_bad"}, b"raw")
     assert failed_ev["persisted_item_id"] == "item_bad"
     assert b"item_bad" in encoded
+
+    nested_failed_ev: dict[str, Any] = {
+        "type": "response.failed",
+        "response": {"error": {"code": "err", "undelivered": True}},
+    }
+    nested_encoded = stamp_failed_persisted_item_id(
+        nested_failed_ev, {"persisted_item_id": "item_nested"}, b"raw"
+    )
+    assert nested_failed_ev["persisted_item_id"] == "item_nested"
+    assert b"item_nested" in nested_encoded
 
     # Session history rebuild skips user messages marked status="failed".
     async def _noop_persist(_cid: str, _items: list[dict[str, Any]]) -> None:
@@ -966,6 +1030,7 @@ def test_undelivered_failure_history_cleanup_and_store_mark_failed(
 async def test_undelivered_flag_persisted_in_last_task_error_and_error_item(
     acp_upload_env: tuple[Any, ...],
 ) -> None:
+    from omnigent.entities import ErrorData
     from omnigent.server.routes._sessions.helpers import (
         _error_item_from_sse,
         _last_task_error_from_labels,
@@ -1012,4 +1077,118 @@ async def test_undelivered_flag_persisted_in_last_task_error_and_error_item(
         },
     )
     assert err_item is not None
+    assert isinstance(err_item.data, ErrorData)
     assert err_item.data.undelivered is True
+
+
+@pytest.mark.asyncio
+async def test_config_only_acp_session_retains_legacy_content_resolution(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Config-only ACP sessions (no extensions) must not take the opted attachment path."""
+    import json as _json
+
+    from omnigent.server.acp_session_settings import is_opted_acp_session
+    from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
+    from omnigent.server.schemas import SessionEventInput
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(db_uri, artifact_store=artifact_store)
+    file_store = SqlAlchemyFileStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    agent_store.create(
+        agent_id=_AGENT_ID,
+        name="acp-test-agent",
+        bundle_location=f"{_AGENT_ID}/bundle",
+    )
+
+    config_only_conv = conv_store.create_conversation(
+        title="config-only acp session",
+        agent_id=_AGENT_ID,
+        acp_session_settings=AcpSessionSettings(config_desired={"mode": "safe"}).to_dict(),
+    )
+    opted_conv = conv_store.create_conversation(
+        title="opted acp session",
+        agent_id=_AGENT_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/attach@1",)).to_dict(),
+    )
+
+    assert await is_opted_acp_session(conv_store, config_only_conv.id) is False
+    assert await is_opted_acp_session(conv_store, opted_conv.id) is True
+
+    app = FastAPI()
+    app.include_router(
+        create_sessions_router(
+            conversation_store=conv_store,
+            agent_store=agent_store,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        ),
+        prefix="/v1",
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        cfg_up = await client.post(
+            f"/v1/sessions/{config_only_conv.id}/resources/files",
+            files={"file": ("settings.yaml", b"mode: safe\n", "text/yaml")},
+        )
+        assert cfg_up.status_code == 201, cfg_up.text
+        cfg_file_id = cfg_up.json()["id"]
+
+        opt_up = await client.post(
+            f"/v1/sessions/{opted_conv.id}/resources/files",
+            files={"file": ("settings.yaml", b"mode: safe\n", "text/yaml")},
+        )
+        assert opt_up.status_code == 201, opt_up.text
+        opt_file_id = opt_up.json()["id"]
+
+    forwarded_payloads: dict[str, dict[str, Any]] = {}
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        forwarded_payloads[request.url.path] = _json.loads(request.content.decode())
+        return httpx.Response(202, json={"status": "accepted"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler),
+        base_url="http://runner",
+    ) as runner_client:
+        await _forward_event_to_runner(
+            config_only_conv.id,
+            config_only_conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": cfg_file_id}],
+                },
+            ),
+            conv_store,
+            runner_client,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        )
+        await _forward_event_to_runner(
+            opted_conv.id,
+            opted_conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": opt_file_id}],
+                },
+            ),
+            conv_store,
+            runner_client,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        )
+
+    cfg_forwarded = forwarded_payloads[f"/v1/sessions/{config_only_conv.id}/events"]["content"][0]
+    assert ACP_SOURCE_FILE_ID_KEY not in cfg_forwarded
+    assert cfg_forwarded["file_data"].startswith("data:text/plain;base64,")
+
+    opt_forwarded = forwarded_payloads[f"/v1/sessions/{opted_conv.id}/events"]["content"][0]
+    assert opt_forwarded[ACP_SOURCE_FILE_ID_KEY] == opt_file_id
+    assert opt_forwarded["file_data"].startswith("data:text/yaml;base64,")
