@@ -6361,6 +6361,7 @@ async def _validate_session_workspace(
     agent: Any,
     agent_cache: AgentCache | None,
     request: Request,
+    git: Any | None = None,
 ) -> str:
     """
     Validate a session's workspace against the agent's os_env boundary.
@@ -6406,6 +6407,7 @@ async def _validate_session_workspace(
         agent_cache=agent_cache,
         host_store=getattr(request.app.state, "host_store", None),
         host_registry=getattr(request.app.state, "host_registry", None),
+        git=git,
     )
 
 
@@ -10479,8 +10481,10 @@ def _parse_session_create_metadata(metadata: str) -> SessionCreateMetadata:
         )  # acp-ext: session-settings
 
         raise_if_acp_field_validation_error(exc)
+        from omnigent.server.routes._host_worktree import format_redacted_validation_error
+
         raise OmnigentError(
-            f"invalid session metadata: {exc}",
+            f"invalid session metadata: {format_redacted_validation_error(exc)}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
 
@@ -10593,6 +10597,7 @@ async def _create_session_worktree(
             branch_name=git.branch_name,
             base_branch=git.base_branch,
             existing_branch=git.existing_branch,
+            creation_env=git.creation_env,
         )
     except WorktreeHostUnavailableError as exc:
         # Host offline / unresponsive — infra, not user input.

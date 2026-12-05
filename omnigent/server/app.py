@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 from fastapi import FastAPI, Query, Request
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -3031,7 +3030,9 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
-        return await request_validation_exception_handler(request, exc)
+        from omnigent.server.routes._host_worktree import redacted_request_validation_response
+
+        return redacted_request_validation_response(request, exc)
 
     @app.exception_handler(ConversationNotFoundError)
     async def _handle_conversation_not_found(

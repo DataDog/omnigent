@@ -4693,6 +4693,7 @@ class HostProcess:
                     base_branch=frame.base_branch,
                     existing_branch=frame.existing_branch,
                     timeout_s=timeout_s,
+                    creation_env=frame.creation_env,
                 )
         except WorktreeError as exc:
             return HostCreateWorktreeResultFrame(

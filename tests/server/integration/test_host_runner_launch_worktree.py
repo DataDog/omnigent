@@ -30,6 +30,8 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.host.frames import (
+    CAP_WORKTREE_CREATION_ENV,
+    HOST_CAPABILITIES,
     HostCreateWorktreeFrame,
     HostHelloFrame,
     HostLaunchRunnerFrame,
@@ -112,6 +114,7 @@ class _HostCapture:
         list proves the rollback path fired).
     """
 
+    stats: list[HostStatFrame] = field(default_factory=list)
     create: list[HostCreateWorktreeFrame] = field(default_factory=list)
     launch: list[HostLaunchRunnerFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
@@ -154,12 +157,18 @@ async def register_host(
         create_gate: asyncio.Event | None = None,
         launch_status: str = "launched",
         workspace: str | None = None,
+        capabilities: list[str] | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
             host_id=_HOST_ID,
             ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
-            hello=HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="wt-host"),
+            hello=HostHelloFrame(
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="wt-host",
+                capabilities=HOST_CAPABILITIES if capabilities is None else capabilities,
+            ),
             owner=RESERVED_USER_LOCAL,
         )
         cap = _HostCapture()
@@ -201,6 +210,7 @@ async def register_host(
                     return
                 frame = decode_host_frame(frame_text.data)
                 if isinstance(frame, HostStatFrame):
+                    cap.stats.append(frame)
                     fut = conn.pending_stats.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(
@@ -802,3 +812,152 @@ async def test_bind_existing_subdirectory_preserves_inherited_cleanup_root(
         assert conv.labels[WORKTREE_ROOT_LABEL_KEY] == expected
     assert conv.workspace == (workspace if launch_status == "launched" else None)
     assert cap.create == []
+
+
+async def test_launch_runner_threads_creation_env_and_gates_on_capability(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """POST /v1/hosts/{host_id}/runners threads creation_env and returns 409 on older hosts."""
+    cap = register_host()
+    session_id = await _bare_session(client, "runner-creation-env-ok")
+    response = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners",
+        json={
+            "session_id": session_id,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/husky", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(cap.create) == 1
+    assert cap.create[0].creation_env == {"HUSKY": "0"}
+
+    # Older host without CAP_WORKTREE_CREATION_ENV fails with 409 and sends no frame.
+    old_cap = register_host(
+        capabilities=[c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
+    )
+    session_id_old = await _bare_session(client, "runner-creation-env-old-host")
+    old_resp = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners",
+        json={
+            "session_id": session_id_old,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/husky-old", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert old_resp.status_code == 409, old_resp.text
+    assert CAP_WORKTREE_CREATION_ENV in old_resp.json()["detail"]
+    assert old_cap.stats == []
+    assert old_cap.create == []
+
+    # Disallowed creation_env and bind-mode creation_env return 400 without echoing values.
+    for bad_git, secret in (
+        (
+            {
+                "branch_name": "feature/bad-env",
+                "creation_env": {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_DO_NOT_ECHO"},
+            },
+            "SUPER_SECRET_DO_NOT_ECHO",
+        ),
+        (
+            {"branch_name": "feature/bad-env", "creation_env": {"HUSKY": "SECRET_VAL"}},
+            "SECRET_VAL",
+        ),
+        (
+            {
+                "branch_name": "feature/bad-env",
+                "existing_worktree": True,
+                "creation_env": {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_DO_NOT_ECHO"},
+            },
+            "SUPER_SECRET_DO_NOT_ECHO",
+        ),
+    ):
+        bad_resp = await client.post(
+            f"/v1/hosts/{_HOST_ID}/runners",
+            json={
+                "session_id": session_id_old,
+                "workspace": _SOURCE_REPO,
+                "git": bad_git,
+            },
+        )
+        assert bad_resp.status_code == 400, bad_resp.text
+        assert secret not in bad_resp.text
+    assert old_cap.stats == []
+    assert old_cap.create == []
+
+    # FastAPI 422 schema errors also redact creation_env values (nested, list, contradictory).
+    for malformed_git in (
+        {
+            "branch_name": "feature/bad-dict",
+            "creation_env": {"HUSKY": {"nested": "synthetic-redaction-marker"}},
+        },
+        {
+            "branch_name": "feature/bad-list",
+            "creation_env": {"HUSKY": ["synthetic-redaction-marker"]},
+        },
+        {
+            "branch_name": "feature/bad-combo",
+            "existing_worktree": True,
+            "base_branch": "main",
+            "creation_env": {"AWS_SECRET_ACCESS_KEY": "synthetic-redaction-marker"},
+        },
+    ):
+        resp_422 = await client.post(
+            f"/v1/hosts/{_HOST_ID}/runners",
+            json={
+                "session_id": session_id_old,
+                "workspace": _SOURCE_REPO,
+                "git": malformed_git,
+            },
+        )
+        assert resp_422.status_code == 422, resp_422.text
+        assert "synthetic-redaction-marker" not in resp_422.text
+    assert old_cap.stats == []
+    assert old_cap.create == []
+
+
+async def test_launch_runner_rejects_creation_env_when_host_downgrades_during_spec_load(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a host downgrades during workspace spec resolution, launch_runner sends zero stats."""
+    from omnigent.server.routes import _workspace_validation
+
+    register_host(capabilities=HOST_CAPABILITIES)
+    session_id = await _bare_session(client, "runner-downgrade-race-agent")
+    older_caps = [c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
+    old_cap_box: list[_HostCapture] = []
+    validate_workspace_called = False
+    original_resolve = hosts_routes._resolve_agent_spec_cwd
+    original_validate_workspace = _workspace_validation.validate_workspace
+
+    async def _swap_during_spec_resolve(*args: object, **kwargs: object) -> str | None:
+        result = await original_resolve(*args, **kwargs)  # type: ignore[arg-type]
+        if not old_cap_box:
+            old_cap_box.append(register_host(capabilities=older_caps))
+        return result
+
+    async def _track_validate_workspace(*args: object, **kwargs: object) -> str:
+        nonlocal validate_workspace_called
+        validate_workspace_called = True
+        return await original_validate_workspace(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hosts_routes, "_resolve_agent_spec_cwd", _swap_during_spec_resolve)
+    monkeypatch.setattr(_workspace_validation, "validate_workspace", _track_validate_workspace)
+
+    resp = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners",
+        json={
+            "session_id": session_id,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/runner-downgrade", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert resp.status_code == 409, resp.text
+    assert CAP_WORKTREE_CREATION_ENV in resp.json()["detail"]
+    assert validate_workspace_called
+    assert len(old_cap_box) == 1
+    assert old_cap_box[0].stats == []
+    assert old_cap_box[0].create == []

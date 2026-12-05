@@ -17,6 +17,7 @@ import pytest
 
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_CREATION_ENV,
     HostCreateWorktreeFrame,
     HostHelloFrame,
     HostListWorktreesFrame,
@@ -440,3 +441,69 @@ async def test_create_worktree_fails_fast_when_host_disconnects_mid_request() ->
     with pytest.raises(WorktreeHostUnavailableError) as exc:
         await asyncio.wait_for(create, timeout=5.0)
     assert "connection lost" in exc.value.message
+
+
+async def test_create_worktree_creation_env_requires_capability_and_forwards(
+    host_setup: HostRegistry,
+) -> None:
+    """creation_env fails visibly on hosts without the capability and forwards when supported."""
+    registry = host_setup
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+
+    # Default host_setup advertises no capabilities -> fails visibly before sending any frame.
+    with pytest.raises(WorktreeHostUnavailableError, match=CAP_WORKTREE_CREATION_ENV):
+        await create_worktree_on_host(
+            host_registry=registry,
+            host_conn=conn,
+            repo_path="/repo",
+            branch_name="feature/husky",
+            base_branch="main",
+            creation_env={"HUSKY": "0"},
+        )
+    assert registry._sent_frames_for_test == []  # type: ignore[attr-defined]
+
+    # Disallowed entries fail defensively as WorktreeProxyError before sending any frame.
+    with pytest.raises(WorktreeProxyError, match="PATH"):
+        await create_worktree_on_host(
+            host_registry=registry,
+            host_conn=conn,
+            repo_path="/repo",
+            branch_name="feature/husky",
+            base_branch="main",
+            creation_env={"PATH": "/tmp/evil"},
+        )
+    assert registry._sent_frames_for_test == []  # type: ignore[attr-defined]
+
+    # Empty {} is normalized to None and still succeeds on older hosts.
+    registry._create_reply_for_test.update(  # type: ignore[attr-defined]
+        {
+            "status": "ok",
+            "worktree_path": "/repo-worktrees/feature-plain",
+            "branch": "feature/plain",
+            "error": None,
+        }
+    )
+    await create_worktree_on_host(
+        host_registry=registry,
+        host_conn=conn,
+        repo_path="/repo",
+        branch_name="feature/plain",
+        base_branch="main",
+        creation_env={},
+    )
+    assert registry._sent_frames_for_test[-1].creation_env is None  # type: ignore[attr-defined]
+
+    # With CAP_WORKTREE_CREATION_ENV advertised, creation_env threads through to the frame.
+    conn.hello.capabilities.append(CAP_WORKTREE_CREATION_ENV)
+    await create_worktree_on_host(
+        host_registry=registry,
+        host_conn=conn,
+        repo_path="/repo",
+        branch_name="feature/husky",
+        base_branch="main",
+        creation_env={"HUSKY": "0"},
+    )
+    sent = registry._sent_frames_for_test[-1]  # type: ignore[attr-defined]
+    assert isinstance(sent, HostCreateWorktreeFrame)
+    assert sent.creation_env == {"HUSKY": "0"}
