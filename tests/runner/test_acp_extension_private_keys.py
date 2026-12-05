@@ -2446,3 +2446,190 @@ async def test_non_opted_acp_stream_with_action_origin_does_not_retry_get_client
             delays=(0.01, 0.01),
         )
     assert manager2.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_non_opted_acp_stream_and_ensure_subscriber_does_not_retry_read_error() -> None:
+    """Non-opted stream() + ensure_subscriber() propagates ReadError after 1 acquire & 1 read."""
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    class _SingleClientManager:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_client(
+            self, _sid: str, _harness: str, *, env: Mapping[str, str] | None = None
+        ) -> Any:
+            del env
+            self.calls += 1
+            return object()
+
+        def get_session_report_subscriber_generation(self, _sid: str) -> str | None:
+            return "gen-1"
+
+    ensure_calls = 0
+
+    async def _failing_ensure_once(
+        _sid: str,
+        _client: Any,
+        _env: Mapping[str, str],
+        _harness: str,
+        *,
+        expected_generation: str | None = None,
+    ) -> Any:
+        nonlocal ensure_calls
+        del expected_generation
+        ensure_calls += 1
+        raise httpx.ReadError("non-opted capability read failed")
+
+    manager = _SingleClientManager()
+    support = RunnerAcpReportSupport(
+        (_failing_ensure_once, RuntimeError, manager),
+        ({}, {}, lambda _sid, _ev: None),
+        ({}, {}, lambda *_a, **_kw: None, set()),
+        lambda: 5.0,
+    )
+    body: dict[str, Any] = {
+        "type": "message",
+        "role": "user",
+        "_omnigent_action_origin_token": "0" * 32,
+    }
+
+    stream_client, fatal_event = await support.stream(
+        manager, "sess_non_opted_read", "acp:demo", {}, body, None
+    )
+    assert fatal_event is None
+    assert manager.calls == 1
+
+    with pytest.raises(httpx.ReadError, match="non-opted capability read failed"):
+        await support.ensure_subscriber("sess_non_opted_read", stream_client, {}, "acp:demo")
+    assert manager.calls == 1
+    assert ensure_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["recover_after_early_exit", "persistent_early_exit", "live_model_switch_probe_error"],
+)
+async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaustion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """POST /v1/sessions retries opted pre-bind exits, maps exhaustion, and keeps probe 503."""
+    import shutil
+    import sys
+    import tempfile
+
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import (
+        HarnessProcessManager,
+        LiveModelSwitchProbeError,
+    )
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    _write_demo_acp_config(tmp_path, monkeypatch)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="oa_", dir="/tmp"))
+    manager = HarnessProcessManager(tmp_parent=sock_dir)
+    await manager.start()
+    spawn_calls = 0
+
+    async def _fake_spawn(runner_argv: list[str], effective_env: dict[str, str]) -> Any:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        if scenario == "persistent_early_exit" or spawn_calls == 1:
+            return await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(42)",
+            )
+        sock_idx = runner_argv.index("--socket") + 1
+        sock_path = runner_argv[sock_idx]
+        del effective_env
+        script = (
+            "import json, socket, sys\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sys.argv[1])\n"
+            "s.listen(16)\n"
+            "ok = json.dumps({'status': 'ok'}).encode()\n"
+            "while True:\n"
+            "    c, _ = s.accept()\n"
+            "    try:\n"
+            "        req = c.recv(4096).decode('utf-8', 'ignore')\n"
+            "        if not req:\n"
+            "            continue\n"
+            "        hdr = (f'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n'"
+            " f'Content-Length: {len(ok)}\\r\\nConnection: close\\r\\n\\r\\n').encode()\n"
+            "        c.sendall(hdr + ok)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    finally:\n"
+            "        c.close()\n"
+        )
+        return await asyncio.create_subprocess_exec(sys.executable, "-c", script, sock_path)
+
+    if scenario == "live_model_switch_probe_error":
+
+        async def _probe_fail(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal spawn_calls
+            spawn_calls += 1
+            raise LiveModelSwitchProbeError("probe failed during session init")
+
+        monkeypatch.setattr(manager, "get_client", _probe_fail)
+    else:
+        monkeypatch.setattr(manager, "_spawn_harness_process", _fake_spawn)
+
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=NullServerClient(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": f"sess_init_{scenario}",
+                    "agent_id": "agent-1",
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                    "_omnigent_acp_resume_session_id": "orig-acp-sid",
+                },
+            )
+        if scenario == "recover_after_early_exit":
+            assert resp.status_code == 201, resp.text
+            assert spawn_calls == 2
+        elif scenario == "persistent_early_exit":
+            assert resp.status_code == 503, resp.text
+            payload = resp.json()
+            assert payload["error"] == "acp_extension_session_lost", payload
+            assert spawn_calls == 3
+        else:
+            assert resp.status_code == 503, resp.text
+            payload = resp.json()
+            assert payload["error"] == "harness_spawn_failed", payload
+            assert spawn_calls == 1
+    finally:
+        await manager.shutdown()
+        shutil.rmtree(sock_dir, ignore_errors=True)

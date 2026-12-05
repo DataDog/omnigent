@@ -4692,6 +4692,9 @@ def create_runner_app(
                 session_id,
                 is_acp_harness and await _server_supports_acp_session_reporting(),
             )
+            _ie = await _acp_r.init_session(session_id, harness_name, spawn_env, body)
+            if _ie is not None:
+                return JSONResponse(status_code=503, content=_ie)
             harness_client = await process_manager.get_client(
                 session_id,
                 harness_name,
@@ -6151,10 +6154,7 @@ def create_runner_app(
         except RuntimeError:
             pass
 
-    _s1 = (_ensure_acp_report_subscriber_once, _AcpReportRecoveryPending, process_manager)
-    _s2 = (_acp_report_recovery_tasks, _acp_report_readiness_barriers, _publish_event)
-    _s3 = (_acp_session_report_subscribers, _acp_cfg, _on_proxy_stream_end, _desynced_sessions)
-    _acp_r = _acp.runner_report_support(_s1, _s2, _s3, lambda: _ACP_REPORT_RECOVERY_WAIT_SECONDS)
+    _acp_r = _acp.runner_report_support(locals(), lambda: _ACP_REPORT_RECOVERY_WAIT_SECONDS)
     _ensure_acp_report_subscriber = _acp_r.ensure_subscriber  # acp-ext: session-settings
 
     async def _cancel_active_turn(

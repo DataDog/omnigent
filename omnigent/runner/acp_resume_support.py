@@ -102,9 +102,17 @@ class RunnerAcpReportSupport:
         loop = asyncio.get_running_loop()
         if deadline is None:
             deadline = loop.time() + self._wait_seconds()
-        retry = _acp.SubscriberRetry(
-            process_manager, session_id, harness_name, spawn_env, deadline
+        opted = _acp._is_opted_acp_harness(self._acp_cfg, session_id, {}, harness_name)
+        retry = (
+            _acp.SubscriberRetry(process_manager, session_id, harness_name, spawn_env, deadline)
+            if opted
+            else None
         )
+
+        async def _reacquire() -> httpx.AsyncClient:
+            if retry is not None:
+                return await retry.get_client()
+            return await process_manager.get_client(session_id, harness_name, env=dict(spawn_env))
 
         while True:
             if loop.time() >= deadline:
@@ -139,7 +147,7 @@ class RunnerAcpReportSupport:
                     harness_name,
                     expected_generation=expected_generation,
                 )
-                result = await retry.run(coro)
+                result = await retry.run(coro) if retry is not None else await coro
             except self._recovery_pending_cls as pending:
                 pending_any: Any = pending
                 await _wait_for_recovery(
@@ -147,6 +155,8 @@ class RunnerAcpReportSupport:
                 )
                 continue
             except _acp.transient_client_errors() as exc:
+                if retry is None:
+                    raise
                 harness_client = await retry.retry(
                     exc, generation_before, expected_generation, harness_client
                 )
@@ -158,7 +168,7 @@ class RunnerAcpReportSupport:
                 if expected_generation is not None:
                     raise
                 if generation_after != generation_before:
-                    harness_client = await retry.get_client()
+                    harness_client = await _reacquire()
                     continue
                 raise
 
@@ -177,7 +187,7 @@ class RunnerAcpReportSupport:
             ):
                 return result
             if expected_generation is None and generation_after != generation_before:
-                harness_client = await retry.get_client()
+                harness_client = await _reacquire()
                 continue
             raise RuntimeError("ACP report subscriber did not become capability-ready")
 
@@ -199,6 +209,27 @@ class RunnerAcpReportSupport:
             harness_name,
             expected_generation=expected_generation,
         )
+
+    async def init_session(
+        self,
+        session_id: str,
+        harness_name: str,
+        spawn_env: Any,
+        body: Mapping[str, Any],
+    ) -> dict[str, str] | None:
+        """Run bounded opted ACP startup retry during POST /v1/sessions."""
+        if self._process_manager is None or not _acp._is_opted_acp_harness(
+            self._acp_cfg, session_id, body, harness_name
+        ):
+            return None
+        _, err = await self.prestream(
+            self._process_manager,
+            session_id,
+            harness_name,
+            spawn_env,
+            body,
+        )
+        return err
 
     async def prestream(
         self,
