@@ -1730,3 +1730,78 @@ async def test_release_keeps_is_holding_true_until_clear_background_activity_com
     finally:
         allow_clear_finish.set()
         await idle_mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_canceled_release_on_registry_lock_still_clears_and_preserves_reacquire(
+    tmp_path: Path,
+) -> None:
+    """Canceling release() on pm._registry_lock finishes clearing without dropping re-acquire."""
+    session_id = "conv_cancel_release"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_id] = _make_live_entry()[0]
+
+    clear_entered = asyncio.Event()
+    orig_clear = pm.clear_background_activity
+
+    async def _observing_clear(*args: Any, **kwargs: Any) -> bool:
+        clear_entered.set()
+        return await orig_clear(*args, **kwargs)
+
+    pm.clear_background_activity = _observing_clear  # type: ignore[method-assign]
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    try:
+        # 1. Cancel release() while it is blocked on the real pm._registry_lock.
+        assert await idle_mgr.on_negotiated(session_id) is True
+        assert pm.has_active_background_activity(session_id) is True
+
+        async with pm._registry_lock:
+            release_task = asyncio.create_task(idle_mgr.release(session_id))
+            await asyncio.wait_for(clear_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            assert idle_mgr.is_holding(session_id) is True
+            assert pm.has_active_background_activity(session_id) is True
+
+            release_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(release_task, timeout=2.0)
+
+            # Still blocked on _registry_lock, so both observers remain True.
+            assert idle_mgr.is_holding(session_id) is True
+            assert pm.has_active_background_activity(session_id) is True
+
+        # Releasing _registry_lock lets the shielded clear finish without a second release().
+        pending_releases = list(idle_mgr._release_tasks)
+        if pending_releases:
+            await asyncio.wait_for(asyncio.gather(*pending_releases), timeout=2.0)
+        assert pm.has_active_background_activity(session_id) is False
+        assert idle_mgr.is_holding(session_id) is False
+
+        # 2. A concurrent on_negotiated() while a cancelled release() awaits _registry_lock
+        #    must serialize after the old clear and keep its newly registered lease.
+        clear_entered.clear()
+        assert await idle_mgr.on_negotiated(session_id) is True
+        assert pm.has_active_background_activity(session_id) is True
+
+        async with pm._registry_lock:
+            release_task = asyncio.create_task(idle_mgr.release(session_id))
+            await asyncio.wait_for(clear_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+
+            release_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(release_task, timeout=2.0)
+
+            reacquire_task = asyncio.create_task(idle_mgr.on_negotiated(session_id))
+            await asyncio.sleep(0)
+            assert not reacquire_task.done()
+
+        assert await asyncio.wait_for(reacquire_task, timeout=2.0) is True
+        assert idle_mgr.is_holding(session_id) is True
+        assert pm.has_active_background_activity(session_id) is True
+    finally:
+        await idle_mgr.shutdown()
