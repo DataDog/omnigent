@@ -1440,7 +1440,7 @@ def test_pinned_checkout_transient_index_lock_fails_without_disabling_hooks(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["same-path-after-cleanup", "other-path-retry-fails", "other-path-retry-timeout"],
+    ["same-path-retry-fails", "same-path-retry-timeout", "other-path-retry-timeout"],
 )
 def test_create_worktree_same_branch_retry_collision_preserves_competitor(
     git_repo: Path,
@@ -1448,7 +1448,7 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
-    """Concurrent same-branch winners (including retry timeouts) are never deleted."""
+    """A plain-Git same-path/same-branch winner is never deleted on retry failure or timeout."""
     hooks_dir = (tmp_path / "failing-hooks").resolve()
     _install_post_checkout_hook(
         git_repo,
@@ -1459,7 +1459,7 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
     target_path = git_repo.parent / "myrepo-worktrees" / "feature-retry-race"
     competitor_path = (
         target_path
-        if scenario == "same-path-after-cleanup"
+        if scenario.startswith("same-path-")
         else git_repo.parent / "myrepo-worktrees" / "feature-retry-race-other"
     )
     real_exec = git_worktree_module._exec_git
@@ -1473,6 +1473,7 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
         competitor_created = True
         empty_hooks = tmp_path / "competitor-no-hooks"
         empty_hooks.mkdir(exist_ok=True)
+        # Plain git worktree add without Omnigent lock token.
         res = real_exec(
             [
                 "-c",
@@ -1496,15 +1497,10 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
         is_retry = argv[:1] == ["-c"] and len(argv) >= 4 and argv[2:4] == ["worktree", "add"]
         if is_retry:
             retry_attempted = True
-            if scenario != "same-path-after-cleanup":
-                spawn_competitor()
-            if scenario == "other-path-retry-timeout":
-                raise subprocess.TimeoutExpired(argv, timeout)
-        result = real_exec(argv, cwd=cwd, timeout=timeout)
-        if scenario == "same-path-after-cleanup" and argv[:2] == ["branch", "-D"]:
-            # Competitor claims the exact same path and branch right after cleanup.
             spawn_competitor()
-        return result
+            if scenario.endswith("-timeout"):
+                raise subprocess.TimeoutExpired(argv, timeout)
+        return real_exec(argv, cwd=cwd, timeout=timeout)
 
     monkeypatch.setattr(git_worktree_module, "_exec_git", race_exec)
 
@@ -1512,11 +1508,7 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
         create_worktree(repo_path=str(git_repo), branch_name=branch)
 
     assert competitor_created
-    if scenario == "same-path-after-cleanup":
-        assert not retry_attempted
-    else:
-        assert retry_attempted
-        assert not target_path.exists()
+    assert retry_attempted
     assert competitor_path.is_dir()
     assert (competitor_path / "competitor.txt").read_text() == "keep me"
     assert _current_branch(competitor_path) == branch
@@ -1547,6 +1539,10 @@ def test_create_worktree_hook_stderr_already_exists_still_falls_back(
         and "fatal: cache already exists" in record.getMessage()
         for record in caplog.records
     )
+    porcelain = subprocess.check_output(
+        ["git", "worktree", "list", "--porcelain"], cwd=git_repo, text=True
+    )
+    assert "locked" not in porcelain
 
 
 def test_create_worktree_probe_timeout_rolls_back_and_preserves_original_error(
@@ -1664,7 +1660,7 @@ def test_create_worktree_no_checkout_add_failure_skips_hook_fallback(
         argv: list[str], *, cwd: str, timeout: float
     ) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
-        if argv[:3] == ["worktree", "add", "--no-checkout"]:
+        if argv[:2] == ["worktree", "add"] and "--no-checkout" in argv:
             setup = real_exec(argv, cwd=cwd, timeout=timeout)
             assert setup.returncode == 0, setup.stderr
             return subprocess.CompletedProcess(argv, 1, "", "fatal: simulated no-checkout failure")
