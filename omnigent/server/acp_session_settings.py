@@ -685,3 +685,106 @@ def validate_observed_acp_model(
             f"Model {model_override!r} is not in this ACP session's advertised model options.",
             code=ErrorCode.INVALID_INPUT,
         )
+
+
+async def settle_opted_reconnect_idle_turn(
+    conv: Any,
+    response: Any,
+    conversation_store: ConversationStore,
+    store_slots: asyncio.Semaphore | None = None,
+) -> bool:
+    """Settle an orphaned mid-turn status when an opted ACP reconnect init returns idle.
+
+    Quick runner reconnects within the disconnect grace window skip offline
+    settlement, and opted ACP sessions suppress automatic recovery turns on
+    ``runner_connect`` so an unbound history-replay turn never runs before
+    authorized ``session/resume``. If the replacement runner reports ``idle``
+    while the server still shows the interrupted turn ``running``/``waiting``,
+    settle cache, ``active_response_id``, and storage to terminal ``failed``
+    (``runner_interrupted``) before the next authorized turn arrives.
+    """
+    try:
+        payload = response.json()
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if not isinstance(payload, Mapping) or payload.get("status") != "idle":
+        return False
+
+    from omnigent.server import session_live_state
+    from omnigent.server.routes._sessions.common import (
+        _session_active_response_cache,
+        _session_status_cache,
+    )
+    from omnigent.server.routes._sessions.helpers import (
+        _persist_session_status_error_labels,
+        _publish_status,
+    )
+    from omnigent.server.routes._sessions.orchestration import _MID_TURN_STATUSES
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.server.subagent_activity import record_subagent_activity
+
+    session_id = conv.id
+    initial_cached = _session_status_cache.get(session_id)
+    initial_turn_id = _session_active_response_cache.get(session_id)
+    if initial_cached is not None and initial_cached not in _MID_TURN_STATUSES:
+        return False
+
+    if store_slots is not None:
+        async with store_slots:
+            raw_settings = await _load_acp_session_settings(conversation_store, session_id)
+    else:
+        raw_settings = await _load_acp_session_settings(conversation_store, session_id)
+    settings = AcpSessionSettings.from_dict(raw_settings)
+    if settings is None or not settings.is_opted:
+        return False
+
+    if (
+        _session_status_cache.get(session_id) != initial_cached
+        or _session_active_response_cache.get(session_id) != initial_turn_id
+    ):
+        return False
+
+    if initial_cached is None:
+        if store_slots is not None:
+            async with store_slots:
+                fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        else:
+            fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if fresh is None or fresh.live_status not in _MID_TURN_STATUSES:
+            return False
+        if (
+            _session_status_cache.get(session_id) is not None
+            or _session_active_response_cache.get(session_id) != initial_turn_id
+        ):
+            return False
+
+    error = ErrorDetail(
+        code="runner_interrupted",
+        message="The runner reconnected while a turn was in flight, so the turn was interrupted.",
+    )
+    _publish_status(
+        session_id,
+        "failed",
+        error,
+        failure_origin="opted_acp_reconnect_idle",
+        persist_live_status=False,
+    )
+    if session_live_state.conversation_store() is conversation_store:
+        await session_live_state.persist_live_status_required(session_id, "failed")
+    else:
+        await asyncio.to_thread(conversation_store.set_session_live_status, session_id, "failed")
+
+    async def _persist_followups() -> None:
+        await record_subagent_activity(
+            session_id, "returned", conversation_store, turn_id=initial_turn_id, status="failed"
+        )
+        await _persist_session_status_error_labels(
+            session_id, error, conversation_store, owner_runner_id=conv.runner_id
+        )
+
+    if store_slots is not None:
+        async with store_slots:
+            await _persist_followups()
+    else:
+        await _persist_followups()
+    return True

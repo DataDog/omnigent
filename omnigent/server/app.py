@@ -86,6 +86,9 @@ from omnigent.server import (
     session_pull_requests,
     shutdown_state,
 )
+from omnigent.server.acp_session_settings import (  # acp-ext: session-settings
+    settle_opted_reconnect_idle_turn,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthPreparationMiddleware,
@@ -5176,6 +5179,9 @@ def create_app(
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
+                        await settle_opted_reconnect_idle_turn(  # acp-ext: session-settings
+                            conv, response, conversation_store, store_slots
+                        )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.

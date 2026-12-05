@@ -674,3 +674,146 @@ async def test_root_recovery_failure_is_quiet_only_after_tunnel_replacement(
             assert transport_warnings
         else:
             assert errors
+
+
+async def test_quick_reconnect_settles_running_opted_acp_session_when_init_returns_idle(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quick reconnect settles orphaned running opted-ACP turns when init returns idle."""
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import (
+        _session_active_response_cache,
+        session_stream,
+    )
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    first_ready, second_ready = asyncio.Event(), asyncio.Event()
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        await real_hook(hook, connection)
+        if not first_ready.is_set():
+            first_ready.set()
+        else:
+            second_ready.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    opted_idle = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+    store.set_session_live_status(opted_idle.id, "running")
+    sessions._session_status_cache[opted_idle.id] = "running"
+    _session_active_response_cache[opted_idle.id] = "resp_opted_interrupted"
+
+    opted_running = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+    store.set_session_live_status(opted_running.id, "running")
+    sessions._session_status_cache[opted_running.id] = "running"
+    _session_active_response_cache[opted_running.id] = "resp_opted_still_running"
+
+    control = store.create_conversation(agent_id=agent.id, runner_id=_RUNNER_ID)
+    store.set_session_live_status(control.id, "running")
+    sessions._session_status_cache[control.id] = "running"
+    _session_active_response_cache[control.id] = "resp_control_running"
+
+    init_bodies: dict[str, dict[str, Any]] = {}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            body = json.loads(request.content)
+            sid = body["session_id"]
+            init_bodies[sid] = body
+            status = "running" if sid == opted_running.id else "idle"
+            return httpx.Response(201, json={"id": sid, "status": status})
+        return httpx.Response(200, json={})
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, event: dict[str, Any]) -> None:
+        if sid == opted_idle.id:
+            published.append(event)
+        real_publish(sid, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+    first = None
+    second = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            first = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(first, registry, connection_id="first-conn")
+            await asyncio.wait_for(first_ready.wait(), budget(5))
+
+            # Simulate an active mid-turn state right before disconnect.
+            init_bodies.clear()
+            published.clear()
+            store.set_session_live_status(opted_idle.id, "running")
+            sessions._session_status_cache[opted_idle.id] = "running"
+            _session_active_response_cache[opted_idle.id] = "resp_opted_interrupted"
+
+            # Disconnect and immediately reconnect within the 5s grace window.
+            await first.send_input({"type": "websocket.disconnect", "code": 1006})
+            await first.wait(timeout=budget(5))
+            first = None
+
+            second = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(second, registry, connection_id="second-conn")
+            await asyncio.wait_for(second_ready.wait(), budget(5))
+
+        # Opted sessions suppress automatic recovery turns on runner_connect.
+        assert init_bodies[opted_idle.id]["session_init"]["suppress_recovery_turn"] is True
+        assert init_bodies[opted_idle.id]["_omnigent_acp_extensions"] == ["com.example/ext@1"]
+        assert init_bodies[control.id]["session_init"].get("suppress_recovery_turn") is False
+
+        # Opted session returning 201 idle settles out of running in cache & storage.
+        assert sessions._session_status_cache[opted_idle.id] == "failed"
+        assert _session_active_response_cache.get(opted_idle.id) is None
+        persisted = store.get_conversation(opted_idle.id)
+        assert persisted is not None
+        assert persisted.live_status == "failed"
+        assert persisted.labels.get("omnigent.last_task_error_code") == "runner_interrupted"
+
+        assert any(
+            ev.get("type") == "session.status"
+            and ev.get("status") == "failed"
+            and (ev.get("error") or {}).get("code") == "runner_interrupted"
+            for ev in published
+        )
+
+        # Opted session that actually reports running is not clobbered.
+        assert sessions._session_status_cache[opted_running.id] == "running"
+        assert _session_active_response_cache.get(opted_running.id) == "resp_opted_still_running"
+
+        # Non-opted control session is unaffected.
+        assert sessions._session_status_cache[control.id] == "running"
+        assert _session_active_response_cache.get(control.id) == "resp_control_running"
+    finally:
+        for comm in (first, second):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"runner-disconnect-grace-{_RUNNER_ID}"
+        ]
+        for task in grace:
+            task.cancel()
+        if grace:
+            await asyncio.gather(*grace, return_exceptions=True)
+        for sid in (opted_idle.id, opted_running.id, control.id):
+            sessions._session_status_cache.pop(sid, None)
+            _session_active_response_cache.pop(sid, None)
