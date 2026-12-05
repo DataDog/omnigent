@@ -1438,14 +1438,17 @@ def test_pinned_checkout_transient_index_lock_fails_without_disabling_hooks(
     assert not _branch_exists(git_repo, "feature/locked")
 
 
-@pytest.mark.parametrize("race_window", ["pre-retry", "during-retry"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["same-path-after-cleanup", "other-path-retry-fails", "other-path-retry-timeout"],
+)
 def test_create_worktree_same_branch_retry_collision_preserves_competitor(
     git_repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    race_window: str,
+    scenario: str,
 ) -> None:
-    """A concurrent same-branch/same-path winner before or during retry is never deleted."""
+    """Concurrent same-branch winners (including retry timeouts) are never deleted."""
     hooks_dir = (tmp_path / "failing-hooks").resolve()
     _install_post_checkout_hook(
         git_repo,
@@ -1454,8 +1457,14 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
     )
     branch = "feature/retry-race"
     target_path = git_repo.parent / "myrepo-worktrees" / "feature-retry-race"
+    competitor_path = (
+        target_path
+        if scenario == "same-path-after-cleanup"
+        else git_repo.parent / "myrepo-worktrees" / "feature-retry-race-other"
+    )
     real_exec = git_worktree_module._exec_git
     competitor_created = False
+    retry_attempted = False
 
     def spawn_competitor() -> None:
         nonlocal competitor_created
@@ -1472,40 +1481,72 @@ def test_create_worktree_same_branch_retry_collision_preserves_competitor(
                 "add",
                 "-b",
                 branch,
-                str(target_path),
+                str(competitor_path),
             ],
             cwd=str(git_repo),
             timeout=30.0,
         )
         assert res.returncode == 0, res.stderr
-        (target_path / "competitor.txt").write_text("keep me")
+        (competitor_path / "competitor.txt").write_text("keep me")
 
     def race_exec(
         argv: list[str], *, cwd: str, timeout: float
     ) -> subprocess.CompletedProcess[str]:
-        if (
-            race_window == "during-retry"
-            and argv[:1] == ["-c"]
-            and len(argv) >= 4
-            and argv[2:4] == ["worktree", "add"]
-        ):
-            spawn_competitor()
+        nonlocal retry_attempted
+        is_retry = argv[:1] == ["-c"] and len(argv) >= 4 and argv[2:4] == ["worktree", "add"]
+        if is_retry:
+            retry_attempted = True
+            if scenario != "same-path-after-cleanup":
+                spawn_competitor()
+            if scenario == "other-path-retry-timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
         result = real_exec(argv, cwd=cwd, timeout=timeout)
-        if race_window == "pre-retry" and argv[:2] == ["branch", "-D"]:
-            # Competitor wins right after pre-retry cleanup finishes.
+        if scenario == "same-path-after-cleanup" and argv[:2] == ["branch", "-D"]:
+            # Competitor claims the exact same path and branch right after cleanup.
             spawn_competitor()
         return result
 
     monkeypatch.setattr(git_worktree_module, "_exec_git", race_exec)
 
-    with pytest.raises(WorktreeError, match="git worktree add failed"):
+    with pytest.raises(WorktreeError):
         create_worktree(repo_path=str(git_repo), branch_name=branch)
 
     assert competitor_created
-    assert target_path.is_dir()
-    assert (target_path / "competitor.txt").read_text() == "keep me"
-    assert _current_branch(target_path) == branch
+    if scenario == "same-path-after-cleanup":
+        assert not retry_attempted
+    else:
+        assert retry_attempted
+        assert not target_path.exists()
+    assert competitor_path.is_dir()
+    assert (competitor_path / "competitor.txt").read_text() == "keep me"
+    assert _current_branch(competitor_path) == branch
     assert _branch_exists(git_repo, branch)
+
+
+def test_create_worktree_hook_stderr_already_exists_still_falls_back(
+    git_repo: Path,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A post-checkout hook printing ``fatal: cache already exists`` still falls back."""
+    hooks_dir = (tmp_path / "fatal-hook").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "fatal: cache already exists" >&2\nexit 1\n',
+    )
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.git_worktree"):
+        created = create_worktree(repo_path=str(git_repo), branch_name="feature/hook-fatal")
+
+    wt_path = Path(created.worktree_path)
+    assert (wt_path / "README.md").read_text() == "hi"
+    assert _current_branch(wt_path) == "feature/hook-fatal"
+    assert any(
+        "hooks disabled" in record.getMessage()
+        and "fatal: cache already exists" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_create_worktree_probe_timeout_rolls_back_and_preserves_original_error(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -503,17 +504,37 @@ def _is_registered_worktree_for_branch(
     return _matches()
 
 
-def _is_worktree_collision_error(stderr: str) -> bool:
-    """Return whether ``git worktree add`` reported a path or branch-in-use collision."""
-    return any(
-        line.startswith("fatal:")
-        and (
-            "already exists" in line
-            or "is already used by worktree" in line
-            or "is already checked out at" in line
-        )
-        for line in stderr.splitlines()
-    )
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` if ``path`` exists as a real directory."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _claim_worktree_directory(worktree_path: Path) -> tuple[int, int]:
+    """Atomically reserve ``worktree_path`` as an empty directory for this attempt."""
+    try:
+        worktree_path.mkdir(exist_ok=False)
+    except FileExistsError as exc:
+        raise WorktreeError(f"git worktree add failed: '{worktree_path}' already exists") from exc
+    identity = _directory_identity(worktree_path)
+    if identity is None:
+        raise WorktreeError(f"git worktree add failed: could not stat '{worktree_path}'")
+    return identity
+
+
+def _remove_empty_owned_dir(worktree_path: Path, owned_identity: tuple[int, int]) -> None:
+    """Remove ``worktree_path`` only if it is still this attempt's empty directory."""
+    if _directory_identity(worktree_path) != owned_identity:
+        return
+    try:
+        worktree_path.rmdir()
+    except OSError:
+        _logger.debug("Could not remove empty claimed directory %s", worktree_path, exc_info=True)
 
 
 def _cleanup_owned_worktree(
@@ -521,22 +542,27 @@ def _cleanup_owned_worktree(
     repo_root: str,
     worktree_path: Path,
     branch_name: str,
+    owned_identity: tuple[int, int],
     delete_branch: bool,
     deadline: float,
 ) -> None:
-    """Remove only a worktree owned by this attempt and optionally its newly created branch.
+    """Remove only the worktree owned by this attempt and optionally its newly created branch.
 
-    Uses bounded ``git worktree remove --force`` without repo-wide pruning or
-    unbounded filesystem deletes, and deletes ``branch_name`` only when
-    ``delete_branch`` is ``True``.
+    Verifies ``worktree_path`` still has ``owned_identity``. If registered in
+    porcelain for ``branch_name``, removes it via bounded ``git worktree remove --force``
+    and deletes ``branch_name`` only when ``delete_branch`` is ``True``. If never
+    registered, removes only the empty claimed directory via ``rmdir()``.
     """
 
     def bound(cap: float | None) -> float:
         return _rollback_timeout(deadline, cap)
 
+    if _directory_identity(worktree_path) != owned_identity:
+        return
     if not _is_registered_worktree_for_branch(
         repo_root, worktree_path, branch_name, timeout=bound(_GIT_TIMEOUT_S)
     ):
+        _remove_empty_owned_dir(worktree_path, owned_identity)
         return
     remove_result = _run_git(
         ["worktree", "remove", "--force", str(worktree_path)],
@@ -610,39 +636,40 @@ def _run_worktree_add_with_hook_fallback(
     terminal failure runs within ``deadline``.
     """
 
-    def _rollback_owned_state() -> None:
+    def _rollback_owned_state(identity: tuple[int, int]) -> None:
         _CREATE_DEADLINE.set((deadline, budget_s))
         try:
             _cleanup_owned_worktree(
                 repo_root=repo_root,
                 worktree_path=worktree_path,
                 branch_name=branch_name,
+                owned_identity=identity,
                 delete_branch=owns_new_branch,
                 deadline=deadline,
             )
         except WorktreeError:
             _logger.warning("Could not roll back worktree %s", worktree_path, exc_info=True)
 
+    owned_identity = _claim_worktree_directory(worktree_path)
     try:
         result = _run_git_within_budget(
             add_args, cwd=cwd, deadline=work_deadline, budget_s=budget_s
         )
     except WorktreeError:
-        _rollback_owned_state()
+        _rollback_owned_state(owned_identity)
         raise
     if result.returncode == 0:
         return
-    if _is_worktree_collision_error(result.stderr):
-        raise _git_error("git worktree add failed", result)
     if not allow_hook_fallback or time.monotonic() >= work_deadline:
-        if existing_branch or owns_new_branch:
-            _rollback_owned_state()
+        _rollback_owned_state(owned_identity)
         raise _git_error("git worktree add failed", result)
 
     try:
         owned_worktree = (
-            existing_branch or owns_new_branch
-        ) and _is_registered_worktree_for_branch(repo_root, worktree_path, branch_name)
+            _directory_identity(worktree_path) == owned_identity
+            and (existing_branch or owns_new_branch)
+            and _is_registered_worktree_for_branch(repo_root, worktree_path, branch_name)
+        )
         can_retry = (
             owned_worktree
             and _has_post_checkout_hook(repo_root, worktree_path=worktree_path)
@@ -652,14 +679,11 @@ def _run_worktree_add_with_hook_fallback(
             )
         )
     except (WorktreeError, subprocess.TimeoutExpired, OSError):
-        if existing_branch or owns_new_branch:
-            _rollback_owned_state()
+        _rollback_owned_state(owned_identity)
         raise _git_error("git worktree add failed", result) from None
 
-    if not owned_worktree:
-        raise _git_error("git worktree add failed", result)
     if not can_retry:
-        _rollback_owned_state()
+        _rollback_owned_state(owned_identity)
         raise _git_error("git worktree add failed", result)
 
     try:
@@ -667,21 +691,21 @@ def _run_worktree_add_with_hook_fallback(
             repo_root=repo_root,
             worktree_path=worktree_path,
             branch_name=branch_name,
+            owned_identity=owned_identity,
             delete_branch=owns_new_branch,
             deadline=work_deadline,
         )
     except WorktreeError:
-        _rollback_owned_state()
+        _rollback_owned_state(owned_identity)
         raise _git_error("git worktree add failed", result) from None
+    if time.monotonic() >= work_deadline:
+        raise _git_error("git worktree add failed", result)
 
     try:
-        competitor_claimed = worktree_path.exists() or (
-            owns_new_branch and _local_branch_exists(repo_root, branch_name)
-        )
-    except (WorktreeError, subprocess.TimeoutExpired, OSError):
+        retry_identity = _claim_worktree_directory(worktree_path)
+    except WorktreeError:
+        # Another request claimed worktree_path between cleanup and retry.
         raise _git_error("git worktree add failed", result) from None
-    if competitor_claimed or time.monotonic() >= work_deadline:
-        raise _git_error("git worktree add failed", result)
 
     with tempfile.TemporaryDirectory(prefix="omnigent-no-hooks-") as empty_hooks_dir:
         try:
@@ -692,7 +716,7 @@ def _run_worktree_add_with_hook_fallback(
                 budget_s=budget_s,
             )
         except WorktreeError:
-            _rollback_owned_state()
+            _rollback_owned_state(retry_identity)
             raise
 
     if retry.returncode == 0:
@@ -705,8 +729,7 @@ def _run_worktree_add_with_hook_fallback(
         )
         return
 
-    if not _is_worktree_collision_error(retry.stderr):
-        _rollback_owned_state()
+    _rollback_owned_state(retry_identity)
     raise _git_error("git worktree add failed", retry)
 
 
