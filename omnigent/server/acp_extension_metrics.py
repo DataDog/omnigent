@@ -11,13 +11,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from threading import Lock
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from cachetools import LRUCache
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.util.types import Attributes
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+if TYPE_CHECKING:
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
 
 _OTEL_METER_NAME = "omnigent.server.acp_extension"
 
@@ -122,18 +123,30 @@ class AcpExtensionMetricsRecorder:
         self._elicitation_opened: CounterInstrument = _NoopCounter()
         self._elicitation_resolved: CounterInstrument = _NoopCounter()
         self._elicitation_seen_lock = Lock()
-        self._seen_opened_elicitations: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
-            lambda: LRUCache(maxsize=_ELICITATION_DEDUP_MAXSIZE)
-        )
-        self._seen_resolved_elicitations: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
-            lambda: LRUCache(maxsize=_ELICITATION_DEDUP_MAXSIZE)
-        )
+        self._seen_opened_elicitations: WorkspaceScopedCache[str, bool] | None = None
+        self._seen_resolved_elicitations: WorkspaceScopedCache[str, bool] | None = None
+
+    def _get_seen_elicitations(
+        self,
+    ) -> tuple[WorkspaceScopedCache[str, bool], WorkspaceScopedCache[str, bool]]:
+        if self._seen_opened_elicitations is None or self._seen_resolved_elicitations is None:
+            from omnigent.db.workspace_cache import WorkspaceScopedCache
+
+            self._seen_opened_elicitations = WorkspaceScopedCache(
+                lambda: LRUCache(maxsize=_ELICITATION_DEDUP_MAXSIZE)
+            )
+            self._seen_resolved_elicitations = WorkspaceScopedCache(
+                lambda: LRUCache(maxsize=_ELICITATION_DEDUP_MAXSIZE)
+            )
+        return self._seen_opened_elicitations, self._seen_resolved_elicitations
 
     def clear_dedup_state(self) -> None:
         """Clear bounded seen-elicitation dedup caches (for tests)."""
         with self._elicitation_seen_lock:
-            self._seen_opened_elicitations.clear()
-            self._seen_resolved_elicitations.clear()
+            if self._seen_opened_elicitations is not None:
+                self._seen_opened_elicitations.clear()
+            if self._seen_resolved_elicitations is not None:
+                self._seen_resolved_elicitations.clear()
 
     def _ensure_instruments(self) -> None:
         if self._initialized:
@@ -255,9 +268,10 @@ class AcpExtensionMetricsRecorder:
         ):
             return
         with self._elicitation_seen_lock:
-            if elicitation_id in self._seen_opened_elicitations:
+            seen_opened, _ = self._get_seen_elicitations()
+            if elicitation_id in seen_opened:
                 return
-            self._seen_opened_elicitations[elicitation_id] = True
+            seen_opened[elicitation_id] = True
         self._ensure_instruments()
         self._safe_add(self._elicitation_opened, 1)
 
@@ -268,9 +282,10 @@ class AcpExtensionMetricsRecorder:
         ):
             return
         with self._elicitation_seen_lock:
-            if elicitation_id in self._seen_resolved_elicitations:
+            _, seen_resolved = self._get_seen_elicitations()
+            if elicitation_id in seen_resolved:
                 return
-            self._seen_resolved_elicitations[elicitation_id] = True
+            seen_resolved[elicitation_id] = True
         raw_outcome = event.get("reason") if isinstance(event, Mapping) else None
         if not isinstance(raw_outcome, str) or not raw_outcome:
             raw_outcome = event.get("action") if isinstance(event, Mapping) else None
