@@ -1606,10 +1606,6 @@ class SessionGitOptions(BaseModel):
     base_branch: str | None = None
     existing_worktree: bool = False
     existing_branch: bool = False
-    creation_env: dict[str, str] | None = Field(
-        default=None,
-        description="Allowlisted env for git worktree add (HUSKY='0' only); create mode only.",
-    )
 
     @model_validator(mode="after")
     def _check_existing_worktree(self) -> SessionGitOptions:

@@ -12890,7 +12890,6 @@ async def _create_session_from_existing_agent(
             agent=agent,
             agent_cache=agent_cache,
             request=request,
-            git=body.git,
         )
 
     from omnigent.server.routes._session_harness_readiness import (

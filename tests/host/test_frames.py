@@ -2130,55 +2130,6 @@ def test_create_worktree_frame_timeout_rejects_unusable_values(raw_timeout: str)
         decode_host_frame(encoded.replace('"timeout_s": null', f'"timeout_s": {raw_timeout}'))
 
 
-def test_create_worktree_frame_creation_env_round_trip_and_wire_omission() -> None:
-    """creation_env round-trips when set, omits empty/unset on wire, and is advertised."""
-    import json
-
-    from omnigent.host.frames import CAP_WORKTREE_CREATION_ENV, HOST_CAPABILITIES
-
-    assert CAP_WORKTREE_CREATION_ENV in HOST_CAPABILITIES
-
-    with_env = HostCreateWorktreeFrame(
-        request_id="req_wt_env_1",
-        repo_path="/repo",
-        branch_name="feature/husky",
-        creation_env={"HUSKY": "0"},
-    )
-    encoded = encode_host_frame(with_env)
-    assert json.loads(encoded)["creation_env"] == {"HUSKY": "0"}
-    decoded = decode_host_frame(encoded)
-    assert isinstance(decoded, HostCreateWorktreeFrame)
-    assert decoded == with_env
-
-    for empty_value in (None, {}):
-        without_env = HostCreateWorktreeFrame(
-            request_id="req_wt_env_2",
-            repo_path="/repo",
-            branch_name="feature/plain",
-            creation_env=empty_value,
-        )
-        raw = json.loads(encode_host_frame(without_env))
-        assert "creation_env" not in raw
-        decoded_empty = decode_host_frame(json.dumps(raw))
-        assert isinstance(decoded_empty, HostCreateWorktreeFrame)
-        assert decoded_empty.creation_env is None
-
-
-@pytest.mark.parametrize(
-    "bad_value",
-    ['"HUSKY=0"', "123", '["HUSKY"]', '{"HUSKY": 0}', '{"HUSKY": null}'],
-    ids=["string", "int", "list", "non-str-int-val", "non-str-null-val"],
-)
-def test_create_worktree_frame_creation_env_rejects_malformed_types(bad_value: str) -> None:
-    """Non-object or non-string creation_env values fail frame decoding."""
-    encoded = encode_host_frame(
-        HostCreateWorktreeFrame(request_id="req_wt_env_bad", repo_path="/repo", branch_name="wip")
-    )
-    tampered = encoded[:-1] + f', "creation_env": {bad_value}}}'
-    with pytest.raises(ValueError, match="creation_env"):
-        decode_host_frame(tampered)
-
-
 def test_create_worktree_result_frame_round_trip() -> None:
     """Verify HostCreateWorktreeResultFrame survives encode → decode.
 

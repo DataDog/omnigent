@@ -13,11 +13,9 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 
 _logger = logging.getLogger(__name__)
 
@@ -47,15 +45,6 @@ _MAX_DIR_COLLISION_SUFFIX: int = 50
 # (``..``, leading ``-``/``.``, ``/`` edges, ``.lock``, ``@{`` are
 # checked separately.)
 _INVALID_BRANCH_CHARS = re.compile(r"[\x00-\x20~^:?*\[\\\x7f]")
-
-
-# Strict allowlist of environment variables callers may pass to
-# ``git worktree add`` (and its pinned checkout). Only ``HUSKY="0"`` is
-# permitted so fresh worktree creation can bypass repository post-checkout
-# hooks until post-create setup runs.
-WORKTREE_CREATION_ENV_ALLOWLIST: Mapping[str, frozenset[str]] = MappingProxyType(
-    {"HUSKY": frozenset({"0"})}
-)
 
 
 class WorktreeError(Exception):
@@ -112,92 +101,6 @@ def validate_branch_name(name: str) -> None:
         raise WorktreeError(f"branch name path components must not start with '.': {name!r}")
 
 
-def validate_creation_env(creation_env: Mapping[str, str] | None) -> dict[str, str] | None:
-    """Validate and copy an allowlisted worktree creation environment map.
-
-    :param creation_env: Optional caller-supplied environment overrides for
-        ``git worktree add`` (and its pinned checkout).
-    :returns: A defensive copy of the validated mapping, or ``None`` when
-        ``creation_env`` is ``None`` or empty.
-    :raises WorktreeError: If any key or value is not a string or falls outside
-        :data:`WORKTREE_CREATION_ENV_ALLOWLIST`.
-    """
-    if creation_env is None:
-        return None
-    if not isinstance(creation_env, Mapping):
-        raise WorktreeError("creation_env must be a mapping of string keys to string values")
-    if not creation_env:
-        return None
-    normalized: dict[str, str] = {}
-    for key, value in creation_env.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise WorktreeError("creation_env keys and values must be strings")
-        allowed_values = WORKTREE_CREATION_ENV_ALLOWLIST.get(key)
-        if allowed_values is None:
-            allowed_keys = ", ".join(sorted(WORKTREE_CREATION_ENV_ALLOWLIST))
-            key_label = f" {key!r}" if len(key) <= 64 else ""
-            raise WorktreeError(
-                f"creation_env key{key_label} is not allowed; permitted keys: {allowed_keys}"
-            )
-        if value not in allowed_values:
-            allowed_vals = ", ".join(repr(item) for item in sorted(allowed_values))
-            raise WorktreeError(
-                f"creation_env value is not allowed for {key!r}; permitted values: {allowed_vals}"
-            )
-        normalized[key] = value
-    return normalized
-
-
-def validate_worktree_options(
-    branch_name: str,
-    existing_worktree: bool = False,
-    creation_env: Mapping[str, str] | None = None,
-) -> dict[str, str] | None:
-    """Validate branch name, bind-mode restriction, and allowlisted ``creation_env``.
-
-    :param branch_name: Proposed branch name.
-    :param existing_worktree: Whether the request binds an existing worktree.
-    :param creation_env: Caller-supplied ``creation_env`` mapping, if any.
-    :returns: Validated defensive copy, or ``None`` when omitted or empty.
-    :raises WorktreeError: On invalid branch name, ``creation_env`` with
-        ``existing_worktree=True``, or disallowed ``creation_env`` entries
-        (never echoing rejected values).
-    """
-    validate_branch_name(branch_name)
-    if existing_worktree and creation_env is not None:
-        raise WorktreeError("creation_env cannot be set when existing_worktree is true")
-    return validate_creation_env(creation_env)
-
-
-def encode_creation_env_field(
-    creation_env: Mapping[str, str] | None,
-) -> dict[str, dict[str, str]]:
-    """Return optional ``creation_env`` wire payload, omitting it when unset or empty."""
-    if not creation_env:
-        return {}
-    return {"creation_env": dict(creation_env)}
-
-
-def decode_creation_env_field(msg: Mapping[str, object]) -> dict[str, str] | None:
-    """Decode optional ``creation_env`` from a host frame payload.
-
-    :param msg: Raw JSON frame mapping.
-    :returns: Validated string-to-string dict, or ``None`` when absent/null/empty.
-    :raises ValueError: If ``creation_env`` is not a JSON object of strings.
-    """
-    raw = msg.get("creation_env")
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError("host frame field 'creation_env' must be an object or null")
-    parsed: dict[str, str] = {}
-    for key, value in raw.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise ValueError("host frame field 'creation_env' keys and values must be strings")
-        parsed[key] = value
-    return parsed or None
-
-
 def _sanitize_dirname(branch_name: str) -> str:
     """Derive a single-segment directory name from a branch name.
 
@@ -209,20 +112,12 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
-def _exec_git(
-    args: list[str],
-    *,
-    cwd: str,
-    timeout: float,
-    extra_env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
+def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
     """Spawn one git command, killing it after ``timeout`` seconds.
 
     :param args: Git argv *after* ``git``, e.g. ``["rev-parse", "--show-toplevel"]``.
     :param cwd: Working directory to run git in.
     :param timeout: Seconds to allow before killing git.
-    :param extra_env: Optional allowlisted environment overrides applied before
-        fixed safety keys (``LC_ALL``, ``GIT_TERMINAL_PROMPT``).
     :returns: The completed process with captured text stdout/stderr.
     :raises FileNotFoundError: If git is not installed.
     :raises subprocess.TimeoutExpired: If the command exceeds ``timeout``.
@@ -232,7 +127,7 @@ def _exec_git(
         cwd=cwd,
         # Keep failure diagnostics stable for repository classification, and
         # fail a credential prompt at once instead of holding the create budget.
-        env={**os.environ, **(extra_env or {}), "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"},
+        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -246,7 +141,6 @@ def _run_git(
     *,
     cwd: str,
     timeout: float | None = None,
-    extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command, returning the completed process.
 
@@ -260,8 +154,6 @@ def _run_git(
         ``"/Users/alice/myrepo"``.
     :param timeout: Seconds to allow before killing git. Defaults to
         :data:`_GIT_TIMEOUT_S`.
-    :param extra_env: Optional allowlisted environment overrides for the
-        subprocess.
     :returns: The completed process with captured text stdout/stderr.
     :raises WorktreeError: If git is not installed, the command
         exceeds ``timeout``, or the create's deadline passes.
@@ -274,9 +166,7 @@ def _run_git(
         if remaining < bound:
             bound, cut_by_deadline = remaining, True
     try:
-        if extra_env is None:
-            return _exec_git(args, cwd=cwd, timeout=bound)
-        return _exec_git(args, cwd=cwd, timeout=bound, extra_env=extra_env)
+        return _exec_git(args, cwd=cwd, timeout=bound)
     except FileNotFoundError as exc:
         raise WorktreeError("git is not installed on the host") from exc
     except subprocess.TimeoutExpired as exc:
@@ -288,12 +178,7 @@ def _run_git(
 
 
 def _run_git_within_budget(
-    args: list[str],
-    *,
-    cwd: str,
-    deadline: float,
-    budget_s: float,
-    extra_env: Mapping[str, str] | None = None,
+    args: list[str], *, cwd: str, deadline: float, budget_s: float
 ) -> subprocess.CompletedProcess[str]:
     """Run a size-scaling git command with what is left of a create budget.
 
@@ -301,19 +186,12 @@ def _run_git_within_budget(
     :param cwd: Working directory to run git in.
     :param deadline: :func:`time.monotonic` value at which the budget ends.
     :param budget_s: The whole budget, named in the timeout error.
-    :param extra_env: Optional allowlisted environment overrides for the
-        subprocess.
     :returns: The completed process with captured text stdout/stderr.
     :raises WorktreeError: If git is not installed, or the budget runs out
         before or during the command.
     """
     try:
-        return _run_git(
-            args,
-            cwd=cwd,
-            timeout=_time_left(deadline, budget_s),
-            extra_env=extra_env,
-        )
+        return _run_git(args, cwd=cwd, timeout=_time_left(deadline, budget_s))
     except WorktreeError as exc:
         if isinstance(exc.__cause__, subprocess.TimeoutExpired):
             raise WorktreeError(f"worktree creation timed out after {budget_s:.0f}s") from exc
@@ -636,7 +514,6 @@ def create_worktree(
     base_branch: str | None = None,
     existing_branch: bool = False,
     timeout_s: float | None = None,
-    creation_env: Mapping[str, str] | None = None,
 ) -> CreatedWorktree:
     """Create a git worktree with a new — or existing — branch checked out.
 
@@ -683,7 +560,6 @@ def create_worktree(
             existing_branch=existing_branch,
             deadline=deadline,
             budget_s=budget_s,
-            creation_env=creation_env,
         )
     finally:
         _CREATE_DEADLINE.reset(token)
@@ -697,7 +573,6 @@ def _create_worktree(
     existing_branch: bool,
     deadline: float,
     budget_s: float,
-    creation_env: Mapping[str, str] | None = None,
 ) -> CreatedWorktree:
     """Do :func:`create_worktree`'s work against its deadline.
 
@@ -705,7 +580,6 @@ def _create_worktree(
     :param budget_s: The whole budget, named in a timeout error.
     """
     validate_branch_name(branch_name)
-    validated_env = validate_creation_env(creation_env)
     if existing_branch and base_branch is not None:
         raise WorktreeError("base_branch cannot be set when checking out an existing branch")
     # Always create the worktree off the MAIN work tree, even when
@@ -791,11 +665,7 @@ def _create_worktree(
             add_args += ["--end-of-options", base_branch]
     # Resolve HEAD in the selected checkout; placement still uses the main repository.
     result = _run_git_within_budget(
-        add_args,
-        cwd=repo_path,
-        deadline=work_deadline,
-        budget_s=budget_s,
-        extra_env=validated_env,
+        add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
     )
     if result.returncode != 0:
         raise _git_error("git worktree add failed", result)
@@ -816,7 +686,6 @@ def _create_worktree(
                     cwd=str(worktree_path),
                     deadline=work_deadline,
                     budget_s=budget_s,
-                    extra_env=validated_env,
                 )
                 if checkout.returncode != 0:
                     raise _git_error("could not check out validated worktree revision", checkout)

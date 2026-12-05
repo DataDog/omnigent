@@ -814,23 +814,6 @@ def test_session_git_existing_worktree_with_host_id_ok() -> None:
     assert req.git.branch_name == "feature/x"
 
 
-def test_session_git_creation_env_validation() -> None:
-    """SessionGitOptions accepts string-to-string creation_env and rejects non-string types."""
-    from omnigent.server.schemas import SessionGitOptions
-
-    ok = SessionGitOptions(branch_name="feature/x", creation_env={"HUSKY": "0"})
-    assert ok.creation_env == {"HUSKY": "0"}
-
-    ok_existing_branch = SessionGitOptions(
-        branch_name="feature/x", existing_branch=True, creation_env={"HUSKY": "0"}
-    )
-    assert ok_existing_branch.creation_env == {"HUSKY": "0"}
-
-    for bad_env in ({"HUSKY": 0}, {"HUSKY": True}, ["HUSKY=0"]):
-        with pytest.raises(ValidationError):
-            SessionGitOptions(branch_name="feature/x", creation_env=bad_env)  # type: ignore[arg-type]
-
-
 def test_session_create_host_type_defaults_external() -> None:
     """
     ``host_type`` defaults to ``"external"`` — the pre-existing
