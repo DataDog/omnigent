@@ -1093,10 +1093,145 @@ async def test_opted_reconnect_superseded_tunnel_settles_only_interrupted_respon
         _session_active_response_cache.pop(opted.id, None)
 
 
-async def test_disconnected_opted_turns_scoped_to_runner_and_cleaned_after_grace(
+async def test_opted_reconnect_obsolete_tunnel_cannot_fail_newer_running_turn(
     app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Disconnect capture keeps only the runner's own opted turns and cleans up after grace."""
+    """An obsolete tunnel B paused at settings read cannot fail a turn tunnel C reports running."""
+    from omnigent.runtime import session_stream
+    from omnigent.server import acp_session_settings
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, event: dict[str, Any]) -> None:
+        if sid == opted.id:
+            published.append(event)
+        real_publish(sid, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    a_ready, b_done, c_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    b_settings_paused, release_b = asyncio.Event(), asyncio.Event()
+    init_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal init_count
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            sid = json.loads(request.content)["session_id"]
+            init_count += 1
+            # Tunnel A=1 (idle), Tunnel B=2 (idle -> triggers settle), Tunnel C=3 (running).
+            status = "running" if init_count >= 3 else "idle"
+            return httpx.Response(201, json={"id": sid, "status": status})
+        return httpx.Response(200, json={})
+
+    real_load = acp_session_settings._load_acp_session_settings
+    paused_once = False
+
+    async def gating_load(conversation_store: Any, session_id: str) -> Any:
+        nonlocal paused_once
+        result = await real_load(conversation_store, session_id)
+        if session_id == opted.id and not paused_once and init_count == 2:
+            paused_once = True
+            b_settings_paused.set()
+            await release_b.wait()
+        return result
+
+    monkeypatch.setattr(acp_session_settings, "_load_acp_session_settings", gating_load)
+    real_settle = acp_session_settings.settle_opted_reconnect
+    detached_b_settle: list[asyncio.Task[bool]] = []
+
+    async def spy_settle(*args: Any, **kwargs: Any) -> bool:
+        # Run tunnel B's settle in a shielded task so it is not cancelled when
+        # tunnel C supersedes B, exercising the post-await current-tunnel guard.
+        if init_count == 2 and not detached_b_settle:
+            task = asyncio.create_task(real_settle(*args, **kwargs))
+            detached_b_settle.append(task)
+            return await asyncio.shield(task)
+        return await real_settle(*args, **kwargs)
+
+    monkeypatch.setattr(acp_session_settings, "settle_opted_reconnect", spy_settle)
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        cid = connection.hello.connection_id
+        try:
+            await real_hook(hook, connection)
+        finally:
+            if cid == "tunnel-a":
+                a_ready.set()
+            elif cid == "tunnel-b":
+                b_done.set()
+            elif cid == "tunnel-c":
+                c_done.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+    tunnel_a = tunnel_b = tunnel_c = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            tunnel_a = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_a, registry, connection_id="tunnel-a")
+            await asyncio.wait_for(a_ready.wait(), budget(5))
+
+            published.clear()
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_active"
+
+            # Tunnel B supersedes A, gets 201 idle, and pauses inside settings read.
+            tunnel_b = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_b, registry, connection_id="tunnel-b")
+            await asyncio.wait_for(b_settings_paused.wait(), budget(5))
+
+            # Tunnel C supersedes B while B is paused, and reports the session running.
+            tunnel_c = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_c, registry, connection_id="tunnel-c")
+            await asyncio.wait_for(c_done.wait(), budget(5))
+
+            # Release obsolete tunnel B and confirm its uncancelled settle returns False.
+            release_b.set()
+            assert len(detached_b_settle) == 1
+            assert await asyncio.wait_for(detached_b_settle[0], budget(5)) is False
+            await asyncio.wait_for(b_done.wait(), budget(5))
+
+        persisted = store.get_conversation(opted.id)
+        assert persisted is not None
+        assert sessions._session_status_cache[opted.id] == "running"
+        assert _session_active_response_cache.get(opted.id) == "resp_active"
+        assert persisted.live_status == "running"
+        assert persisted.labels.get("omnigent.last_task_error_code") is None
+        assert not any(
+            ev.get("type") == "session.status" and ev.get("status") == "failed" for ev in published
+        )
+    finally:
+        release_b.set()
+        for comm in (tunnel_a, tunnel_b, tunnel_c):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_disconnected_turns_avoid_event_loop_sql_and_clean_up_after_grace(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tunnel register/deregister perform zero event-loop SQL; grace and reconnect clean up."""
     from omnigent.server.acp_session_settings import (
         AcpSessionSettings,
         _disconnected_opted_turns,
@@ -1119,6 +1254,34 @@ async def test_disconnected_opted_turns_scoped_to_runner_and_cleaned_after_grace
 
     monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
 
+    loop_tid = threading.get_ident()
+    sync_sql_calls: list[str] = []
+    real_get_convs = store.get_conversations
+    real_get_settings = store.get_acp_session_settings
+
+    def spy_get_convs(*args: Any, **kwargs: Any) -> Any:
+        if threading.get_ident() == loop_tid:
+            sync_sql_calls.append("get_conversations")
+        return real_get_convs(*args, **kwargs)
+
+    def spy_get_settings(*args: Any, **kwargs: Any) -> Any:
+        if threading.get_ident() == loop_tid:
+            sync_sql_calls.append("get_acp_session_settings")
+        return real_get_settings(*args, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversations", spy_get_convs)
+    monkeypatch.setattr(store, "get_acp_session_settings", spy_get_settings)
+
+    second_ready = asyncio.Event()
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        await real_hook(hook, connection)
+        if connection.hello.connection_id == "nosql-conn-2":
+            second_ready.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+
     async def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(201, json={"id": "x", "status": "idle"})
 
@@ -1129,39 +1292,35 @@ async def test_disconnected_opted_turns_scoped_to_runner_and_cleaned_after_grace
             transport=httpx.MockTransport(respond), base_url="http://runner"
         ) as client:
             app.state.runner_router._clients[_RUNNER_ID] = client
-
-            # Part 1: runner disconnects with only non-opted + another runner's opted turns active.
-            monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+            monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0.05)
             sessions._session_status_cache[non_opted_this.id] = "running"
             _session_active_response_cache[non_opted_this.id] = "resp_non_opted"
             sessions._session_status_cache[opted_other.id] = "running"
             _session_active_response_cache[opted_other.id] = "resp_other_opted"
-
-            first = await _connect_route(app, _TUNNEL_PATH)
-            await _send_hello(first, registry, connection_id="scope-conn-1")
-            await first.send_input({"type": "websocket.disconnect", "code": 1006})
-            await first.wait(timeout=budget(5))
-            first = None
-
-            assert _disconnected_opted_turns.get(_RUNNER_ID) is None
-
-            # Part 2: runner disconnects with its own opted turn active; only that session is
-            # captured, and the bucket is cleared once disconnect-grace reconciliation completes.
-            monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0.05)
-            store.set_session_live_status(opted_this.id, "running")
             sessions._session_status_cache[opted_this.id] = "running"
             _session_active_response_cache[opted_this.id] = "resp_this_opted"
 
+            # Supersession register() must perform zero synchronous SQL on the event loop.
+            first = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(first, registry, connection_id="nosql-conn-1")
             second = await _connect_route(app, _TUNNEL_PATH)
-            await _send_hello(second, registry, connection_id="scope-conn-2")
+            await _send_hello(second, registry, connection_id="nosql-conn-2")
+            await asyncio.wait_for(second_ready.wait(), budget(5))
+            assert sync_sql_calls == []
+            # Reconnect settled only opted_this; non-opted & other-runner turns stayed intact.
+            assert sessions._session_status_cache[opted_this.id] == "failed"
+            assert sessions._session_status_cache[non_opted_this.id] == "running"
+            assert sessions._session_status_cache[opted_other.id] == "running"
+            assert _disconnected_opted_turns.get(_RUNNER_ID) is None
+
+            # Deregister must also avoid event-loop SQL and clean up after grace.
+            await first.send_input({"type": "websocket.disconnect", "code": 4000})
+            await first.wait(timeout=budget(5))
+            first = None
             await second.send_input({"type": "websocket.disconnect", "code": 1006})
             await second.wait(timeout=budget(5))
             second = None
-
-            bucket = _disconnected_opted_turns.get(_RUNNER_ID)
-            assert bucket is not None
-            assert list(bucket.entries) == [opted_this.id]
-            assert bucket.entries[opted_this.id].active_response_id == "resp_this_opted"
+            assert sync_sql_calls == []
 
             grace = [
                 task

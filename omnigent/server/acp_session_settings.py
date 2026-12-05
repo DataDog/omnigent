@@ -756,15 +756,12 @@ def _prune_expired_disconnected_turns(now: float) -> None:
         _disconnected_opted_turns.pop(rid, None)
 
 
-def record_disconnected_turns(
-    runner_id: str,
-    conversation_store: ConversationStore,
-) -> None:
-    """Capture mid-turn opted ACP response IDs bound to *runner_id*.
+def record_disconnected_turns(runner_id: str) -> None:
+    """Capture in-memory mid-turn response IDs synchronously without DB I/O.
 
-    Called synchronously at the tunnel disconnect or supersession boundary
-    before a replacement tunnel can accept work, scoped strictly to opted ACP
-    sessions bound to *runner_id*.
+    Called on the event loop at tunnel disconnect or supersession before a
+    replacement tunnel can accept work; opted-session and runner ownership
+    checks run off-loop inside :func:`settle_opted_reconnect`.
     """
     now = time.monotonic()
     _prune_expired_disconnected_turns(now)
@@ -782,31 +779,9 @@ def record_disconnected_turns(
         for sid, status in list(_session_status_cache.items())
         if status in _MID_TURN_STATUSES
     }
-    if not active_mid_turn:
-        _disconnected_opted_turns.pop(runner_id, None)
-        return
-    try:
-        convs = conversation_store.get_conversations(list(active_mid_turn))
-        scoped: dict[str, OptedReconnectSnapshot] = {}
-        for sid, snap in active_mid_turn.items():
-            conv = convs.get(sid)
-            if conv is None or conv.runner_id != runner_id:
-                continue
-            settings = AcpSessionSettings.from_dict(
-                conversation_store.get_acp_session_settings(sid)
-            )
-            if settings is not None and settings.is_opted:
-                scoped[sid] = snap
-    except Exception:
-        _logger.warning(
-            "Failed to scope disconnected opted ACP turns for runner %s",
-            runner_id,
-            exc_info=True,
-        )
-        return
-    if scoped:
+    if active_mid_turn:
         _disconnected_opted_turns[runner_id] = _DisconnectedTurnBucket(
-            entries=scoped,
+            entries=active_mid_turn,
             captured_at=now,
         )
     else:
@@ -835,11 +810,8 @@ def finish_opted_reconnect(runner_id: str, connection: Any) -> None:
         _disconnected_opted_turns.pop(runner_id, None)
 
 
-def track_opted_tunnels(
-    tunnel_registry: Any,
-    conversation_store: ConversationStore,
-) -> None:
-    """Capture opted mid-turn state synchronously on tunnel disconnect and supersession."""
+def track_opted_tunnels(tunnel_registry: Any) -> None:
+    """Capture mid-turn state synchronously on tunnel disconnect and supersession."""
     orig_register = tunnel_registry.register
     orig_deregister = tunnel_registry.deregister
 
@@ -852,7 +824,7 @@ def track_opted_tunnels(
     ) -> Any:
         replacing = tunnel_registry.get(runner_id) is not None
         if replacing:
-            record_disconnected_turns(runner_id, conversation_store)
+            record_disconnected_turns(runner_id)
         session = orig_register(runner_id, ws, hello, owner=owner)
         bucket = _disconnected_opted_turns.get(runner_id)
         if bucket is not None:
@@ -867,15 +839,24 @@ def track_opted_tunnels(
     ) -> Any:
         removed = orig_deregister(runner_id, session, retire=retire)
         if removed is not None:
-            record_disconnected_turns(runner_id, conversation_store)
+            record_disconnected_turns(runner_id)
         return removed
 
     tunnel_registry.register = tracked_register
     tunnel_registry.deregister = tracked_deregister
 
 
+def _is_current_connection(tunnel_registry: Any, runner_id: str | None, connection: Any) -> bool:
+    if tunnel_registry is None or connection is None or not runner_id:
+        return True
+    return tunnel_registry.get(runner_id) is connection
+
+
 def _pop_disconnected_turn(
-    runner_id: str | None, session_id: str
+    runner_id: str | None,
+    session_id: str,
+    *,
+    expected_generation: int | None = None,
 ) -> OptedReconnectSnapshot | None:
     if not runner_id:
         return None
@@ -883,6 +864,12 @@ def _pop_disconnected_turn(
     _prune_expired_disconnected_turns(now)
     bucket = _disconnected_opted_turns.get(runner_id)
     if bucket is None:
+        return None
+    if (
+        expected_generation is not None
+        and bucket.owner_generation is not None
+        and bucket.owner_generation != expected_generation
+    ):
         return None
     snap = bucket.entries.pop(session_id, None)
     if not bucket.entries:
@@ -895,16 +882,25 @@ async def settle_opted_reconnect(
     response: Any,
     conversation_store: ConversationStore,
     store_slots: asyncio.Semaphore | None = None,
+    connection: Any = None,
+    tunnel_registry: Any = None,
 ) -> bool:
     """Settle an orphaned mid-turn status when an opted ACP reconnect init returns idle.
 
     Matches the exact interrupted response ID recorded at runner disconnect
     (or a cold-cache orphaned DB row when no in-memory turn exists yet), so
     a cached ``201 idle`` settles the interrupted turn when no new turn ran
-    while never failing a newer authorized turn.
+    while never failing a newer authorized turn or a newer tunnel generation.
     """
     session_id = conv.id
-    prior_turn = _pop_disconnected_turn(getattr(conv, "runner_id", None), session_id)
+    runner_id = getattr(conv, "runner_id", None)
+    if not _is_current_connection(tunnel_registry, runner_id, connection):
+        return False
+    prior_turn = _pop_disconnected_turn(
+        runner_id,
+        session_id,
+        expected_generation=getattr(connection, "generation", None),
+    )
     try:
         payload = response.json()
     except (ValueError, TypeError, AttributeError):
@@ -958,7 +954,11 @@ async def settle_opted_reconnect(
                 fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         else:
             fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if fresh is None or fresh.live_status not in _MID_TURN_STATUSES:
+        if (
+            fresh is None
+            or fresh.runner_id != runner_id
+            or fresh.live_status not in _MID_TURN_STATUSES
+        ):
             return False
         if (
             _session_status_cache.get(session_id) is not None
@@ -969,6 +969,8 @@ async def settle_opted_reconnect(
         _session_status_cache.get(session_id) not in _MID_TURN_STATUSES
         or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
     ):
+        return False
+    if not _is_current_connection(tunnel_registry, runner_id, connection):
         return False
 
     error = ErrorDetail(
@@ -988,6 +990,8 @@ async def settle_opted_reconnect(
         await asyncio.to_thread(conversation_store.set_session_live_status, session_id, "failed")
 
     async def _persist_followups() -> None:
+        if not _is_current_connection(tunnel_registry, runner_id, connection):
+            return
         await record_subagent_activity(
             session_id,
             "returned",
