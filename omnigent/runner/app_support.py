@@ -231,6 +231,7 @@ def drop_undelivered_history_message(
             ):
                 history.pop(index)
                 return True
+        return False
     last = history[-1]
     if (
         last.get("type") == "message"
@@ -247,8 +248,14 @@ def stamp_failed_persisted_item_id(
     body: Mapping[str, Any] | None,
     raw_sse_bytes: bytes,
 ) -> bytes:
-    """Attach the persisted user item id to failed responses so the server can mark it failed."""
+    """Attach the persisted user item id to undelivered failed responses."""
     if body is None or event.get("type") != "response.failed" or "persisted_item_id" in event:
+        return raw_sse_bytes
+    raw_response = event.get("response")
+    raw_error = raw_response.get("error") if isinstance(raw_response, dict) else None
+    if not isinstance(raw_error, dict):
+        raw_error = event.get("error")
+    if not (isinstance(raw_error, dict) and raw_error.get("undelivered") is True):
         return raw_sse_bytes
     persisted_item_id = body.get("persisted_item_id")
     if not isinstance(persisted_item_id, str) or not persisted_item_id:
