@@ -1342,9 +1342,7 @@
           "last_task_error": {
             "anyOf": [
               {
-                "additionalProperties": {
-                  "type": "string"
-                },
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -2699,6 +2697,17 @@
             ],
             "description": "Optional short headline naming the failure, e.g. `\"Codex can't start until you sign in to Databricks\"`. Kept so the card reads the same after a reload as it did live.",
             "title": "Title"
+          },
+          "undelivered": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Undelivered"
           }
         },
         "required": [
@@ -8262,6 +8271,17 @@
             "const": "error",
             "title": "Type",
             "type": "string"
+          },
+          "undelivered": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Undelivered"
           }
         },
         "required": [
@@ -11142,9 +11162,7 @@
           "last_task_error": {
             "anyOf": [
               {
-                "additionalProperties": {
-                  "type": "string"
-                },
+                "additionalProperties": true,
                 "type": "object"
               },
               {

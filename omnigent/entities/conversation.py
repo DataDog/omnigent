@@ -670,6 +670,7 @@ class ErrorData(BaseModel):
     title: str | None = None
     cause: str | None = None
     remediation: str | None = None
+    undelivered: bool | None = None
 
     @field_validator("code", "message")
     @classmethod
