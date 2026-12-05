@@ -24,7 +24,7 @@ from omnigent.acp_extensions import (
     relay_enabled_by_env,
     to_grants,
 )
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, OmnigentError
 from omnigent.server.acp_extension_metrics import record_negotiation_outcome
 
 if TYPE_CHECKING:
@@ -601,6 +601,36 @@ async def enrich_acp_observation(
         return None
     raw = await _load_acp_session_settings(conversation_store, conversation_id)
     return filter_observation_extensions(observation, AcpSessionSettings.from_dict(raw))
+
+
+def is_session_lost_response(resp: Any) -> bool:
+    """Return True when *resp* is a runner 503 ``acp_extension_session_lost`` error."""
+    if getattr(resp, "status_code", None) != 503:
+        return False
+    try:
+        payload = resp.json()
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return isinstance(payload, Mapping) and payload.get("error") == "acp_extension_session_lost"
+
+
+def raise_if_session_lost(resp: Any) -> None:
+    """Raise fatal 503 ``OmnigentError`` when runner session init reports session lost."""
+    if not is_session_lost_response(resp):
+        return
+    payload = resp.json()
+    detail = payload.get("detail") if isinstance(payload, Mapping) else None
+    message = (
+        detail
+        if isinstance(detail, str) and detail.strip()
+        else "Opted ACP session could not be resumed."
+    )
+    raise OmnigentError(
+        message,
+        code=ErrorCode.ACP_EXTENSION_SESSION_LOST,
+        category=ErrorCategory.RUNNER,
+        impact=ErrorImpact.BLOCKING,
+    )
 
 
 def raise_if_elicitation_already_resolved(resp: Any) -> None:

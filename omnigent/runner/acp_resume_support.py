@@ -210,26 +210,23 @@ class RunnerAcpReportSupport:
             expected_generation=expected_generation,
         )
 
-    async def init_session(
+    async def init_client(
         self,
         session_id: str,
         harness_name: str,
-        spawn_env: Any,
-        body: Mapping[str, Any],
-    ) -> dict[str, str] | None:
-        """Run bounded opted ACP startup retry during POST /v1/sessions."""
-        if self._process_manager is None or not _acp._is_opted_acp_harness(
-            self._acp_cfg, session_id, body, harness_name
-        ):
-            return None
-        _, err = await self.prestream(
-            self._process_manager,
-            session_id,
-            harness_name,
-            spawn_env,
-            body,
-        )
-        return err
+        *,
+        env: Any = None,
+    ) -> httpx.AsyncClient:
+        """Acquire session-init harness client with bounded opted ACP startup retry."""
+        manager = self._process_manager
+        if manager is None:
+            raise RuntimeError("Harness process manager is not configured")
+        if not _acp._is_opted_acp_harness(self._acp_cfg, session_id, {}, harness_name):
+            return await manager.get_client(session_id, harness_name, env=env)
+        client, err = await self.prestream(manager, session_id, harness_name, env, {})
+        if err is not None:
+            raise _acp.InitSessionLostError(err)
+        return client
 
     async def prestream(
         self,

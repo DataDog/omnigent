@@ -2589,16 +2589,28 @@ async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaus
         )
         return await asyncio.create_subprocess_exec(sys.executable, "-c", script, sock_path)
 
+    get_client_calls = 0
     if scenario == "live_model_switch_probe_error":
 
         async def _probe_fail(*_args: Any, **_kwargs: Any) -> Any:
-            nonlocal spawn_calls
+            nonlocal spawn_calls, get_client_calls
             spawn_calls += 1
+            get_client_calls += 1
             raise LiveModelSwitchProbeError("probe failed during session init")
 
         monkeypatch.setattr(manager, "get_client", _probe_fail)
     else:
         monkeypatch.setattr(manager, "_spawn_harness_process", _fake_spawn)
+        real_get_client = manager.get_client
+
+        async def _counted_get_client(*args: Any, **kwargs: Any) -> Any:
+            nonlocal get_client_calls
+            get_client_calls += 1
+            if scenario == "recover_after_early_exit" and get_client_calls > 2:
+                raise OSError("unexpected extra get_client call after init recovery")
+            return await real_get_client(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "get_client", _counted_get_client)
 
     app = create_runner_app(
         process_manager=manager,
@@ -2620,6 +2632,7 @@ async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaus
         if scenario == "recover_after_early_exit":
             assert resp.status_code == 201, resp.text
             assert spawn_calls == 2
+            assert get_client_calls == 2
         elif scenario == "persistent_early_exit":
             assert resp.status_code == 503, resp.text
             payload = resp.json()

@@ -4714,10 +4714,7 @@ def create_runner_app(
                 session_id,
                 is_acp_harness and await _server_supports_acp_session_reporting(),
             )
-            _ie = await _acp_r.init_session(session_id, harness_name, spawn_env, body)
-            if _ie is not None:
-                return JSONResponse(status_code=503, content=_ie)
-            harness_client = await process_manager.get_client(
+            harness_client = await _acp_r.init_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
@@ -4728,6 +4725,8 @@ def create_runner_app(
                 spawn_env if isinstance(spawn_env, Mapping) else {},
                 harness_name,
             )
+        except _acp.InitSessionLostError as exc:
+            return JSONResponse(status_code=503, content=exc.payload)
         except RuntimeError as exc:
             _logger.error(
                 "Runner session initialization failed",
@@ -6180,8 +6179,7 @@ def create_runner_app(
         except RuntimeError:
             pass
 
-    _acp_r = _acp.runner_report_support(locals(), lambda: _ACP_REPORT_RECOVERY_WAIT_SECONDS)
-    _ensure_acp_report_subscriber = _acp_r.ensure_subscriber  # acp-ext: session-settings
+    _acp_r, _ensure_acp_report_subscriber = _acp.report_ctl(locals())  # acp-ext: session-settings
 
     async def _cancel_active_turn(
         conv_id: str, expected_task: asyncio.Task[None] | None = None

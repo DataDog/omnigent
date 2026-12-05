@@ -6624,6 +6624,7 @@ async def _ensure_runner_session_initialized(
             runner_inference_verified,
         )
 
+        _acp_set.raise_if_session_lost(resp)
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
