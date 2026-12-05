@@ -149,19 +149,23 @@ class AcpExtensionIdleLeaseManager:
         async with self._lock:
             had_lease = session_id in self._lease_active
             self._negotiated.discard(session_id)
-            self._lease_active.discard(session_id)
             self._last_activity.pop(session_id, None)
             self._activity_seq.pop(session_id, None)
             timer = self._timer_tasks.pop(session_id, None)
             rearm = self._rearm_tasks.pop(session_id, None)
             current = asyncio.current_task()
-            for task in (timer, rearm):
-                if task is not None and task is not current and not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-            if had_lease:
-                await self._clear_lease(session_id, refresh_last_used=refresh_last_used)
+            try:
+                for task in (timer, rearm):
+                    if task is not None and task is not current and not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                if had_lease:
+                    await self._clear_lease(session_id, refresh_last_used=refresh_last_used)
+            finally:
+                # Keep _lease_active set until process_manager finishes clearing so
+                # is_holding() never flips False ahead of has_active_background_activity().
+                self._lease_active.discard(session_id)
 
     async def shutdown(self) -> None:
         """Cancel all active cap and re-arm tasks during runner shutdown."""
