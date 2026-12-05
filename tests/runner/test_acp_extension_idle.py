@@ -1805,3 +1805,135 @@ async def test_canceled_release_on_registry_lock_still_clears_and_preserves_reac
         assert pm.has_active_background_activity(session_id) is True
     finally:
         await idle_mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_canceled_release_queued_behind_another_release_still_clears(
+    tmp_path: Path,
+) -> None:
+    """Canceling release(B) while queued behind release(A) on self._lock still clears B."""
+    session_a = "conv_queued_rel_a"
+    session_b = "conv_queued_rel_b"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_a] = _make_live_entry()[0]
+    pm._entries[session_b] = _make_live_entry()[0]
+
+    clear_a_entered = asyncio.Event()
+    orig_clear = pm.clear_background_activity
+
+    async def _observing_clear(parent_id: str, *args: Any, **kwargs: Any) -> bool:
+        if parent_id == session_a:
+            clear_a_entered.set()
+        return await orig_clear(parent_id, *args, **kwargs)
+
+    pm.clear_background_activity = _observing_clear  # type: ignore[method-assign]
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    try:
+        assert await idle_mgr.on_negotiated(session_a) is True
+        assert await idle_mgr.on_negotiated(session_b) is True
+
+        async with pm._registry_lock:
+            rel_a = asyncio.create_task(idle_mgr.release(session_a))
+            await asyncio.wait_for(clear_a_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+
+            # release(B) cannot acquire self._lock yet; cancel its caller while queued.
+            rel_b = asyncio.create_task(idle_mgr.release(session_b))
+            await asyncio.sleep(0)
+            rel_b.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(rel_b, timeout=2.0)
+
+        await asyncio.wait_for(rel_a, timeout=2.0)
+        pending = list(idle_mgr._release_tasks)
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
+        assert pm.has_active_background_activity(session_a) is False
+        assert pm.has_active_background_activity(session_b) is False
+        assert idle_mgr.is_holding(session_a) is False
+        assert idle_mgr.is_holding(session_b) is False
+    finally:
+        await idle_mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_canceling_inner_release_task_before_first_step_does_not_orphan_lock(
+    tmp_path: Path,
+) -> None:
+    """Canceling the inner release task before its first step never strands self._lock."""
+    session_id = "conv_cancel_before_step"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_id] = _make_live_entry()[0]
+
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    assert await idle_mgr.on_negotiated(session_id) is True
+
+    # Step release() once up to await asyncio.shield(task) so the inner task is scheduled
+    # on the loop but has not taken its first step yet, then cancel that inner task.
+    coro = idle_mgr.release(session_id)
+    coro.send(None)
+    assert len(idle_mgr._release_tasks) == 1
+    inner_task = next(iter(idle_mgr._release_tasks))
+    inner_task.cancel()
+    coro.close()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(inner_task, timeout=2.0)
+    assert idle_mgr._lock.locked() is False
+    await asyncio.wait_for(idle_mgr.shutdown(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_rejects_queued_on_negotiated_behind_blocked_release(
+    tmp_path: Path,
+) -> None:
+    """shutdown() prevents a queued on_negotiated() from installing a new lease or watchdog."""
+    session_a = "conv_shutdown_rel_a"
+    session_b = "conv_shutdown_neg_b"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_a] = _make_live_entry()[0]
+    pm._entries[session_b] = _make_live_entry()[0]
+
+    clear_entered = asyncio.Event()
+    orig_clear = pm.clear_background_activity
+
+    async def _observing_clear(*args: Any, **kwargs: Any) -> bool:
+        clear_entered.set()
+        return await orig_clear(*args, **kwargs)
+
+    pm.clear_background_activity = _observing_clear  # type: ignore[method-assign]
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    assert await idle_mgr.on_negotiated(session_a) is True
+
+    async with pm._registry_lock:
+        rel_a = asyncio.create_task(idle_mgr.release(session_a))
+        await asyncio.wait_for(clear_entered.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+
+        # Queue both a pre-shutdown on_negotiated() and shutdown(), plus a post-shutdown call.
+        neg_before = asyncio.create_task(idle_mgr.on_negotiated(session_b))
+        await asyncio.sleep(0)
+        shutdown_task = asyncio.create_task(idle_mgr.shutdown())
+        await asyncio.sleep(0)
+        neg_after = asyncio.create_task(idle_mgr.on_negotiated(session_b))
+
+    await asyncio.wait_for(rel_a, timeout=2.0)
+    await asyncio.wait_for(shutdown_task, timeout=2.0)
+    assert await asyncio.wait_for(neg_before, timeout=2.0) is False
+    assert await asyncio.wait_for(neg_after, timeout=2.0) is False
+    assert idle_mgr.is_holding(session_b) is False
+    assert pm.has_active_background_activity(session_b) is False
+    assert idle_mgr._timer_tasks == {}
+    assert idle_mgr._rearm_tasks == {}
