@@ -28,6 +28,7 @@ from omnigent.host.git_worktree import (
     remove_worktree,
     validate_branch_name,
     validate_creation_env,
+    validate_worktree_options,
 )
 
 # Deterministic identity + config so the tests don't depend on the
@@ -1011,24 +1012,48 @@ def test_validate_creation_env_allowlist_and_defensive_copy() -> None:
 
 
 @pytest.mark.parametrize(
-    ("bad_env", "match"),
+    ("bad_env", "match", "must_not_echo"),
     [
-        ({"PATH": "/tmp/evil"}, "key 'PATH' is not allowed"),
-        ({"GIT_DIR": "/tmp/other"}, "key 'GIT_DIR' is not allowed"),
-        ({"GIT_SSH_COMMAND": "sh -c evil"}, "key 'GIT_SSH_COMMAND' is not allowed"),
-        ({"LD_PRELOAD": "/tmp/evil.so"}, "key 'LD_PRELOAD' is not allowed"),
-        ({"AWS_SECRET_ACCESS_KEY": "secret"}, "key 'AWS_SECRET_ACCESS_KEY' is not allowed"),
-        ({"HUSKY": "1"}, "value '1' is not allowed for 'HUSKY'"),
-        ({"HUSKY": ""}, "value '' is not allowed for 'HUSKY'"),
-        ({"HUSKY": 0}, "keys and values must be strings"),
-        ({123: "0"}, "keys and values must be strings"),
-        (["HUSKY=0"], "must be a mapping"),
+        ({"PATH": "/tmp/evil"}, "key 'PATH' is not allowed", "/tmp/evil"),
+        ({"GIT_DIR": "/tmp/other"}, "key 'GIT_DIR' is not allowed", "/tmp/other"),
+        ({"GIT_SSH_COMMAND": "sh -c evil"}, "key 'GIT_SSH_COMMAND' is not allowed", "sh -c evil"),
+        ({"LD_PRELOAD": "/tmp/evil.so"}, "key 'LD_PRELOAD' is not allowed", "/tmp/evil.so"),
+        (
+            {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_VALUE"},
+            "key 'AWS_SECRET_ACCESS_KEY' is not allowed",
+            "SUPER_SECRET_VALUE",
+        ),
+        ({"husky": "0"}, "key 'husky' is not allowed", None),
+        ({"K" * 128: "val"}, "creation_env key is not allowed", "K" * 65),
+        ({"HUSKY": "1"}, "value is not allowed for 'HUSKY'", "'1'"),
+        ({"HUSKY": "SECRET_HUSKY_VAL"}, "value is not allowed for 'HUSKY'", "SECRET_HUSKY_VAL"),
+        ({"HUSKY": "x" * 10000}, "value is not allowed for 'HUSKY'", "x" * 100),
+        ({"HUSKY": ""}, "value is not allowed for 'HUSKY'", "''"),
+        ({"HUSKY": 0}, "keys and values must be strings", None),
+        ({123: "0"}, "keys and values must be strings", None),
+        (["HUSKY=0"], "must be a mapping", None),
     ],
 )
-def test_validate_creation_env_rejects_disallowed_inputs(bad_env: Any, match: str) -> None:
-    """Disallowed keys, values, or non-string/non-mapping inputs raise WorktreeError."""
-    with pytest.raises(WorktreeError, match=match):
+def test_validate_creation_env_rejects_disallowed_inputs(
+    bad_env: Any, match: str, must_not_echo: str | None
+) -> None:
+    """Disallowed inputs raise WorktreeError without echoing rejected values."""
+    with pytest.raises(WorktreeError, match=match) as exc_info:
         validate_creation_env(bad_env)
+    if must_not_echo is not None:
+        assert must_not_echo not in exc_info.value.message
+
+
+def test_validate_worktree_options_rejects_bind_mode_and_normalizes_empty() -> None:
+    """validate_worktree_options enforces bind-mode restriction and normalizes {} to None."""
+    assert validate_worktree_options("feature/x", False, {"HUSKY": "0"}) == {"HUSKY": "0"}
+    assert validate_worktree_options("feature/x", False, {}) is None
+    for bind_env in ({"HUSKY": "0"}, {}, {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_VALUE"}):
+        with pytest.raises(
+            WorktreeError, match="creation_env cannot be set when existing_worktree is true"
+        ) as exc_info:
+            validate_worktree_options("feature/x", True, bind_env)
+        assert "SUPER_SECRET_VALUE" not in exc_info.value.message
 
 
 def test_create_worktree_rejects_disallowed_creation_env_before_git(git_repo: Path) -> None:

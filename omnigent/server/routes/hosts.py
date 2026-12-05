@@ -1185,10 +1185,12 @@ def create_hosts_router(
             )
 
         if body.git is not None:
-            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+            from omnigent.host.git_worktree import WorktreeError, validate_worktree_options
 
             try:
-                validate_branch_name(body.git.branch_name)
+                validate_worktree_options(
+                    body.git.branch_name, body.git.existing_worktree, body.git.creation_env
+                )
             except WorktreeError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
 

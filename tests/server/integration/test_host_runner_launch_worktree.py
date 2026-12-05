@@ -847,3 +847,37 @@ async def test_launch_runner_threads_creation_env_and_gates_on_capability(
     assert old_resp.status_code == 409, old_resp.text
     assert CAP_WORKTREE_CREATION_ENV in old_resp.json()["detail"]
     assert old_cap.create == []
+
+    # Disallowed creation_env and bind-mode creation_env return 400 without echoing values.
+    for bad_git, secret in (
+        (
+            {
+                "branch_name": "feature/bad-env",
+                "creation_env": {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_DO_NOT_ECHO"},
+            },
+            "SUPER_SECRET_DO_NOT_ECHO",
+        ),
+        (
+            {"branch_name": "feature/bad-env", "creation_env": {"HUSKY": "SECRET_VAL"}},
+            "SECRET_VAL",
+        ),
+        (
+            {
+                "branch_name": "feature/bad-env",
+                "existing_worktree": True,
+                "creation_env": {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_DO_NOT_ECHO"},
+            },
+            "SUPER_SECRET_DO_NOT_ECHO",
+        ),
+    ):
+        bad_resp = await client.post(
+            f"/v1/hosts/{_HOST_ID}/runners",
+            json={
+                "session_id": session_id_old,
+                "workspace": _SOURCE_REPO,
+                "git": bad_git,
+            },
+        )
+        assert bad_resp.status_code == 400, bad_resp.text
+        assert secret not in bad_resp.text
+    assert old_cap.create == []

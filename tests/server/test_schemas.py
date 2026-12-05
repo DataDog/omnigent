@@ -815,7 +815,7 @@ def test_session_git_existing_worktree_with_host_id_ok() -> None:
 
 
 def test_session_git_creation_env_validation() -> None:
-    """SessionGitOptions accepts HUSKY='0', normalizes {}, and rejects disallowed/bind-mode env."""
+    """SessionGitOptions accepts string-to-string creation_env and rejects non-string types."""
     from omnigent.server.schemas import SessionGitOptions
 
     ok = SessionGitOptions(branch_name="feature/x", creation_env={"HUSKY": "0"})
@@ -826,23 +826,7 @@ def test_session_git_creation_env_validation() -> None:
     )
     assert ok_existing_branch.creation_env == {"HUSKY": "0"}
 
-    normalized_empty = SessionGitOptions(branch_name="feature/x", creation_env={})
-    assert normalized_empty.creation_env is None
-
-    for bind_env in ({"HUSKY": "0"}, {}):
-        with pytest.raises(
-            ValidationError, match="creation_env cannot be set when existing_worktree is true"
-        ):
-            SessionGitOptions(
-                branch_name="feature/x", existing_worktree=True, creation_env=bind_env
-            )
-
-    for bad_env in (
-        {"PATH": "/tmp/evil"},
-        {"GIT_DIR": "/tmp/other"},
-        {"HUSKY": "1"},
-        {"HUSKY": 0},
-    ):
+    for bad_env in ({"HUSKY": 0}, {"HUSKY": True}, ["HUSKY=0"]):
         with pytest.raises(ValidationError):
             SessionGitOptions(branch_name="feature/x", creation_env=bad_env)  # type: ignore[arg-type]
 

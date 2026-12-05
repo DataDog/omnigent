@@ -1845,10 +1845,12 @@ def register_core_routes(
         created_worktree_path: str | None = None
         if git_options is not None:
             if git_options.existing_worktree:
-                from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+                from omnigent.host.git_worktree import WorktreeError, validate_worktree_options
 
                 try:
-                    validate_branch_name(git_options.branch_name)
+                    validate_worktree_options(
+                        git_options.branch_name, True, git_options.creation_env
+                    )
                 except WorktreeError as exc:
                     raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
                 git_branch = git_options.branch_name

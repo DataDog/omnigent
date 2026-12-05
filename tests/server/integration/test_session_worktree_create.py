@@ -734,26 +734,113 @@ async def test_create_session_threads_creation_env_to_host(
 
 
 @pytest.mark.parametrize(
-    "bad_git",
+    ("bad_git", "must_not_echo"),
     [
-        {"branch_name": "feature/bad", "creation_env": {"PATH": "/tmp/evil"}},
-        {"branch_name": "feature/bad", "creation_env": {"HUSKY": "1"}},
-        {
-            "branch_name": "feature/bad",
-            "existing_worktree": True,
-            "creation_env": {"HUSKY": "0"},
-        },
+        (
+            {
+                "branch_name": "feature/bad",
+                "creation_env": {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_DO_NOT_ECHO"},
+            },
+            "SUPER_SECRET_DO_NOT_ECHO",
+        ),
+        (
+            {"branch_name": "feature/bad", "creation_env": {"husky": "0"}},
+            None,
+        ),
+        (
+            {"branch_name": "feature/bad", "creation_env": {"HUSKY": "SECRET_VAL"}},
+            "SECRET_VAL",
+        ),
+        (
+            {"branch_name": "feature/bad", "creation_env": {"HUSKY": "x" * 10000}},
+            "x" * 100,
+        ),
+        (
+            {
+                "branch_name": "feature/bad",
+                "existing_worktree": True,
+                "creation_env": {"AWS_SECRET_ACCESS_KEY": "SUPER_SECRET_DO_NOT_ECHO"},
+            },
+            "SUPER_SECRET_DO_NOT_ECHO",
+        ),
+        (
+            {
+                "branch_name": "feature/bad",
+                "existing_worktree": True,
+                "creation_env": {},
+            },
+            None,
+        ),
     ],
-    ids=["disallowed-key", "disallowed-value", "existing-worktree"],
+    ids=[
+        "disallowed-key-secret",
+        "case-variant-key",
+        "disallowed-value-secret",
+        "oversized-value",
+        "existing-worktree-secret",
+        "existing-worktree-empty",
+    ],
 )
 async def test_create_session_rejects_invalid_creation_env_json_and_multipart(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,
     bad_git: dict[str, Any],
+    must_not_echo: str | None,
 ) -> None:
-    """Disallowed creation_env returns 422 (JSON) or 400 (multipart) with no host frame."""
+    """Disallowed creation_env returns 400 invalid_input without echoing rejected values."""
     cap = register_worktree_host()
     agent = await create_test_agent(client, name="wt-bad-env-agent")
+
+    json_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": bad_git,
+        },
+    )
+    assert json_resp.status_code == 400, json_resp.text
+    assert json_resp.json()["error"]["code"] == "invalid_input"
+    if must_not_echo is not None:
+        assert must_not_echo not in json_resp.text
+
+    multipart_resp = await client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {"host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": bad_git}
+            )
+        },
+        files={
+            "bundle": (
+                "agent.tar.gz",
+                build_agent_bundle("wt-bad-env-worker"),
+                "application/gzip",
+            )
+        },
+    )
+    assert multipart_resp.status_code == 400, multipart_resp.text
+    assert multipart_resp.json()["error"]["code"] == "invalid_input"
+    if must_not_echo is not None:
+        assert must_not_echo not in multipart_resp.text
+    assert cap.create == []
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [{"HUSKY": 0}, {"HUSKY": True}],
+    ids=["int-value", "bool-value"],
+)
+async def test_create_session_rejects_non_string_creation_env_types(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    bad_env: dict[str, Any],
+) -> None:
+    """Non-string creation_env values fail schema validation (422 JSON / 400 multipart)."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-non-str-env-agent")
+    bad_git = {"branch_name": "feature/bad-type", "creation_env": bad_env}
 
     json_resp = await client.post(
         "/v1/sessions",
@@ -776,7 +863,7 @@ async def test_create_session_rejects_invalid_creation_env_json_and_multipart(
         files={
             "bundle": (
                 "agent.tar.gz",
-                build_agent_bundle("wt-bad-env-worker"),
+                build_agent_bundle("wt-non-str-env-worker"),
                 "application/gzip",
             )
         },
@@ -816,3 +903,17 @@ async def test_create_session_rejects_creation_env_on_host_without_capability(
     assert cap.create == []
     after_ids = {conv.id for conv in store.list_conversations(agent_id=agent["id"]).data}
     assert after_ids == before_ids
+
+    # Empty creation_env={} is treated as unset and still succeeds on older hosts.
+    empty_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/empty-env", "creation_env": {}},
+        },
+    )
+    assert empty_resp.status_code == 201, empty_resp.text
+    assert len(cap.create) == 1
+    assert cap.create[0].creation_env is None

@@ -135,37 +135,38 @@ def validate_creation_env(creation_env: Mapping[str, str] | None) -> dict[str, s
         allowed_values = WORKTREE_CREATION_ENV_ALLOWLIST.get(key)
         if allowed_values is None:
             allowed_keys = ", ".join(sorted(WORKTREE_CREATION_ENV_ALLOWLIST))
+            key_label = f" {key!r}" if len(key) <= 64 else ""
             raise WorktreeError(
-                f"creation_env key {key!r} is not allowed; permitted keys: {allowed_keys}"
+                f"creation_env key{key_label} is not allowed; permitted keys: {allowed_keys}"
             )
         if value not in allowed_values:
             allowed_vals = ", ".join(repr(item) for item in sorted(allowed_values))
             raise WorktreeError(
-                f"creation_env value {value!r} is not allowed for {key!r}; "
-                f"permitted values: {allowed_vals}"
+                f"creation_env value is not allowed for {key!r}; permitted values: {allowed_vals}"
             )
         normalized[key] = value
     return normalized
 
 
-def validate_session_git_creation_env(
-    existing_worktree: bool,
-    creation_env: dict[str, str] | None,
+def validate_worktree_options(
+    branch_name: str,
+    existing_worktree: bool = False,
+    creation_env: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
-    """Validate ``SessionGitOptions.creation_env`` against mode and allowlist rules.
+    """Validate branch name, bind-mode restriction, and allowlisted ``creation_env``.
 
+    :param branch_name: Proposed branch name.
     :param existing_worktree: Whether the request binds an existing worktree.
     :param creation_env: Caller-supplied ``creation_env`` mapping, if any.
     :returns: Validated defensive copy, or ``None`` when omitted or empty.
-    :raises ValueError: If ``existing_worktree`` is ``True`` while
-        ``creation_env`` is set, or if any key/value fails allowlist checks.
+    :raises WorktreeError: On invalid branch name, ``creation_env`` with
+        ``existing_worktree=True``, or disallowed ``creation_env`` entries
+        (never echoing rejected values).
     """
+    validate_branch_name(branch_name)
     if existing_worktree and creation_env is not None:
-        raise ValueError("creation_env cannot be set when existing_worktree is true")
-    try:
-        return validate_creation_env(creation_env)
-    except WorktreeError as exc:
-        raise ValueError(exc.message) from exc
+        raise WorktreeError("creation_env cannot be set when existing_worktree is true")
+    return validate_creation_env(creation_env)
 
 
 def encode_creation_env_field(

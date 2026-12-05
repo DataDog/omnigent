@@ -703,8 +703,10 @@ already uploaded or registered an agent. The response is the full
     `branch_name` is validated against git ref-format rules.
     `creation_env` is create-mode only (rejected when
     `existing_worktree: true`) and strictly allowlisted (currently only
-    `{"HUSKY": "0"}`); disallowed keys or values return a 4xx error
-    (422 for JSON, 400 `invalid_input` for multipart). When supplied,
+    `{"HUSKY": "0"}`); disallowed keys, disallowed values, or bind-mode
+    use return 400 `invalid_input` without echoing rejected values
+    (malformed non-string types return 422 on JSON or 400 `invalid_input`
+    on multipart). Empty `{}` is treated as unset. When supplied,
     `creation_env` is applied only to the `git worktree add` (and
     pinned checkout) subprocess without overriding `LC_ALL` or
     `GIT_TERMINAL_PROMPT`. Requesting `creation_env` against an older

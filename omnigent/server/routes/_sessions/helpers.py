@@ -10566,7 +10566,7 @@ async def _create_session_worktree(
         offline or unresponsive; ``internal_error`` when no host registry
         is configured.
     """
-    from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+    from omnigent.host.git_worktree import WorktreeError, validate_worktree_options
     from omnigent.server.routes._host_worktree import (
         WorktreeHostUnavailableError,
         WorktreeProxyError,
@@ -10579,7 +10579,7 @@ async def _create_session_worktree(
             code=ErrorCode.INVALID_INPUT,
         )
     try:
-        validate_branch_name(git.branch_name)
+        validate_worktree_options(git.branch_name, git.existing_worktree, git.creation_env)
     except WorktreeError as exc:
         raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
 
