@@ -1474,3 +1474,229 @@ async def test_opted_reconnect_rebound_session_cannot_be_failed_by_old_runner(
         monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
         sessions._session_status_cache.pop(opted.id, None)
         _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_opted_reconnect_rebound_after_get_conversation_cannot_fail_session(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conditional DB settlement blocks TOCTOU rebind racing right after get_conversation."""
+    from omnigent.runtime import session_stream
+    from omnigent.server import acp_session_settings
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, event: dict[str, Any]) -> None:
+        if sid == opted.id:
+            published.append(event)
+        real_publish(sid, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    a_ready, b_done = asyncio.Event(), asyncio.Event()
+    init_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal init_count
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            sid = json.loads(request.content)["session_id"]
+            init_count += 1
+            return httpx.Response(201, json={"id": sid, "status": "idle"})
+        return httpx.Response(200, json={})
+
+    real_get_conv = store.get_conversation
+    raced_once = False
+
+    def racing_get_conv(conversation_id: str) -> Any:
+        nonlocal raced_once
+        row = real_get_conv(conversation_id)
+        if conversation_id == opted.id and init_count == 2 and not raced_once:
+            raced_once = True
+            # Rebind in DB right after reading the old row, before returning to the loop.
+            store.replace_runner_id(opted.id, "new-runner")
+        return row
+
+    monkeypatch.setattr(store, "get_conversation", racing_get_conv)
+    settle_b_results: list[bool] = []
+    real_settle = acp_session_settings.settle_opted_reconnect
+
+    async def spy_settle(*args: Any, **kwargs: Any) -> bool:
+        res = await real_settle(*args, **kwargs)
+        if init_count == 2:
+            settle_b_results.append(res)
+        return res
+
+    monkeypatch.setattr(acp_session_settings, "settle_opted_reconnect", spy_settle)
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        cid = connection.hello.connection_id
+        try:
+            await real_hook(hook, connection)
+        finally:
+            if cid == "toctou-a":
+                a_ready.set()
+            elif cid == "toctou-b":
+                b_done.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+    tunnel_a = tunnel_b = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            tunnel_a = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_a, registry, connection_id="toctou-a")
+            await asyncio.wait_for(a_ready.wait(), budget(5))
+
+            published.clear()
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_active"
+
+            tunnel_b = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_b, registry, connection_id="toctou-b")
+            await asyncio.wait_for(b_done.wait(), budget(5))
+
+        assert raced_once is True
+        assert settle_b_results == [False]
+        persisted = real_get_conv(opted.id)
+        assert persisted is not None
+        assert persisted.runner_id == "new-runner"
+        assert sessions._session_status_cache[opted.id] == "running"
+        assert _session_active_response_cache.get(opted.id) == "resp_active"
+        assert persisted.live_status == "running"
+        assert persisted.labels.get("omnigent.last_task_error_code") is None
+        assert not any(
+            ev.get("type") == "session.status" and ev.get("status") == "failed" for ev in published
+        )
+    finally:
+        for comm in (tunnel_a, tunnel_b):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_opted_reconnect_profiled_host_binding_captures_and_settles(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unbound opted session bound via bind_profiled_host is captured and settled on reconnect."""
+    from uuid import uuid4
+
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=None,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+    from omnigent.db.db_models import current_workspace_id
+
+    profile = {
+        "id": "profile-default",
+        "revision": "rev-1",
+        "name": "Default",
+        "description": "Default sandbox profile",
+        "provider": "local",
+        "user_id": "user-1",
+        "workspace_id": current_workspace_id(),
+    }
+    store.bind_profiled_host(opted.id, uuid4().hex, "/workspace", profile, runner_id=_RUNNER_ID)
+
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    loop_tid = threading.get_ident()
+    sync_sql_calls: list[str] = []
+    real_get_convs = store.get_conversations
+    real_get_settings = store.get_acp_session_settings
+
+    def spy_get_convs(*args: Any, **kwargs: Any) -> Any:
+        if threading.get_ident() == loop_tid:
+            sync_sql_calls.append("get_conversations")
+        return real_get_convs(*args, **kwargs)
+
+    def spy_get_settings(*args: Any, **kwargs: Any) -> Any:
+        if threading.get_ident() == loop_tid:
+            sync_sql_calls.append("get_acp_session_settings")
+        return real_get_settings(*args, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversations", spy_get_convs)
+    monkeypatch.setattr(store, "get_acp_session_settings", spy_get_settings)
+
+    first_ready, second_ready = asyncio.Event(), asyncio.Event()
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        await real_hook(hook, connection)
+        cid = connection.hello.connection_id
+        if cid == "profile-conn-1":
+            first_ready.set()
+        elif cid == "profile-conn-2":
+            second_ready.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            sid = json.loads(request.content)["session_id"]
+            return httpx.Response(201, json={"id": sid, "status": "idle"})
+        return httpx.Response(200, json={})
+
+    first = second = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            first = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(first, registry, connection_id="profile-conn-1")
+            await asyncio.wait_for(first_ready.wait(), budget(5))
+
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_opted_interrupted"
+
+            await first.send_input({"type": "websocket.disconnect", "code": 1006})
+            await first.wait(timeout=budget(5))
+            first = None
+            assert sync_sql_calls == []
+
+            second = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(second, registry, connection_id="profile-conn-2")
+            await asyncio.wait_for(second_ready.wait(), budget(5))
+            assert sync_sql_calls == []
+
+        persisted = store.get_conversation(opted.id)
+        assert persisted is not None
+        assert sessions._session_status_cache[opted.id] == "failed"
+        assert _session_active_response_cache.get(opted.id) is None
+        assert persisted.live_status == "failed"
+        assert persisted.labels.get("omnigent.last_task_error_code") == "runner_interrupted"
+    finally:
+        for comm in (first, second):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)

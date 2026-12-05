@@ -461,10 +461,11 @@ async def attach_runner_body_acp_settings(
     if not private_keys:
         return None
     if settings is not None and settings.is_opted:
-        if session_id not in _opted_session_runners:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        getter = getattr(conversation_store, "get_conversation", None)
+        if callable(getter):
+            conv = await asyncio.to_thread(getter, session_id)
             if conv is not None:
-                _opted_session_runners[session_id] = conv.runner_id
+                _opted_session_runners[session_id] = getattr(conv, "runner_id", None)
         resume_sid = await _load_persisted_root_acp_session_id(conversation_store, session_id)
         if resume_sid is not None:
             private_keys[RUNNER_ACP_RESUME_SESSION_ID_KEY] = resume_sid
@@ -827,12 +828,21 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
     ):
         return
     conversation_store._acp_opted_tracking_installed = True
+    store_dict: dict[str, Any] = getattr(conversation_store, "__dict__", {})
+    store_cls = type(conversation_store)
 
-    orig_create: Any = getattr(conversation_store, "create_conversation", None)
-    if orig_create is not None:
+    def _resolve(method_name: str, instance_orig: Any) -> Any:
+        if instance_orig is not None:
+            return instance_orig
+        attr = getattr(store_cls, method_name)
+        get_fn = getattr(attr, "__get__", None)
+        return get_fn(conversation_store, store_cls) if callable(get_fn) else attr
+
+    if callable(getattr(conversation_store, "create_conversation", None)):
+        inst_create = store_dict.get("create_conversation")
 
         def tracked_create(*args: Any, **kwargs: Any) -> Any:
-            conv = orig_create(*args, **kwargs)
+            conv = _resolve("create_conversation", inst_create)(*args, **kwargs)
             settings = AcpSessionSettings.from_dict(kwargs.get("acp_session_settings"))
             if settings is not None and settings.is_opted:
                 _opted_session_runners[conv.id] = conv.runner_id
@@ -840,43 +850,45 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
 
         conversation_store.create_conversation = tracked_create
 
-    orig_set_runner: Any = getattr(conversation_store, "set_runner_id", None)
-    if orig_set_runner is not None:
+    if callable(getattr(conversation_store, "set_runner_id", None)):
+        inst_set = store_dict.get("set_runner_id")
 
         def tracked_set_runner(conversation_id: str, runner_id: str) -> Any:
-            updated = orig_set_runner(conversation_id, runner_id)
+            updated = _resolve("set_runner_id", inst_set)(conversation_id, runner_id)
             if updated and conversation_id in _opted_session_runners:
                 _opted_session_runners[conversation_id] = runner_id
             return updated
 
         conversation_store.set_runner_id = tracked_set_runner
 
-    orig_replace_runner: Any = getattr(conversation_store, "replace_runner_id", None)
-    if orig_replace_runner is not None:
+    if callable(getattr(conversation_store, "replace_runner_id", None)):
+        inst_replace = store_dict.get("replace_runner_id")
 
         def tracked_replace_runner(
             conversation_id: str, runner_id: str, *args: Any, **kwargs: Any
         ) -> Any:
-            conv = orig_replace_runner(conversation_id, runner_id, *args, **kwargs)
+            conv = _resolve("replace_runner_id", inst_replace)(
+                conversation_id, runner_id, *args, **kwargs
+            )
             if conversation_id in _opted_session_runners:
                 _opted_session_runners[conversation_id] = conv.runner_id
             return conv
 
         conversation_store.replace_runner_id = tracked_replace_runner
 
-    orig_clear_runner: Any = getattr(conversation_store, "clear_runner_id", None)
-    if orig_clear_runner is not None:
+    if callable(getattr(conversation_store, "clear_runner_id", None)):
+        inst_clear = store_dict.get("clear_runner_id")
 
         def tracked_clear_runner(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
-            conv = orig_clear_runner(conversation_id, *args, **kwargs)
+            conv = _resolve("clear_runner_id", inst_clear)(conversation_id, *args, **kwargs)
             if conversation_id in _opted_session_runners:
                 _opted_session_runners[conversation_id] = None
             return conv
 
         conversation_store.clear_runner_id = tracked_clear_runner
 
-    orig_reassign: Any = getattr(conversation_store, "reassign_runner_with_host", None)
-    if orig_reassign is not None:
+    if callable(getattr(conversation_store, "reassign_runner_with_host", None)):
+        inst_reassign = store_dict.get("reassign_runner_with_host")
 
         def tracked_reassign(
             conversation_id: str,
@@ -885,29 +897,63 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
             *args: Any,
             **kwargs: Any,
         ) -> Any:
-            res = orig_reassign(conversation_id, host_id, runner_id, *args, **kwargs)
+            res = _resolve("reassign_runner_with_host", inst_reassign)(
+                conversation_id, host_id, runner_id, *args, **kwargs
+            )
             if conversation_id in _opted_session_runners:
                 _opted_session_runners[conversation_id] = runner_id
             return res
 
         conversation_store.reassign_runner_with_host = tracked_reassign
 
-    orig_rollback: Any = getattr(conversation_store, "rollback_runner_reassignment", None)
-    if orig_rollback is not None:
+    if callable(getattr(conversation_store, "rollback_runner_reassignment", None)):
+        inst_rollback = store_dict.get("rollback_runner_reassignment")
 
         def tracked_rollback(previous: Any, *args: Any, **kwargs: Any) -> Any:
-            restored = orig_rollback(previous, *args, **kwargs)
+            restored = _resolve("rollback_runner_reassignment", inst_rollback)(
+                previous, *args, **kwargs
+            )
             if restored and previous.id in _opted_session_runners:
                 _opted_session_runners[previous.id] = previous.runner_id
             return restored
 
         conversation_store.rollback_runner_reassignment = tracked_rollback
 
-    orig_delete: Any = getattr(conversation_store, "delete_conversation", None)
-    if orig_delete is not None:
+    if callable(getattr(conversation_store, "bind_profiled_host", None)):
+        inst_bind_profiled = store_dict.get("bind_profiled_host")
+
+        def tracked_bind_profiled(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+            previous = _resolve("bind_profiled_host", inst_bind_profiled)(
+                conversation_id, *args, **kwargs
+            )
+            bound_runner_id = kwargs.get("runner_id")
+            if bound_runner_id is not None and conversation_id in _opted_session_runners:
+                _opted_session_runners[conversation_id] = bound_runner_id
+            return previous
+
+        conversation_store.bind_profiled_host = tracked_bind_profiled
+
+    if callable(getattr(conversation_store, "rollback_profiled_host", None)):
+        inst_rollback_profiled = store_dict.get("rollback_profiled_host")
+
+        def tracked_rollback_profiled(previous: Any, *args: Any, **kwargs: Any) -> Any:
+            restored = _resolve("rollback_profiled_host", inst_rollback_profiled)(
+                previous, *args, **kwargs
+            )
+            conv_id = getattr(previous, "conversation_id", None)
+            if restored and conv_id and conv_id in _opted_session_runners:
+                _opted_session_runners[conv_id] = getattr(previous, "runner_id", None)
+            return restored
+
+        conversation_store.rollback_profiled_host = tracked_rollback_profiled
+
+    if callable(getattr(conversation_store, "delete_conversation", None)):
+        inst_delete = store_dict.get("delete_conversation")
 
         async def tracked_delete(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
-            deleted = await orig_delete(conversation_id, *args, **kwargs)
+            deleted = await _resolve("delete_conversation", inst_delete)(
+                conversation_id, *args, **kwargs
+            )
             _opted_session_runners.pop(conversation_id, None)
             return deleted
 
@@ -1082,6 +1128,49 @@ async def settle_opted_reconnect(
     if not _is_current_connection(tunnel_registry, runner_id, connection):
         return False
 
+    if not runner_id:
+        return False
+    require_mid_turn = prior_turn.cached_status is None
+    if session_live_state.conversation_store() is conversation_store:
+        settled_fut = session_live_state.submit(
+            "required_live_status",
+            _settle_opted_live_status_if_owned,
+            conversation_store,
+            session_id,
+            runner_id,
+            require_mid_turn,
+            propagate_errors=True,
+        )
+        settled = bool(await asyncio.wrap_future(settled_fut))
+    else:
+        settled = await asyncio.to_thread(
+            _settle_opted_live_status_if_owned,
+            conversation_store,
+            session_id,
+            runner_id,
+            require_mid_turn,
+        )
+    if not settled:
+        return False
+    if session_live_state.conversation_store() is conversation_store:
+        session_live_state._last_status[session_id] = "failed"
+
+    if not _is_current_connection(tunnel_registry, runner_id, connection):
+        return False
+    if _opted_session_runners.get(session_id) != runner_id:
+        return False
+    if prior_turn.cached_status is None:
+        if (
+            _session_status_cache.get(session_id) is not None
+            or _session_active_response_cache.get(session_id) is not None
+        ):
+            return False
+    elif (
+        _session_status_cache.get(session_id) not in _MID_TURN_STATUSES
+        or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
+    ):
+        return False
+
     error = ErrorDetail(
         code="runner_interrupted",
         message="The runner reconnected while a turn was in flight, so the turn was interrupted.",
@@ -1093,13 +1182,11 @@ async def settle_opted_reconnect(
         failure_origin="opted_acp_reconnect_idle",
         persist_live_status=False,
     )
-    if session_live_state.conversation_store() is conversation_store:
-        await session_live_state.persist_live_status_required(session_id, "failed")
-    else:
-        await asyncio.to_thread(conversation_store.set_session_live_status, session_id, "failed")
 
     async def _persist_followups() -> None:
         if not _is_current_connection(tunnel_registry, runner_id, connection):
+            return
+        if _opted_session_runners.get(session_id) != runner_id:
             return
         await record_subagent_activity(
             session_id,
@@ -1118,3 +1205,50 @@ async def settle_opted_reconnect(
     else:
         await _persist_followups()
     return True
+
+
+def _settle_opted_live_status_if_owned(
+    conversation_store: Any,
+    session_id: str,
+    runner_id: str,
+    require_mid_turn: bool,
+) -> bool:
+    """Atomically set live_status=failed only while *runner_id* still owns *session_id*."""
+    session_immediate = getattr(conversation_store, "_session_immediate", None)
+    if session_immediate is None:
+        fresh = conversation_store.get_conversation(session_id)
+        if fresh is None or fresh.runner_id != runner_id:
+            return False
+        if require_mid_turn and fresh.live_status not in ("running", "queued", "in_progress"):
+            return False
+        conversation_store.set_session_live_status(session_id, "failed")
+        return True
+
+    from sqlalchemy import update
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from omnigent.server.routes._sessions.orchestration import _MID_TURN_STATUSES
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlConversationMetadata,
+        current_workspace_id,
+        run_write_transaction,
+    )
+
+    def write(session: Any) -> bool:
+        stmt = update(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == session_id,
+            SqlConversationMetadata.runner_id == runner_id,
+        )
+        if require_mid_turn:
+            stmt = stmt.where(
+                SqlConversationMetadata.live_status.in_(
+                    [encode_session_live_status(status) for status in _MID_TURN_STATUSES]
+                )
+            )
+        result = session.execute(stmt.values(live_status=encode_session_live_status("failed")))
+        return getattr(result, "rowcount", 0) == 1
+
+    return bool(
+        run_write_transaction(session_immediate, "settle_opted_reconnect_live_status", write)
+    )
