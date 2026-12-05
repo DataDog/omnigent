@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
+from omnigent.inner.acp_midturn_queue import EnqueueOutcome  # acp-ext: midturn-queue
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 
 # ---------------------------------------------------------------------------
@@ -868,7 +869,11 @@ class Executor:
         """Ask the executor to interrupt a currently running turn, if supported."""
         return False
 
-    async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:  # noqa: ARG002 — default no-op; subclasses override to support live queueing
+    async def enqueue_session_message(  # acp-ext: midturn-queue
+        self,
+        session_key: str,  # noqa: ARG002
+        content: EnqueuedContent,  # noqa: ARG002
+    ) -> bool | EnqueueOutcome:
         """Send a new user message to a live session without interrupting it, if supported.
 
         :raises InjectionDeliveryAmbiguous: The harness may have accepted the message.

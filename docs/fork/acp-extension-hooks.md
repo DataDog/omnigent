@@ -18,14 +18,14 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/errors.py` | 25 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 25 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 320 | 50 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`) |
+| `omnigent/inner/acp_executor.py` | 320 | 55 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`), mid-turn queued messages (`midturn-queue`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
-| `omnigent/inner/executor.py` | 10 | 2 | `TextChunk.message_id` and `TextChunk.meta` additive defaults (`message-identity`) |
+| `omnigent/inner/executor.py` | 10 | 4 | `TextChunk.message_id` and `TextChunk.meta` additive defaults (`message-identity`), `EnqueueOutcome` return annotation on `enqueue_session_message` (`midturn-queue`) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
 | `omnigent/runner/app.py` | 60 | 16 | `/v1/info` relay probe + feature strip (`relay-probe`), private key strip/cache/recovery (`session-settings`), elicitation reconnect ledger (`elicitation-ledger`), live config option forward (`config-options`), `_history_message_from_body` `acp_meta` passthrough (`prompt-meta`) |
 | `omnigent/runner/session_history.py` | 15 | 1 | `_convert_raw_items_to_input` `acp_meta` passthrough on reload/retry (`prompt-meta`) |
-| `omnigent/runtime/harnesses/_executor_adapter.py` | 100 | 12 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), opted `TurnComplete` forward barrier (`forward-barrier`), config options (`config-options`), `OutputTextDeltaEvent` identity passthrough (`message-identity`), initiating user `acp_meta` passthrough (`prompt-meta`) |
-| `omnigent/runtime/harnesses/_scaffold.py` | 80 | 6 | `MessageEvent.to_create_request` private keys (`session-settings`), `AcpConfigOptionEvent` dispatch (`config-options`) |
+| `omnigent/runtime/harnesses/_executor_adapter.py` | 100 | 14 | `standard_subagents` gate (`sink-decouple`), relay feature (`relay-feature`), extension setup (`negotiation`), continuity guard (`continuity`), opted `TurnComplete` forward barrier (`forward-barrier`), config options (`config-options`), `OutputTextDeltaEvent` identity passthrough (`message-identity`), initiating user `acp_meta` passthrough (`prompt-meta`), mid-turn queued message delivery scope (`midturn-queue`) |
+| `omnigent/runtime/harnesses/_scaffold.py` | 80 | 7 | `MessageEvent.to_create_request` private keys (`session-settings`, `midturn-queue`), `AcpConfigOptionEvent` dispatch (`config-options`) |
 | `omnigent/runtime/harnesses/session_reports.py` | 15 | 1 | `SessionReportJournal.has_bound_epoch` (`continuity`) |
 | `omnigent/runtime/inflight_text.py` | 35 | 7 | Route ACP vs legacy index-less deltas and replay ordered identity segments (`message-identity`) |
 | `omnigent/runtime/workflow.py` | 10 | 1 | `_resolve_acp_spawn_env` (`spawn-env`) |
@@ -38,7 +38,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/server/routes/sessions/routes_core.py` | 15 | 4 | JSON/multipart create 400 validation mapping and atomic persistence (`session-settings`) |
 | `omnigent/server/routes/sessions/routes_events.py` | 25 | 2 | Root-only opted-namespace `session.acp_extension` SSE publication (`sse-event`), root `observation.patch` live `session.acp_config_options` SSE publish (`config-options`) |
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
-| `omnigent/server/schemas.py` | 100 | 15 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`), `AcpSessionObservation` (`observation-schema`), `SessionAcpExtensionEvent` (`sse-event`), `SessionAcpConfigOptionsEvent` (`config-options`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` + `SessionEventInput.reject_framework_blocks` (`prompt-meta`) |
+| `omnigent/server/schemas.py` | 100 | 16 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`, `midturn-queue`), `AcpSessionObservation` (`observation-schema`), `SessionAcpExtensionEvent` (`sse-event`), `SessionAcpConfigOptionsEvent` (`config-options`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` + `SessionEventInput.reject_framework_blocks` (`prompt-meta`) |
 | `omnigent/stores/conversation_store/__init__.py` | 20 | 4 | `get_acp_session_settings`, `merge_acp_config_desired`, and atomic create `acp_session_settings` base hooks (`session-settings`, `config-options`) |
 | `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 19 | Private `session_state` atomic create/isolation (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |
@@ -58,4 +58,5 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 - `omnigent/server/acp_observation_events.py`
 - `omnigent/runtime/harnesses/report_barrier.py`
 - `omnigent/inner/acp_elicitation_bridge.py`
+- `omnigent/inner/acp_midturn_queue.py`
 - `omnigent/runner/acp_elicitation_ledger.py`
