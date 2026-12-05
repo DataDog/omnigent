@@ -13,17 +13,23 @@ import asyncio
 import hashlib
 import logging
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_CREATION_ENV,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
     encode_host_frame,
 )
-from omnigent.host.git_worktree import WORKTREE_CREATE_BUDGET_S
+from omnigent.host.git_worktree import (
+    WORKTREE_CREATE_BUDGET_S,
+    WorktreeError,
+    validate_creation_env,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _logger = logging.getLogger(__name__)
@@ -195,6 +201,7 @@ async def create_worktree_on_host(
     branch_name: str,
     base_branch: str | None,
     existing_branch: bool = False,
+    creation_env: Mapping[str, str] | None = None,
 ) -> CreatedWorktree:
     """
     Send a ``host.create_worktree`` frame and await the result.
@@ -211,13 +218,26 @@ async def create_worktree_on_host(
     :param existing_branch: When ``True``, the host checks out the
         pre-existing ``branch_name`` into a fresh worktree (the
         deleted-worktree recreate path) instead of creating a branch.
+    :param creation_env: Optional allowlisted environment overrides applied
+        only to ``git worktree add`` (and its pinned checkout).
     :returns: The created worktree's path and branch.
-    :raises WorktreeHostUnavailableError: If the host connection drops
-        or doesn't respond within :data:`_WORKTREE_CREATE_TIMEOUT_S`
-        (:data:`_WORKTREE_TIMEOUT_S` for a host that does not advertise
-        ``CAP_WORKTREE_CREATE_BUDGET``).
-    :raises WorktreeProxyError: If the host reports a worktree failure.
+    :raises WorktreeHostUnavailableError: If the host lacks
+        ``CAP_WORKTREE_CREATION_ENV`` while ``creation_env`` is requested,
+        or if the host connection drops or doesn't respond within
+        :data:`_WORKTREE_CREATE_TIMEOUT_S` (:data:`_WORKTREE_TIMEOUT_S` for
+        a host that does not advertise ``CAP_WORKTREE_CREATE_BUDGET``).
+    :raises WorktreeProxyError: If ``creation_env`` is invalid or the host
+        reports a worktree failure.
     """
+    try:
+        normalized_env = validate_creation_env(creation_env)
+    except WorktreeError as exc:
+        raise WorktreeProxyError(exc.message) from exc
+    if normalized_env and CAP_WORKTREE_CREATION_ENV not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError(
+            f"host '{host_conn.host_id}' does not support worktree creation_env "
+            f"(missing capability '{CAP_WORKTREE_CREATION_ENV}'); upgrade the host daemon"
+        )
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(
         HostCreateWorktreeFrame(
@@ -227,6 +247,7 @@ async def create_worktree_on_host(
             base_branch=base_branch,
             existing_branch=existing_branch,
             timeout_s=WORKTREE_CREATE_BUDGET_S,
+            creation_env=normalized_env,
         )
     )
     # Older hosts ignore timeout_s, and some never answer a create at all.

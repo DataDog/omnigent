@@ -10593,6 +10593,7 @@ async def _create_session_worktree(
             branch_name=git.branch_name,
             base_branch=git.base_branch,
             existing_branch=git.existing_branch,
+            creation_env=git.creation_env,
         )
     except WorktreeHostUnavailableError as exc:
         # Host offline / unresponsive — infra, not user input.

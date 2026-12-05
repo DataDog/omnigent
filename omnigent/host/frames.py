@@ -43,6 +43,7 @@ from omnigent.harness_availability import (
     HarnessAvailability,
     is_harness_availability,
 )
+from omnigent.host.git_worktree import decode_creation_env_field, encode_creation_env_field
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.inner.native_attachments import (
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
@@ -96,6 +97,7 @@ CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
+CAP_WORKTREE_CREATION_ENV = "worktree_creation_env"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -112,6 +114,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_CREATION_ENV,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
 ]
@@ -734,6 +737,7 @@ class HostCreateWorktreeFrame:
     base_branch: str | None = None
     existing_branch: bool = False
     timeout_s: float | None = None
+    creation_env: dict[str, str] | None = None
 
 
 @dataclass
@@ -1864,6 +1868,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "base_branch": frame.base_branch,
                 "existing_branch": frame.existing_branch,
                 "timeout_s": frame.timeout_s,
+                **encode_creation_env_field(frame.creation_env),
             }
         )
     if isinstance(frame, HostCreateWorktreeResultFrame):
@@ -3088,6 +3093,7 @@ def _decode_create_worktree(msg: _JsonObject) -> HostCreateWorktreeFrame:
         base_branch=_optional_nullable_str(msg, "base_branch"),
         existing_branch=existing_branch is True,
         timeout_s=_optional_positive_float(msg, "timeout_s"),
+        creation_env=decode_creation_env_field(msg),
     )
 
 

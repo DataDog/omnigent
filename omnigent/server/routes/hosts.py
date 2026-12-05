@@ -1357,6 +1357,7 @@ def create_hosts_router(
                             branch_name=body.git.branch_name,
                             base_branch=body.git.base_branch,
                             existing_branch=body.git.existing_branch,
+                            creation_env=body.git.creation_env,
                         )
                     except WorktreeHostUnavailableError as exc:
                         raise HTTPException(status_code=409, detail=exc.message) from exc

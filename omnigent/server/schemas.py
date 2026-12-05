@@ -45,6 +45,7 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import AcpSessionMessage, StartupInputOptions
+from omnigent.host.git_worktree import validate_session_git_creation_env
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.server.acp_session_settings import omit_unset_acp_field
@@ -1606,6 +1607,10 @@ class SessionGitOptions(BaseModel):
     base_branch: str | None = None
     existing_worktree: bool = False
     existing_branch: bool = False
+    creation_env: dict[str, str] | None = Field(
+        default=None,
+        description="Allowlisted env for git worktree add (HUSKY='0' only); create mode only.",
+    )
 
     @model_validator(mode="after")
     def _check_existing_worktree(self) -> SessionGitOptions:
@@ -1625,6 +1630,9 @@ class SessionGitOptions(BaseModel):
             raise ValueError("base_branch cannot be set when existing_branch is true")
         if self.existing_branch and self.existing_worktree:
             raise ValueError("existing_branch and existing_worktree cannot both be true")
+        self.creation_env = validate_session_git_creation_env(
+            self.existing_worktree, self.creation_env
+        )
         return self
 
 
