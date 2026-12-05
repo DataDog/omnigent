@@ -461,6 +461,10 @@ async def attach_runner_body_acp_settings(
     if not private_keys:
         return None
     if settings is not None and settings.is_opted:
+        if session_id not in _opted_session_runners:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None:
+                _opted_session_runners[session_id] = conv.runner_id
         resume_sid = await _load_persisted_root_acp_session_id(conversation_store, session_id)
         if resume_sid is not None:
             private_keys[RUNNER_ACP_RESUME_SESSION_ID_KEY] = resume_sid
@@ -711,23 +715,23 @@ class _DisconnectedTurnBucket:
     owner_generation: int | None = None
 
 
-class _LazyDisconnectedTurnCache:
+class _LazyWorkspaceCache:
     """Defer importing ``omnigent.db`` until server-side reconnect code runs."""
 
     def __init__(self) -> None:
-        self._cache: WorkspaceScopedCache[str, _DisconnectedTurnBucket] | None = None
+        self._cache: WorkspaceScopedCache[str, Any] | None = None
 
-    def _get(self) -> WorkspaceScopedCache[str, _DisconnectedTurnBucket]:
+    def _get(self) -> WorkspaceScopedCache[str, Any]:
         if self._cache is None:
             from omnigent.db.workspace_cache import WorkspaceScopedCache
 
             self._cache = WorkspaceScopedCache()
         return self._cache
 
-    def get(self, key: str, default: Any = None) -> _DisconnectedTurnBucket | Any:
+    def get(self, key: str, default: Any = None) -> Any:
         return self._get().get(key, default)
 
-    def pop(self, key: str, default: Any = None) -> _DisconnectedTurnBucket | Any:
+    def pop(self, key: str, default: Any = None) -> Any:
         return self._get().pop(key, default)
 
     def items(self) -> Any:
@@ -737,14 +741,18 @@ class _LazyDisconnectedTurnCache:
         if self._cache is not None:
             self._cache.clear()
 
-    def __setitem__(self, key: str, value: _DisconnectedTurnBucket) -> None:
+    def __contains__(self, key: str) -> bool:
+        return key in self._get()
+
+    def __setitem__(self, key: str, value: Any) -> None:
         self._get()[key] = value
 
-    def __getitem__(self, key: str) -> _DisconnectedTurnBucket:
+    def __getitem__(self, key: str) -> Any:
         return self._get()[key]
 
 
-_disconnected_opted_turns = _LazyDisconnectedTurnCache()
+_disconnected_opted_turns = _LazyWorkspaceCache()
+_opted_session_runners = _LazyWorkspaceCache()
 _tracked_registries: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
@@ -779,7 +787,7 @@ def record_disconnected_turns(runner_id: str) -> None:
             active_response_id=_session_active_response_cache.get(sid),
         )
         for sid, status in list(_session_status_cache.items())
-        if status in _MID_TURN_STATUSES
+        if status in _MID_TURN_STATUSES and _opted_session_runners.get(sid) == runner_id
     }
     if active_mid_turn:
         _disconnected_opted_turns[runner_id] = _DisconnectedTurnBucket(
@@ -812,9 +820,104 @@ def finish_opted_reconnect(runner_id: str, connection: Any) -> None:
         _disconnected_opted_turns.pop(runner_id, None)
 
 
-def track_opted_tunnels(tunnel_registry: Any) -> None:
+def _track_opted_conversation_store(conversation_store: Any) -> None:
+    """Maintain in-memory opted ``session_id -> runner_id`` index without event-loop SQL."""
+    if conversation_store is None or getattr(
+        conversation_store, "_acp_opted_tracking_installed", False
+    ):
+        return
+    conversation_store._acp_opted_tracking_installed = True
+
+    orig_create: Any = getattr(conversation_store, "create_conversation", None)
+    if orig_create is not None:
+
+        def tracked_create(*args: Any, **kwargs: Any) -> Any:
+            conv = orig_create(*args, **kwargs)
+            settings = AcpSessionSettings.from_dict(kwargs.get("acp_session_settings"))
+            if settings is not None and settings.is_opted:
+                _opted_session_runners[conv.id] = conv.runner_id
+            return conv
+
+        conversation_store.create_conversation = tracked_create
+
+    orig_set_runner: Any = getattr(conversation_store, "set_runner_id", None)
+    if orig_set_runner is not None:
+
+        def tracked_set_runner(conversation_id: str, runner_id: str) -> Any:
+            updated = orig_set_runner(conversation_id, runner_id)
+            if updated and conversation_id in _opted_session_runners:
+                _opted_session_runners[conversation_id] = runner_id
+            return updated
+
+        conversation_store.set_runner_id = tracked_set_runner
+
+    orig_replace_runner: Any = getattr(conversation_store, "replace_runner_id", None)
+    if orig_replace_runner is not None:
+
+        def tracked_replace_runner(
+            conversation_id: str, runner_id: str, *args: Any, **kwargs: Any
+        ) -> Any:
+            conv = orig_replace_runner(conversation_id, runner_id, *args, **kwargs)
+            if conversation_id in _opted_session_runners:
+                _opted_session_runners[conversation_id] = conv.runner_id
+            return conv
+
+        conversation_store.replace_runner_id = tracked_replace_runner
+
+    orig_clear_runner: Any = getattr(conversation_store, "clear_runner_id", None)
+    if orig_clear_runner is not None:
+
+        def tracked_clear_runner(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+            conv = orig_clear_runner(conversation_id, *args, **kwargs)
+            if conversation_id in _opted_session_runners:
+                _opted_session_runners[conversation_id] = None
+            return conv
+
+        conversation_store.clear_runner_id = tracked_clear_runner
+
+    orig_reassign: Any = getattr(conversation_store, "reassign_runner_with_host", None)
+    if orig_reassign is not None:
+
+        def tracked_reassign(
+            conversation_id: str,
+            host_id: str,
+            runner_id: str | None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            res = orig_reassign(conversation_id, host_id, runner_id, *args, **kwargs)
+            if conversation_id in _opted_session_runners:
+                _opted_session_runners[conversation_id] = runner_id
+            return res
+
+        conversation_store.reassign_runner_with_host = tracked_reassign
+
+    orig_rollback: Any = getattr(conversation_store, "rollback_runner_reassignment", None)
+    if orig_rollback is not None:
+
+        def tracked_rollback(previous: Any, *args: Any, **kwargs: Any) -> Any:
+            restored = orig_rollback(previous, *args, **kwargs)
+            if restored and previous.id in _opted_session_runners:
+                _opted_session_runners[previous.id] = previous.runner_id
+            return restored
+
+        conversation_store.rollback_runner_reassignment = tracked_rollback
+
+    orig_delete: Any = getattr(conversation_store, "delete_conversation", None)
+    if orig_delete is not None:
+
+        async def tracked_delete(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+            deleted = await orig_delete(conversation_id, *args, **kwargs)
+            _opted_session_runners.pop(conversation_id, None)
+            return deleted
+
+        conversation_store.delete_conversation = tracked_delete
+
+
+def track_opted_tunnels(tunnel_registry: Any, conversation_store: Any = None) -> None:
     """Capture mid-turn state synchronously on tunnel disconnect and supersession."""
     _tracked_registries.add(tunnel_registry)
+    _track_opted_conversation_store(conversation_store)
     orig_register = tunnel_registry.register
     orig_deregister = tunnel_registry.deregister
 
@@ -952,22 +1055,19 @@ async def settle_opted_reconnect(
     if settings is None or not settings.is_opted:
         return False
 
-    if prior_turn.cached_status is None:
-        if (
-            _session_status_cache.get(session_id) is not None
-            or _session_active_response_cache.get(session_id) is not None
-        ):
-            return False
-        if store_slots is not None:
-            async with store_slots:
-                fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        else:
+    if store_slots is not None:
+        async with store_slots:
             fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if (
-            fresh is None
-            or fresh.runner_id != runner_id
-            or fresh.live_status not in _MID_TURN_STATUSES
-        ):
+    else:
+        fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if fresh is None:
+        return False
+    _opted_session_runners[session_id] = fresh.runner_id
+    if fresh.runner_id != runner_id:
+        return False
+
+    if prior_turn.cached_status is None:
+        if fresh.live_status not in _MID_TURN_STATUSES:
             return False
         if (
             _session_status_cache.get(session_id) is not None

@@ -1960,7 +1960,7 @@ def create_app(
         on_retire=shutdown_state.note_runner_tunnel_retired,
         on_work_dispatched=managed_host_keepalive.record_work_dispatched,
     )
-    _acp_ext.track_opted_tunnels(tunnel_registry)  # acp-ext: session-settings
+    _acp_ext.track_opted_tunnels(tunnel_registry, conversation_store)  # acp-ext: session-settings
     host_registry = HostRegistry(
         mcp_disabled_servers=app_mcp_disabled_servers, feature_flags=resolved_feature_flags
     )
