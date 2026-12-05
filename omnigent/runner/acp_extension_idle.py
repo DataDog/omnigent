@@ -93,6 +93,7 @@ class AcpExtensionIdleLeaseManager:
         self._activity_seq: dict[str, int] = {}
         self._timer_tasks: dict[str, asyncio.Task[None]] = {}
         self._rearm_tasks: dict[str, asyncio.Task[bool]] = {}
+        self._release_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
     @property
@@ -146,7 +147,42 @@ class AcpExtensionIdleLeaseManager:
 
     async def release(self, session_id: str, *, refresh_last_used: bool = False) -> None:
         """Release the ``acp-extension-relay`` lease and forget the negotiated session."""
-        async with self._lock:
+        await self._lock.acquire()
+        if (
+            session_id not in self._lease_active
+            and session_id not in self._negotiated
+            and session_id not in self._timer_tasks
+            and session_id not in self._rearm_tasks
+        ):
+            self._last_activity.pop(session_id, None)
+            self._activity_seq.pop(session_id, None)
+            self._lock.release()
+            return
+        # Hand lock ownership to a shielded task so caller cancellation while waiting
+        # on process_manager._registry_lock still completes the clear before any later
+        # on_negotiated() or release() acquires self._lock.
+        try:
+            task = asyncio.create_task(
+                self._release_while_holding_lock(
+                    session_id,
+                    refresh_last_used=refresh_last_used,
+                ),
+                name=f"acp-extension-idle-release:{session_id}",
+            )
+        except BaseException:
+            self._lock.release()
+            raise
+        self._release_tasks.add(task)
+        task.add_done_callback(self._release_tasks.discard)
+        await asyncio.shield(task)
+
+    async def _release_while_holding_lock(
+        self,
+        session_id: str,
+        *,
+        refresh_last_used: bool,
+    ) -> None:
+        try:
             had_lease = session_id in self._lease_active
             self._negotiated.discard(session_id)
             self._last_activity.pop(session_id, None)
@@ -154,18 +190,18 @@ class AcpExtensionIdleLeaseManager:
             timer = self._timer_tasks.pop(session_id, None)
             rearm = self._rearm_tasks.pop(session_id, None)
             current = asyncio.current_task()
-            try:
-                for task in (timer, rearm):
-                    if task is not None and task is not current and not task.done():
-                        task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await task
-                if had_lease:
-                    await self._clear_lease(session_id, refresh_last_used=refresh_last_used)
-            finally:
-                # Keep _lease_active set until process_manager finishes clearing so
-                # is_holding() never flips False ahead of has_active_background_activity().
-                self._lease_active.discard(session_id)
+            for task in (timer, rearm):
+                if task is not None and task is not current and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            if had_lease:
+                await self._clear_lease(session_id, refresh_last_used=refresh_last_used)
+            # Only clear _lease_active once process_manager finishes clearing so
+            # is_holding() stays aligned with has_active_background_activity().
+            self._lease_active.discard(session_id)
+        finally:
+            self._lock.release()
 
     async def shutdown(self) -> None:
         """Cancel all active cap and re-arm tasks during runner shutdown."""
@@ -177,12 +213,14 @@ class AcpExtensionIdleLeaseManager:
             self._lease_active.clear()
             self._last_activity.clear()
             self._activity_seq.clear()
+            release_tasks = list(self._release_tasks)
         current = asyncio.current_task()
         for task in tasks:
             if task is not current and not task.done():
                 task.cancel()
-        if tasks:
-            await asyncio.gather(*(t for t in tasks if t is not current), return_exceptions=True)
+        pending = [t for t in (*tasks, *release_tasks) if t is not current]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _bump_activity(self, session_id: str) -> None:
         self._last_activity[session_id] = self._clock()
