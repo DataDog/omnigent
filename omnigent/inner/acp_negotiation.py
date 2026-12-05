@@ -194,10 +194,13 @@ async def journal_extension_negotiation(
             "Cannot journal ACP extension negotiation without bound report identity.",
             remediation="Start a new session.",
         )
+    observation: dict[str, Any] = {"extension_negotiation": negotiation}
+    prompt_caps = getattr(port, "_prompt_capabilities", None)
+    to_obs = getattr(prompt_caps, "to_observation_dict", None)
+    if callable(to_obs):
+        observation["prompt_capabilities"] = to_obs()
     try:
-        await port.append_root_observation(
-            {"extension_negotiation": negotiation}, latch_on_failure=True
-        )
+        await port.append_root_observation(observation, latch_on_failure=True)
     except Exception as exc:
         raise AcpExtensionError(
             "acp_extension_delivery_failed",

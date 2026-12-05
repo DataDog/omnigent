@@ -650,3 +650,117 @@ def validate_observed_acp_model(
             f"Model {model_override!r} is not in this ACP session's advertised model options.",
             code=ErrorCode.INVALID_INPUT,
         )
+
+
+async def is_opted_acp_session(
+    conversation_store: Any,
+    session_id: str,
+) -> bool:
+    """Return True when *session_id* opted into at least one ACP extension."""
+    raw = await _load_acp_session_settings(conversation_store, session_id)
+    settings = AcpSessionSettings.from_dict(raw)
+    return bool(settings is not None and settings.is_opted)
+
+
+def resolve_opted_acp_upload_content_type(
+    declared_type: str | None,
+    filename: str,
+) -> str:
+    """Resolve the MIME type for an opted-ACP session upload without 415 gating."""
+    from omnigent.runtime.content_resolver import (
+        _resolve_content_type,
+        attachment_text_type_for_extension,
+    )
+
+    content_type = _resolve_content_type(declared_type, filename)
+    if content_type == "application/octet-stream":
+        ext_type = attachment_text_type_for_extension(filename)
+        if ext_type is not None:
+            content_type = ext_type
+    return content_type
+
+
+async def read_opted_acp_upload(
+    file: Any,
+    *,
+    limit_bytes: int | None = None,
+) -> bytes:
+    """Read an opted-ACP upload up to *limit_bytes*, raising 413 ``attachment_too_large``."""
+    from omnigent.inner.acp_prompt_blocks import ACP_ATTACHMENT_MAX_BYTES
+
+    cap = ACP_ATTACHMENT_MAX_BYTES if limit_bytes is None else limit_bytes
+    chunk_size = 64 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise OmnigentError(
+                f"Attachment exceeds the {cap} byte per-attachment limit.",
+                code=ErrorCode.ATTACHMENT_TOO_LARGE,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def validate_opted_acp_event_content(
+    conversation_store: Any,
+    session_id: str,
+    content: object,
+    *,
+    file_store: Any = None,
+    event_type: str = "message",
+) -> bool:
+    """Validate message blocks for an opted-ACP session; return False for non-opted sessions."""
+    if not await is_opted_acp_session(conversation_store, session_id):
+        return False
+    if event_type != "message" and content is None:
+        return True
+
+    from omnigent.inner.acp_prompt_blocks import validate_opted_acp_message_blocks
+    from omnigent.inner.native_attachments import DELIVERY_KEY
+
+    file_sizes: dict[str, int] = {}
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block.pop(DELIVERY_KEY, None)
+            file_id = block.get("file_id")
+            if file_store is not None and isinstance(file_id, str) and file_id:
+                stored = await asyncio.to_thread(file_store.get, file_id)
+                if stored is not None and stored.session_id in (None, session_id):
+                    file_sizes[file_id] = stored.bytes
+
+    observation: dict[str, Any] | None = None
+    get_obs = getattr(conversation_store, "get_acp_session_observation", None)
+    if callable(get_obs):
+        raw_obs = await asyncio.to_thread(get_obs, session_id)
+        if isinstance(raw_obs, Mapping):
+            observation = dict(raw_obs)
+
+    validate_opted_acp_message_blocks(
+        content,
+        observation=observation,
+        file_sizes=file_sizes or None,
+    )
+    return True
+
+
+async def handle_opted_acp_event(
+    body: Any,
+    conversation_store: Any,
+    session_id: str,
+    file_store: Any = None,
+) -> bool:
+    """Validate an incoming message/slash-command event for an opted-ACP session."""
+    return await validate_opted_acp_event_content(
+        conversation_store,
+        session_id,
+        body.data.get("content"),
+        file_store=file_store,
+        event_type=body.type,
+    )

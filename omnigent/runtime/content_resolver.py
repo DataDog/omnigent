@@ -836,6 +836,7 @@ def _resolve_message_content(
     *,
     session_id: str | None = None,
     defer_filesystem_files: bool = False,
+    preserve_acp_metadata: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Resolve ``file_id`` references in a list of content blocks.
@@ -867,6 +868,7 @@ def _resolve_message_content(
                 cache,
                 session_id=session_id,
                 defer_filesystem_files=defer_filesystem_files,
+                preserve_acp_metadata=preserve_acp_metadata,
             )
             resolved.append(resolved_block)
             if notice is not None:
@@ -902,6 +904,7 @@ def _resolve_file_id_block(
     *,
     session_id: str | None = None,
     defer_filesystem_files: bool = False,
+    preserve_acp_metadata: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int] | None]:
     """
     Resolve a single content block's ``file_id`` to inline content.
@@ -946,7 +949,9 @@ def _resolve_file_id_block(
     # Types requiring filesystem tools never reach a model as bytes (a native
     # harness reads them off disk instead), so inlining one here would send
     # a payload the provider can't interpret. Fail with an actionable error.
-    if uses_filesystem_delivery(file_meta.filename, file_meta.source_metadata):
+    if not preserve_acp_metadata and uses_filesystem_delivery(
+        file_meta.filename, file_meta.source_metadata
+    ):
         if defer_filesystem_files:
             # The runner sets delivery from the stored record when it fetches the file.
             return {k: v for k, v in block.items() if k != DELIVERY_KEY}, None
@@ -975,6 +980,8 @@ def _resolve_file_id_block(
         # The stored name decides delivery; the block's own filename is
         # client-supplied and must not be able to relabel the file.
         resolved["filename"] = file_meta.filename
+    if preserve_acp_metadata:
+        resolved["_acp_file_id"] = file_id
 
     content_type = _resolve_content_type(file_meta.content_type, file_meta.filename)
 
@@ -989,7 +996,7 @@ def _resolve_file_id_block(
         # the media type alongside the payload. The Responses API
         # rejects most non-standard text MIMEs here, so coerce
         # to a safe type — see :func:`_safe_file_data_mime`.
-        safe_type = _safe_file_data_mime(content_type)
+        safe_type = content_type if preserve_acp_metadata else _safe_file_data_mime(content_type)
         resolved["file_data"] = f"data:{safe_type};base64,{encoded}"
 
     return resolved, notice

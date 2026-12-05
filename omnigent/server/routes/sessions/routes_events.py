@@ -114,6 +114,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.acp_session_settings import handle_opted_acp_event
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -1936,7 +1937,9 @@ def register_events_routes(
         # Set when this message sends a file outside the default extensions, which
         # the bound runtime must be able to deliver as a file.
         outgoing_needs_delivery_capability = False
-        if body.type in ("message", _SLASH_COMMAND_TYPE):
+        if body.type in ("message", _SLASH_COMMAND_TYPE) and not await handle_opted_acp_event(
+            body, conversation_store, session_id, file_store
+        ):
             from omnigent.inner.native_attachments import (
                 DELIVERY_KEY,
                 inline_filesystem_attachment_name,

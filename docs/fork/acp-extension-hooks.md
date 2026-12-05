@@ -18,7 +18,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/errors.py` | 25 | 2 | `ErrorCode` enum + HTTP/category/impact/phase maps (`error-codes`) |
 | `omnigent/host/connect.py` | 25 | 9 | `_acp_extensions`, `_probe_acp_extensions`, hello + readiness (`host-report`) |
 | `omnigent/host/frames.py` | 30 | 7 | `HostHelloFrame`, `HostHarnessReadinessFrame`, encode/decode (`host-report`) |
-| `omnigent/inner/acp_executor.py` | 320 | 60 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening/resume (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`), mid-turn queued messages (`midturn-queue`) |
+| `omnigent/inner/acp_executor.py` | 320 | 66 | `AcpAgentConfig` (`config`), sink decoupling (`sink-decouple`), `AcpClientPort` (`port`), `enable_session_extensions`/offer/ack/journal/error mapping (`negotiation`), continuity guard/hardening/resume (`continuity`), reader-dispatch router and fatal relay error mapping (`reader-dispatch`, `relay`), config options (`config-options`), root text delta identity (`message-identity`), `session/prompt` `_meta` merge (`prompt-meta`), mid-turn queued messages (`midturn-queue`), prompt capabilities and opted prompt block translation (`prompt-blocks`) |
 | `omnigent/inner/acp_harness.py` | 20 | 3 | `HARNESS_ACP_EXTENSIONS` + `HARNESS_ACP_STANDARD_SUBAGENTS` (`harness-env`) |
 | `omnigent/inner/executor.py` | 10 | 4 | `TextChunk.message_id` and `TextChunk.meta` additive defaults (`message-identity`), `EnqueueOutcome` return annotation on `enqueue_session_message` (`midturn-queue`) |
 | `omnigent/onboarding/acp_auth.py` | 25 | 4 | `AcpAgentEntry` fields, parse, write-back (`config`, `config-parse`, `config-write-back`) |
@@ -64,3 +64,4 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 - `omnigent/server/acp_extension_metrics.py`
 - `omnigent/inner/acp_resume.py`
 - `omnigent/runner/acp_resume_support.py`
+- `omnigent/inner/acp_prompt_blocks.py`
