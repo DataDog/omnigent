@@ -9,7 +9,9 @@ callables, translates them into private runner-body keys, and filters
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -27,6 +29,8 @@ from omnigent.acp_extensions import (
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, OmnigentError
 from omnigent.server.acp_extension_metrics import record_negotiation_outcome
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
@@ -696,27 +700,50 @@ class OptedReconnectSnapshot:
     active_response_id: str | None
 
 
-_disconnected_opted_turns: WorkspaceScopedCache[str, dict[str, OptedReconnectSnapshot]] = (
+_DISCONNECTED_TURN_TTL_S: float = 300.0
+
+
+@dataclass
+class _DisconnectedTurnBucket:
+    entries: dict[str, OptedReconnectSnapshot]
+    captured_at: float
+    owner_generation: int | None = None
+
+
+_disconnected_opted_turns: WorkspaceScopedCache[str, _DisconnectedTurnBucket] = (
     WorkspaceScopedCache()
 )
 
 
-def record_disconnected_turns(runner_id: str, tunnel_registry: Any = None) -> None:
-    """Capture mid-turn cached response identities when a runner disconnects.
+def _prune_expired_disconnected_turns(now: float) -> None:
+    expired = [
+        rid
+        for rid, bucket in list(_disconnected_opted_turns.items())
+        if now - bucket.captured_at >= _DISCONNECTED_TURN_TTL_S
+    ]
+    for rid in expired:
+        _disconnected_opted_turns.pop(rid, None)
 
-    Called synchronously at the start of ``_on_runner_disconnect`` before any
-    ``await`` so quick reconnects can match the exact interrupted response ID
-    and never settle a newer authorized turn started after reconnect.
+
+def record_disconnected_turns(
+    runner_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """Capture mid-turn opted ACP response IDs bound to *runner_id*.
+
+    Called synchronously at the tunnel disconnect or supersession boundary
+    before a replacement tunnel can accept work, scoped strictly to opted ACP
+    sessions bound to *runner_id*.
     """
-    if tunnel_registry is not None and tunnel_registry.get(runner_id) is not None:
-        return
+    now = time.monotonic()
+    _prune_expired_disconnected_turns(now)
     from omnigent.server.routes._sessions.common import (
         _session_active_response_cache,
         _session_status_cache,
     )
     from omnigent.server.routes._sessions.orchestration import _MID_TURN_STATUSES
 
-    snapshot = {
+    active_mid_turn = {
         sid: OptedReconnectSnapshot(
             cached_status=status,
             active_response_id=_session_active_response_cache.get(sid),
@@ -724,10 +751,96 @@ def record_disconnected_turns(runner_id: str, tunnel_registry: Any = None) -> No
         for sid, status in list(_session_status_cache.items())
         if status in _MID_TURN_STATUSES
     }
-    if snapshot:
-        _disconnected_opted_turns[runner_id] = snapshot
+    if not active_mid_turn:
+        _disconnected_opted_turns.pop(runner_id, None)
+        return
+    try:
+        convs = conversation_store.get_conversations(list(active_mid_turn))
+        scoped: dict[str, OptedReconnectSnapshot] = {}
+        for sid, snap in active_mid_turn.items():
+            conv = convs.get(sid)
+            if conv is None or conv.runner_id != runner_id:
+                continue
+            settings = AcpSessionSettings.from_dict(
+                conversation_store.get_acp_session_settings(sid)
+            )
+            if settings is not None and settings.is_opted:
+                scoped[sid] = snap
+    except Exception:
+        _logger.warning(
+            "Failed to scope disconnected opted ACP turns for runner %s",
+            runner_id,
+            exc_info=True,
+        )
+        return
+    if scoped:
+        _disconnected_opted_turns[runner_id] = _DisconnectedTurnBucket(
+            entries=scoped,
+            captured_at=now,
+        )
     else:
         _disconnected_opted_turns.pop(runner_id, None)
+
+
+def clear_disconnected_turns(runner_id: str) -> None:
+    """Discard any unconsumed disconnected-turn snapshots for *runner_id*."""
+    _disconnected_opted_turns.pop(runner_id, None)
+
+
+def clear_grace_turns(
+    runner_id: str,
+    tunnel_registry: Any,
+    grace_task: asyncio.Task[None],
+) -> None:
+    """Drop unconsumed snapshots once disconnect-grace reconciliation completes."""
+    if not grace_task.cancelled() and tunnel_registry.get(runner_id) is None:
+        _disconnected_opted_turns.pop(runner_id, None)
+
+
+def finish_opted_reconnect(runner_id: str, connection: Any) -> None:
+    """Drop unconsumed snapshots owned by *connection* after reconnect finishes."""
+    bucket = _disconnected_opted_turns.get(runner_id)
+    if bucket is not None and bucket.owner_generation == getattr(connection, "generation", None):
+        _disconnected_opted_turns.pop(runner_id, None)
+
+
+def track_opted_tunnels(
+    tunnel_registry: Any,
+    conversation_store: ConversationStore,
+) -> None:
+    """Capture opted mid-turn state synchronously on tunnel disconnect and supersession."""
+    orig_register = tunnel_registry.register
+    orig_deregister = tunnel_registry.deregister
+
+    def tracked_register(
+        runner_id: str,
+        ws: Any,
+        hello: Any,
+        *,
+        owner: str | None = None,
+    ) -> Any:
+        replacing = tunnel_registry.get(runner_id) is not None
+        if replacing:
+            record_disconnected_turns(runner_id, conversation_store)
+        session = orig_register(runner_id, ws, hello, owner=owner)
+        bucket = _disconnected_opted_turns.get(runner_id)
+        if bucket is not None:
+            bucket.owner_generation = getattr(session, "generation", None)
+        return session
+
+    def tracked_deregister(
+        runner_id: str,
+        session: Any = None,
+        *,
+        retire: bool = True,
+    ) -> Any:
+        removed = orig_deregister(runner_id, session, retire=retire)
+        if removed is not None:
+            record_disconnected_turns(runner_id, conversation_store)
+        return removed
+
+    tunnel_registry.register = tracked_register
+    tunnel_registry.deregister = tracked_deregister
 
 
 def _pop_disconnected_turn(
@@ -735,11 +848,13 @@ def _pop_disconnected_turn(
 ) -> OptedReconnectSnapshot | None:
     if not runner_id:
         return None
+    now = time.monotonic()
+    _prune_expired_disconnected_turns(now)
     bucket = _disconnected_opted_turns.get(runner_id)
     if bucket is None:
         return None
-    snap = bucket.pop(session_id, None)
-    if not bucket:
+    snap = bucket.entries.pop(session_id, None)
+    if not bucket.entries:
         _disconnected_opted_turns.pop(runner_id, None)
     return snap
 

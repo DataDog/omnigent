@@ -30,7 +30,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/runtime/inflight_text.py` | 35 | 7 | Route ACP vs legacy index-less deltas and replay ordered identity segments (`message-identity`) |
 | `omnigent/runtime/pending_elicitations.py` | 10 | 2 | `record_publish` ACP form elicitation opened/settled counters (`metrics`) |
 | `omnigent/runtime/workflow.py` | 10 | 1 | `_resolve_acp_spawn_env` (`spawn-env`) |
-| `omnigent/server/app.py` | 15 | 7 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`), ACP config options router mount (`config-options`), opted-ACP disconnect tracking and quick-reconnect idle settlement (`session-settings`) |
+| `omnigent/server/app.py` | 15 | 9 | `ServerInfoResponse` + `/v1/info` `acp_extension_relay_version` (`info`), ACP config options router mount (`config-options`), opted-ACP tunnel/grace tracking and quick-reconnect idle settlement (`session-settings`) |
 | `omnigent/server/routes/_sessions/helpers.py` | 15 | 5 | Multipart metadata 400 mapping and atomic persistence forwarding (`session-settings`) |
 | `omnigent/server/routes/_sessions/orchestration.py` | 40 | 13 | Create validation/atomic persistence, runner private keys (`session-settings`), snapshot filter (`observation-projection`), index-less delta accumulation (`message-identity`), B10 turn failure observer (`metrics`) |
 | `omnigent/server/routes/builtin_agents.py` | 15 | 2 | `AgentObject.acp_extensions` (`agent-object`) |

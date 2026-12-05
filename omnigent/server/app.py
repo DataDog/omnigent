@@ -1960,6 +1960,7 @@ def create_app(
         on_retire=shutdown_state.note_runner_tunnel_retired,
         on_work_dispatched=managed_host_keepalive.record_work_dispatched,
     )
+    _acp_ext.track_opted_tunnels(tunnel_registry, conversation_store)  # acp-ext: session-settings
     host_registry = HostRegistry(
         mcp_disabled_servers=app_mcp_disabled_servers, feature_flags=resolved_feature_flags
     )
@@ -4647,8 +4648,6 @@ def create_app(
         :param connection: The closed tunnel whose generation scopes
             initialization cleanup.
         """
-        if not connection.superseded:  # acp-ext: session-settings
-            _acp_ext.record_disconnected_turns(runner_id, tunnel_registry)
         cancelled = runner_session_initializer.invalidate_runner(
             runner_id, generation=connection.generation
         )
@@ -4711,6 +4710,7 @@ def create_app(
         def _clear_grace_slot(t: asyncio.Task[None]) -> None:
             if _disconnect_grace_tasks.get(runner_id) is t:
                 _disconnect_grace_tasks.pop(runner_id, None)
+            _acp_ext.clear_grace_turns(runner_id, tunnel_registry, t)  # acp-ext: session-settings
 
         task.add_done_callback(_clear_grace_slot)
 
@@ -5242,6 +5242,7 @@ def create_app(
         async with asyncio.TaskGroup() as recoveries:
             for conv, client in roots:
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
+        _acp_ext.finish_opted_reconnect(runner_id, connection)  # acp-ext: session-settings
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None
