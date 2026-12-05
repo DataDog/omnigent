@@ -817,11 +817,14 @@ async def test_quick_reconnect_settles_running_opted_acp_session_when_init_retur
             _session_active_response_cache.pop(sid, None)
 
 
-@pytest.mark.parametrize("race_mode", ["cached_before_reconnect", "replaced_during_init"])
-async def test_opted_reconnect_cached_idle_does_not_fail_newer_authorized_turn(
+@pytest.mark.parametrize(
+    "race_mode",
+    ["cached_before_reconnect", "replaced_during_init", "cached_no_forward"],
+)
+async def test_opted_reconnect_cached_idle_matches_exact_interrupted_response(
     app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch, race_mode: str
 ) -> None:
-    """Cached or joined 201 idle never settles a newer authorized turn started on reconnect."""
+    """Cached or joined 201 idle settles only the exact disconnected interrupted response."""
     from omnigent.runtime import session_stream
     from omnigent.server.acp_session_settings import AcpSessionSettings
     from omnigent.server.routes._sessions.common import _session_active_response_cache
@@ -834,9 +837,6 @@ async def test_opted_reconnect_cached_idle_does_not_fail_newer_authorized_turn(
         runner_id=_RUNNER_ID,
         acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
     )
-    store.set_session_live_status(opted.id, "running")
-    sessions._session_status_cache[opted.id] = "running"
-    _session_active_response_cache[opted.id] = "resp_interrupted"
 
     published: list[dict[str, Any]] = []
     real_publish = session_stream.publish
@@ -850,29 +850,30 @@ async def test_opted_reconnect_cached_idle_does_not_fail_newer_authorized_turn(
     monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
     monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
 
+    first_ready, second_ready = asyncio.Event(), asyncio.Event()
     init_calls = 0
+    reconnecting = False
 
     async def respond(request: httpx.Request) -> httpx.Response:
         nonlocal init_calls
         if request.method == "POST" and request.url.path == "/v1/sessions":
-            init_calls += 1
             sid = json.loads(request.content)["session_id"]
-            if race_mode == "replaced_during_init" and sid == opted.id:
-                # Newer authorized turn replaces the active response while init is in flight.
-                _session_active_response_cache[opted.id] = "resp_new_authorized"
-                sessions._session_status_cache[opted.id] = "running"
-                store.set_session_live_status(opted.id, "running")
+            if reconnecting:
+                init_calls += 1
+                if race_mode == "replaced_during_init" and sid == opted.id:
+                    # Newer authorized turn replaces active response while init is in flight.
+                    _session_active_response_cache[opted.id] = "resp_new_authorized"
+                    sessions._session_status_cache[opted.id] = "running"
+                    store.set_session_live_status(opted.id, "running")
             return httpx.Response(201, json={"id": sid, "status": "idle"})
         return httpx.Response(200, json={})
 
     real_hook = runner_tunnel._run_connect_hook
-    connect_finished = asyncio.Event()
     client_holder: list[httpx.AsyncClient] = []
 
     async def track_connect(hook: Any, connection: Any) -> None:
-        if race_mode == "cached_before_reconnect":
-            # Simulate first-send winning before eager reconnect runs: it initializes
-            # (caching 201 idle) and starts a newer authorized turn.
+        if first_ready.is_set() and race_mode in ("cached_before_reconnect", "cached_no_forward"):
+            # Simulate first-send winning before eager reconnect runs and caching 201 idle.
             resp = await initializer.initialize(
                 opted,
                 client_holder[0],
@@ -881,38 +882,82 @@ async def test_opted_reconnect_cached_idle_does_not_fail_newer_authorized_turn(
                 trigger="web_message",
             )
             assert resp.status_code == 201
-            sessions._session_status_cache[opted.id] = "running"
-            _session_active_response_cache[opted.id] = "resp_new_authorized"
-            store.set_session_live_status(opted.id, "running")
+            if race_mode == "cached_before_reconnect":
+                # First-send forwarded a newer authorized turn.
+                sessions._session_status_cache[opted.id] = "running"
+                _session_active_response_cache[opted.id] = "resp_new_authorized"
+                store.set_session_live_status(opted.id, "running")
         await real_hook(hook, connection)
-        connect_finished.set()
+        if not first_ready.is_set():
+            first_ready.set()
+        else:
+            second_ready.set()
 
     monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
-    comm = None
+    first = None
+    second = None
     try:
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(respond), base_url="http://runner"
         ) as client:
             client_holder.append(client)
             app.state.runner_router._clients[_RUNNER_ID] = client
-            comm = await _connect_route(app, _TUNNEL_PATH)
-            await _send_hello(comm, registry, connection_id="race-conn")
-            await asyncio.wait_for(connect_finished.wait(), budget(5))
+            first = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(first, registry, connection_id="first-race-conn")
+            await asyncio.wait_for(first_ready.wait(), budget(5))
+
+            # Simulate an active mid-turn response interrupted by runner disconnect.
+            published.clear()
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_interrupted"
+            reconnecting = True
+
+            await first.send_input({"type": "websocket.disconnect", "code": 1006})
+            await first.wait(timeout=budget(5))
+            first = None
+
+            second = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(second, registry, connection_id="second-race-conn")
+            await asyncio.wait_for(second_ready.wait(), budget(5))
 
         assert init_calls == 1
-        assert sessions._session_status_cache[opted.id] == "running"
-        assert _session_active_response_cache.get(opted.id) == "resp_new_authorized"
         persisted = store.get_conversation(opted.id)
         assert persisted is not None
-        assert persisted.live_status == "running"
-        assert persisted.labels.get("omnigent.last_task_error_code") is None
-        assert not any(
-            ev.get("type") == "session.status" and ev.get("status") == "failed" for ev in published
-        )
+        if race_mode == "cached_no_forward":
+            assert sessions._session_status_cache[opted.id] == "failed"
+            assert _session_active_response_cache.get(opted.id) is None
+            assert persisted.live_status == "failed"
+            assert persisted.labels.get("omnigent.last_task_error_code") == "runner_interrupted"
+            assert any(
+                ev.get("type") == "session.status"
+                and ev.get("status") == "failed"
+                and (ev.get("error") or {}).get("code") == "runner_interrupted"
+                for ev in published
+            )
+        else:
+            assert sessions._session_status_cache[opted.id] == "running"
+            assert _session_active_response_cache.get(opted.id) == "resp_new_authorized"
+            assert persisted.live_status == "running"
+            assert persisted.labels.get("omnigent.last_task_error_code") is None
+            assert not any(
+                ev.get("type") == "session.status" and ev.get("status") == "failed"
+                for ev in published
+            )
     finally:
-        if comm is not None:
-            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
-            await comm.wait(timeout=budget(5))
+        for comm in (first, second):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
         monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"runner-disconnect-grace-{_RUNNER_ID}"
+        ]
+        for task in grace:
+            task.cancel()
+        if grace:
+            await asyncio.gather(*grace, return_exceptions=True)
         sessions._session_status_cache.pop(opted.id, None)
         _session_active_response_cache.pop(opted.id, None)

@@ -24,6 +24,7 @@ from omnigent.acp_extensions import (
     relay_enabled_by_env,
     to_grants,
 )
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, OmnigentError
 from omnigent.server.acp_extension_metrics import record_negotiation_outcome
 
@@ -689,72 +690,58 @@ def validate_observed_acp_model(
 
 @dataclass(frozen=True)
 class OptedReconnectSnapshot:
-    """Pre-init turn identity captured before eager reconnect ``initialize()``."""
+    """Interrupted turn identity captured when a runner disconnects."""
 
     cached_status: str | None
     active_response_id: str | None
 
 
-def _has_prior_init_task(conv: Any, initializer: Any, runner_client: Any) -> bool:
-    """Return True when another caller already started or finished init on this tunnel."""
-    if initializer is None:
-        return False
-    is_initialized = getattr(initializer, "is_initialized", None)
-    if callable(is_initialized) and is_initialized(conv, runner_client):
-        return True
-    tasks = getattr(initializer, "_tasks", None)
-    generation_for = getattr(initializer, "generation_for", None)
-    runner_id = getattr(conv, "runner_id", None)
-    agent_id = getattr(conv, "agent_id", None)
-    if (
-        not isinstance(tasks, Mapping)
-        or not callable(generation_for)
-        or not runner_id
-        or not agent_id
-    ):
-        return False
-    generation = generation_for(runner_id, runner_client)
-    prefix = (runner_id, generation, conv.id, agent_id, getattr(conv, "sub_agent_name", None))
-    for recovery in (False, True):
-        task = tasks.get((*prefix, recovery))
-        if task is None:
-            continue
-        if not task.done():
-            return True
-        if not task.cancelled() and task.exception() is None:
-            response = task.result()
-            if 200 <= getattr(response, "status_code", 500) < 300:
-                return True
-    return False
+_disconnected_opted_turns: WorkspaceScopedCache[str, dict[str, OptedReconnectSnapshot]] = (
+    WorkspaceScopedCache()
+)
 
 
-def snapshot_opted_reconnect(
-    conv: Any,
-    initializer: Any,
-    runner_client: Any,
-) -> OptedReconnectSnapshot | None:
-    """Capture pre-init mid-turn state before eager reconnect ``initialize()``.
+def record_disconnected_turns(runner_id: str, tunnel_registry: Any = None) -> None:
+    """Capture mid-turn cached response identities when a runner disconnects.
 
-    Returns ``None`` when another caller already started or completed init on
-    this tunnel generation (so a cached ``201 idle`` cannot settle a newer
-    authorized turn), or when cached status is already non-mid-turn.
+    Called synchronously at the start of ``_on_runner_disconnect`` before any
+    ``await`` so quick reconnects can match the exact interrupted response ID
+    and never settle a newer authorized turn started after reconnect.
     """
-    if _has_prior_init_task(conv, initializer, runner_client):
-        return None
+    if tunnel_registry is not None and tunnel_registry.get(runner_id) is not None:
+        return
     from omnigent.server.routes._sessions.common import (
         _session_active_response_cache,
         _session_status_cache,
     )
     from omnigent.server.routes._sessions.orchestration import _MID_TURN_STATUSES
 
-    session_id = conv.id
-    cached_status = _session_status_cache.get(session_id)
-    if cached_status is not None and cached_status not in _MID_TURN_STATUSES:
+    snapshot = {
+        sid: OptedReconnectSnapshot(
+            cached_status=status,
+            active_response_id=_session_active_response_cache.get(sid),
+        )
+        for sid, status in list(_session_status_cache.items())
+        if status in _MID_TURN_STATUSES
+    }
+    if snapshot:
+        _disconnected_opted_turns[runner_id] = snapshot
+    else:
+        _disconnected_opted_turns.pop(runner_id, None)
+
+
+def _pop_disconnected_turn(
+    runner_id: str | None, session_id: str
+) -> OptedReconnectSnapshot | None:
+    if not runner_id:
         return None
-    return OptedReconnectSnapshot(
-        cached_status=cached_status,
-        active_response_id=_session_active_response_cache.get(session_id),
-    )
+    bucket = _disconnected_opted_turns.get(runner_id)
+    if bucket is None:
+        return None
+    snap = bucket.pop(session_id, None)
+    if not bucket:
+        _disconnected_opted_turns.pop(runner_id, None)
+    return snap
 
 
 async def settle_opted_reconnect(
@@ -762,16 +749,16 @@ async def settle_opted_reconnect(
     response: Any,
     conversation_store: ConversationStore,
     store_slots: asyncio.Semaphore | None = None,
-    prior_turn: OptedReconnectSnapshot | None = None,
 ) -> bool:
     """Settle an orphaned mid-turn status when an opted ACP reconnect init returns idle.
 
-    Only settles when ``prior_turn`` was captured before this ``initialize()``
-    started and both cached status and ``active_response_id`` still match it,
-    preventing a cached or joined ``201 idle`` from failing a newer authorized turn.
+    Matches the exact interrupted response ID recorded at runner disconnect
+    (or a cold-cache orphaned DB row when no in-memory turn exists yet), so
+    a cached ``201 idle`` settles the interrupted turn when no new turn ran
+    while never failing a newer authorized turn.
     """
-    if prior_turn is None:
-        return False
+    session_id = conv.id
+    prior_turn = _pop_disconnected_turn(getattr(conv, "runner_id", None), session_id)
     try:
         payload = response.json()
     except (ValueError, TypeError, AttributeError):
@@ -792,9 +779,15 @@ async def settle_opted_reconnect(
     from omnigent.server.schemas import ErrorDetail
     from omnigent.server.subagent_activity import record_subagent_activity
 
-    session_id = conv.id
-    if (
-        _session_status_cache.get(session_id) != prior_turn.cached_status
+    if prior_turn is None:
+        if (
+            _session_status_cache.get(session_id) is not None
+            or _session_active_response_cache.get(session_id) is not None
+        ):
+            return False
+        prior_turn = OptedReconnectSnapshot(cached_status=None, active_response_id=None)
+    elif (
+        _session_status_cache.get(session_id) not in _MID_TURN_STATUSES
         or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
     ):
         return False
@@ -808,13 +801,12 @@ async def settle_opted_reconnect(
     if settings is None or not settings.is_opted:
         return False
 
-    if (
-        _session_status_cache.get(session_id) != prior_turn.cached_status
-        or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
-    ):
-        return False
-
     if prior_turn.cached_status is None:
+        if (
+            _session_status_cache.get(session_id) is not None
+            or _session_active_response_cache.get(session_id) is not None
+        ):
+            return False
         if store_slots is not None:
             async with store_slots:
                 fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -824,9 +816,14 @@ async def settle_opted_reconnect(
             return False
         if (
             _session_status_cache.get(session_id) is not None
-            or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
+            or _session_active_response_cache.get(session_id) is not None
         ):
             return False
+    elif (
+        _session_status_cache.get(session_id) not in _MID_TURN_STATUSES
+        or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
+    ):
+        return False
 
     error = ErrorDetail(
         code="runner_interrupted",

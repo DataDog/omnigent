@@ -4647,6 +4647,8 @@ def create_app(
         :param connection: The closed tunnel whose generation scopes
             initialization cleanup.
         """
+        if not connection.superseded:  # acp-ext: session-settings
+            _acp_ext.record_disconnected_turns(runner_id, tunnel_registry)
         cancelled = runner_session_initializer.invalidate_runner(
             runner_id, generation=connection.generation
         )
@@ -5165,9 +5167,6 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
-                        snap = _acp_ext.snapshot_opted_reconnect(  # acp-ext: session-settings
-                            conv, runner_session_initializer, client
-                        )
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -5181,7 +5180,7 @@ def create_app(
                             return
                         response.raise_for_status()
                         await _acp_ext.settle_opted_reconnect(  # acp-ext: session-settings
-                            conv, response, conversation_store, store_slots, snap
+                            conv, response, conversation_store, store_slots
                         )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
