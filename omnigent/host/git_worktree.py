@@ -273,6 +273,8 @@ def _run_git(
         if remaining < bound:
             bound, cut_by_deadline = remaining, True
     try:
+        if extra_env is None:
+            return _exec_git(args, cwd=cwd, timeout=bound)
         return _exec_git(args, cwd=cwd, timeout=bound, extra_env=extra_env)
     except FileNotFoundError as exc:
         raise WorktreeError("git is not installed on the host") from exc

@@ -711,3 +711,108 @@ async def test_registry_create_persists_overrides_and_worktree_atomically(
     assert initial["labels"] == stored.labels
     assert stored.labels["omnigent.mcp_service.tracker"] == "1"
     assert stored.labels[WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(workspace)
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+async def test_create_session_threads_creation_env_to_host(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    bundled: bool,
+) -> None:
+    """POST /v1/sessions (JSON and multipart) threads allowlisted git.creation_env to the host."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-creation-env-agent")
+    response = await _create_git_session(
+        client,
+        agent["id"],
+        {"branch_name": "feature/husky", "creation_env": {"HUSKY": "0"}},
+        bundled=bundled,
+    )
+    assert response.status_code == 201, response.text
+    assert len(cap.create) == 1
+    assert cap.create[0].creation_env == {"HUSKY": "0"}
+
+
+@pytest.mark.parametrize(
+    "bad_git",
+    [
+        {"branch_name": "feature/bad", "creation_env": {"PATH": "/tmp/evil"}},
+        {"branch_name": "feature/bad", "creation_env": {"HUSKY": "1"}},
+        {
+            "branch_name": "feature/bad",
+            "existing_worktree": True,
+            "creation_env": {"HUSKY": "0"},
+        },
+    ],
+    ids=["disallowed-key", "disallowed-value", "existing-worktree"],
+)
+async def test_create_session_rejects_invalid_creation_env_json_and_multipart(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    bad_git: dict[str, Any],
+) -> None:
+    """Disallowed creation_env returns 422 (JSON) or 400 (multipart) with no host frame."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-bad-env-agent")
+
+    json_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": bad_git,
+        },
+    )
+    assert json_resp.status_code == 422, json_resp.text
+
+    multipart_resp = await client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {"host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": bad_git}
+            )
+        },
+        files={
+            "bundle": (
+                "agent.tar.gz",
+                build_agent_bundle("wt-bad-env-worker"),
+                "application/gzip",
+            )
+        },
+    )
+    assert multipart_resp.status_code == 400, multipart_resp.text
+    assert multipart_resp.json()["error"]["code"] == "invalid_input"
+    assert cap.create == []
+
+
+async def test_create_session_rejects_creation_env_on_host_without_capability(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Older host without creation_env capability returns 409 conflict and persists no session."""
+    from omnigent.host.frames import CAP_WORKTREE_CREATION_ENV
+
+    older_caps = [c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
+    cap = register_worktree_host(capabilities=older_caps)
+    agent = await create_test_agent(client, name="wt-old-host-agent")
+    store = SqlAlchemyConversationStore(db_uri)
+    before_ids = {conv.id for conv in store.list_conversations(agent_id=agent["id"]).data}
+
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/husky", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["error"]["code"] == "conflict"
+    assert CAP_WORKTREE_CREATION_ENV in body["error"]["message"]
+    assert cap.create == []
+    after_ids = {conv.id for conv in store.list_conversations(agent_id=agent["id"]).data}
+    assert after_ids == before_ids

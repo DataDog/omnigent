@@ -30,6 +30,8 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.host.frames import (
+    CAP_WORKTREE_CREATION_ENV,
+    HOST_CAPABILITIES,
     HostCreateWorktreeFrame,
     HostHelloFrame,
     HostLaunchRunnerFrame,
@@ -154,12 +156,18 @@ async def register_host(
         create_gate: asyncio.Event | None = None,
         launch_status: str = "launched",
         workspace: str | None = None,
+        capabilities: list[str] | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
             host_id=_HOST_ID,
             ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
-            hello=HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="wt-host"),
+            hello=HostHelloFrame(
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="wt-host",
+                capabilities=HOST_CAPABILITIES if capabilities is None else capabilities,
+            ),
             owner=RESERVED_USER_LOCAL,
         )
         cap = _HostCapture()
@@ -802,3 +810,40 @@ async def test_bind_existing_subdirectory_preserves_inherited_cleanup_root(
         assert conv.labels[WORKTREE_ROOT_LABEL_KEY] == expected
     assert conv.workspace == (workspace if launch_status == "launched" else None)
     assert cap.create == []
+
+
+async def test_launch_runner_threads_creation_env_and_gates_on_capability(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """POST /v1/hosts/{host_id}/runners threads creation_env and returns 409 on older hosts."""
+    cap = register_host()
+    session_id = await _bare_session(client, "runner-creation-env-ok")
+    response = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners",
+        json={
+            "session_id": session_id,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/husky", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(cap.create) == 1
+    assert cap.create[0].creation_env == {"HUSKY": "0"}
+
+    # Older host without CAP_WORKTREE_CREATION_ENV fails with 409 and sends no frame.
+    old_cap = register_host(
+        capabilities=[c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
+    )
+    session_id_old = await _bare_session(client, "runner-creation-env-old-host")
+    old_resp = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners",
+        json={
+            "session_id": session_id_old,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/husky-old", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert old_resp.status_code == 409, old_resp.text
+    assert CAP_WORKTREE_CREATION_ENV in old_resp.json()["detail"]
+    assert old_cap.create == []

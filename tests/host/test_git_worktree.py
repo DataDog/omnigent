@@ -20,12 +20,14 @@ import pytest
 
 import omnigent.host.git_worktree as git_worktree_module
 from omnigent.host.git_worktree import (
+    WORKTREE_CREATION_ENV_ALLOWLIST,
     CreatedWorktree,
     WorktreeError,
     create_worktree,
     list_worktrees,
     remove_worktree,
     validate_branch_name,
+    validate_creation_env,
 )
 
 # Deterministic identity + config so the tests don't depend on the
@@ -975,3 +977,180 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
     assert not _branch_exists(git_repo, "feature/rollback")
     # Every git call, rollback included, is killed by the deadline at the latest.
     assert max(end for _, _, end in timed_git.windows) <= deadline
+
+
+def _install_husky_post_checkout_hook(repo: Path, tmp_path: Path) -> Path:
+    """Configure an isolated failing post-checkout hook in ``repo`` unless ``HUSKY=0``."""
+    hooks_dir = tmp_path / "fixture-hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    marker = tmp_path / "hook-husky-values.log"
+    hook = hooks_dir / "post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "${{HUSKY-unset}}" >> "{marker}"\n'
+        'if [ "${HUSKY:-}" != "0" ]; then\n'
+        '  echo "husky post-checkout rejected untrusted worktree" >&2\n'
+        "  exit 1\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    _git(repo, "config", "core.hooksPath", str(hooks_dir))
+    return marker
+
+
+def test_validate_creation_env_allowlist_and_defensive_copy() -> None:
+    """Only allowlisted creation_env entries pass, and a defensive copy is returned."""
+    assert dict(WORKTREE_CREATION_ENV_ALLOWLIST) == {"HUSKY": frozenset({"0"})}
+    assert validate_creation_env(None) is None
+    assert validate_creation_env({}) is None
+    source = {"HUSKY": "0"}
+    validated = validate_creation_env(source)
+    assert validated == {"HUSKY": "0"}
+    assert validated is not source
+
+
+@pytest.mark.parametrize(
+    ("bad_env", "match"),
+    [
+        ({"PATH": "/tmp/evil"}, "key 'PATH' is not allowed"),
+        ({"GIT_DIR": "/tmp/other"}, "key 'GIT_DIR' is not allowed"),
+        ({"GIT_SSH_COMMAND": "sh -c evil"}, "key 'GIT_SSH_COMMAND' is not allowed"),
+        ({"LD_PRELOAD": "/tmp/evil.so"}, "key 'LD_PRELOAD' is not allowed"),
+        ({"AWS_SECRET_ACCESS_KEY": "secret"}, "key 'AWS_SECRET_ACCESS_KEY' is not allowed"),
+        ({"HUSKY": "1"}, "value '1' is not allowed for 'HUSKY'"),
+        ({"HUSKY": ""}, "value '' is not allowed for 'HUSKY'"),
+        ({"HUSKY": 0}, "keys and values must be strings"),
+        ({123: "0"}, "keys and values must be strings"),
+        (["HUSKY=0"], "must be a mapping"),
+    ],
+)
+def test_validate_creation_env_rejects_disallowed_inputs(bad_env: Any, match: str) -> None:
+    """Disallowed keys, values, or non-string/non-mapping inputs raise WorktreeError."""
+    with pytest.raises(WorktreeError, match=match):
+        validate_creation_env(bad_env)
+
+
+def test_create_worktree_rejects_disallowed_creation_env_before_git(git_repo: Path) -> None:
+    """Host-side defense in depth rejects disallowed creation_env without touching git."""
+    with pytest.raises(WorktreeError, match="key 'PATH' is not allowed"):
+        create_worktree(
+            repo_path=str(git_repo),
+            branch_name="feature/blocked",
+            creation_env={"PATH": "/tmp/evil"},
+        )
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "feature/blocked")
+
+
+def test_create_worktree_post_checkout_hook_root_subdir_and_existing_branch(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Failing post-checkout hook aborts without creation_env and passes with HUSKY=0."""
+    subdir = git_repo / "packages" / "app"
+    subdir.mkdir(parents=True)
+    (subdir / "index.ts").write_text("export const ok = true;\n")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "add subdir")
+
+    # Pre-create local branches for the existing_branch recreate test before enabling hook.
+    _git(git_repo, "branch", "feature/recreate-hook-fail")
+    _git(git_repo, "branch", "feature/recreate-hook-ok")
+
+    marker = _install_husky_post_checkout_hook(git_repo, tmp_path)
+
+    # 1. Root create: fails without creation_env, succeeds with HUSKY=0.
+    with pytest.raises(WorktreeError, match="husky post-checkout rejected untrusted worktree"):
+        create_worktree(repo_path=str(git_repo), branch_name="feature/hook-fail")
+
+    created_root = create_worktree(
+        repo_path=str(git_repo),
+        branch_name="feature/hook-ok",
+        creation_env={"HUSKY": "0"},
+    )
+    assert Path(created_root.worktree_path).is_dir()
+    assert _current_branch(Path(created_root.worktree_path)) == "feature/hook-ok"
+
+    # 2. Subdirectory create (uses --no-checkout + pinned git checkout --force -B).
+    with pytest.raises(WorktreeError, match="husky post-checkout rejected untrusted worktree"):
+        create_worktree(repo_path=str(subdir), branch_name="feature/subdir-hook-fail")
+    assert not _branch_exists(git_repo, "feature/subdir-hook-fail")
+
+    created_sub = create_worktree(
+        repo_path=str(subdir),
+        branch_name="feature/subdir-hook-ok",
+        creation_env={"HUSKY": "0"},
+    )
+    assert Path(created_sub.workspace).is_dir()
+    assert created_sub.workspace == str(Path(created_sub.worktree_path) / "packages" / "app")
+
+    # 3. Existing-branch recreate path.
+    with pytest.raises(WorktreeError, match="husky post-checkout rejected untrusted worktree"):
+        create_worktree(
+            repo_path=str(git_repo),
+            branch_name="feature/recreate-hook-fail",
+            existing_branch=True,
+        )
+    created_recreate = create_worktree(
+        repo_path=str(git_repo),
+        branch_name="feature/recreate-hook-ok",
+        existing_branch=True,
+        creation_env={"HUSKY": "0"},
+    )
+    assert _current_branch(Path(created_recreate.worktree_path)) == "feature/recreate-hook-ok"
+
+    observed = marker.read_text(encoding="utf-8").splitlines()
+    assert "unset" in observed
+    assert observed.count("0") >= 3
+
+
+def test_create_worktree_scopes_creation_env_to_add_and_pinned_checkout_only(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """creation_env applies only to git worktree add and pinned checkout, never other git calls."""
+    subdir = git_repo / "packages" / "app"
+    subdir.mkdir(parents=True)
+    (subdir / "index.ts").write_text("export {};\n")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "add subdir")
+
+    monkeypatch.delenv("HUSKY", raising=False)
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    real_run = subprocess.run
+
+    def _recording_run(
+        cmd: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs["env"])))
+        return real_run(cmd, *args, **kwargs)
+
+    with patch.object(git_worktree_module.subprocess, "run", side_effect=_recording_run):
+        created = create_worktree(
+            repo_path=str(subdir),
+            branch_name="feature/scoped-env",
+            creation_env={"HUSKY": "0"},
+        )
+        remove_worktree(
+            worktree_path=created.worktree_path,
+            branch=created.branch,
+            delete_branch=True,
+        )
+
+    with_husky: list[str] = []
+    without_husky: list[str] = []
+    for cmd, env in calls:
+        assert env["LC_ALL"] == "C"
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        label = " ".join(cmd[1:3])
+        if env.get("HUSKY") == "0":
+            with_husky.append(label)
+        else:
+            assert "HUSKY" not in env
+            without_husky.append(label)
+
+    assert with_husky == ["worktree add", "checkout --force"]
+    assert any(label.startswith("worktree list") for label in without_husky)
+    assert any(label.startswith("rev-parse") for label in without_husky)
+    assert any(label.startswith("cat-file") for label in without_husky)
+    assert any(label.startswith("worktree remove") for label in without_husky)
+    assert any(label.startswith("branch -D") for label in without_husky)

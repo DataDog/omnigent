@@ -4765,6 +4765,44 @@ async def test_handle_create_worktree_replies_when_create_raises(
     assert expected_detail in result.error
 
 
+async def test_handle_create_worktree_forwards_creation_env_and_rejects_disallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_handle_create_worktree forwards creation_env and surfaces host-side allowlist errors."""
+    host = _make_host_process()
+    captured: dict[str, object] = {}
+
+    def _fake_create_worktree(**kwargs: object) -> CreatedWorktree:
+        captured.update(kwargs)
+        return CreatedWorktree(worktree_path="/wt", branch="feature/husky", workspace="/wt")
+
+    monkeypatch.setattr("omnigent.host.connect.create_worktree", _fake_create_worktree)
+    ok = await host._handle_create_worktree(
+        HostCreateWorktreeFrame(
+            request_id="r-env-1",
+            repo_path="/repo",
+            branch_name="feature/husky",
+            creation_env={"HUSKY": "0"},
+        )
+    )
+    assert ok.status == "ok"
+    assert captured["creation_env"] == {"HUSKY": "0"}
+
+    # Restore real create_worktree so host-side allowlist rejection returns status="failed".
+    monkeypatch.undo()
+    failed = await host._handle_create_worktree(
+        HostCreateWorktreeFrame(
+            request_id="r-env-2",
+            repo_path="/repo",
+            branch_name="feature/bad-env",
+            creation_env={"PATH": "/tmp/evil"},
+        )
+    )
+    assert failed.status == "failed"
+    assert failed.error is not None
+    assert "PATH" in failed.error
+
+
 def test_reap_orphans_is_noop_without_wnohang(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
