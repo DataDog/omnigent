@@ -225,10 +225,39 @@ def test_build_acp_prompt_blocks_refuses_unadvertised_capabilities_and_unknown_t
 
     # resource_link is baseline ACP and succeeds even when all optional capabilities are False.
     out = build_acp_prompt_blocks(
-        [{"type": "resource_link", "uri": "file:///a.txt", "name": "a.txt"}],
+        [
+            {
+                "type": "resource_link",
+                "uri": "file:///a.txt",
+                "name": "a.txt",
+                "mime_type": "text/plain",
+            }
+        ],
         AcpPromptCapabilities(image=False, embedded_context=False, audio=False),
     )
-    assert out == [{"type": "resource_link", "uri": "file:///a.txt", "name": "a.txt"}]
+    assert out == [
+        {
+            "type": "resource_link",
+            "uri": "file:///a.txt",
+            "name": "a.txt",
+            "mimeType": "text/plain",
+        }
+    ]
+
+    with pytest.raises(AcpPromptBlockError) as exc_conflict:
+        build_acp_prompt_blocks(
+            [
+                {
+                    "type": "resource_link",
+                    "uri": "file:///a.txt",
+                    "name": "a.txt",
+                    "mimeType": "text/plain",
+                    "mime_type": "application/json",
+                }
+            ],
+            AcpPromptCapabilities(),
+        )
+    assert exc_conflict.value.code == ErrorCode.INVALID_INPUT
 
 
 def test_build_acp_prompt_blocks_exact_size_boundary() -> None:

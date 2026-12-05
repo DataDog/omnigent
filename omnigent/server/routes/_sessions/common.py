@@ -364,6 +364,9 @@ _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY: str = "omnigent.last_task_error_item_id"
 _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: str = "omnigent.last_task_error_runner_id"
 
 
+_LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY: str = "omnigent.last_task_error_undelivered"
+
+
 _LABEL_VALUE_MAX_LEN: int = LABEL_VALUE_MAX_LEN
 
 
@@ -1260,6 +1263,7 @@ __all__ = [
     "_LAST_TASK_ERROR_MESSAGE_LABEL_KEY",
     "_LAST_TASK_ERROR_REMEDIATION_LABEL_KEY",
     "_LAST_TASK_ERROR_TITLE_LABEL_KEY",
+    "_LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY",
     "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S",
     "_MANAGED_RESUMABLE_TUNNEL_STALE_S",
     "_MAX_TERMINAL_LAUNCH_ARGS",
@@ -1416,3 +1420,27 @@ get_caps = _FacadeCallable("get_caps")
 session_stream = _FacadeAttrProxy("session_stream")
 user_session_stream = _FacadeAttrProxy("user_session_stream")
 _ELICITATION_MODE = _FacadeValue("_ELICITATION_MODE")
+
+
+def _project_last_task_error(
+    error: dict[str, str],
+    labels: Any,
+) -> dict[str, Any]:
+    if labels.get(_LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY) == "true":
+        return {**error, "undelivered": True}
+    return error
+
+
+async def _mark_undelivered_input(
+    conversation_store: Any,
+    session_id: str,
+    event: dict[str, Any],
+) -> None:
+    persisted_item_id = event.get("persisted_item_id")
+    if (
+        conversation_store is None
+        or not isinstance(persisted_item_id, str)
+        or not persisted_item_id
+    ):
+        return
+    await asyncio.to_thread(conversation_store.mark_item_failed, session_id, persisted_item_id)

@@ -837,6 +837,7 @@ def _resolve_message_content(
     session_id: str | None = None,
     defer_filesystem_files: bool = False,
     preserve_acp_metadata: bool = False,
+    conversation_store: Any | None = None,
 ) -> list[dict[str, Any]]:
     """
     Resolve ``file_id`` references in a list of content blocks.
@@ -857,6 +858,13 @@ def _resolve_message_content(
     :returns: The original list (unchanged) or a new list with
         ``file_id`` references resolved to inline content.
     """
+    if (
+        not preserve_acp_metadata
+        and conversation_store is not None
+        and session_id is not None
+        and conversation_store.get_acp_session_settings(session_id) is not None
+    ):
+        preserve_acp_metadata = True
     resolved: list[dict[str, Any]] = []
     changed = False
     for block in content:

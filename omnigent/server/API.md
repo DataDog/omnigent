@@ -1617,7 +1617,7 @@ without flattening or duplication:
 | `input_image` (`file_id` or `data:` URI) | `{"type": "image", "mimeType": "...", "data": "<raw-base64>"}` | `promptCapabilities.image` |
 | `input_file` (`file_id` or `file_data`) | `{"type": "resource", "resource": {"uri": "omnigent://files/<file_id>/<filename>" \| "omnigent://inline/<filename>", "mimeType": "...", "text": "..." \| "blob": "<raw-base64>"}}` | `promptCapabilities.embeddedContext` |
 | `resource` | `{"type": "resource", "resource": {...}}` | `promptCapabilities.embeddedContext` |
-| `resource_link` | `{"type": "resource_link", "uri": "...", "name": "...", ...}` | (baseline) |
+| `resource_link` | `{"type": "resource_link", "uri": "...", "name": "...", ...}` (accepts `mimeType` or `mime_type`, normalized to `mimeType`) | (baseline) |
 | `input_audio` / `audio` | `{"type": "audio", "mimeType": "...", "data": "<raw-base64>"}` | `promptCapabilities.audio` |
 
 - Text-like `input_file` MIME types (`text/*`, `application/json`,
@@ -1637,7 +1637,10 @@ without flattening or duplication:
   accepts the event (`202`), and the executor enforces capabilities right after
   `initialize` (before `session/prompt`), emitting `response.failed` with
   `code: "acp_prompt_capability_unsupported"` (`undelivered: true`, preserving
-  the live session) and sending zero `session/prompt` frames.
+  the live session) and sending zero `session/prompt` frames. The undelivered
+  user message is marked `status: "failed"` and dropped from runner history so
+  subsequent turns do not replay it, and `undelivered: true` is persisted on
+  the error item and `session.last_task_error`.
 - **Size limits**: `POST /v1/sessions/{session_id}/resources/files` enforces a
   uniform **25 MiB (`26,214,400` bytes)** per-attachment cap (returning HTTP
   `413` `attachment_too_large` above that limit), and the event validator and
