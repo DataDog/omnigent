@@ -17,6 +17,7 @@ from omnigent.inner.acp_standard_subagents import (
     REPORT_FEATURES,
     acp_standard_report_source_id,
 )
+from omnigent.runner import app as runner_app_module
 from omnigent.runner import create_runner_app
 from omnigent.runner._entry import _run_inactivity_monitor
 from omnigent.runner.acp_extension_idle import (
@@ -45,6 +46,17 @@ _SERVER_ID = "server-idle-test"
 _CONTEXT = "ctx-idle-test"
 _EPOCH = "epoch-live-1"
 _ROOT_NATIVE = "native-root-1"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runner_session_histories() -> Any:
+    """Prevent test sessions from leaking in module-level ``_session_histories_ref``."""
+    before = set(runner_app_module._session_histories_ref)
+    try:
+        yield
+    finally:
+        for sid in set(runner_app_module._session_histories_ref) - before:
+            runner_app_module._session_histories_ref.pop(sid, None)
 
 
 def _make_root_observation_record(
@@ -1673,3 +1685,48 @@ async def test_real_subscriber_forwards_after_relay_activity_across_duplicate_re
         await sub.stop(settle=False)
         await idle_mgr.shutdown()
         await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_release_keeps_is_holding_true_until_clear_background_activity_completes(
+    tmp_path: Path,
+) -> None:
+    """release() must not report is_holding(session_id) == False before clear finishes."""
+    session_id = "conv_release_order"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_id] = _make_live_entry()[0]
+
+    clear_started = asyncio.Event()
+    allow_clear_finish = asyncio.Event()
+    orig_clear = pm.clear_background_activity
+
+    async def _slow_clear(*args: Any, **kwargs: Any) -> bool:
+        clear_started.set()
+        await allow_clear_finish.wait()
+        return await orig_clear(*args, **kwargs)
+
+    pm.clear_background_activity = _slow_clear  # type: ignore[method-assign]
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    try:
+        assert await idle_mgr.on_negotiated(session_id) is True
+        assert idle_mgr.is_holding(session_id) is True
+        assert pm.has_active_background_activity(session_id) is True
+
+        release_task = asyncio.create_task(idle_mgr.release(session_id))
+        await asyncio.wait_for(clear_started.wait(), timeout=2.0)
+
+        # While clear_background_activity is still suspended, both observers agree.
+        assert pm.has_active_background_activity(session_id) is True
+        assert idle_mgr.is_holding(session_id) is True
+
+        allow_clear_finish.set()
+        await asyncio.wait_for(release_task, timeout=2.0)
+        assert idle_mgr.is_holding(session_id) is False
+        assert pm.has_active_background_activity(session_id) is False
+    finally:
+        allow_clear_finish.set()
+        await idle_mgr.shutdown()
