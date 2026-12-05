@@ -32,6 +32,7 @@ from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 
 _SCRIPTED_AGENT_PROGRAM = r"""
 import json
+import os
 import sys
 import time
 
@@ -42,8 +43,40 @@ START = time.monotonic()
 with open(SCRIPT_PATH, encoding="utf-8") as fh:
     SPEC = json.load(fh)
 
+PID_PATH = SPEC.get("pid_path")
+if PID_PATH:
+    with open(PID_PATH, "w", encoding="utf-8") as pid_fh:
+        pid_fh.write(str(os.getpid()))
+        pid_fh.flush()
+
+FAIL_STATE_PATH = SPEC.get("fail_state_path")
+FAIL_START_COUNT = int(SPEC.get("fail_start_count", 0))
+if FAIL_STATE_PATH and FAIL_START_COUNT > 0:
+    try:
+        with open(FAIL_STATE_PATH, encoding="utf-8") as sfh:
+            seen_starts = int(sfh.read().strip() or 0)
+    except FileNotFoundError:
+        seen_starts = 0
+    with open(FAIL_STATE_PATH, "w", encoding="utf-8") as sfh:
+        sfh.write(str(seen_starts + 1))
+        sfh.flush()
+    if seen_starts < FAIL_START_COUNT:
+        sys.exit(1)
+
 SESSION_ID = SPEC.get("session_id", "scripted-session-1")
 TURNS = SPEC.get("turns") or [SPEC.get("prompt_steps", [])]
+EXTENSION_ACK = SPEC.get("extension_ack")
+HAS_RESUME_CAP = "resume_capability" in SPEC
+RESUME_CAP = SPEC.get("resume_capability")
+RESUME_ERROR = SPEC.get("resume_error")
+RESUME_SESSION_ID = SPEC.get("resume_session_id")
+RESUME_RESULT = SPEC.get("resume_result")
+FAIL_BEFORE_RESUME_COUNT = int(SPEC.get("fail_before_resume_count", 0))
+ACTIVE_CONFIG_OPTIONS = (
+    list(RESUME_RESULT.get("configOptions", []))
+    if isinstance(RESUME_RESULT, dict) and isinstance(RESUME_RESULT.get("configOptions"), list)
+    else []
+)
 
 
 def send(obj):
@@ -186,18 +219,63 @@ for raw_line in sys.stdin:
     method = msg.get("method")
 
     if method == "initialize":
+        agent_caps = {"promptCapabilities": {"image": False}}
+        if EXTENSION_ACK is not None:
+            agent_caps["_meta"] = EXTENSION_ACK
+        if HAS_RESUME_CAP:
+            agent_caps["sessionCapabilities"] = {"resume": RESUME_CAP}
         send(
             {
                 "jsonrpc": "2.0",
                 "id": mid,
                 "result": {
                     "protocolVersion": 1,
-                    "agentCapabilities": {"promptCapabilities": {"image": False}},
+                    "agentCapabilities": agent_caps,
                 },
             }
         )
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": SESSION_ID}})
+    elif method == "session/resume":
+        if FAIL_STATE_PATH and FAIL_BEFORE_RESUME_COUNT > 0:
+            try:
+                with open(FAIL_STATE_PATH, encoding="utf-8") as sfh:
+                    seen = int(sfh.read().strip() or 0)
+            except FileNotFoundError:
+                seen = 0
+            with open(FAIL_STATE_PATH, "w", encoding="utf-8") as sfh:
+                sfh.write(str(seen + 1))
+                sfh.flush()
+            if seen < FAIL_BEFORE_RESUME_COUNT:
+                sys.exit(1)
+        if RESUME_ERROR is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": RESUME_ERROR})
+        elif isinstance(RESUME_RESULT, dict):
+            active_sid = (
+                RESUME_RESULT.get("sessionId")
+                if isinstance(RESUME_RESULT.get("sessionId"), str)
+                else msg["params"]["sessionId"]
+            )
+            send({"jsonrpc": "2.0", "id": mid, "result": RESUME_RESULT})
+        else:
+            resumed_sid = (
+                RESUME_SESSION_ID
+                if RESUME_SESSION_ID is not None
+                else msg["params"]["sessionId"]
+            )
+            active_sid = resumed_sid
+            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": resumed_sid}})
+    elif method == "session/set_config_option":
+        config_id = msg.get("params", {}).get("configId")
+        value = msg.get("params", {}).get("value")
+        updated = []
+        for opt in ACTIVE_CONFIG_OPTIONS:
+            entry = dict(opt)
+            if entry.get("id") == config_id:
+                entry["currentValue"] = value
+            updated.append(entry)
+        ACTIVE_CONFIG_OPTIONS[:] = updated
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": updated}})
     elif method == "session/prompt":
         active_prompt_id = mid
         active_sid = msg["params"]["sessionId"]
@@ -287,16 +365,23 @@ class ScriptedAcpAgent:
             await asyncio.sleep(0.01)
 
 
-def make_scripted_acp_agent(
+def build_scripted_acp_command(
     tmp_path: Path,
     *,
     name: str = "ScriptedTest",
     prompt_steps: list[dict[str, Any]] | None = None,
     turns: list[list[dict[str, Any]]] | None = None,
     session_id: str = "scripted-session-1",
-    fs_delegation: bool = False,
-) -> ScriptedAcpAgent:
-    """Create an :class:`AcpExecutor` backed by a hermetic scripted fake agent."""
+    extension_ack: dict[str, dict[str, Any]] | None = None,
+    resume_capability: Any = ...,
+    resume_error: dict[str, Any] | None = None,
+    resume_session_id: str | None = None,
+    resume_result: dict[str, Any] | None = None,
+    fail_start_count: int = 0,
+    fail_before_resume_count: int = 0,
+    pid_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Write a scripted fake ACP agent to *tmp_path* and return ``(cmd, log_path)``."""
     agent_path = tmp_path / f"scripted_agent_{name}.py"
     script_path = tmp_path / f"scripted_spec_{name}.json"
     log_path = tmp_path / f"scripted_recv_{name}.jsonl"
@@ -307,14 +392,67 @@ def make_scripted_acp_agent(
         spec["turns"] = turns
     else:
         spec["prompt_steps"] = prompt_steps or []
+    if extension_ack is not None:
+        spec["extension_ack"] = extension_ack
+    if resume_capability is not ...:
+        spec["resume_capability"] = resume_capability
+    if resume_error is not None:
+        spec["resume_error"] = resume_error
+    if resume_session_id is not None:
+        spec["resume_session_id"] = resume_session_id
+    if resume_result is not None:
+        spec["resume_result"] = resume_result
+    if fail_start_count > 0 or fail_before_resume_count > 0:
+        spec["fail_state_path"] = str(tmp_path / f"scripted_fail_{name}.txt")
+        spec["fail_start_count"] = fail_start_count
+        spec["fail_before_resume_count"] = fail_before_resume_count
+    if pid_path is not None:
+        spec["pid_path"] = str(pid_path)
     script_path.write_text(json.dumps(spec), encoding="utf-8")
-
     cmd = shlex.join([sys.executable, str(agent_path), str(script_path), str(log_path)])
+    return cmd, log_path
+
+
+def make_scripted_acp_agent(
+    tmp_path: Path,
+    *,
+    name: str = "ScriptedTest",
+    prompt_steps: list[dict[str, Any]] | None = None,
+    turns: list[list[dict[str, Any]]] | None = None,
+    session_id: str = "scripted-session-1",
+    fs_delegation: bool = False,
+    extension_ack: dict[str, dict[str, Any]] | None = None,
+    resume_capability: Any = ...,
+    resume_error: dict[str, Any] | None = None,
+    resume_session_id: str | None = None,
+    fail_start_count: int = 0,
+    fail_before_resume_count: int = 0,
+    pid_path: Path | None = None,
+    acp_extensions: tuple[str, ...] = (),
+    standard_subagents: bool = True,
+) -> ScriptedAcpAgent:
+    """Create an :class:`AcpExecutor` backed by a hermetic scripted fake agent."""
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name=name,
+        prompt_steps=prompt_steps,
+        turns=turns,
+        session_id=session_id,
+        extension_ack=extension_ack,
+        resume_capability=resume_capability,
+        resume_error=resume_error,
+        resume_session_id=resume_session_id,
+        fail_start_count=fail_start_count,
+        fail_before_resume_count=fail_before_resume_count,
+        pid_path=pid_path,
+    )
     executor = AcpExecutor(
         AcpAgentConfig(
             command=cmd,
             name=name,
             omnigent_mcp=False,
+            acp_extensions=acp_extensions,
+            standard_subagents=standard_subagents,
         ),
         cwd=str(tmp_path),
     )

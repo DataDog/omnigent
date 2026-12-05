@@ -416,7 +416,11 @@ class RunnerSessionInitializer:
                 self._tasks.pop(key, None)
             raise
         self.require_generation(runner_id, runner_client, generation)
-        if not runner_inference_verified(conversation, response):
+        from omnigent.server.acp_session_settings import is_session_lost_response
+
+        if not is_session_lost_response(response) and not runner_inference_verified(
+            conversation, response
+        ):
             response = httpx.Response(
                 409,
                 json={"error": "The runner did not accept this session's inference configuration"},

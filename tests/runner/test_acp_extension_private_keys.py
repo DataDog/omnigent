@@ -108,6 +108,34 @@ class _ReportCapableProcessManager(_FakeProcessManager):
     def __init__(self, harness_client: Any) -> None:
         super().__init__(harness_client)
         self._report_generations: dict[str, str] = {}
+        self.fail_next_get_client_oserrors = 0
+        self.delay_next_get_client_s = 0.0
+        self.injected_get_client_oserrors = 0
+        self.get_client_cancelled = False
+        self.stream_get_client_calls = 0
+        self.track_stream_get_client = False
+
+    async def get_client(
+        self,
+        session_id: str,
+        harness: str,
+        env: dict[str, str] | None = None,
+    ) -> Any:
+        if self.track_stream_get_client:
+            self.stream_get_client_calls += 1
+        if self.delay_next_get_client_s > 0:
+            delay = self.delay_next_get_client_s
+            self.delay_next_get_client_s = 0.0
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                self.get_client_cancelled = True
+                raise
+        if self.fail_next_get_client_oserrors > 0:
+            self.fail_next_get_client_oserrors -= 1
+            self.injected_get_client_oserrors += 1
+            raise OSError("transient stream-phase harness spawn failure")
+        return await super().get_client(session_id, harness, env=env)
 
     async def set_session_report_opt_in(self, session_id: str, enabled: bool) -> None:
         if enabled:
@@ -838,3 +866,2048 @@ async def test_runner_returns_503_on_live_model_switch_probe_error_without_forwa
         assert "detail" in payload
     assert getattr(manager, "acp_opted_sessions", {}).get("sess_probe_err") is True
     assert harness.posted_bodies == []
+
+
+class _FlakyCapabilitiesHarnessClient(_ReportingHarnessClient):
+    """Reporting harness client that can inject ReadErrors or delays on /reports/capabilities."""
+
+    def __init__(self, sse_frames: list[str]) -> None:
+        super().__init__(sse_frames)
+        self.fail_next_capabilities = 0
+        self.delay_next_capabilities_s = 0.0
+        self.injected_read_errors = 0
+        self.capabilities_cancelled = False
+        self.poll_parked = asyncio.Event()
+        self.release_poll = asyncio.Event()
+
+    async def get(
+        self, url: str, *, params: Mapping[str, Any] | None = None, timeout: Any = None
+    ) -> httpx.Response:
+        if url.endswith("/reports/capabilities"):
+            if self.fail_next_capabilities > 0:
+                self.fail_next_capabilities -= 1
+                self.injected_read_errors += 1
+                raise httpx.ReadError("stale keep-alive connection reset")
+            if self.delay_next_capabilities_s > 0:
+                delay_s = self.delay_next_capabilities_s
+                self.delay_next_capabilities_s = 0.0
+                try:
+                    await asyncio.sleep(delay_s)
+                except asyncio.CancelledError:
+                    self.capabilities_cancelled = True
+                    raise
+        if url.endswith("/reports"):
+            self.poll_parked.set()
+            await self.release_poll.wait()
+        return await super().get(url, params=params, timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_refresh_retries_transient_read_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient httpx.ReadError in refresh_delivery_owner retries instead of failing fatally."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_refresh_retry"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+
+    refresh_calls = 0
+    original_refresh = AcpSessionReportSubscriber.refresh_delivery_owner
+
+    async def _counting_refresh(
+        self: AcpSessionReportSubscriber,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+    ) -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        await original_refresh(self, connection_admission_id, runtime_incarnation)
+
+    monkeypatch.setattr(AcpSessionReportSubscriber, "refresh_delivery_owner", _counting_refresh)
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            refresh_calls = 0
+
+            # Inject a transient httpx.ReadError on turn 2's refresh_delivery_owner call.
+            harness.fail_next_capabilities = 1
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 200, turn2.text
+            assert harness.injected_read_errors == 1
+            assert refresh_calls >= 2
+            assert len(harness.posted_bodies) == 2
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_refresh_exhausted_read_error_returns_fatal_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted transient retries on an opted session return acp_extension_session_lost."""
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_refresh_exhausted"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    refresh_calls = 0
+    original_refresh = AcpSessionReportSubscriber.refresh_delivery_owner
+
+    async def _counting_refresh(
+        self: AcpSessionReportSubscriber,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+    ) -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        await original_refresh(self, connection_admission_id, runtime_incarnation)
+
+    monkeypatch.setattr(AcpSessionReportSubscriber, "refresh_delivery_owner", _counting_refresh)
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            refresh_calls = 0
+
+            # Fail every attempt so the bounded retry budget (initial + 2 retries) exhausts.
+            harness.fail_next_capabilities = 10
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 503, turn2.text
+            payload = turn2.json()
+            assert payload["error"] == "acp_extension_session_lost"
+            assert "resume was attempted" in payload["detail"]
+            assert refresh_calls == 3
+            assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_refresh_retries_transient_get_client_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient OSError during get_client() reacquisition retries and recovers cleanly."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_get_client_retry"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            # First turn-2 get_client() succeeds (initial subscriber check), then capabilities
+            # fails, first retry get_client() raises OSError, and second retry recovers.
+            harness.fail_next_capabilities = 1
+            original_get_client = manager.get_client
+            turn2_calls = 0
+            injected_oserror = False
+
+            async def _fail_once_on_reacquire(
+                sid: str,
+                harness_name: str,
+                env: dict[str, str] | None = None,
+            ) -> Any:
+                nonlocal turn2_calls, injected_oserror
+                turn2_calls += 1
+                if turn2_calls == 2:
+                    injected_oserror = True
+                    raise OSError("transient socket busy")
+                return await original_get_client(sid, harness_name, env=env)
+
+            monkeypatch.setattr(manager, "get_client", _fail_once_on_reacquire)
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 200, turn2.text
+            assert injected_oserror
+            assert turn2_calls >= 3
+            assert len(harness.posted_bodies) == 2
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_refresh_exhausted_get_client_oserror_returns_fatal_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted get_client() OSError/TimeoutError maps to 503 acp_extension_session_lost."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_get_client_exhausted"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            # First turn-2 get_client() succeeds (initial subscriber check), then capabilities
+            # fails and both reacquisition retries fail with OSError / TimeoutError.
+            harness.fail_next_capabilities = 1
+            original_get_client = manager.get_client
+            turn2_calls = 0
+
+            async def _fail_on_reacquire(
+                sid: str,
+                harness_name: str,
+                env: dict[str, str] | None = None,
+            ) -> Any:
+                nonlocal turn2_calls
+                turn2_calls += 1
+                if turn2_calls == 1:
+                    return await original_get_client(sid, harness_name, env=env)
+                if turn2_calls == 2:
+                    raise OSError("reacquire socket refused")
+                raise TimeoutError("reacquire timed out")
+
+            monkeypatch.setattr(manager, "get_client", _fail_on_reacquire)
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 503, turn2.text
+            payload = turn2.json()
+            assert payload["error"] == "acp_extension_session_lost"
+            assert "resume was attempted" in payload["detail"]
+            # 1 initial get_client + 2 bounded reacquisition retries = 3 calls total.
+            assert turn2_calls == 3
+            assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_retry_report_subscriber_transport_caps_retries_across_generation_rotations() -> (
+    None
+):
+    """Generation rotation still consumes retry budget so the 3-attempt cap always holds."""
+    from omnigent.acp_extensions import retry_report_subscriber_transport
+
+    loop = asyncio.get_running_loop()
+
+    class _RotatingProcessManager:
+        def __init__(self) -> None:
+            self.generations = ["g2", "g3", "g4"]
+            self.get_client_calls = 0
+
+        def get_session_report_subscriber_generation(self, _session_id: str) -> str:
+            return self.generations.pop(0)
+
+        async def get_client(
+            self,
+            _session_id: str,
+            _harness: str,
+            *,
+            env: dict[str, str],
+        ) -> object:
+            del env
+            self.get_client_calls += 1
+            return f"client-{self.get_client_calls}"
+
+    pm = _RotatingProcessManager()
+    deadline = loop.time() + 5.0
+    delays = (0.01, 0.01)
+
+    attempt, client = await retry_report_subscriber_transport(
+        httpx.ReadError("rot-1"),
+        attempt=0,
+        deadline=deadline,
+        loop=loop,
+        session_id="sess_rot",
+        harness_name="acp:demo",
+        spawn_env={},
+        process_manager=pm,
+        generation_before="g1",
+        expected_generation=None,
+        harness_client="client-0",
+        delays=delays,
+    )
+    assert attempt == 1
+    assert client == "client-1"
+
+    attempt, client = await retry_report_subscriber_transport(
+        httpx.ReadError("rot-2"),
+        attempt=attempt,
+        deadline=deadline,
+        loop=loop,
+        session_id="sess_rot",
+        harness_name="acp:demo",
+        spawn_env={},
+        process_manager=pm,
+        generation_before="g2",
+        expected_generation=None,
+        harness_client=client,
+        delays=delays,
+    )
+    assert attempt == 2
+    assert client == "client-2"
+
+    with pytest.raises(httpx.ReadError, match="rot-3"):
+        await retry_report_subscriber_transport(
+            httpx.ReadError("rot-3"),
+            attempt=attempt,
+            deadline=deadline,
+            loop=loop,
+            session_id="sess_rot",
+            harness_name="acp:demo",
+            spawn_env={},
+            process_manager=pm,
+            generation_before="g3",
+            expected_generation=None,
+            harness_client=client,
+            delays=delays,
+        )
+    assert pm.get_client_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_report_subscriber_transport_bounds_get_client_by_deadline() -> None:
+    """get_client() reacquisition is bounded by remaining deadline via asyncio.wait_for."""
+    from omnigent.acp_extensions import retry_report_subscriber_transport
+
+    loop = asyncio.get_running_loop()
+    release_hang = asyncio.Event()
+
+    class _HangingProcessManager:
+        def __init__(self) -> None:
+            self.get_client_calls = 0
+
+        def get_session_report_subscriber_generation(self, _session_id: str) -> str:
+            return "g1"
+
+        async def get_client(
+            self,
+            _session_id: str,
+            _harness: str,
+            *,
+            env: dict[str, str],
+        ) -> object:
+            del env
+            self.get_client_calls += 1
+            await release_hang.wait()
+            return "never"
+
+    pm = _HangingProcessManager()
+    started = loop.time()
+    with pytest.raises(RuntimeError, match="ACP report subscriber transport failed after retries"):
+        await retry_report_subscriber_transport(
+            httpx.ReadError("blip"),
+            attempt=0,
+            deadline=started + 0.08,
+            loop=loop,
+            session_id="sess_deadline",
+            harness_name="acp:demo",
+            spawn_env={},
+            process_manager=pm,
+            generation_before="g1",
+            expected_generation=None,
+            harness_client="client-0",
+            delays=(0.01, 0.01),
+        )
+    elapsed = loop.time() - started
+    assert pm.get_client_calls == 1
+    assert elapsed < 0.5
+
+    # When backoff sleep consumes the entire remaining deadline, get_client() is not called.
+    pm_expired = _HangingProcessManager()
+    with pytest.raises(
+        RuntimeError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await retry_report_subscriber_transport(
+            httpx.ReadError("blip"),
+            attempt=0,
+            deadline=loop.time() + 0.02,
+            loop=loop,
+            session_id="sess_expired",
+            harness_name="acp:demo",
+            spawn_env={},
+            process_manager=pm_expired,
+            generation_before="g1",
+            expected_generation=None,
+            harness_client="client-0",
+            delays=(0.1, 0.1),
+        )
+    assert pm_expired.get_client_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fatal_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry whose /reports/capabilities exceeds the readiness deadline returns 503 fatal."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    app.state.acp_report_recovery_wait_seconds = 0.2
+    session_id = "sess_retry_deadline_exceeded"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            # Attempt 1 fails with ReadError; retry's /reports/capabilities delays 400ms (> 200ms).
+            harness.fail_next_capabilities = 1
+            harness.delay_next_capabilities_s = 0.4
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert turn2.status_code == 503, turn2.text
+            payload = turn2.json()
+            assert payload["error"] == "acp_extension_session_lost", payload
+            assert "resume" in payload["detail"].lower(), payload
+            assert harness.injected_read_errors == 1
+            assert harness.capabilities_cancelled is True
+            assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_within_deadline_preserves_task_identity_and_rejects_late_success() -> None:
+    """within_deadline keeps caller task identity, inner timeouts, and rejects late success."""
+    from omnigent.acp_extensions import bounded_get_client, within_deadline
+
+    caller_task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+
+    async def _check_task() -> asyncio.Task[Any] | None:
+        return asyncio.current_task()
+
+    seen_task = await within_deadline(loop.time() + 1.0, _check_task(), loop=loop)
+    assert seen_task is caller_task
+
+    # Inner TimeoutError before deadline propagates unchanged (cm.expired() is False).
+    async def _inner_timeout() -> None:
+        raise TimeoutError("inner connect timeout")
+
+    with pytest.raises(TimeoutError, match="inner connect timeout"):
+        await within_deadline(loop.time() + 1.0, _inner_timeout(), loop=loop)
+
+    # Late success where clock passes deadline during await is rejected instead of accepted.
+    future_deadline = loop.time() + 5.0
+
+    class _AdvancingLoop:
+        def __init__(self, target_deadline: float) -> None:
+            self._deadline = target_deadline
+            self.calls = 0
+
+        def time(self) -> float:
+            self.calls += 1
+            return self._deadline - 1.0 if self.calls == 1 else self._deadline + 1.0
+
+    async def _late_return() -> str:
+        return "late-ok"
+
+    advancing = _AdvancingLoop(future_deadline)
+    with pytest.raises(
+        TimeoutError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await within_deadline(
+            future_deadline,
+            _late_return(),
+            loop=advancing,  # type: ignore[arg-type]
+        )
+
+    # bounded_get_client raises RuntimeError when deadline expired without calling get_client.
+    class _CountingPM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_client(self, _sid: str, _harness: str, *, env: dict[str, str]) -> object:
+            del env
+            self.calls += 1
+            return "client"
+
+    pm = _CountingPM()
+    with pytest.raises(
+        RuntimeError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await bounded_get_client(pm, "sess_1", "acp:demo", {}, loop.time() - 0.01)
+    assert pm.calls == 0
+
+    # Operation-boundary timing: a slow awaitable is cancelled promptly at the deadline.
+    cancelled = False
+
+    async def _slow_op() -> None:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    started = loop.time()
+    with pytest.raises(
+        TimeoutError, match="Timed out waiting for ACP report subscriber readiness"
+    ):
+        await within_deadline(started + 0.05, _slow_op(), loop=loop)
+    elapsed = loop.time() - started
+    assert cancelled is True
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_stream_phase_report_subscriber_failure_emits_response_failed_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the second subscriber check inside proxy_stream fails, emit response.failed."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    app.state.acp_report_recovery_wait_seconds = 0.05
+    session_id = "sess_stream_phase_sub_fail"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            # On turn 2, arm the capabilities delay right when proxy_stream enters
+            # ensure_stream_report_subscriber (so pre-stream readiness succeeds and
+            # the failure happens strictly inside proxy_stream).
+            import omnigent.acp_extensions as acp_ext_mod
+
+            orig_ensure_stream = acp_ext_mod.ensure_stream_report_subscriber
+            stream_phase_entered = False
+
+            async def _delay_on_stream_phase(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stream_phase_entered
+                stream_phase_entered = True
+                harness.delay_next_capabilities_s = 0.4
+                return await orig_ensure_stream(*args, **kwargs)
+
+            monkeypatch.setattr(
+                acp_ext_mod, "ensure_stream_report_subscriber", _delay_on_stream_phase
+            )
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert stream_phase_entered is True
+            assert turn2.status_code == 200, turn2.text
+            assert "event: response.failed" in turn2.text, turn2.text
+            data_lines = [
+                line.removeprefix("data: ").strip()
+                for line in turn2.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert len(data_lines) == 1, turn2.text
+            event_payload = json.loads(data_lines[0])
+            assert event_payload["type"] == "response.failed"
+            assert event_payload["response"]["status"] == "failed"
+            assert event_payload["response"]["error"]["code"] == "acp_extension_session_lost"
+            assert event_payload["error"]["code"] == "acp_extension_session_lost"
+            assert "resume" in event_payload["response"]["error"]["message"].lower()
+            assert harness.capabilities_cancelled is True
+            assert len(harness.posted_bodies) == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["transient_retry", "exhausted_oserror", "slow_timeout"])
+async def test_stream_phase_get_client_retry_exhaustion_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Stream-phase get_client() retries transient OSError and bounds exhaustion/timeout."""
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    app.state.acp_report_recovery_wait_seconds = 0.05 if mode == "slow_timeout" else 1.0
+    session_id = f"sess_stream_get_client_{mode}"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            orig_ensure_stream = acp_ext_mod.ensure_stream_report_subscriber
+            stream_phase_entered = False
+
+            async def _arm_stream_get_client(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stream_phase_entered
+                stream_phase_entered = True
+                manager.track_stream_get_client = True
+                if mode == "transient_retry":
+                    manager.fail_next_get_client_oserrors = 1
+                elif mode == "exhausted_oserror":
+                    manager.fail_next_get_client_oserrors = 5
+                elif mode == "slow_timeout":
+                    manager.delay_next_get_client_s = 0.4
+                try:
+                    return await orig_ensure_stream(*args, **kwargs)
+                finally:
+                    manager.track_stream_get_client = False
+
+            monkeypatch.setattr(
+                acp_ext_mod, "ensure_stream_report_subscriber", _arm_stream_get_client
+            )
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+            assert stream_phase_entered is True
+            assert turn2.status_code == 200, turn2.text
+
+            if mode == "transient_retry":
+                assert "event: response.completed" in turn2.text, turn2.text
+                assert manager.injected_get_client_oserrors == 1
+                # 2 client-acquisition attempts (1 OSError + retry) + 1 subscriber lock lookup.
+                assert manager.stream_get_client_calls == 3
+                assert len(harness.posted_bodies) == 2
+            else:
+                assert "event: response.failed" in turn2.text, turn2.text
+                data_lines = [
+                    line.removeprefix("data: ").strip()
+                    for line in turn2.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert len(data_lines) == 1, turn2.text
+                event_payload = json.loads(data_lines[0])
+                assert event_payload["type"] == "response.failed"
+                assert event_payload["response"]["status"] == "failed"
+                assert event_payload["response"]["error"]["code"] == "acp_extension_session_lost"
+                assert event_payload["error"]["code"] == "acp_extension_session_lost"
+                assert "resume" in event_payload["response"]["error"]["message"].lower()
+                assert len(harness.posted_bodies) == 1
+                if mode == "exhausted_oserror":
+                    assert manager.injected_get_client_oserrors == 3
+                    assert manager.stream_get_client_calls == 3
+                else:
+                    assert manager.get_client_cancelled is True
+                    assert manager.stream_get_client_calls == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["transient_retry", "exhausted_oserror", "slow_timeout"])
+async def test_prestream_opted_get_client_retry_exhaustion_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Pre-stream opted get_client() retries transient OSError and maps exhaustion/timeout."""
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-1","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    app.state.acp_report_recovery_wait_seconds = 0.05 if mode == "slow_timeout" else 1.0
+    session_id = f"sess_prestream_get_client_{mode}"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="agent-1",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-1",
+    )
+    turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+    turn_body = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent-1",
+        "caller_user_id": "alice@example.com",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "_omnigent_action_origin_token": "0" * 32,
+        "_omnigent_acp_extensions": ["com.example/demo@1"],
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            init_resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": session_id,
+                    "agent_id": "agent-1",
+                    "session_init": envelope.model_dump(mode="json"),
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                },
+            )
+            assert init_resp.status_code == 201, init_resp.text
+
+            turn1 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert turn1.status_code == 200, turn1.text
+            assert len(harness.posted_bodies) == 1
+            await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+
+            manager.track_stream_get_client = True
+            if mode == "transient_retry":
+                manager.fail_next_get_client_oserrors = 1
+            elif mode == "exhausted_oserror":
+                manager.fail_next_get_client_oserrors = 5
+            elif mode == "slow_timeout":
+                manager.delay_next_get_client_s = 0.4
+
+            turn2 = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json={**turn_body, "content": [{"type": "input_text", "text": "turn 2"}]},
+            )
+
+            if mode == "transient_retry":
+                assert turn2.status_code == 200, turn2.text
+                assert "event: response.completed" in turn2.text, turn2.text
+                assert manager.injected_get_client_oserrors == 1
+                assert len(harness.posted_bodies) == 2
+            else:
+                assert turn2.status_code == 503, turn2.text
+                payload = turn2.json()
+                assert payload["error"] == "acp_extension_session_lost", payload
+                assert "resume" in payload["detail"].lower(), payload
+                assert len(harness.posted_bodies) == 1
+                if mode == "exhausted_oserror":
+                    assert manager.injected_get_client_oserrors == 3
+                    assert manager.stream_get_client_calls == 3
+                else:
+                    assert manager.get_client_cancelled is True
+                    assert manager.stream_get_client_calls == 1
+        finally:
+            harness.release_poll.set()
+            await client.delete(f"/v1/sessions/{session_id}")
+
+
+@pytest.mark.asyncio
+async def test_ensure_stream_report_subscriber_explicit_timeout_survives_functools_wraps() -> None:
+    """Explicit readiness_timeout governs even when ensure_subscriber is wrapped."""
+    import functools
+
+    from omnigent.acp_extensions import ensure_stream_report_subscriber
+
+    _ACP_REPORT_RECOVERY_WAIT_SECONDS = 60.0
+    cancelled = False
+
+    async def _raw_ensure_subscriber(
+        _sid: str, _client: Any, _env: Mapping[str, str], _harness: str
+    ) -> Any:
+        nonlocal cancelled
+        _ = _ACP_REPORT_RECOVERY_WAIT_SECONDS
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return _client
+
+    @functools.wraps(_raw_ensure_subscriber)
+    async def _wrapped_ensure_subscriber(
+        sid: str, client: Any, env: Mapping[str, str], harness: str
+    ) -> Any:
+        return await _raw_ensure_subscriber(sid, client, env, harness)
+
+    class _InstantManager:
+        async def get_client(self, _sid: str, _harness: str, *, env: Any = None) -> object:
+            del env
+            return "client-ok"
+
+    client, err = await ensure_stream_report_subscriber(
+        _InstantManager(),
+        _wrapped_ensure_subscriber,
+        "sess_wrapped",
+        "acp:demo",
+        {},
+        {"sess_wrapped": {"_omnigent_acp_extensions": ["com.example/demo@1"]}},
+        {"_omnigent_acp_extensions": ["com.example/demo@1"]},
+        lambda exc, *, context="": f"{context}: {exc}",
+        readiness_timeout=0.05,
+        delays=(0.01, 0.01),
+    )
+    assert client is None
+    assert cancelled is True
+    assert err is not None
+    assert err["code"] == "acp_extension_session_lost"
+    assert "resume" in err["message"].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["recover_after_early_exit", "persistent_early_exit", "bind_timeout"],
+)
+async def test_real_process_manager_startup_error_retries_and_maps_to_session_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Real HarnessProcessManager early-exit / bind-timeout retries and maps exhaustion."""
+    import sys
+
+    import omnigent.acp_extensions as acp_ext_mod
+    import omnigent.runtime.harnesses.process_manager as pm_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    if scenario == "bind_timeout":
+        monkeypatch.setattr(pm_mod, "_SPAWN_READY_TIMEOUT_S", 0.06)
+        monkeypatch.setattr(pm_mod, "_SPAWN_POLL_INTERVAL_S", 0.01)
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    import shutil
+    import tempfile
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="oa_", dir="/tmp"))
+    manager = HarnessProcessManager(tmp_parent=sock_dir)
+    await manager.start()
+    spawn_calls = 0
+
+    async def _fake_spawn(runner_argv: list[str], effective_env: dict[str, str]) -> Any:
+        nonlocal spawn_calls
+        del effective_env
+        spawn_calls += 1
+        if scenario == "bind_timeout":
+            return await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import time; time.sleep(10)",
+            )
+        if scenario == "persistent_early_exit" or spawn_calls == 1:
+            return await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(42)",
+            )
+        # Attempt 2 on recover_after_early_exit: bind the real Unix socket path from --socket.
+        sock_idx = runner_argv.index("--socket") + 1
+        sock_path = runner_argv[sock_idx]
+        script = "; ".join(
+            [
+                "import socket, sys, time",
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+                "s.bind(sys.argv[1])",
+                "s.listen(5)",
+                "time.sleep(10)",
+            ]
+        )
+        return await asyncio.create_subprocess_exec(sys.executable, "-c", script, sock_path)
+
+    monkeypatch.setattr(manager, "_spawn_harness_process", _fake_spawn)
+
+    try:
+        if scenario == "recover_after_early_exit":
+            session_id = "sess_pm_recover"
+            await manager.set_acp_opted_session(session_id, True)
+            deadline, client, err = await acp_ext_mod.acquire_prestream_client(
+                manager,
+                session_id,
+                "acp",
+                {
+                    "HARNESS_ACP_COMMAND": "demo acp",
+                    "HARNESS_ACP_EXTENSIONS": "com.example/demo@1",
+                },
+                {session_id: {"_omnigent_acp_extensions": ["com.example/demo@1"]}},
+                {"_omnigent_acp_extensions": ["com.example/demo@1"]},
+                lambda exc, *, context="": f"{context}: {exc}",
+                readiness_timeout=5.0,
+            )
+            assert deadline is not None
+            assert err is None
+            assert client is not None
+            assert spawn_calls == 2
+            return
+
+        app = create_runner_app(
+            process_manager=manager,
+            spec_resolver=resolve,
+            server_client=_RelayInfoServerClient(relay_version=1),
+        )
+        session_id = f"sess_pm_{scenario}"
+        turn_headers = {ACP_SESSION_SETTINGS_HEADER: "1"}
+        turn_body = {
+            "type": "message",
+            "role": "user",
+            "agent_id": "agent-1",
+            "caller_user_id": "alice@example.com",
+            "content": [{"type": "input_text", "text": "hello"}],
+            "_omnigent_action_origin_token": "0" * 32,
+            "_omnigent_acp_extensions": ["com.example/demo@1"],
+        }
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                headers=turn_headers,
+                json=turn_body,
+            )
+            assert resp.status_code == 503, resp.text
+            payload = resp.json()
+            assert payload["error"] == "acp_extension_session_lost", payload
+            assert "resume" in payload["detail"].lower(), payload
+            assert spawn_calls == 3
+    finally:
+        await manager.shutdown()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_live_model_switch_probe_error_not_retried_and_keeps_harness_spawn_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiveModelSwitchProbeError on opted ACP is not retried and stays harness_spawn_failed."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import LiveModelSwitchProbeError
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    class _ProbeErrorManager(_ReportCapableProcessManager):
+        def __init__(self) -> None:
+            super().__init__(_ReportingHarnessClient([]))
+            self.calls = 0
+
+        async def get_client(
+            self, session_id: str, harness: str, *, env: Mapping[str, str] | None = None
+        ) -> Any:
+            del session_id, harness, env
+            self.calls += 1
+            raise LiveModelSwitchProbeError("cannot probe live opted harness for model switch")
+
+    manager = _ProbeErrorManager()
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    session_id = "sess_live_model_probe_err"
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events?stream=true",
+            headers={ACP_SESSION_SETTINGS_HEADER: "1"},
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent-1",
+                "caller_user_id": "alice@example.com",
+                "content": [{"type": "input_text", "text": "hello"}],
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert resp.status_code == 503, resp.text
+        payload = resp.json()
+        assert payload["error"] == "harness_spawn_failed", payload
+        assert manager.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_non_opted_acp_stream_with_action_origin_does_not_retry_get_client() -> None:
+    """Non-opted ACP session with action origin does single direct get_client() without retry."""
+    from omnigent.acp_extensions import ensure_stream_report_subscriber
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    class _FailingManager:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_client(
+            self, _sid: str, _harness: str, *, env: Mapping[str, str] | None = None
+        ) -> Any:
+            del env
+            self.calls += 1
+            raise OSError("transient socket error")
+
+    body: dict[str, Any] = {
+        "type": "message",
+        "role": "user",
+        "_omnigent_action_origin_token": "0" * 32,
+    }
+
+    async def _never_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("ensure_subscriber must not be called when get_client fails")
+
+    manager1 = _FailingManager()
+    support = RunnerAcpReportSupport(
+        (_never_called, RuntimeError, manager1),
+        ({}, {}, lambda _sid, _ev: None),
+        ({}, {}, lambda *_a, **_kw: None, set()),
+        lambda: 5.0,
+    )
+    with pytest.raises(OSError, match="transient socket error"):
+        await support.stream(manager1, "sess_non_opted", "acp:demo", {}, body, None)
+    assert manager1.calls == 1
+
+    manager2 = _FailingManager()
+    with pytest.raises(OSError, match="transient socket error"):
+        await ensure_stream_report_subscriber(
+            manager2,
+            _never_called,
+            "sess_non_opted",
+            "acp:demo",
+            {},
+            {},
+            body,
+            lambda exc, *, context="": f"{context}: {exc}",
+            readiness_timeout=5.0,
+            delays=(0.01, 0.01),
+        )
+    assert manager2.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_non_opted_acp_stream_and_ensure_subscriber_does_not_retry_read_error() -> None:
+    """Non-opted stream() + ensure_subscriber() propagates ReadError after 1 acquire & 1 read."""
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    class _SingleClientManager:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_client(
+            self, _sid: str, _harness: str, *, env: Mapping[str, str] | None = None
+        ) -> Any:
+            del env
+            self.calls += 1
+            return object()
+
+        def get_session_report_subscriber_generation(self, _sid: str) -> str | None:
+            return "gen-1"
+
+    ensure_calls = 0
+
+    async def _failing_ensure_once(
+        _sid: str,
+        _client: Any,
+        _env: Mapping[str, str],
+        _harness: str,
+        *,
+        expected_generation: str | None = None,
+    ) -> Any:
+        nonlocal ensure_calls
+        del expected_generation
+        ensure_calls += 1
+        raise httpx.ReadError("non-opted capability read failed")
+
+    manager = _SingleClientManager()
+    support = RunnerAcpReportSupport(
+        (_failing_ensure_once, RuntimeError, manager),
+        ({}, {}, lambda _sid, _ev: None),
+        ({}, {}, lambda *_a, **_kw: None, set()),
+        lambda: 5.0,
+    )
+    body: dict[str, Any] = {
+        "type": "message",
+        "role": "user",
+        "_omnigent_action_origin_token": "0" * 32,
+    }
+
+    stream_client, fatal_event = await support.stream(
+        manager, "sess_non_opted_read", "acp:demo", {}, body, None
+    )
+    assert fatal_event is None
+    assert manager.calls == 1
+
+    with pytest.raises(httpx.ReadError, match="non-opted capability read failed"):
+        await support.ensure_subscriber("sess_non_opted_read", stream_client, {}, "acp:demo")
+    assert manager.calls == 1
+    assert ensure_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["recover_after_early_exit", "persistent_early_exit", "live_model_switch_probe_error"],
+)
+async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaustion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """POST /v1/sessions retries opted pre-bind exits, maps exhaustion, and keeps probe 503."""
+    import shutil
+    import sys
+    import tempfile
+
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import (
+        HarnessProcessManager,
+        LiveModelSwitchProbeError,
+    )
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    _write_demo_acp_config(tmp_path, monkeypatch)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="oa_", dir="/tmp"))
+    manager = HarnessProcessManager(tmp_parent=sock_dir)
+    await manager.start()
+    spawn_calls = 0
+
+    async def _fake_spawn(runner_argv: list[str], effective_env: dict[str, str]) -> Any:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        if scenario == "persistent_early_exit" or spawn_calls == 1:
+            return await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(42)",
+            )
+        sock_idx = runner_argv.index("--socket") + 1
+        sock_path = runner_argv[sock_idx]
+        del effective_env
+        script = (
+            "import json, socket, sys\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sys.argv[1])\n"
+            "s.listen(16)\n"
+            "ok = json.dumps({'status': 'ok'}).encode()\n"
+            "while True:\n"
+            "    c, _ = s.accept()\n"
+            "    try:\n"
+            "        req = c.recv(4096).decode('utf-8', 'ignore')\n"
+            "        if not req:\n"
+            "            continue\n"
+            "        hdr = (f'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n'"
+            " f'Content-Length: {len(ok)}\\r\\nConnection: close\\r\\n\\r\\n').encode()\n"
+            "        c.sendall(hdr + ok)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    finally:\n"
+            "        c.close()\n"
+        )
+        return await asyncio.create_subprocess_exec(sys.executable, "-c", script, sock_path)
+
+    get_client_calls = 0
+    if scenario == "live_model_switch_probe_error":
+
+        async def _probe_fail(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal spawn_calls, get_client_calls
+            spawn_calls += 1
+            get_client_calls += 1
+            raise LiveModelSwitchProbeError("probe failed during session init")
+
+        monkeypatch.setattr(manager, "get_client", _probe_fail)
+    else:
+        monkeypatch.setattr(manager, "_spawn_harness_process", _fake_spawn)
+        real_get_client = manager.get_client
+
+        async def _counted_get_client(*args: Any, **kwargs: Any) -> Any:
+            nonlocal get_client_calls
+            get_client_calls += 1
+            if scenario == "recover_after_early_exit" and get_client_calls > 2:
+                raise OSError("unexpected extra get_client call after init recovery")
+            return await real_get_client(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "get_client", _counted_get_client)
+
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=NullServerClient(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": f"sess_init_{scenario}",
+                    "agent_id": "agent-1",
+                    "_omnigent_acp_extensions": ["com.example/demo@1"],
+                    "_omnigent_acp_resume_session_id": "orig-acp-sid",
+                },
+            )
+        if scenario == "recover_after_early_exit":
+            assert resp.status_code == 201, resp.text
+            assert spawn_calls == 2
+            assert get_client_calls == 2
+        elif scenario == "persistent_early_exit":
+            assert resp.status_code == 503, resp.text
+            payload = resp.json()
+            assert payload["error"] == "acp_extension_session_lost", payload
+            assert spawn_calls == 3
+        else:
+            assert resp.status_code == 503, resp.text
+            payload = resp.json()
+            assert payload["error"] == "harness_spawn_failed", payload
+            assert spawn_calls == 1
+    finally:
+        await manager.shutdown()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_eager_reconnect_with_trailing_user_message_defers_to_authorized_session_resume(
+    tmp_path: Path,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager reconnect skips unbound history recovery so the next turn runs session/resume."""
+    import contextlib
+    import hashlib
+    from types import SimpleNamespace
+
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.inner.acp_standard_subagents import (
+        REPORT_FEATURES,
+        acp_standard_report_source_id,
+    )
+    from omnigent.runner.app import ResolvedSpec
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import MessageEvent, TurnContext
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from tests.acp_fakes.scripted_agent import build_scripted_acp_command
+
+    monkeypatch.delenv("OMNIGENT_ACP_EXTENSION_RELAY", raising=False)
+    spec = _write_demo_acp_config(tmp_path, monkeypatch)
+    store = SqlAlchemyConversationStore(
+        db_uri, artifact_store=LocalArtifactStore(str(tmp_path / "artifacts"))
+    )
+    agent_id = generate_agent_id()
+    conv = store.create_conversation(
+        agent_id=agent_id,
+        runner_id="runner-reconnect",
+        acp_session_settings={"extensions": ["com.example/demo@1"]},
+    )
+    conn_id = hashlib.sha256(f"conn:{conv.id}".encode()).hexdigest()[:32]
+    attempt_id = store.prepare_acp_report_connection_attempt(
+        conv.id, "runner-reconnect", "alice@example.com", conn_id
+    )
+    store.admit_acp_report_connection(
+        attempt_id,
+        SimpleNamespace(
+            runner_id="runner-reconnect",
+            owner="alice@example.com",
+            server_connection_id=conn_id,
+            superseded=False,
+        ),
+    )
+    journal_id = hashlib.sha256(f"j:{conv.id}".encode()).hexdigest()[:32]
+    store.admit_acp_report_owner(conv.id, attempt_id, 1, journal_id)
+    store.activate_acp_report_epoch(conv.id, attempt_id, 1, journal_id, "ep-orig", 1)
+    operation = {"observation": {"extension_negotiation": {}}}
+    payload_hash = hashlib.sha256(
+        json.dumps({"sequence": 1, "operation": operation}, sort_keys=True).encode()
+    ).hexdigest()
+    store.apply_acp_session_report(
+        root_conversation_id=conv.id,
+        connection_admission_id=attempt_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=1,
+        epoch_ordinal=1,
+        native_epoch="ep-orig",
+        ingress_sequence=1,
+        source_id=acp_standard_report_source_id("srv-1", conv.id, "ep-orig", 1),
+        payload_hash=payload_hash,
+        context_generation="ctx-orig",
+        root_native_session_id="acp-orig-reconnect-1",
+        target_session_id="acp-orig-reconnect-1",
+        parent_session_id=None,
+        conversation_id=conv.id,
+        kind="observation.patch",
+        operation=operation,
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    history_items = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "interrupted user prompt"}],
+        }
+    ]
+    from omnigent.session_action_origin import (
+        effective_policy_scope_digest,
+        session_action_context_generation,
+    )
+    from tests.runner.test_acp_session_actions import _complete_action_origin_bind_result
+
+    class _ReconnectServerClient(_RelayInfoServerClient):
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/bind"):
+                req = httpx.Request("POST", f"http://server{url}")
+                snap = _complete_action_origin_bind_result(conv.id)
+                policy_digest = effective_policy_scope_digest(spec)
+                snap["agent_id"] = agent_id
+                snap["policy_scope_digest"] = policy_digest
+                snap["credential_identity_refs"] = {
+                    **snap["credential_identity_refs"],
+                    "agent_id": agent_id,
+                }
+                snap["context_generation"] = session_action_context_generation(
+                    workspace_id=snap["workspace_id"],
+                    root_conversation_id=conv.id,
+                    runner_id=snap["runner_id"],
+                    actor=snap["actor"],
+                    credential_principal=snap["credential_principal"],
+                    agent_id=agent_id,
+                    bundle_location=snap["bundle_location"],
+                    agent_provenance=snap["agent_provenance"],
+                    operator_authored=snap["operator_authored"],
+                    effective_spec_digest=snap["effective_spec_digest"],
+                    operator_environment_digest=snap["operator_environment_digest"],
+                    policy_scope_digest=policy_digest,
+                    mcp_selection_snapshot=snap["mcp_selection_snapshot"],
+                    access_scope=snap["access_scope"],
+                    credential_identity_refs=snap["credential_identity_refs"],
+                )
+                return httpx.Response(200, json=snap, request=req)
+            return await super().post(url, **kwargs)
+
+    harness = _ReportingHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-resumed","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    runner_app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_ReconnectServerClient(relay_version=1, history_items=history_items),
+    )
+
+    class _Conn:
+        generation = 1
+        owner = "alice@example.com"
+        server_connection_id = "0" * 32
+        superseded = False
+        hello = SimpleNamespace(capabilities=[])
+
+    conn_obj = _Conn()
+
+    class _Registry:
+        def get(self, runner_id: str) -> Any:
+            return conn_obj if runner_id == "runner-reconnect" else None
+
+    captured_inits: list[dict[str, Any]] = []
+    async with _runner_client(runner_app) as runner_http:
+
+        class _RecordingRunnerClient:
+            async def post(
+                self, path: str, *, json: dict[str, Any], timeout: float = 10.0, **_kwargs: Any
+            ) -> httpx.Response:
+                captured_inits.append(dict(json))
+                return await runner_http.post(path, json=json, timeout=timeout)
+
+        initializer = RunnerSessionInitializer(
+            _Registry(),  # type: ignore[arg-type]
+            server_version="0.0.0.dev0",
+            conversation_store=store,
+        )
+        # Eager runner reconnect calls initialize() without suppress_recovery_turn.
+        init_resp = await initializer.initialize(
+            conv,
+            _RecordingRunnerClient(),  # type: ignore[arg-type]
+            timeout=10.0,
+            generation=1,
+            trigger="runner_connect",
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        assert conv.id not in runner_app.state.active_turns
+        assert harness.posted_bodies == []
+        assert len(captured_inits) == 1
+        assert captured_inits[0]["session_init"]["suppress_recovery_turn"] is True
+        assert captured_inits[0]["_omnigent_acp_resume_session_id"] == "acp-orig-reconnect-1"
+
+        # Next authorized turn carries an action origin -> runner enables relay features.
+        turn_resp = await runner_http.post(
+            f"/v1/sessions/{conv.id}/events?stream=true",
+            headers={ACP_SESSION_SETTINGS_HEADER: "1"},
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": agent_id,
+                "caller_user_id": "alice@example.com",
+                "content": [{"type": "input_text", "text": "follow-up after reconnect"}],
+                "_omnigent_action_origin_token": "1" * 32,
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+                "_omnigent_acp_resume_session_id": "acp-orig-reconnect-1",
+            },
+        )
+        assert turn_resp.status_code == 200, turn_resp.text
+        await runner_http.delete(f"/v1/sessions/{conv.id}")
+
+    assert len(harness.posted_bodies) == 1
+    forwarded = harness.posted_bodies[0]
+    assert EXTENSION_RELAY_FEATURE in forwarded["_omnigent_acp_report_features"]
+    assert forwarded["_omnigent_acp_resume_session_id"] == "acp-orig-reconnect-1"
+
+    # Drive the exact forwarded event into a real ExecutorAdapter + scripted resumable agent.
+    cmd, wire_log = build_scripted_acp_command(
+        tmp_path,
+        name="resumable_reconnect",
+        session_id="acp-orig-reconnect-1",
+        extension_ack={"com.example/demo": {"version": 1, "features": ["f1"]}},
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "resumed ok"}, {"op": "done"}]],
+    )
+    journal = SessionReportJournal(
+        conv.id,
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / "journal_reconnect",
+    )
+    journal.acquire_owner()
+
+    async def _ack_loop() -> None:
+        while True:
+            page = await asyncio.to_thread(journal.get_after, 0, subscriber_generation="sub-1")
+            if page.highest_sequence > 0:
+                await asyncio.to_thread(
+                    journal.ack,
+                    page.highest_sequence,
+                    subscriber_generation="sub-1",
+                )
+            await asyncio.sleep(0.01)
+
+    acker = asyncio.create_task(_ack_loop())
+    adapter = ExecutorAdapter(
+        lambda: AcpExecutor(
+            AcpAgentConfig(command=cmd, acp_extensions=("com.example/demo@1",)),
+            cwd=str(tmp_path),
+        ),
+        harness_label="ACP",
+        session_report_protocol="acp-session-reports",
+        session_report_server_identity="srv-1",
+        session_report_subscriber_generation="sub-1",
+        session_report_root=tmp_path / "journal_reconnect",
+    )
+    adapter._session_report_journal = journal
+    adapter._session_report_conversation_id = conv.id
+    try:
+        forwarded_for_adapter = dict(forwarded)
+        forwarded_for_adapter.setdefault("model", "demo")
+        forwarded_for_adapter["_omnigent_acp_report_features"] = [
+            *REPORT_FEATURES,
+            EXTENSION_RELAY_FEATURE,
+        ]
+        req = MessageEvent.model_validate(forwarded_for_adapter).to_create_request()
+        req.input = [
+            *history_items,
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "follow-up after reconnect"}],
+            },
+        ]
+        ctx = TurnContext(
+            response_id="resp-after-reconnect",
+            session_id=conv.id,
+            event_queue=asyncio.Queue(),
+            cancelled=asyncio.Event(),
+        )
+        ctx._session_action_origin_token = "1" * 32
+        ctx._session_action_origin_generation = "gen-reconnect"
+        ctx._session_action_context_generation = "ctx-reconnect"
+        await adapter.run_turn(req, ctx)
+    finally:
+        acker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await acker
+        await adapter.on_shutdown()
+
+    frames = [
+        json.loads(json.loads(line)["raw"])
+        for line in wire_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    methods = [f.get("method") for f in frames if "method" in f]
+    assert "session/resume" in methods
+    assert "session/new" not in methods
+    resume_req = next(f for f in frames if f.get("method") == "session/resume")
+    assert resume_req["params"]["sessionId"] == "acp-orig-reconnect-1"
+    prompt_req = next(f for f in frames if f.get("method") == "session/prompt")
+    prompt_text = " ".join(blk.get("text", "") for blk in prompt_req["params"].get("prompt", []))
+    assert "follow-up after reconnect" in prompt_text
+    assert "interrupted user prompt" not in prompt_text

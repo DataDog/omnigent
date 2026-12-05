@@ -1213,6 +1213,8 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
         if code == ErrorCode.SESSION_AGENT_MISSING:
             # A lifecycle condition the web UI explains; keep its code and text.
             return {"code": code, "message": detail or SESSION_AGENT_MISSING_MESSAGE}
+        if code == "acp_extension_session_lost":  # acp-ext: session-settings
+            return {"code": code, "message": detail or code}
         if code and detail:
             return {"message": f"{code}: {detail}"}
         if detail:
@@ -4690,7 +4692,7 @@ def create_runner_app(
                 session_id,
                 is_acp_harness and await _server_supports_acp_session_reporting(),
             )
-            harness_client = await process_manager.get_client(
+            harness_client = await _acp_r.init_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
@@ -4701,6 +4703,8 @@ def create_runner_app(
                 spawn_env if isinstance(spawn_env, Mapping) else {},
                 harness_name,
             )
+        except _acp.InitSessionLostError as exc:
+            return JSONResponse(status_code=503, content=exc.payload)
         except RuntimeError as exc:
             _logger.error(
                 "Runner session initialization failed",
@@ -6149,6 +6153,8 @@ def create_runner_app(
         except RuntimeError:
             pass
 
+    _acp_r, _ensure_acp_report_subscriber = _acp.report_ctl(locals())  # acp-ext: session-settings
+
     async def _cancel_active_turn(
         conv_id: str, expected_task: asyncio.Task[None] | None = None
     ) -> bool:
@@ -6268,6 +6274,7 @@ def create_runner_app(
         # and direct interrupt/stop callers rely on the forwarded interrupt
         # ending proxy_stream.
         if isinstance(target, asyncio.Task):
+            await _acp_r.grace(target, conv_id, _session_harness_name)  # acp-ext: session-settings
             await _cancel_active_turn(conv_id, expected_task=target)
 
     async def _resync_turn_state(
@@ -8130,7 +8137,10 @@ def create_runner_app(
                             or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
                         ),
                     )
-            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+            _ra = (manager, conv_id, harness_name, spawn_env, body)
+            client, _pe = await _acp_r.prestream(*_ra)
+            if _pe is not None:  # acp-ext: session-settings
+                return JSONResponse(status_code=503, content=_pe)
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8380,7 +8390,10 @@ def create_runner_app(
             # MCP credentials. Action polling is independent of durable reports.
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
-                stream_client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+                stream_client, _fe = await _acp_r.stream(*_ra, turn_input_identity)
+                if _fe is not None:  # acp-ext: session-settings
+                    yield _fe
+                    return
                 stream_client = await _ensure_acp_report_subscriber(
                     conv_id,
                     stream_client,

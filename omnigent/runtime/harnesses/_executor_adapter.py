@@ -28,6 +28,7 @@ from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
+from omnigent.inner import acp_resume as _acp_resume
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
     ACP_TOOL_OUTPUT_METADATA_KEY,
@@ -320,6 +321,7 @@ class ExecutorAdapter(HarnessApp):
             # capability endpoint will report unsupported, allowing parent-only ACP
             # behavior before the native initialize handshake.
             return
+        _acp_resume.note_adapter_report_source(self, executor)
         journal = SessionReportJournal(
             conversation_id,
             server_identity=self._session_report_server_identity,
@@ -458,6 +460,10 @@ class ExecutorAdapter(HarnessApp):
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
         executor = self._executor
+        if executor is None and getattr(self, "_standard_report_source_supported", False):
+            return await _acp_resume.abandoned_report_capabilities(
+                self, journal
+            )  # acp-ext: continuity
         if (
             journal is None
             or executor is None
@@ -543,19 +549,7 @@ class ExecutorAdapter(HarnessApp):
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
         # acp-ext: continuity
-        if request._acp_extensions and (
-            self._executor is None or getattr(self._executor, "_session_id", None) is None
-        ):
-            journal = self._session_report_journal
-            if self._opted_epoch_seen or (
-                journal is not None and await asyncio.to_thread(journal.has_bound_epoch)
-            ):
-                raise InnerExecutorError(
-                    "ACP extension session ended and cannot start a fresh native epoch.",
-                    code="acp_extension_session_lost",
-                    remediation="Start a new session.",
-                )
-        executor = self._ensure_executor()
+        executor = await _acp_resume.prepare_adapter_executor(self, request)
         report_features = request._standard_acp_report_features
         action_features = request._standard_acp_action_features
         report_features_proven = (
@@ -1046,6 +1040,7 @@ class ExecutorAdapter(HarnessApp):
             # acp-ext: continuity
             if request._acp_extensions and getattr(executor, "_session_id", None) is not None:
                 self._opted_epoch_seen = True
+                self._opted_session_id = getattr(executor, "_session_id", None)
             # Detach before background cleanup so a continuation cannot reuse this executor.
             if not clean_exit:
                 self._abandon_executor(executor)
@@ -1057,6 +1052,7 @@ class ExecutorAdapter(HarnessApp):
         """
         if self._executor is not executor:
             return
+        _acp_resume.note_adapter_report_source(self, executor)
         status = executor.session_report_status()
         if status is not None:
             self._session_report_source_status = status

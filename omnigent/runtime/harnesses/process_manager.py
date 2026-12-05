@@ -247,6 +247,10 @@ class LiveModelSwitchProbeError(RuntimeError):
     retryable: bool = True
 
 
+class HarnessSpawnStartupError(RuntimeError):
+    """Raised when a spawned harness subprocess exits early or fails to bind in time."""
+
+
 def _default_tmp_parent() -> Path:
     """
     Resolve the deployment-level parent for harness Unix sockets.
@@ -355,7 +359,7 @@ async def _wait_for_bind(
             # Subprocess inherits stderr so the failure message
             # surfaces on AP's own stderr — operators see the
             # full traceback there, not in this RuntimeError.
-            raise RuntimeError(
+            raise HarnessSpawnStartupError(
                 f"harness {harness!r} for conversation "
                 f"{conversation_id!r} exited with "
                 f"{process.returncode} during spawn (see Omnigent stderr)"
@@ -371,7 +375,7 @@ async def _wait_for_bind(
             # than wait forever.
             process.kill()
             await process.wait()
-            raise RuntimeError(
+            raise HarnessSpawnStartupError(
                 f"harness {harness!r} for conversation "
                 f"{conversation_id!r} did not bind its endpoint "
                 f"within {_SPAWN_READY_TIMEOUT_S:.0f}s"
