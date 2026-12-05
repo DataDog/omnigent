@@ -80,14 +80,12 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.server import acp_session_settings as _acp_ext  # acp-ext: session-settings
 from omnigent.server import (
     managed_host_keepalive,
     session_live_state,
     session_pull_requests,
     shutdown_state,
-)
-from omnigent.server.acp_session_settings import (  # acp-ext: session-settings
-    settle_opted_reconnect_idle_turn,
 )
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
@@ -5167,6 +5165,9 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
+                        snap = _acp_ext.snapshot_opted_reconnect(  # acp-ext: session-settings
+                            conv, runner_session_initializer, client
+                        )
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -5179,8 +5180,8 @@ def create_app(
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
-                        await settle_opted_reconnect_idle_turn(  # acp-ext: session-settings
-                            conv, response, conversation_store, store_slots
+                        await _acp_ext.settle_opted_reconnect(  # acp-ext: session-settings
+                            conv, response, conversation_store, store_slots, snap
                         )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
