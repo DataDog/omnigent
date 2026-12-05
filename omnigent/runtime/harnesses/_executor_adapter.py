@@ -239,6 +239,7 @@ class ExecutorAdapter(HarnessApp):
         self._session_report_conversation_id: str | None = None
         self._session_report_source_status: SessionReportStatus | None = None
         self._standard_subagents_negotiated = False
+        self._opted_session_requested = False
         self._opted_epoch_seen = False  # acp-ext: continuity
         if session_report_protocol is None and any(
             value is not None
@@ -458,8 +459,17 @@ class ExecutorAdapter(HarnessApp):
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
         executor = self._executor
-        if journal is None or (
-            executor is not None and not self._supports_standard_report_source(executor)
+        if (
+            journal is None
+            or (
+                executor is None
+                and (
+                    not self._standard_subagents_negotiated
+                    or self._opted_epoch_seen
+                    or self._opted_session_requested
+                )
+            )
+            or (executor is not None and not self._supports_standard_report_source(executor))
         ):
             return None
         assert self._session_report_subscriber_generation is not None
@@ -1049,6 +1059,8 @@ class ExecutorAdapter(HarnessApp):
                 self._current_agent = None
                 self._current_client_tool_names = frozenset()
             # acp-ext: continuity
+            if request._acp_extensions:
+                self._opted_session_requested = True
             if request._acp_extensions and getattr(executor, "_session_id", None) is not None:
                 self._opted_epoch_seen = True
             # Detach before background cleanup so a continuation cannot reuse this executor.
