@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 if TYPE_CHECKING:
+    import httpx
+
     from omnigent.onboarding.acp_auth import AcpAgentEntry
     from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
@@ -1360,6 +1362,31 @@ def runner_report_support(
     return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)
 
 
+def report_ctl(
+    scope: Mapping[str, Any],
+) -> tuple[RunnerAcpReportSupport, Callable[..., Awaitable[httpx.AsyncClient]]]:
+    """Return ``(support, support.ensure_subscriber)`` sharing the runner wait cell."""
+    orig = scope.get("_ensure_acp_report_subscriber")
+    closure = getattr(orig, "__closure__", None) or ()
+    freevars = getattr(getattr(orig, "__code__", None), "co_freevars", ())
+    wait_cell = next(
+        (
+            cell
+            for name, cell in zip(freevars, closure, strict=True)
+            if name == "_ACP_REPORT_RECOVERY_WAIT_SECONDS"
+        ),
+        None,
+    )
+    fallback = float(scope["_ACP_REPORT_RECOVERY_WAIT_SECONDS"])
+
+    def _read_wait() -> float:
+        _ = orig
+        return float(wait_cell.cell_contents) if wait_cell is not None else fallback
+
+    support = runner_report_support(scope, _read_wait)
+    return support, support.ensure_subscriber
+
+
 def _cg_prefix(value: object) -> str | None:
     """Return a short non-secret prefix of a context_generation hash for logs."""
     return value[:12] if isinstance(value, str) and value else None
@@ -1512,3 +1539,13 @@ async def allow_report_ctx(
                 return True
     log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
     return False
+
+
+class InitSessionLostError(Exception):
+    """Fatal opted ACP startup failure raised from runner session init."""
+
+    def __init__(self, payload: dict[str, str]) -> None:
+        self.payload = payload
+        super().__init__(
+            payload.get("detail") or payload.get("error") or "acp_extension_session_lost"
+        )

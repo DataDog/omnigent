@@ -929,3 +929,46 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inference_snapshot", [None, {"runtime_config": {}}])
+@pytest.mark.parametrize("require_success", [False, True])
+async def test_session_lost_503_preserved_through_initializer_and_handshake(
+    inference_snapshot: dict[str, Any] | None,
+    require_success: bool,
+) -> None:
+    """Runner 503 acp_extension_session_lost is never rewritten to 409 or swallowed."""
+    from dataclasses import replace
+
+    from omnigent.server.routes._sessions.orchestration import (
+        _ensure_runner_session_initialized,
+    )
+
+    conv = replace(_conversation(), inference_snapshot=inference_snapshot)
+    client = _Client()
+    client.status_code = 503
+    client.response_json = {
+        "error": "acp_extension_session_lost",
+        "detail": "session/resume refused by agent",
+    }
+    client.release.set()
+    initializer = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+
+    resp = await initializer.initialize(conv, client, timeout=1)  # type: ignore[arg-type]
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "acp_extension_session_lost"
+    assert not initializer.is_initialized(conv, client)  # type: ignore[arg-type]
+
+    with pytest.raises(OmnigentError) as raised:
+        await _ensure_runner_session_initialized(
+            conv.id,
+            conv,
+            client,  # type: ignore[arg-type]
+            Mock(),
+            initializer,
+            require_success=require_success,
+        )
+    assert raised.value.code == ErrorCode.ACP_EXTENSION_SESSION_LOST
+    assert raised.value.http_status == 503
+    assert "session/resume refused by agent" in raised.value.message

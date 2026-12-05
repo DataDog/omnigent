@@ -264,6 +264,7 @@ class ErrorCode:
     REAUTHENTICATION_REQUIRED = "reauthentication_required"
     # acp-ext: error-codes
     ACP_EXTENSION_NOT_ALLOWED = "acp_extension_not_allowed"
+    ACP_EXTENSION_SESSION_LOST = "acp_extension_session_lost"
     ACP_CONFIG_OPTIONS_INVALID = "acp_config_options_invalid"
     ACP_SESSION_NOT_OBSERVED = "acp_session_not_observed"
     ACP_CONFIG_OPTION_UNKNOWN = "acp_config_option_unknown"
@@ -475,6 +476,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
 # acp-ext: error-codes
 for _acp_code, _acp_status in (
     (ErrorCode.ACP_EXTENSION_NOT_ALLOWED, 400),
+    (ErrorCode.ACP_EXTENSION_SESSION_LOST, 503),
     (ErrorCode.ACP_CONFIG_OPTIONS_INVALID, 400),
     (ErrorCode.ACP_SESSION_NOT_OBSERVED, 400),
     (ErrorCode.ACP_CONFIG_OPTION_UNKNOWN, 422),

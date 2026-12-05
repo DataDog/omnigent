@@ -2061,3 +2061,95 @@ async def test_relaunched_runner_real_subscriber_drains_pending_tail_and_advance
         "seq": 2,
         "value": {"run_state": "phase_2_resumed"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inference_snapshot", [None, {"harness": "acp", "runtime_config": {}}])
+async def test_post_session_event_surfaces_503_session_lost_without_forwarding(
+    app: Any,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inference_snapshot: dict[str, Any] | None,
+) -> None:
+    """Public first-send POST /v1/sessions/{id}/events preserves runner 503 session_lost."""
+    from omnigent.errors import ErrorCode
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as setup_client:
+        agent = await create_test_agent(setup_client, user=_OWNER)
+    conv = conversation_store.create_conversation(
+        agent_id=agent["id"],
+        runner_id=_RUNNER_ID,
+        inference_snapshot=inference_snapshot,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/demo@1",)).to_dict(),
+    )
+    recorded_paths: list[str] = []
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        recorded_paths.append(request.url.path)
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(
+                503,
+                json={
+                    "error": "acp_extension_session_lost",
+                    "detail": "session/resume exhausted retries",
+                },
+                request=request,
+            )
+        raise AssertionError(f"Unexpected forwarded runner request: {request.url.path}")
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler),
+        base_url="http://runner.test",
+    )
+    conn = SimpleNamespace(
+        generation=1,
+        runner_id=_RUNNER_ID,
+        owner=_OWNER,
+        server_connection_id="0" * 32,
+        superseded=False,
+        hello=SimpleNamespace(capabilities=[]),
+    )
+    monkeypatch.setattr(
+        app.state.tunnel_registry,
+        "get",
+        lambda rid: conn if rid == _RUNNER_ID else None,
+    )
+    monkeypatch.setattr(
+        app.state.runner_router,
+        "_client_for_runner",
+        lambda _rid: fake_runner,
+    )
+    monkeypatch.setattr(
+        app.state.runner_session_initializer,
+        "require_generation",
+        lambda *_a, **_k: None,
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv.id}/events",
+                headers={"X-Forwarded-Email": _OWNER},
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                },
+            )
+    finally:
+        await fake_runner.aclose()
+
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["error"]["code"] == ErrorCode.ACP_EXTENSION_SESSION_LOST
+    assert "session/resume exhausted retries" in body["error"]["message"]
+    assert recorded_paths == ["/v1/sessions"]
