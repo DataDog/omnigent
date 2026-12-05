@@ -680,11 +680,9 @@ async def test_quick_reconnect_settles_running_opted_acp_session_when_init_retur
     app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Quick reconnect settles orphaned running opted-ACP turns when init returns idle."""
+    from omnigent.runtime import session_stream
     from omnigent.server.acp_session_settings import AcpSessionSettings
-    from omnigent.server.routes._sessions.common import (
-        _session_active_response_cache,
-        session_stream,
-    )
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
 
     registry = app.state.tunnel_registry
     store = app.state.runner_router._conversation_store
@@ -824,11 +822,9 @@ async def test_opted_reconnect_cached_idle_does_not_fail_newer_authorized_turn(
     app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch, race_mode: str
 ) -> None:
     """Cached or joined 201 idle never settles a newer authorized turn started on reconnect."""
+    from omnigent.runtime import session_stream
     from omnigent.server.acp_session_settings import AcpSessionSettings
-    from omnigent.server.routes._sessions.common import (
-        _session_active_response_cache,
-        session_stream,
-    )
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
 
     registry = app.state.tunnel_registry
     store = app.state.runner_router._conversation_store
