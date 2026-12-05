@@ -1839,3 +1839,173 @@ async def test_opted_reconnect_same_runner_superseded_while_writer_paused_preser
         monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
         sessions._session_status_cache.pop(opted.id, None)
         _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_opted_reconnect_slow_sql_update_does_not_stall_event_loop_or_clobber_tunnel_c(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow conditional SQL UPDATE neither stalls the event loop nor overwrites tunnel C."""
+    import contextlib
+    import time
+
+    from sqlalchemy import event as sa_event
+
+    from omnigent.runtime import session_stream
+    from omnigent.server import session_live_state
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, event: dict[str, Any]) -> None:
+        if sid == opted.id:
+            published.append(event)
+        real_publish(sid, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    a_ready, b_done, c_registered, c_done = (asyncio.Event() for _ in range(4))
+    sql_entered = threading.Event()
+    sql_exited = threading.Event()
+    sql_delay_s = 0.25
+    armed = False
+    delayed = False
+    init_count = 0
+
+    def slow_settlement_update(
+        conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool
+    ) -> None:
+        nonlocal delayed
+        if (
+            armed
+            and not delayed
+            and "UPDATE omnigent_conversation_metadata" in statement
+            and "live_status" in statement
+        ):
+            delayed = True
+            sql_entered.set()
+            time.sleep(sql_delay_s)
+            sql_exited.set()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal init_count
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            sid = json.loads(request.content)["session_id"]
+            init_count += 1
+            status = "running" if init_count == 3 else "idle"
+            return httpx.Response(201, json={"id": sid, "status": status})
+        return httpx.Response(200, json={})
+
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        cid = connection.hello.connection_id
+        if cid == "sql-c":
+            c_registered.set()
+        try:
+            await real_hook(hook, connection)
+        finally:
+            if cid == "sql-a":
+                a_ready.set()
+            elif cid == "sql-b":
+                b_done.set()
+            elif cid == "sql-c":
+                c_done.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+    engine = store._engine
+    sa_event.listen(engine, "before_cursor_execute", slow_settlement_update)
+    tunnel_a = tunnel_b = tunnel_c = None
+    heartbeat_task: asyncio.Task[float] | None = None
+    stop_heartbeat = asyncio.Event()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            tunnel_a = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_a, registry, connection_id="sql-a")
+            await asyncio.wait_for(a_ready.wait(), budget(5))
+
+            published.clear()
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_active"
+            session_live_state._last_status[opted.id] = "running"
+
+            async def _heartbeat() -> float:
+                max_gap = 0.0
+                last = time.monotonic()
+                while not stop_heartbeat.is_set():
+                    await asyncio.sleep(0.01)
+                    now = time.monotonic()
+                    max_gap = max(max_gap, now - last)
+                    last = now
+                return max_gap
+
+            heartbeat_task = asyncio.create_task(_heartbeat())
+            armed = True
+
+            tunnel_b = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_b, registry, connection_id="sql-b")
+            assert await asyncio.to_thread(sql_entered.wait, 5.0)
+
+            # Tunnel C registers and becomes active on the event loop while B is paused inside SQL.
+            c_start = time.monotonic()
+            tunnel_c = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_c, registry, connection_id="sql-c")
+            await asyncio.wait_for(c_registered.wait(), budget(5))
+            c_registered_elapsed = time.monotonic() - c_start
+            c_registered_before_sql_exited = not sql_exited.is_set()
+            c_session = registry.get(_RUNNER_ID)
+            assert c_session is not None and c_session.hello.connection_id == "sql-c"
+
+            await asyncio.wait_for(c_done.wait(), budget(5))
+            await asyncio.wait_for(b_done.wait(), budget(5))
+            assert await asyncio.to_thread(sql_exited.wait, 5.0)
+            stop_heartbeat.set()
+            max_heartbeat_gap = await heartbeat_task
+            heartbeat_task = None
+
+        assert delayed is True
+        assert max_heartbeat_gap < 0.15, f"event loop stalled for {max_heartbeat_gap:.3f}s"
+        assert c_registered_before_sql_exited and c_registered_elapsed < 0.15, (
+            f"tunnel C registration waited {c_registered_elapsed:.3f}s behind slow SQL"
+        )
+        persisted = store.get_conversation(opted.id)
+        assert persisted is not None
+        assert persisted.runner_id == _RUNNER_ID
+        assert persisted.live_status == "running"
+        assert sessions._session_status_cache[opted.id] == "running"
+        assert _session_active_response_cache.get(opted.id) == "resp_active"
+        assert session_live_state._last_status.get(opted.id) == "running"
+        assert persisted.labels.get("omnigent.last_task_error_code") is None
+        assert not any(
+            ev.get("type") == "session.status" and ev.get("status") == "failed" for ev in published
+        )
+    finally:
+        armed = False
+        stop_heartbeat.set()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
+        sa_event.remove(engine, "before_cursor_execute", slow_settlement_update)
+        for comm in (tunnel_a, tunnel_b, tunnel_c):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)

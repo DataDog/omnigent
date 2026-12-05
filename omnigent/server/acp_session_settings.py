@@ -1188,9 +1188,32 @@ async def settle_opted_reconnect(
     if not settled:
         return False
 
-    with _opted_tunnel_lock:
-        if not _fence():
-            return False
+    if not _check_fence(_fence):
+        restore_status = _session_status_cache.get(session_id) or fresh.live_status
+        if (
+            isinstance(restore_status, str)
+            and restore_status != "failed"
+            and restore_status in session_live_state._KNOWN_LIVE_STATUSES
+        ):
+            if session_live_state.conversation_store() is conversation_store:
+                restore_fut = session_live_state.submit(
+                    "restore_superseded_opted_live_status",
+                    _restore_opted_live_status_if_failed,
+                    conversation_store,
+                    session_id,
+                    restore_status,
+                )
+                await asyncio.wrap_future(restore_fut)
+                if _session_status_cache.get(session_id) == restore_status:
+                    session_live_state._last_status[session_id] = restore_status
+            else:
+                await asyncio.to_thread(
+                    _restore_opted_live_status_if_failed,
+                    conversation_store,
+                    session_id,
+                    restore_status,
+                )
+        return False
     if session_live_state.conversation_store() is conversation_store:
         session_live_state._last_status[session_id] = "failed"
 
@@ -1230,6 +1253,55 @@ async def settle_opted_reconnect(
     return True
 
 
+class _StaleOptedSettlement(Exception):
+    """Sentinel raised inside a settlement transaction to roll back a superseded write."""
+
+
+def _check_fence(fence: Callable[[], bool] | None) -> bool:
+    """Evaluate *fence* briefly under ``_opted_tunnel_lock`` without holding it across I/O."""
+    if fence is None:
+        return True
+    with _opted_tunnel_lock:
+        return fence()
+
+
+def _restore_opted_live_status_if_failed(
+    conversation_store: Any, session_id: str, target_status: str
+) -> bool:
+    """Restore *target_status* if a superseded settlement just committed ``failed``."""
+    session_immediate = getattr(conversation_store, "_session_immediate", None)
+    if session_immediate is None:
+        fresh = conversation_store.get_conversation(session_id)
+        if fresh is None or fresh.live_status != "failed":
+            return False
+        conversation_store.set_session_live_status(session_id, target_status)
+        return True
+
+    from sqlalchemy import update
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlConversationMetadata,
+        current_workspace_id,
+        run_write_transaction,
+    )
+
+    def write(session: Any) -> bool:
+        stmt = update(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == session_id,
+            SqlConversationMetadata.live_status == encode_session_live_status("failed"),
+        )
+        result = session.execute(
+            stmt.values(live_status=encode_session_live_status(target_status))
+        )
+        return getattr(result, "rowcount", 0) == 1
+
+    return bool(
+        run_write_transaction(session_immediate, "restore_superseded_opted_live_status", write)
+    )
+
+
 def _settle_opted_live_status_if_owned(
     conversation_store: Any,
     session_id: str,
@@ -1237,19 +1309,20 @@ def _settle_opted_live_status_if_owned(
     require_mid_turn: bool,
     fence: Callable[[], bool] | None = None,
 ) -> bool:
-    """Atomically set live_status=failed while *runner_id* and *fence* still hold."""
+    """Set live_status=failed while *runner_id* and *fence* hold without locking across SQL."""
+    if not _check_fence(fence):
+        return False
     session_immediate = getattr(conversation_store, "_session_immediate", None)
     if session_immediate is None:
-        with _opted_tunnel_lock:
-            if fence is not None and not fence():
-                return False
-            fresh = conversation_store.get_conversation(session_id)
-            if fresh is None or fresh.runner_id != runner_id:
-                return False
-            if require_mid_turn and fresh.live_status not in ("running", "queued", "in_progress"):
-                return False
-            conversation_store.set_session_live_status(session_id, "failed")
-            return True
+        fresh = conversation_store.get_conversation(session_id)
+        if fresh is None or fresh.runner_id != runner_id:
+            return False
+        if require_mid_turn and fresh.live_status not in ("running", "queued", "in_progress"):
+            return False
+        if not _check_fence(fence):
+            return False
+        conversation_store.set_session_live_status(session_id, "failed")
+        return True
 
     from sqlalchemy import update
 
@@ -1262,7 +1335,7 @@ def _settle_opted_live_status_if_owned(
     )
 
     def write(session: Any) -> bool:
-        if fence is not None and not fence():
+        if not _check_fence(fence):
             return False
         stmt = update(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -1276,11 +1349,15 @@ def _settle_opted_live_status_if_owned(
                 )
             )
         result = session.execute(stmt.values(live_status=encode_session_live_status("failed")))
-        return getattr(result, "rowcount", 0) == 1
+        updated = getattr(result, "rowcount", 0) == 1
+        # Re-check before commit so a tunnel superseding mid-SQL rolls back cleanly.
+        if updated and not _check_fence(fence):
+            raise _StaleOptedSettlement
+        return updated
 
-    with _opted_tunnel_lock:
-        if fence is not None and not fence():
-            return False
+    try:
         return bool(
             run_write_transaction(session_immediate, "settle_opted_reconnect_live_status", write)
         )
+    except _StaleOptedSettlement:
+        return False
