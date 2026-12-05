@@ -3507,6 +3507,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "transition_pending_input", write
         )
 
+    def mark_item_failed(self, conversation_id: str, item_id: str) -> bool:
+        item = self.get_item(conversation_id, item_id)
+        if item is None or item.type != "message" or getattr(item.data, "role", None) != "user":
+            return False
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            row = session.get(
+                SqlConversationItem,
+                (current_workspace_id(), conversation_id, item_id, item.created_at),
+            )
+            if row is None:
+                return False
+            row.status = encode_item_status("failed")
+            return True
+
+        return run_write_transaction(self._conv_session_immediate, "mark_item_failed", write)
+
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.

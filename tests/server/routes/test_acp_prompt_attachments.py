@@ -853,3 +853,163 @@ async def test_copy_from_opted_acp_parent_rolls_back_on_cancel_before_reading_ga
     assert png_id not in artifact_store.get_keys
     assert file_store.get(notes_id, session_id=opted_parent.id) is not None
     assert file_store.get(png_id, session_id=opted_parent.id) is not None
+
+
+def test_undelivered_failure_history_cleanup_and_store_mark_failed(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    from omnigent.entities import ErrorData, MessageData, NewConversationItem
+    from omnigent.runner.app_support import (
+        drop_undelivered_history_message,
+        stamp_failed_persisted_item_id,
+    )
+    from omnigent.runner.session_history import build_session_history
+
+    _client, conv_store, _file_store, _artifact_store, opted_id, _plain_id = acp_upload_env
+
+    history: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "id": "item_ok",
+            "content": [{"type": "input_text", "text": "ok"}],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "id": "item_bad",
+            "content": [{"type": "input_text", "text": "bad"}],
+        },
+    ]
+    # Delivered failures leave history intact; undelivered failures pop the matching user item.
+    assert not drop_undelivered_history_message(
+        {"code": "other"}, history, {"persisted_item_id": "item_bad"}
+    )
+    assert len(history) == 2
+    assert drop_undelivered_history_message(
+        {"code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, "undelivered": True},
+        history,
+        {"persisted_item_id": "item_bad"},
+    )
+    assert [item["id"] for item in history] == ["item_ok"]
+
+    failed_ev: dict[str, Any] = {"type": "response.failed", "error": {"undelivered": True}}
+    encoded = stamp_failed_persisted_item_id(failed_ev, {"persisted_item_id": "item_bad"}, b"raw")
+    assert failed_ev["persisted_item_id"] == "item_bad"
+    assert b"item_bad" in encoded
+
+    # Session history rebuild skips user messages marked status="failed".
+    async def _noop_persist(_cid: str, _items: list[dict[str, Any]]) -> None:
+        return None
+
+    sh = build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id={},
+        _persist_cancellation_items=_noop_persist,
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=httpx.AsyncClient(),
+    )
+    rebuilt = sh.convert_raw_items_to_input(
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "id": "u1",
+                "status": "failed",
+                "content": [{"type": "input_text", "text": "skip"}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "id": "u2",
+                "status": "completed",
+                "content": [{"type": "input_text", "text": "keep"}],
+            },
+        ]
+    )
+    assert [item["id"] for item in rebuilt] == ["u2"]
+
+    # Store mark_item_failed marks user messages failed and refuses assistant/error items.
+    persisted = conv_store.append(
+        opted_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_test",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "u"}]),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_test",
+                data=MessageData(
+                    role="assistant",
+                    agent="assistant",
+                    content=[{"type": "output_text", "text": "a"}],
+                ),
+            ),
+            NewConversationItem(
+                type="error",
+                response_id="resp_test",
+                data=ErrorData(source="execution", code="err", message="boom"),
+            ),
+        ],
+    )
+    user_item, assistant_item, error_item = persisted
+    assert conv_store.mark_item_failed(opted_id, user_item.id) is True
+    assert conv_store.get_item(opted_id, user_item.id).status == "failed"
+    assert conv_store.mark_item_failed(opted_id, assistant_item.id) is False
+    assert conv_store.mark_item_failed(opted_id, error_item.id) is False
+
+
+@pytest.mark.asyncio
+async def test_undelivered_flag_persisted_in_last_task_error_and_error_item(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    from omnigent.server.routes._sessions.helpers import (
+        _error_item_from_sse,
+        _last_task_error_from_labels,
+        _persist_session_status_error_labels,
+    )
+    from omnigent.server.schemas import ErrorDetail
+
+    _client, conv_store, _file_store, _artifact_store, opted_id, _plain_id = acp_upload_env
+
+    await _persist_session_status_error_labels(
+        opted_id,
+        ErrorDetail(
+            code=ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED,
+            message="not supported",
+            undelivered=True,
+        ),
+        conv_store,
+    )
+    conv = conv_store.get_conversation(opted_id)
+    assert conv is not None
+    projected = _last_task_error_from_labels(conv.labels)
+    assert projected is not None
+    assert projected["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+    assert projected["undelivered"] is True
+
+    # Clearing error labels clears undelivered as well.
+    await _persist_session_status_error_labels(opted_id, None, conv_store)
+    conv_cleared = conv_store.get_conversation(opted_id)
+    assert conv_cleared is not None
+    assert _last_task_error_from_labels(conv_cleared.labels) is None
+
+    # Error item built from response.failed preserves undelivered=True.
+    err_item = _error_item_from_sse(
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_1",
+                "error": {
+                    "code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED,
+                    "message": "not supported",
+                    "undelivered": True,
+                },
+            },
+        },
+    )
+    assert err_item is not None
+    assert err_item.data.undelivered is True

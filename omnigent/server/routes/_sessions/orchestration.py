@@ -246,6 +246,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _llm_response_denied_turns,
     _logger,
     _managed_launch_tasks,
+    _mark_undelivered_input,
     _MirroredToolCall,
     _model_options_cache,
     _model_options_inflight,
@@ -7948,16 +7949,13 @@ async def _forward_event_to_runner(
             b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
         ]
         if _unresolved:
-            from omnigent.server.acp_session_settings import is_opted_acp_session
-
-            _preserve_acp = await is_opted_acp_session(conversation_store, session_id)
             try:
                 forwarded_data["content"] = _resolve_message_content(
                     forwarded_data["content"],
                     file_store,
                     artifact_store,
                     session_id=session_id,
-                    preserve_acp_metadata=_preserve_acp,
+                    conversation_store=conversation_store,
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",
@@ -10571,6 +10569,7 @@ async def _relay_runner_stream_once(
                         }.get(evt_type, "completed")
 
                     if evt_type == "response.failed" and _failed_event_undelivered(event):
+                        await _mark_undelivered_input(conversation_store, session_id, event)
                         # The runner could not hand this turn to a native
                         # harness, so the web message it carried was never
                         # mirrored back: commit it ahead of the error item.

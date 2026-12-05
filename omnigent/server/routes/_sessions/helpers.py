@@ -224,6 +224,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
     _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY,
     _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+    _LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY,
     _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S,
     _MAX_TERMINAL_LAUNCH_ARG_LEN,
     _MAX_TERMINAL_LAUNCH_ARGS,
@@ -253,6 +254,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_ask_gate_locks,
     _pending_policy_ask_writes,
+    _project_last_task_error,
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
@@ -5611,6 +5613,7 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: "",
         }
     )
+    updates[_LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY] = "true" if error and error.undelivered else ""
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:
@@ -5623,7 +5626,7 @@ async def _persist_session_status_error_labels(
         )
 
 
-def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | None:
+def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, Any] | None:
     """
     Project runner-owned failure labels into the typed API error shape.
 
@@ -5654,7 +5657,7 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
             value = labels.get(label)
             if value:
                 error[key] = value
-        return error
+        return _project_last_task_error(error, labels)
     return None
 
 
@@ -9046,6 +9049,7 @@ def _error_item_from_sse(
             title=_optional_error_text(raw_error.get("title")),
             cause=_optional_error_text(raw_error.get("cause")),
             remediation=_optional_error_text(raw_error.get("remediation")),
+            undelivered=True if raw_error.get("undelivered") is True else None,
         ),
     )
 

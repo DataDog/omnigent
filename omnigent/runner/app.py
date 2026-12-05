@@ -106,6 +106,8 @@ from omnigent.runner.app_support import (
     _SpecEntry,
     _TurnMessage,
     _unwrap_spec_entry,
+    drop_undelivered_history_message,
+    stamp_failed_persisted_item_id,
 )
 from omnigent.runner.background_titles import (
     BackgroundTitleContext,
@@ -1143,7 +1145,7 @@ def _should_dispatch_tool_locally(
     return dispatch is not None or is_mcp or is_runner_builtin or is_spec_local
 
 
-def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
+def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, Any]:
     """
     Coerce a turn-failure ``error`` dict into a ``{code, message}`` shape.
 
@@ -1183,7 +1185,10 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
         if isinstance(raw_code, str) and raw_code:
             code = raw_code
             break
-    return {"code": code, "message": message}
+    result: dict[str, Any] = {"code": code, "message": message}
+    if error.get("undelivered") is True:
+        result["undelivered"] = True
+    return result
 
 
 def _harness_error_response_error(response: object) -> dict[str, str]:
@@ -6066,6 +6071,9 @@ def create_runner_app(
             # Nothing failed: the queued message is sent once the sign-in completes.
             pass
         elif error is not None:
+            drop_undelivered_history_message(
+                error, _session_histories.get(conv_id), _turn_message_bodies.get(conv_id)
+            )
             if not has_buffered or error.get("code") != "databricks_sign_in_pending":
                 # Only a refusal that ended the wait fails the queue behind it too; after
                 # any other end, a later refusal waits afresh.
@@ -9544,6 +9552,9 @@ def create_runner_app(
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
+                            raw_sse_bytes = stamp_failed_persisted_item_id(
+                                event, _turn_message_bodies.get(conv_id) or body, raw_sse_bytes
+                            )
                             if not _defer_publish and event.get("type") != "response.created":
                                 _publish_event(conv_id, event)
                             if dispatch is not None and event.get(_RUNNER_DISPATCHED_FIELD):

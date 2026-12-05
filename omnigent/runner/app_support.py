@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -209,3 +210,48 @@ async def _resolve_forwarded_message_content(
             changed = True
 
     return resolved if changed else content
+
+
+def drop_undelivered_history_message(
+    error: Mapping[str, object] | None,
+    history: list[_JsonObject] | None,
+    body: Mapping[str, Any] | None,
+) -> bool:
+    """Remove an undelivered user message from runner history so later turns do not replay it."""
+    if not error or error.get("undelivered") is not True or not history or body is None:
+        return False
+    persisted_item_id = body.get("persisted_item_id")
+    if isinstance(persisted_item_id, str) and persisted_item_id:
+        for index in range(len(history) - 1, -1, -1):
+            item = history[index]
+            if (
+                item.get("type") == "message"
+                and item.get("role") == "user"
+                and item.get("id") == persisted_item_id
+            ):
+                history.pop(index)
+                return True
+    last = history[-1]
+    if (
+        last.get("type") == "message"
+        and last.get("role") == "user"
+        and last.get("content") == body.get("content", [])
+    ):
+        history.pop()
+        return True
+    return False
+
+
+def stamp_failed_persisted_item_id(
+    event: dict[str, Any],
+    body: Mapping[str, Any] | None,
+    raw_sse_bytes: bytes,
+) -> bytes:
+    """Attach the persisted user item id to failed responses so the server can mark it failed."""
+    if body is None or event.get("type") != "response.failed" or "persisted_item_id" in event:
+        return raw_sse_bytes
+    persisted_item_id = body.get("persisted_item_id")
+    if not isinstance(persisted_item_id, str) or not persisted_item_id:
+        return raw_sse_bytes
+    event["persisted_item_id"] = persisted_item_id
+    return f"event: response.failed\ndata: {json.dumps(event)}\n\n".encode()
