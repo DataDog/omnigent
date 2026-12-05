@@ -26,13 +26,13 @@ from omnigent.acp_extensions import (
     relay_enabled_by_env,
     to_grants,
 )
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, OmnigentError
 from omnigent.server.acp_extension_metrics import record_negotiation_outcome
 
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.host_store import Host, HostStore
 
@@ -710,9 +710,40 @@ class _DisconnectedTurnBucket:
     owner_generation: int | None = None
 
 
-_disconnected_opted_turns: WorkspaceScopedCache[str, _DisconnectedTurnBucket] = (
-    WorkspaceScopedCache()
-)
+class _LazyDisconnectedTurnCache:
+    """Defer importing ``omnigent.db`` until server-side reconnect code runs."""
+
+    def __init__(self) -> None:
+        self._cache: WorkspaceScopedCache[str, _DisconnectedTurnBucket] | None = None
+
+    def _get(self) -> WorkspaceScopedCache[str, _DisconnectedTurnBucket]:
+        if self._cache is None:
+            from omnigent.db.workspace_cache import WorkspaceScopedCache
+
+            self._cache = WorkspaceScopedCache()
+        return self._cache
+
+    def get(self, key: str, default: Any = None) -> _DisconnectedTurnBucket | Any:
+        return self._get().get(key, default)
+
+    def pop(self, key: str, default: Any = None) -> _DisconnectedTurnBucket | Any:
+        return self._get().pop(key, default)
+
+    def items(self) -> Any:
+        return self._get().items()
+
+    def clear(self) -> None:
+        if self._cache is not None:
+            self._cache.clear()
+
+    def __setitem__(self, key: str, value: _DisconnectedTurnBucket) -> None:
+        self._get()[key] = value
+
+    def __getitem__(self, key: str) -> _DisconnectedTurnBucket:
+        return self._get()[key]
+
+
+_disconnected_opted_turns = _LazyDisconnectedTurnCache()
 
 
 def _prune_expired_disconnected_turns(now: float) -> None:
