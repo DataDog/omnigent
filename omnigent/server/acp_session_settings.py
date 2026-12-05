@@ -669,3 +669,19 @@ async def validate_opted_acp_event_content(
         file_sizes=file_sizes or None,
     )
     return True
+
+
+async def handle_opted_acp_event(
+    body: Any,
+    conversation_store: Any,
+    session_id: str,
+    file_store: Any = None,
+) -> bool:
+    """Validate an incoming message/slash-command event for an opted-ACP session."""
+    return await validate_opted_acp_event_content(
+        conversation_store,
+        session_id,
+        body.data.get("content"),
+        file_store=file_store,
+        event_type=body.type,
+    )
