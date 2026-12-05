@@ -2009,3 +2009,244 @@ async def test_opted_reconnect_slow_sql_update_does_not_stall_event_loop_or_clob
         monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
         sessions._session_status_cache.pop(opted.id, None)
         _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_opted_reconnect_commit_phase_supersession_repairs_on_worker_after_cancel(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Superseding B during session.commit() repairs DB on the worker even after B is cancelled."""
+    import time
+
+    from sqlalchemy import event as sa_event
+
+    from omnigent.runtime import session_stream
+    from omnigent.server import acp_session_settings, session_live_state
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, event: dict[str, Any]) -> None:
+        if sid == opted.id:
+            published.append(event)
+        real_publish(sid, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    worker_results: list[bool] = []
+    worker_done = threading.Event()
+    real_settle_worker = acp_session_settings._settle_opted_live_status_if_owned
+
+    def spy_settle_worker(*args: Any, **kwargs: Any) -> bool:
+        try:
+            result = real_settle_worker(*args, **kwargs)
+            worker_results.append(result)
+            return result
+        finally:
+            worker_done.set()
+
+    monkeypatch.setattr(
+        acp_session_settings, "_settle_opted_live_status_if_owned", spy_settle_worker
+    )
+
+    a_ready, b_done, c_registered, c_done = (asyncio.Event() for _ in range(4))
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+    armed = False
+    target_conn_id: int | None = None
+    paused_commit = False
+    init_count = 0
+
+    def mark_settlement_conn(
+        conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool
+    ) -> None:
+        nonlocal target_conn_id
+        if (
+            armed
+            and not paused_commit
+            and "UPDATE omnigent_conversation_metadata" in statement
+            and "live_status" in statement
+        ):
+            target_conn_id = id(conn)
+
+    def pause_settlement_commit(conn: Any) -> None:
+        nonlocal paused_commit
+        if armed and not paused_commit and id(conn) == target_conn_id:
+            paused_commit = True
+            commit_entered.set()
+            release_commit.wait(5.0)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal init_count
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            sid = json.loads(request.content)["session_id"]
+            init_count += 1
+            status = "running" if init_count == 3 else "idle"
+            return httpx.Response(201, json={"id": sid, "status": status})
+        return httpx.Response(200, json={})
+
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        cid = connection.hello.connection_id
+        if cid == "commit-c":
+            c_registered.set()
+        try:
+            await real_hook(hook, connection)
+        finally:
+            if cid == "commit-a":
+                a_ready.set()
+            elif cid == "commit-b":
+                b_done.set()
+            elif cid == "commit-c":
+                c_done.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+    engine = store._engine
+    sa_event.listen(engine, "before_cursor_execute", mark_settlement_conn)
+    sa_event.listen(engine, "commit", pause_settlement_commit)
+    tunnel_a = tunnel_b = tunnel_c = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            tunnel_a = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_a, registry, connection_id="commit-a")
+            await asyncio.wait_for(a_ready.wait(), budget(5))
+
+            published.clear()
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_active"
+            session_live_state._last_status[opted.id] = "running"
+            armed = True
+
+            tunnel_b = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_b, registry, connection_id="commit-b")
+            assert await asyncio.to_thread(commit_entered.wait, 5.0)
+
+            # Supersede B with C while B's worker is paused inside SQLAlchemy commit.
+            c_start = time.monotonic()
+            tunnel_c = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_c, registry, connection_id="commit-c")
+            await asyncio.wait_for(c_registered.wait(), budget(5))
+            assert time.monotonic() - c_start < 0.15
+
+            # B's async recovery task is cancelled and exits BEFORE commit even finishes.
+            await asyncio.wait_for(b_done.wait(), budget(5))
+
+            # Now release B's commit; the worker thread itself must run the undo repair.
+            release_commit.set()
+            assert await asyncio.to_thread(worker_done.wait, 5.0)
+            await asyncio.wait_for(c_done.wait(), budget(5))
+
+        assert paused_commit is True
+        assert worker_results == [False]
+        persisted = store.get_conversation(opted.id)
+        assert persisted is not None
+        assert persisted.runner_id == _RUNNER_ID
+        assert persisted.live_status == "running"
+        assert sessions._session_status_cache[opted.id] == "running"
+        assert _session_active_response_cache.get(opted.id) == "resp_active"
+        assert session_live_state._last_status.get(opted.id) == "running"
+        assert persisted.labels.get("omnigent.last_task_error_code") is None
+        assert not any(
+            ev.get("type") == "session.status" and ev.get("status") == "failed" for ev in published
+        )
+    finally:
+        armed = False
+        release_commit.set()
+        if paused_commit:
+            await asyncio.to_thread(worker_done.wait, 5.0)
+        sa_event.remove(engine, "commit", pause_settlement_commit)
+        sa_event.remove(engine, "before_cursor_execute", mark_settlement_conn)
+        for comm in (tunnel_a, tunnel_b, tunnel_c):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_opted_reconnect_compensating_restore_preserves_subsequent_failure(
+    app: FastAPI, agent: Agent
+) -> None:
+    """Compensating undo must never clobber a newer failure (label updated_at or cache)."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.server import acp_session_settings
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        current_workspace_id,
+        run_write_transaction,
+    )
+
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+    store.set_labels(opted.id, {"omnigent.last_task_error_code": "older_error"})
+    store.set_session_live_status(opted.id, "failed")
+    prior_fingerprint = acp_session_settings._read_error_label_fingerprint(store, opted.id)
+    assert prior_fingerprint is not None and prior_fingerprint[0] == "older_error"
+
+    # Case 1: newer failure refreshes the error label's updated_at (even with same error code).
+    def bump_label_timestamp(session: Any) -> None:
+        session.execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == opted.id,
+                SqlConversationLabel.key == "omnigent.last_task_error_code",
+            )
+            .values(updated_at=(prior_fingerprint[1] or 0) + 60)
+        )
+
+    run_write_transaction(
+        store._conv_session_immediate, "bump_test_label_ts", bump_label_timestamp
+    )
+    assert (
+        acp_session_settings._compensate_superseded_opted_settlement(
+            store,
+            opted.id,
+            _RUNNER_ID,
+            prior_fingerprint,
+            "running",
+            lambda: "running",
+        )
+        is False
+    )
+    persisted = store.get_conversation(opted.id)
+    assert persisted is not None and persisted.live_status == "failed"
+
+    # Case 2: authoritative in-memory status is already "failed" even before label writes.
+    refreshed_fingerprint = acp_session_settings._read_error_label_fingerprint(store, opted.id)
+    assert (
+        acp_session_settings._compensate_superseded_opted_settlement(
+            store,
+            opted.id,
+            _RUNNER_ID,
+            refreshed_fingerprint,
+            "running",
+            lambda: "failed",
+        )
+        is False
+    )
+    persisted = store.get_conversation(opted.id)
+    assert persisted is not None and persisted.live_status == "failed"

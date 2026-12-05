@@ -1163,6 +1163,20 @@ async def settle_opted_reconnect(
         if not _fence():
             return False
 
+    def _restore_status() -> str | None:
+        cached = _session_status_cache.get(session_id)
+        if isinstance(cached, str):
+            return cached
+        return fresh.live_status if isinstance(fresh.live_status, str) else None
+
+    def _sync_last_status(target_status: str) -> None:
+        if session_live_state.conversation_store() is not conversation_store:
+            return
+        with _opted_tunnel_lock:
+            if _session_status_cache.get(session_id) == target_status:
+                session_live_state._last_status[session_id] = target_status
+
+    settlement_snapshot: dict[str, Any] = {}
     require_mid_turn = prior_turn.cached_status is None
     if session_live_state.conversation_store() is conversation_store:
         settled_fut = session_live_state.submit(
@@ -1173,9 +1187,32 @@ async def settle_opted_reconnect(
             runner_id,
             require_mid_turn,
             _fence,
+            _restore_status,
+            _sync_last_status,
+            settlement_snapshot,
             propagate_errors=True,
         )
-        settled = bool(await asyncio.wrap_future(settled_fut))
+        try:
+            settled = bool(await asyncio.wrap_future(settled_fut))
+        except asyncio.CancelledError:
+            if (
+                settled_fut.done()
+                and not settled_fut.cancelled()
+                and settled_fut.exception() is None
+                and bool(settled_fut.result())
+            ):
+                session_live_state.submit(
+                    "restore_superseded_opted_live_status",
+                    _compensate_superseded_opted_settlement,
+                    conversation_store,
+                    session_id,
+                    runner_id,
+                    settlement_snapshot.get("prior_error_label"),
+                    settlement_snapshot.get("prior_db_status"),
+                    _restore_status,
+                    _sync_last_status,
+                )
+            raise
     else:
         settled = await asyncio.to_thread(
             _settle_opted_live_status_if_owned,
@@ -1184,35 +1221,38 @@ async def settle_opted_reconnect(
             runner_id,
             require_mid_turn,
             _fence,
+            restore_status_fn=_restore_status,
+            sync_last_status_fn=_sync_last_status,
+            snapshot_out=settlement_snapshot,
         )
     if not settled:
         return False
 
     if not _check_fence(_fence):
-        restore_status = _session_status_cache.get(session_id) or fresh.live_status
-        if (
-            isinstance(restore_status, str)
-            and restore_status != "failed"
-            and restore_status in session_live_state._KNOWN_LIVE_STATUSES
-        ):
-            if session_live_state.conversation_store() is conversation_store:
-                restore_fut = session_live_state.submit(
-                    "restore_superseded_opted_live_status",
-                    _restore_opted_live_status_if_failed,
-                    conversation_store,
-                    session_id,
-                    restore_status,
-                )
-                await asyncio.wrap_future(restore_fut)
-                if _session_status_cache.get(session_id) == restore_status:
-                    session_live_state._last_status[session_id] = restore_status
-            else:
-                await asyncio.to_thread(
-                    _restore_opted_live_status_if_failed,
-                    conversation_store,
-                    session_id,
-                    restore_status,
-                )
+        if session_live_state.conversation_store() is conversation_store:
+            restore_fut = session_live_state.submit(
+                "restore_superseded_opted_live_status",
+                _compensate_superseded_opted_settlement,
+                conversation_store,
+                session_id,
+                runner_id,
+                settlement_snapshot.get("prior_error_label"),
+                settlement_snapshot.get("prior_db_status"),
+                _restore_status,
+                _sync_last_status,
+            )
+            await asyncio.wrap_future(restore_fut)
+        else:
+            await asyncio.to_thread(
+                _compensate_superseded_opted_settlement,
+                conversation_store,
+                session_id,
+                runner_id,
+                settlement_snapshot.get("prior_error_label"),
+                settlement_snapshot.get("prior_db_status"),
+                _restore_status,
+                _sync_last_status,
+            )
         return False
     if session_live_state.conversation_store() is conversation_store:
         session_live_state._last_status[session_id] = "failed"
@@ -1265,16 +1305,94 @@ def _check_fence(fence: Callable[[], bool] | None) -> bool:
         return fence()
 
 
-def _restore_opted_live_status_if_failed(
-    conversation_store: Any, session_id: str, target_status: str
+_LAST_ERROR_CODE_KEY = "omnigent.last_task_error_code"
+
+
+def _read_error_label_fingerprint(
+    conversation_store: Any, session_id: str, session: Any | None = None
+) -> tuple[str, int | None] | None:
+    """Read ``(value, updated_at)`` of the last-error label to detect newer failures."""
+    if session is not None:
+        from sqlalchemy import select
+
+        from omnigent.db.db_models import SqlConversationLabel
+        from omnigent.stores.conversation_store.sqlalchemy_store import current_workspace_id
+
+        row = session.execute(
+            select(SqlConversationLabel.value, SqlConversationLabel.updated_at).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == session_id,
+                SqlConversationLabel.key == _LAST_ERROR_CODE_KEY,
+            )
+        ).first()
+        return (str(row[0]), int(row[1])) if row is not None else None
+
+    conv_session = getattr(conversation_store, "_conv_session", None)
+    if conv_session is not None:
+        with conv_session("read_opted_error_label_fingerprint") as read_session:
+            return _read_error_label_fingerprint(conversation_store, session_id, read_session)
+
+    fresh = conversation_store.get_conversation(session_id)
+    if fresh is None:
+        return None
+    labels = getattr(fresh, "labels", None) or {}
+    code = labels.get(_LAST_ERROR_CODE_KEY)
+    return (str(code), None) if isinstance(code, str) else None
+
+
+def _resolve_restore_target(
+    session_id: str,
+    runner_id: str,
+    prior_db_status: str | None,
+    restore_status_fn: Callable[[], str | None] | None,
+) -> tuple[str | None, str]:
+    """Read authoritative restore status and owner under ``_opted_tunnel_lock``."""
+    from omnigent.server import session_live_state
+
+    with _opted_tunnel_lock:
+        cached = restore_status_fn() if restore_status_fn is not None else None
+        owner = _opted_session_runners.get(session_id)
+    expected_runner = owner if isinstance(owner, str) and owner else runner_id
+    if cached == "failed":
+        return None, expected_runner
+    target = cached if isinstance(cached, str) else prior_db_status
+    if (
+        not isinstance(target, str)
+        or target == "failed"
+        or target not in session_live_state._KNOWN_LIVE_STATUSES
+    ):
+        return None, expected_runner
+    return target, expected_runner
+
+
+def _compensate_superseded_opted_settlement(
+    conversation_store: Any,
+    session_id: str,
+    runner_id: str,
+    prior_error_label: tuple[str, int | None] | None,
+    prior_db_status: str | None,
+    restore_status_fn: Callable[[], str | None] | None,
+    sync_last_status_fn: Callable[[str], None] | None = None,
 ) -> bool:
-    """Restore *target_status* if a superseded settlement just committed ``failed``."""
+    """Undo B's ``failed`` write on the worker thread without clobbering newer failures."""
+    target_status, expected_runner = _resolve_restore_target(
+        session_id, runner_id, prior_db_status, restore_status_fn
+    )
+    if target_status is None:
+        return False
+    if _read_error_label_fingerprint(conversation_store, session_id) != prior_error_label:
+        return False
+
     session_immediate = getattr(conversation_store, "_session_immediate", None)
     if session_immediate is None:
         fresh = conversation_store.get_conversation(session_id)
-        if fresh is None or fresh.live_status != "failed":
+        if fresh is None or fresh.live_status != "failed" or fresh.runner_id != expected_runner:
+            return False
+        if _read_error_label_fingerprint(conversation_store, session_id) != prior_error_label:
             return False
         conversation_store.set_session_live_status(session_id, target_status)
+        if sync_last_status_fn is not None:
+            sync_last_status_fn(target_status)
         return True
 
     from sqlalchemy import update
@@ -1286,20 +1404,58 @@ def _restore_opted_live_status_if_failed(
         run_write_transaction,
     )
 
+    same_engine = getattr(conversation_store, "_conv_engine", None) is getattr(
+        conversation_store, "_engine", None
+    )
+    applied_target: str | None = None
+
     def write(session: Any) -> bool:
+        nonlocal applied_target
+        latest_target, latest_runner = _resolve_restore_target(
+            session_id, runner_id, prior_db_status, restore_status_fn
+        )
+        if latest_target is None:
+            return False
+        if (
+            same_engine
+            and _read_error_label_fingerprint(conversation_store, session_id, session)
+            != prior_error_label
+        ):
+            return False
         stmt = update(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.id == session_id,
+            SqlConversationMetadata.runner_id == latest_runner,
             SqlConversationMetadata.live_status == encode_session_live_status("failed"),
         )
         result = session.execute(
-            stmt.values(live_status=encode_session_live_status(target_status))
+            stmt.values(live_status=encode_session_live_status(latest_target))
         )
-        return getattr(result, "rowcount", 0) == 1
+        restored = getattr(result, "rowcount", 0) == 1
+        if restored:
+            recheck_target, _ = _resolve_restore_target(
+                session_id, runner_id, prior_db_status, restore_status_fn
+            )
+            if recheck_target != latest_target:
+                raise _StaleOptedSettlement
+            if (
+                same_engine
+                and _read_error_label_fingerprint(conversation_store, session_id, session)
+                != prior_error_label
+            ):
+                raise _StaleOptedSettlement
+            applied_target = latest_target
+        return restored
 
-    return bool(
-        run_write_transaction(session_immediate, "restore_superseded_opted_live_status", write)
-    )
+    try:
+        restored = bool(
+            run_write_transaction(session_immediate, "restore_superseded_opted_live_status", write)
+        )
+    except _StaleOptedSettlement:
+        return False
+    if restored and applied_target is not None and sync_last_status_fn is not None:
+        sync_last_status_fn(applied_target)
+    return restored
 
 
 def _settle_opted_live_status_if_owned(
@@ -1308,10 +1464,16 @@ def _settle_opted_live_status_if_owned(
     runner_id: str,
     require_mid_turn: bool,
     fence: Callable[[], bool] | None = None,
+    restore_status_fn: Callable[[], str | None] | None = None,
+    sync_last_status_fn: Callable[[str], None] | None = None,
+    snapshot_out: dict[str, Any] | None = None,
 ) -> bool:
     """Set live_status=failed while *runner_id* and *fence* hold without locking across SQL."""
     if not _check_fence(fence):
         return False
+    prior_error_label = _read_error_label_fingerprint(conversation_store, session_id)
+    if snapshot_out is not None:
+        snapshot_out["prior_error_label"] = prior_error_label
     session_immediate = getattr(conversation_store, "_session_immediate", None)
     if session_immediate is None:
         fresh = conversation_store.get_conversation(session_id)
@@ -1319,14 +1481,27 @@ def _settle_opted_live_status_if_owned(
             return False
         if require_mid_turn and fresh.live_status not in ("running", "queued", "in_progress"):
             return False
+        if snapshot_out is not None:
+            snapshot_out["prior_db_status"] = fresh.live_status
         if not _check_fence(fence):
             return False
         conversation_store.set_session_live_status(session_id, "failed")
+        if fence is not None and not _check_fence(fence):
+            _compensate_superseded_opted_settlement(
+                conversation_store,
+                session_id,
+                runner_id,
+                prior_error_label,
+                fresh.live_status,
+                restore_status_fn,
+                sync_last_status_fn,
+            )
+            return False
         return True
 
-    from sqlalchemy import update
+    from sqlalchemy import select, update
 
-    from omnigent.db.enum_codecs import encode_session_live_status
+    from omnigent.db.enum_codecs import decode_session_live_status, encode_session_live_status
     from omnigent.server.routes._sessions.orchestration import _MID_TURN_STATUSES
     from omnigent.stores.conversation_store.sqlalchemy_store import (
         SqlConversationMetadata,
@@ -1334,9 +1509,21 @@ def _settle_opted_live_status_if_owned(
         run_write_transaction,
     )
 
+    prior_db_status: str | None = None
+
     def write(session: Any) -> bool:
+        nonlocal prior_db_status
         if not _check_fence(fence):
             return False
+        row = session.execute(
+            select(SqlConversationMetadata.live_status).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == session_id,
+                SqlConversationMetadata.runner_id == runner_id,
+            )
+        ).first()
+        if row is not None and row[0] is not None:
+            prior_db_status = decode_session_live_status(row[0])
         stmt = update(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.id == session_id,
@@ -1356,8 +1543,23 @@ def _settle_opted_live_status_if_owned(
         return updated
 
     try:
-        return bool(
+        committed = bool(
             run_write_transaction(session_immediate, "settle_opted_reconnect_live_status", write)
         )
     except _StaleOptedSettlement:
         return False
+    if snapshot_out is not None:
+        snapshot_out["prior_db_status"] = prior_db_status
+    # Repair on the non-cancellable worker thread if superseded during session.commit().
+    if committed and fence is not None and not _check_fence(fence):
+        _compensate_superseded_opted_settlement(
+            conversation_store,
+            session_id,
+            runner_id,
+            prior_error_label,
+            prior_db_status,
+            restore_status_fn,
+            sync_last_status_fn,
+        )
+        return False
+    return committed
