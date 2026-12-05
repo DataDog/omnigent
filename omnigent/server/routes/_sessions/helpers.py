@@ -154,6 +154,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_model_metadata,
 )
+from omnigent.server.routes._sessions._token_usage import _token_usage_for_display
 
 # Shared constants, state, and small dataclasses live in the _sessions.common
 # leaf module; import them here so this module and its re-exporters see the same
@@ -13138,6 +13139,7 @@ __all__ = [
     "_structured_ask_user_question",
     "_targeted_elicitation_event",
     "_title_content_from_item",
+    "_token_usage_for_display",
     "_truncate_label",
     "_usage_by_model_for_display",
     "_utc_day",

@@ -194,7 +194,12 @@ def _sse_usage_attributes(event: dict[str, Any]) -> dict[str, object]:
     """Log numeric spend only, distinguishing response deltas from subtree totals."""
     if event.get("type") == "session.usage":
         by_model = event.get("usage_by_model")
-        buckets = list(by_model.values()) if isinstance(by_model, dict) else []
+        if isinstance(by_model, dict) and by_model:
+            buckets = list(by_model.values())
+        elif isinstance(event.get("token_usage"), dict):
+            buckets = [event["token_usage"]]
+        else:
+            buckets = []
         kind, scope = "cumulative", "session_subtree"
     elif event.get("type") == "response.completed":
         response = event.get("response")

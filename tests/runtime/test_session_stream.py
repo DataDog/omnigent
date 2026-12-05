@@ -1375,6 +1375,30 @@ def test_sse_usage_does_not_report_partial_model_totals(partial_bucket: object) 
     ) == {"total_cost_usd": 1.0, "usage_kind": "cumulative", "usage_scope": "session_subtree"}
 
 
+def test_sse_usage_falls_back_to_flat_token_usage_without_models() -> None:
+    """Model-less ``session.usage`` events still emit numeric attributes via ``token_usage``."""
+    assert session_stream._sse_safe_attributes(
+        {
+            "type": "session.usage",
+            "token_usage": {
+                "input_tokens": 1200,
+                "output_tokens": 340,
+                "total_tokens": 1540,
+                "cache_read_input_tokens": 900,
+                "cache_creation_input_tokens": 50,
+            },
+        }
+    ) == {
+        "input_tokens": 1200,
+        "output_tokens": 340,
+        "total_tokens": 1540,
+        "cache_read_input_tokens": 900,
+        "cache_creation_input_tokens": 50,
+        "usage_kind": "cumulative",
+        "usage_scope": "session_subtree",
+    }
+
+
 @contextlib.contextmanager
 def _capturing_audit_logger() -> Iterator[list[logging.LogRecord]]:
     records: list[logging.LogRecord] = []

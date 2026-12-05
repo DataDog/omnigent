@@ -1114,11 +1114,171 @@ async def test_detached_root_call_stays_report_owned_without_new_prompt_origin()
     assert executor._root_tool_call_scopes == {}
 
 
+def _opted_acp_executor() -> AcpExecutor:
+    """Build an ``AcpExecutor`` opted in to generic ACP extensions."""
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+
+    ex = AcpExecutor(AcpAgentConfig(command="x", acp_extensions=("dev.acme/usage@1",)))
+    ex.enable_session_extensions(
+        requested=("dev.acme/usage@1",),
+        observed=True,
+        report_features=(EXTENSION_RELAY_FEATURE,),
+    )
+    return ex
+
+
 def test_usage_update_sets_context_window() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     assert ex.max_context_tokens() is None
+    ex._handle_session_update({"sessionUpdate": "usage_update", "size": True})
+    assert ex.max_context_tokens() is None
     ex._handle_session_update({"sessionUpdate": "usage_update", "size": 200000})
     assert ex.max_context_tokens() == 200000
+
+
+def test_non_opted_acp_session_preserves_legacy_usage_accounting() -> None:
+    """Non-opted ACP sessions ignore ``usage_update`` cost/fill and keep legacy accounting."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._active_model = "claude-sonnet-4-6"
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 1540,
+            "size": 200000,
+            "cost": {"amount": 0.25, "currency": "USD"},
+        }
+    )
+    assert ex.max_context_tokens() == 200000
+    turn1 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 1200,
+                "outputTokens": 340,
+                "totalTokens": 1540,
+                "costUsd": 0.25,
+            }
+        }
+    )
+    assert turn1 == {
+        "input_tokens": 1200,
+        "output_tokens": 340,
+        "total_tokens": 1540,
+        "model": "claude-sonnet-4-6",
+    }
+    # A usage_update alone on a non-opted session must not invent a billable usage dict.
+    assert ex._usage_with_active_model({}) is None
+
+
+def test_usage_update_context_and_cumulative_usd_cost_deltas() -> None:
+    """Opted sessions forward ``usage_update`` context fill/window and per-turn USD deltas."""
+    ex = _opted_acp_executor()
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 1540,
+            "size": 200000,
+            "cost": {"amount": 0.05, "currency": "USD"},
+        }
+    )
+    turn1 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 1200, "outputTokens": 340, "totalTokens": 1540}}
+    )
+    assert turn1 == {
+        "input_tokens": 1200,
+        "output_tokens": 340,
+        "total_tokens": 1540,
+        "cost_usd": pytest.approx(0.05),
+        "context_tokens": 1540,
+        "context_window": 200000,
+    }
+
+    # Cumulative cost rises to $0.12 on turn 2 -> only the $0.07 delta is emitted.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 2800,
+            "size": 200000,
+            "cost": {"amount": 0.12, "currency": "USD"},
+        }
+    )
+    turn2 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 900, "outputTokens": 360, "totalTokens": 1260}}
+    )
+    assert turn2 is not None
+    assert turn2["cost_usd"] == pytest.approx(0.07)
+    assert turn2["context_tokens"] == 2800
+    assert turn2["context_window"] == 200000
+
+    # Non-USD currency and booleans are ignored; session reset clears baselines.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": True,
+            "cost": {"amount": 9.99, "currency": "EUR"},
+        }
+    )
+    turn3 = ex._usage_with_active_model({"usage": {"totalTokens": 100}})
+    assert turn3 is not None
+    assert "cost_usd" not in turn3
+    assert turn3["context_tokens"] == 2800
+
+    ex._reset_session_state()
+    assert ex.max_context_tokens() is None
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.03, "currency": "USD"}}
+    )
+    turn4 = ex._usage_with_active_model({"usage": {"totalTokens": 50}})
+    assert turn4 == {"total_tokens": 50, "cost_usd": pytest.approx(0.03)}
+
+
+def test_result_usage_explicit_cost_overrides_and_advances_baseline() -> None:
+    """Explicit ``result.usage`` USD cost wins and reconciles later ``usage_update`` deltas."""
+    ex = _opted_acp_executor()
+    # Turn 1 reports explicit result.usage cost with NO usage_update notification.
+    turn1 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120, "costUsd": 0.10}}
+    )
+    assert turn1 == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "total_tokens": 120,
+        "cost_usd": pytest.approx(0.10),
+    }
+
+    # Turn 2 reports cumulative usage_update $0.18 with no explicit result cost -> only $0.08.
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.18, "currency": "USD"}}
+    )
+    turn2 = ex._usage_with_active_model(
+        {"usage": {"inputTokens": 80, "outputTokens": 20, "totalTokens": 100}}
+    )
+    assert turn2 is not None
+    assert turn2["cost_usd"] == pytest.approx(0.08)
+
+    # Turn 3 carries both cumulative usage_update ($0.24) and explicit cost ($0.06).
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.24, "currency": "USD"}}
+    )
+    turn3 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 60,
+                "outputTokens": 10,
+                "totalTokens": 70,
+                "cost": {"amount": 0.06, "currency": "USD"},
+            }
+        }
+    )
+    assert turn3 is not None
+    assert turn3["cost_usd"] == pytest.approx(0.06)
+
+    # Turn 4 uses only usage_update cumulative $0.31 -> delta is $0.07 ($0.31 - $0.24).
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "cost": {"amount": 0.31, "currency": "USD"}}
+    )
+    turn4 = ex._usage_with_active_model({"usage": {"totalTokens": 50}})
+    assert turn4 is not None
+    assert turn4["cost_usd"] == pytest.approx(0.07)
 
 
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:

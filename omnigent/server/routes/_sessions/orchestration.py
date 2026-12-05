@@ -205,6 +205,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
+from omnigent.server.routes._sessions import _token_usage as _tu
 
 # Shared constants, state, and small dataclasses live in the _sessions.common
 # leaf module; import them here so this module and its re-exporters see the same
@@ -1551,7 +1552,8 @@ def _publish_subtree_cost_to_ancestors(
         ancestor_usage = _sum_subtree_usage(tree, ancestor_id)
         subtree_cost = _priced_cost_for_display(ancestor_usage)
         usage_by_model = _usage_by_model_for_display(ancestor_usage)
-        if subtree_cost is None and usage_by_model is None:
+        token_usage = _tu._token_usage_for_display(ancestor_usage)
+        if subtree_cost is None and usage_by_model is None and token_usage is None:
             # Ancestor's subtree has no priced cost or token usage yet —
             # leave its badge showing "—"/its snapshot value rather than
             # emit $0.00.
@@ -1559,6 +1561,7 @@ def _publish_subtree_cost_to_ancestors(
         payload: dict[str, Any] = {
             "type": "session.usage",
             "conversation_id": ancestor_id,
+            "token_usage": token_usage,
         }
         if subtree_cost is not None:
             payload["total_cost_usd"] = subtree_cost
@@ -1746,6 +1749,7 @@ def _build_session_response(
         # Per-model breakdown over the same subtree usage. None (omitted)
         # when no per-model usage was recorded.
         usage_by_model=_usage_by_model_for_display(display_usage),
+        token_usage=_tu._token_usage_for_display(display_usage),
         native_usage_baseline=native_usage_baseline,
         last_task_error=last_task_error,
         external_session_id=conv.external_session_id,
@@ -1879,7 +1883,10 @@ def _accumulate_session_usage(
     input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
-    if not any((input_tokens, output_tokens, total_tokens)):
+    if (
+        not any((input_tokens, output_tokens, total_tokens))
+        and _tu._valid_provider_cost_usd(usage_obj) is None
+    ):
         return None
 
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
@@ -1920,15 +1927,16 @@ def _accumulate_session_usage(
             )
         )
     )
-    if llm_model:
+    if llm_model or _tu._valid_provider_cost_usd(usage_obj) is not None:
         if (
             isinstance(provider_cost, (int, float))
+            and not isinstance(provider_cost, bool)
             and math.isfinite(provider_cost)
             and provider_cost >= 0
         ):
             cost_delta = float(provider_cost)
             priced = True
-        else:
+        elif llm_model:
             from omnigent.llms.context_window import (
                 compute_llm_cost,
                 fetch_model_pricing_with_provider,
@@ -2387,6 +2395,7 @@ async def _persist_external_session_usage(
     event_payload: dict[str, Any] = {
         "type": "session.usage",
         "conversation_id": session_id,
+        "token_usage": _tu._token_usage_for_display(subtree_usage),
     }
     if raw_tokens is not None:
         event_payload["context_tokens"] = raw_tokens
@@ -2436,10 +2445,13 @@ def _context_labels_from_turn_usage(
     :returns: Label updates for :meth:`ConversationStore.set_labels`; empty when
         the turn carries no window-fill signal.
     """
-    context_tokens = resp_usage.get("context_tokens")
-    if not isinstance(context_tokens, int) or context_tokens < 0:
+    context_tokens = _tu._valid_context_tokens(resp_usage)
+    if context_tokens is None:
         return {}
     labels: dict[str, str] = {_LAST_CONTEXT_TOKENS_LABEL_KEY: str(context_tokens)}
+    if (explicit_window := _tu._explicit_context_window(resp_usage)) is not None:
+        labels[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(explicit_window)
+        return labels
     model = resp_usage.get("model")
     if isinstance(model, str) and model:
         from omnigent.llms.context_window import get_model_context_window
@@ -10760,14 +10772,17 @@ async def _relay_runner_stream_once(
                             )
                             _subtree_cost = _priced_cost_for_display(_subtree_usage)
                             _usage_by_model = _usage_by_model_for_display(_subtree_usage)
+                            _token_usage = _tu._token_usage_for_display(_subtree_usage)
                             if (
                                 _subtree_cost is not None
                                 or _usage_by_model is not None
+                                or _token_usage is not None
                                 or _context_labels
                             ):
                                 _usage_payload: dict[str, Any] = {
                                     "type": "session.usage",
                                     "conversation_id": session_id,
+                                    "token_usage": _token_usage,
                                 }
                                 _ctx_tokens_label = _context_labels.get(
                                     _LAST_CONTEXT_TOKENS_LABEL_KEY
@@ -10791,7 +10806,7 @@ async def _relay_runner_stream_once(
                                 )
                                 # Ancestors' badges only move on cost/usage, not a
                                 # context-only publish — keep the roll-up gated.
-                                if _subtree_cost is not None or _usage_by_model is not None:
+                                if any((_subtree_cost is not None, _usage_by_model, _token_usage)):
                                     await asyncio.to_thread(
                                         _publish_subtree_cost_to_ancestors,
                                         conversation_store,

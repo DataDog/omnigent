@@ -1019,6 +1019,90 @@ async def test_relay_persists_context_window_labels_for_inprocess_turn(db_uri: s
         session_stream.close(session_id)
 
 
+@pytest.mark.asyncio
+async def test_relay_model_less_acp_usage_publishes_token_usage_and_explicit_window(
+    db_uri: str,
+) -> None:
+    """Model-less ``response.completed`` publishes ``token_usage``, cost, and explicit window."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+
+    sessions_module._runner_relay_tasks.clear()
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    session_id = conv.id
+
+    response_id = "resp_acp_modelless_1"
+    turn_events: list[dict[str, Any]] = [
+        {"type": "response.in_progress", "response": {"id": response_id, "model": "acp"}},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "model": "acp",
+                "usage": {
+                    "input_tokens": 1200,
+                    "output_tokens": 340,
+                    "total_tokens": 1540,
+                    "cache_read_input_tokens": 900,
+                    "cache_creation_input_tokens": 50,
+                    "cost_usd": 0.14,
+                    "context_tokens": 1540,
+                    "context_window": 200000,
+                },
+            },
+        },
+    ]
+    release = asyncio.Event()
+    fake_runner = _ScriptedRunnerClient(release, turn_events)
+
+    collector = None
+    try:
+        handle = await sessions_module._ensure_runner_relay_ready(
+            session_id,
+            "runner_relay_acp_modelless",
+            fake_runner,  # type: ignore[arg-type]
+            conversation_store=store,
+        )
+        assert handle is not None
+        collector = await start_session_stream_collector(session_id)
+        release.set()
+
+        usage_event: dict[str, Any] | None = None
+        for _ in range(50):
+            event = await collector.next_event()
+            if event["type"] == "session.usage":
+                usage_event = event
+                break
+        assert usage_event is not None, "no session.usage event published for model-less ACP turn"
+        assert "usage_by_model" not in usage_event
+        assert usage_event["total_cost_usd"] == pytest.approx(0.14)
+        assert usage_event["context_tokens"] == 1540
+        assert usage_event["context_window"] == 200000
+        assert usage_event["token_usage"] == {
+            "input_tokens": 1200,
+            "output_tokens": 340,
+            "total_tokens": 1540,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 50,
+            "total_cost_usd": pytest.approx(0.14),
+        }
+
+        refreshed = store.get_conversation(session_id)
+        assert refreshed is not None
+        assert refreshed.labels.get("omnigent.last_context_tokens") == "1540"
+        assert refreshed.labels.get("omnigent.last_context_window") == "200000"
+    finally:
+        release.set()
+        if collector is not None:
+            await collector.stop()
+        handle = sessions_module._runner_relay_tasks.get(session_id)
+        if handle is not None:
+            await asyncio.wait_for(handle.task, timeout=1.0)
+        sessions_module._runner_relay_tasks.clear()
+        session_stream.close(session_id)
+
+
 class _TunnelCloseStreamResponse:
     """
     Async context manager that raises ``ConnectionError`` mid-stream.
