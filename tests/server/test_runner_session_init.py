@@ -972,3 +972,35 @@ async def test_session_lost_503_preserved_through_initializer_and_handshake(
     assert raised.value.code == ErrorCode.ACP_EXTENSION_SESSION_LOST
     assert raised.value.http_status == 503
     assert "session/resume refused by agent" in raised.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted", [True, False])
+async def test_eager_reconnect_suppresses_recovery_turn_only_for_opted_acp_sessions(
+    opted: bool,
+) -> None:
+    """attach_runner_body_acp_settings suppresses unbound history recovery for opted ACP."""
+    store = Mock()
+    store.acp_session_reporting_ready = False
+    store.get_acp_session_settings.return_value = (
+        {"extensions": ["com.example/demo@1"]} if opted else None
+    )
+    store.get_latest_root_acp_session_id.return_value = "acp-sid-1" if opted else None
+    conv = _conversation()
+    client = _Client()
+    client.release.set()
+    initializer = RunnerSessionInitializer(
+        _Registry(),  # type: ignore[arg-type]
+        server_version="test",
+        conversation_store=store,
+    )
+
+    resp = await initializer.initialize(
+        conv,
+        client,
+        timeout=1,
+        trigger="runner_connect",  # type: ignore[arg-type]
+    )
+    assert resp.status_code == 201
+    assert len(client.calls) == 1
+    assert client.calls[0]["session_init"]["suppress_recovery_turn"] is opted
