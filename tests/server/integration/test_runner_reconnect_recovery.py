@@ -2748,6 +2748,26 @@ async def test_set_session_live_status_non_opted_single_update_and_opted_clears_
     persisted_non_opted = store.get_conversation(non_opted.id)
     assert persisted_non_opted is not None and persisted_non_opted.live_status == "failed"
 
+    # Non-opted session with saved policy state also stays a single UPDATE across
+    # None -> running -> idle -> failed while preserving session_state untouched.
+    stateful_non_opted = store.create_conversation(runner_id=_RUNNER_ID)
+    store.set_session_state(stateful_non_opted.id, {"policy_phase": "draft"})
+    sa_event.listen(store._engine, "before_cursor_execute", record_sql)
+    try:
+        for status in ("running", "idle", "failed"):
+            statements.clear()
+            store.set_session_live_status(stateful_non_opted.id, status)
+            assert len(statements) == 1
+            assert statements[0].startswith("UPDATE")
+            assert not any(stmt.startswith("SELECT") for stmt in statements)
+    finally:
+        sa_event.remove(store._engine, "before_cursor_execute", record_sql)
+
+    persisted_stateful = store.get_conversation(stateful_non_opted.id)
+    assert persisted_stateful is not None
+    assert persisted_stateful.live_status == "failed"
+    assert persisted_stateful.session_state == {"policy_phase": "draft"}
+
     # Opted session with active settlement token clears token atomically on live-status write.
     opted = store.create_conversation(
         runner_id=_RUNNER_ID,

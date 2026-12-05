@@ -511,15 +511,22 @@ def write_live_status(
     use_for_update: bool = False,
 ) -> None:
     """Persist ``live_status`` and clear any pending opted-settlement write token."""
-    from sqlalchemy import select, update
+    from sqlalchemy import or_, select, update
 
-    # Non-opted sessions without policy state stay a single-statement UPDATE.
+    from omnigent.db.enum_codecs import encode_session_live_status
+
+    failed_code = encode_session_live_status("failed")
+    # Only failed rows with session_state can hold an active settlement token.
     fast_result = session.execute(
         update(meta_model)
         .where(
             meta_model.workspace_id == workspace_id,
             meta_model.id == conversation_id,
-            meta_model.session_state.is_(None),
+            or_(
+                meta_model.session_state.is_(None),
+                meta_model.live_status.is_(None),
+                meta_model.live_status != failed_code,
+            ),
         )
         .values(live_status=encoded_status)
     )
