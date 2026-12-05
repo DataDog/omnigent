@@ -78,6 +78,7 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.runner import app_support as _app_support
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -106,8 +107,6 @@ from omnigent.runner.app_support import (
     _SpecEntry,
     _TurnMessage,
     _unwrap_spec_entry,
-    drop_undelivered_history_message,
-    stamp_failed_persisted_item_id,
 )
 from omnigent.runner.background_titles import (
     BackgroundTitleContext,
@@ -1145,7 +1144,7 @@ def _should_dispatch_tool_locally(
     return dispatch is not None or is_mcp or is_runner_builtin or is_spec_local
 
 
-def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, Any]:
+def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
     """
     Coerce a turn-failure ``error`` dict into a ``{code, message}`` shape.
 
@@ -1185,10 +1184,7 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, Any]:
         if isinstance(raw_code, str) and raw_code:
             code = raw_code
             break
-    result: dict[str, Any] = {"code": code, "message": message}
-    if error.get("undelivered") is True:
-        result["undelivered"] = True
-    return result
+    return {"code": code, "message": message}
 
 
 def _harness_error_response_error(response: object) -> dict[str, str]:
@@ -6071,9 +6067,6 @@ def create_runner_app(
             # Nothing failed: the queued message is sent once the sign-in completes.
             pass
         elif error is not None:
-            drop_undelivered_history_message(
-                error, _session_histories.get(conv_id), _turn_message_bodies.get(conv_id)
-            )
             if not has_buffered or error.get("code") != "databricks_sign_in_pending":
                 # Only a refusal that ended the wait fails the queue behind it too; after
                 # any other end, a later refusal waits afresh.
@@ -6081,7 +6074,9 @@ def create_runner_app(
             elif (hold := _sign_in_holds.get(conv_id)) is not None:
                 # The resend failed, so no resend is in flight any more.
                 hold.resent = False
-            normalized_error = _normalize_turn_error(error)
+            normalized_error = _app_support.finalize_failed_turn(
+                conv_id, error, _normalize_turn_error, _session_histories, _turn_message_bodies
+            )
             if not _suppress_status:
                 _publish_turn_status(
                     conv_id,
@@ -9552,7 +9547,7 @@ def create_runner_app(
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
-                            raw_sse_bytes = stamp_failed_persisted_item_id(
+                            raw_sse_bytes = _app_support.stamp_failed_persisted_item_id(
                                 event, _turn_message_bodies.get(conv_id) or body, raw_sse_bytes
                             )
                             if not _defer_publish and event.get("type") != "response.created":
@@ -9924,10 +9919,7 @@ def create_runner_app(
                         _raw_content,
                         session_id=conversation_id,
                         server_client=server_client,
-                        preserve_acp_metadata=bool(
-                            message_body.get("_omnigent_acp_extensions")
-                            or _acp.is_opted_runner_session(_acp_cfg, conversation_id)
-                        ),
+                        acp_context=(message_body, _acp_cfg),
                     )
 
                 if conversation_id in _active_turns:

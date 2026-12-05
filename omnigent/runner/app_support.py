@@ -177,6 +177,7 @@ async def _resolve_forwarded_message_content(
     session_id: str,
     server_client: httpx.AsyncClient,
     preserve_acp_metadata: bool = False,
+    acp_context: tuple[Mapping[str, Any], Any] | None = None,
 ) -> list[_JsonObject]:
     """Resolve server-uploaded ``file_id`` blocks inside the runner.
 
@@ -188,6 +189,15 @@ async def _resolve_forwarded_message_content(
     """
     if not any(isinstance(block, dict) and has_unresolved_file_id(block) for block in content):
         return content
+
+    if not preserve_acp_metadata and acp_context is not None:
+        import omnigent.acp_extensions as _acp
+
+        message_body, acp_cfg = acp_context
+        preserve_acp_metadata = bool(
+            message_body.get("_omnigent_acp_extensions")
+            or _acp.is_opted_runner_session(acp_cfg, session_id)
+        )
 
     resolved: list[_JsonObject] = []
     changed = False
@@ -241,6 +251,21 @@ def drop_undelivered_history_message(
         history.pop()
         return True
     return False
+
+
+def finalize_failed_turn(
+    conv_id: str,
+    error: Mapping[str, object],
+    normalize: Callable[[Mapping[str, object]], dict[str, str]],
+    histories: Mapping[str, list[_JsonObject]],
+    bodies: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Drop undelivered user input from history and preserve ``undelivered`` on the error."""
+    drop_undelivered_history_message(error, histories.get(conv_id), bodies.get(conv_id))
+    result: dict[str, Any] = dict(normalize(error))
+    if error.get("undelivered") is True:
+        result["undelivered"] = True
+    return result
 
 
 def stamp_failed_persisted_item_id(
