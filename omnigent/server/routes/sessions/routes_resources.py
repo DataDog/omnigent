@@ -2039,6 +2039,7 @@ def register_resources_routes(
         from omnigent.inner.native_attachments import (
             DELIVERY_KEY,
             FILESYSTEM_DELIVERY,
+            INLINE_DELIVERY,
             filesystem_attachment_capability,
             requires_filesystem,
         )
@@ -2054,6 +2055,61 @@ def register_resources_routes(
             image_filename_for_content_type,
             image_needs_compression,
         )
+        from omnigent.server.acp_session_settings import (
+            is_opted_acp_session,
+            read_opted_acp_upload,
+            resolve_opted_acp_upload_content_type,
+        )
+
+        # Opted ACP sessions use a uniform 25 MiB cap with byte-for-byte preservation.
+        if await is_opted_acp_session(conversation_store, session_id):
+            content_type = resolve_opted_acp_upload_content_type(file.content_type, file.filename)
+            content = await read_opted_acp_upload(file)
+            stored = file_store.create(
+                session_id=session_id,
+                filename=file.filename,
+                bytes=len(content),
+                content_type=content_type,
+                source_metadata={
+                    DELIVERY_KEY: INLINE_DELIVERY,
+                    "content_type": content_type,
+                },
+            )
+            try:
+                artifact_store.put(stored.id, content)
+            except Exception as exc:
+                try:
+                    file_store.delete(stored.id, session_id=session_id)
+                except Exception:
+                    _logger.warning(
+                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
+                        session_id,
+                        stored.id,
+                        exc_info=True,
+                    )
+                try:
+                    artifact_store.delete(stored.id)
+                except Exception:
+                    _logger.warning(
+                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
+                        session_id,
+                        stored.id,
+                        exc_info=True,
+                    )
+                raise OmnigentError(
+                    "Failed to upload file. Please try again.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
+            resource = _stored_file_to_resource(session_id, stored)
+            _publish_and_persist_resource_event(
+                session_id,
+                "session.resource.created",
+                resource_id=stored.id,
+                resource_type="file",
+                conversation_store=conversation_store,
+                resource=resource,
+            )
+            return resource
 
         # Validate the type and limits before buffering the file.
         content_type = _resolve_content_type(
@@ -2458,16 +2514,96 @@ def register_resources_routes(
         # Files requiring filesystem tools entering a session pass the same checks as an upload,
         # held under the same lock, so a copy can't skip the harness or quotas.
         from omnigent.inner.native_attachments import (
+            DELIVERY_KEY,
+            FILESYSTEM_DELIVERY,
+            INLINE_DELIVERY,
             filesystem_attachment_capability,
+            requires_filesystem,
             uses_filesystem_delivery,
         )
+        from omnigent.runtime.content_resolver import (
+            _COMPRESSIBLE_IMAGE_MIMES,
+            MAX_ATTACHMENT_UPLOAD_BYTES,
+            ImageCompressionError,
+            _resolve_content_type,
+            attachment_delivery,
+            attachment_text_type_for_extension,
+            attachment_upload_limit,
+            compress_image_attachment,
+            image_filename_for_content_type,
+            image_needs_compression,
+        )
+        from omnigent.server.acp_session_settings import is_opted_acp_session
 
-        filesystem_sources = [
-            stored
-            for stored in sources
-            if stored.filename
-            and uses_filesystem_delivery(stored.filename, stored.source_metadata)
-        ]
+        dest_is_opted_acp = await is_opted_acp_session(conversation_store, session_id)
+        copy_policy = _filesystem_attachment_policy(request.app.state)
+
+        def _copied_source_metadata(stored: StoredFile) -> dict[str, Any] | None:
+            meta = stored.source_metadata
+            if dest_is_opted_acp:
+                merged = dict(meta) if isinstance(meta, dict) else {}
+                merged[DELIVERY_KEY] = INLINE_DELIVERY
+                merged["content_type"] = stored.content_type or "application/octet-stream"
+                return merged
+            if isinstance(meta, dict) and meta.get(DELIVERY_KEY) == INLINE_DELIVERY:
+                cleaned = {
+                    k: v for k, v in meta.items() if k not in (DELIVERY_KEY, "content_type")
+                }
+                return cleaned or None
+            return meta
+
+        filesystem_sources: list[StoredFile] = []
+        dest_metadata_by_id: dict[str, dict[str, Any] | None] = {}
+        dest_content_type_by_id: dict[str, str | None] = {}
+        normalize_image_ids: set[str] = set()
+        for stored in sources:
+            dest_meta = _copied_source_metadata(stored)
+            dest_metadata_by_id[stored.id] = dest_meta
+            dest_content_type_by_id[stored.id] = stored.content_type
+            if dest_is_opted_acp:
+                continue
+            had_inline_override = (
+                isinstance(stored.source_metadata, dict)
+                and stored.source_metadata.get(DELIVERY_KEY) == INLINE_DELIVERY
+            )
+            if had_inline_override:
+                # Re-classify opted ACP uploads using the destination's configured policy
+                # without falling back to default filesystem extensions when disabled.
+                delivery = attachment_delivery(stored.filename, stored.content_type, copy_policy)
+                if delivery == FILESYSTEM_DELIVERY:
+                    filesystem_sources.append(stored)
+                    dest_metadata_by_id[stored.id] = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
+                    dest_content_type_by_id[stored.id] = _resolve_content_type(
+                        "application/octet-stream", stored.filename
+                    )
+                else:
+                    stored_ct = stored.content_type or "application/octet-stream"
+                    if stored.filename and requires_filesystem(stored.filename):
+                        stored_ct = _resolve_content_type(
+                            "application/octet-stream", stored.filename
+                        )
+                    allowed_limit = attachment_upload_limit(stored_ct)
+                    if allowed_limit is None and stored.filename:
+                        ext_type = attachment_text_type_for_extension(stored.filename)
+                        if ext_type is not None:
+                            stored_ct = ext_type
+                            allowed_limit = attachment_upload_limit(stored_ct)
+                    if allowed_limit is None:
+                        raise HTTPException(
+                            status_code=415,
+                            detail=_unsupported_attachment_detail(stored_ct, copy_policy),
+                        )
+                    max_bytes = min(allowed_limit, MAX_ATTACHMENT_UPLOAD_BYTES)
+                    if stored.bytes > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File exceeds maximum size ({max_bytes} bytes).",
+                        )
+                    dest_content_type_by_id[stored.id] = stored_ct
+                    if stored_ct in _COMPRESSIBLE_IMAGE_MIMES:
+                        normalize_image_ids.add(stored.id)
+            elif stored.filename and uses_filesystem_delivery(stored.filename, dest_meta):
+                filesystem_sources.append(stored)
         if filesystem_sources:
             await _require_filesystem_attachment_support(
                 request,
@@ -2486,22 +2622,84 @@ def register_resources_routes(
                     file_store=file_store,
                     sizes=[stored.bytes for stored in filesystem_sources],
                 )
+
+            async def _compress_copied_image(
+                raw_content: bytes,
+                raw_type: str,
+                raw_filename: str,
+                raw_meta: dict[str, Any] | None,
+            ) -> tuple[bytes, str, str, dict[str, Any] | None]:
+                try:
+                    compressed, resolved_type, source_dims = await asyncio.to_thread(
+                        compress_image_attachment, raw_content, raw_type
+                    )
+                except ImageCompressionError as exc:
+                    raise HTTPException(status_code=413, detail=str(exc)) from exc
+                out_filename = (
+                    image_filename_for_content_type(raw_filename, resolved_type)
+                    if resolved_type != raw_type and raw_filename
+                    else raw_filename
+                )
+                out_meta = raw_meta
+                if source_dims:
+                    meta_dict = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+                    meta_dict["width"] = source_dims[0]
+                    meta_dict["height"] = source_dims[1]
+                    out_meta = meta_dict
+                return compressed, resolved_type, out_filename, out_meta
+
             # Commit the copies one file at a time (read → create → put) so peak
             # memory is a single blob, not the whole batch. If any step fails
-            # mid-batch, roll back the rows/blobs already created.
+            # or is canceled mid-batch, roll back the rows/blobs already created.
             mapping: dict[str, CopiedFile] = {}
             created: list[str] = []
             copied: list[StoredFile] = []
             try:
                 for stored in sources:
-                    content = artifact_store.get(stored.blob_key or stored.id)
+                    blob_key = stored.blob_key or stored.id
+                    filename = stored.filename
+                    content_type = dest_content_type_by_id[stored.id]
+                    dest_meta = dest_metadata_by_id[stored.id]
+                    if (
+                        stored.id in normalize_image_ids
+                        and content_type is not None
+                        and image_needs_compression(stored.bytes, content_type)
+                    ):
+                        # Acquire the admission gate before loading the raw image blob.
+                        async with _get_image_compression_gate():
+                            content = artifact_store.get(blob_key)
+                            if image_needs_compression(len(content), content_type):
+                                (
+                                    content,
+                                    content_type,
+                                    filename,
+                                    dest_meta,
+                                ) = await _compress_copied_image(
+                                    content, content_type, filename, dest_meta
+                                )
+                    else:
+                        content = artifact_store.get(blob_key)
+                        if (
+                            stored.id in normalize_image_ids
+                            and content_type is not None
+                            and image_needs_compression(len(content), content_type)
+                        ):
+                            async with _get_image_compression_gate():
+                                (
+                                    content,
+                                    content_type,
+                                    filename,
+                                    dest_meta,
+                                ) = await _compress_copied_image(
+                                    content, content_type, filename, dest_meta
+                                )
                     new = file_store.create(
                         session_id=session_id,
-                        filename=stored.filename,
-                        bytes=stored.bytes,
-                        content_type=stored.content_type,
-                        # Preserve transform metadata on copies.
-                        source_metadata=stored.source_metadata,
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
+                        # Preserve destination-scoped delivery and transform metadata.
+                        source_metadata=dest_meta,
                     )
                     created.append(new.id)
                     artifact_store.put(new.id, content)
@@ -2513,7 +2711,7 @@ def register_resources_routes(
                         content_type=new.content_type,
                     )
                     copied.append(new)
-            except Exception as exc:
+            except BaseException as exc:
                 for new_id in created:
                     try:
                         file_store.delete(new_id, session_id=session_id)
@@ -2533,6 +2731,8 @@ def register_resources_routes(
                             new_id,
                             exc_info=True,
                         )
+                if not isinstance(exc, Exception) or isinstance(exc, HTTPException):
+                    raise
                 raise OmnigentError(
                     "Failed to copy files into destination session",
                     code=ErrorCode.INTERNAL_ERROR,

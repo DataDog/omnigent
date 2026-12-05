@@ -239,6 +239,8 @@ def build_session_history(
             ):
                 _skipped_types.append(str(item_type))
             if item_type == "message":
+                if item.get("status") == "failed":
+                    continue
                 result.append(
                     {
                         "type": "message",

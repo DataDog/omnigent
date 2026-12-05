@@ -916,7 +916,17 @@ async def forward_runner_acp_config_option(
     return forward_response(resp)
 
 
-OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results")
+OBS_KEYS = ("extensions", "extension_negotiation", "config_option_results", "prompt_capabilities")
+
+
+def is_opted_runner_session(cfg: Mapping[str, Any], session_id: str) -> bool:
+    """Return True when cached runner ACP settings for *session_id* include extensions."""
+    entry = cfg.get(session_id)
+    if not isinstance(entry, Mapping):
+        return False
+    return bool(entry.get("_omnigent_acp_extensions"))
+
+
 apply_acp = apply_runner_acp_settings
 create_tx = AtomicCreateTx
 fwd_cfg = forward_runner_acp_config_option

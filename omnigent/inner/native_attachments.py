@@ -700,6 +700,7 @@ async def resolve_file_id_block(
     *,
     session_id: str,
     client: httpx.AsyncClient,
+    preserve_acp_metadata: bool = False,
 ) -> tuple[dict[str, object], dict[str, int] | None] | None:
     """
     Fetch a ``file_id`` attachment's bytes and inline them as a data URI.
@@ -765,24 +766,34 @@ async def resolve_file_id_block(
             file_id,
             session_id,
         )
-    content_type = meta.get("content_type")
-    if not isinstance(content_type, str) or not content_type:
-        content_type = content_resp.headers.get("content-type") or "application/octet-stream"
-    # Strip any charset suffix: data URIs need the media type hint.
-    content_type = content_type.split(";", 1)[0]
-    encoded = base64.b64encode(content_resp.content).decode("ascii")
-    new_block = {k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY)}
-    stored_name = meta.get("name")
-    if isinstance(stored_name, str) and stored_name:
-        # The stored name decides delivery. The block's own filename comes from
-        # the client and could steer an upload past the upload checks.
-        new_block["filename"] = stored_name
     resource_metadata = meta.get("metadata")
     source_metadata = (
         resource_metadata.get("source_metadata")
         if isinstance(resource_metadata, Mapping)
         else None
     )
+    content_type = meta.get("content_type")
+    if (
+        preserve_acp_metadata
+        and (not isinstance(content_type, str) or not content_type)
+        and isinstance(source_metadata, Mapping)
+    ):
+        stored_content_type = source_metadata.get("content_type")
+        if isinstance(stored_content_type, str) and stored_content_type:
+            content_type = stored_content_type
+    if not isinstance(content_type, str) or not content_type:
+        content_type = content_resp.headers.get("content-type") or "application/octet-stream"
+    # Strip any charset suffix: data URIs need the media type hint.
+    content_type = content_type.split(";", 1)[0]
+    encoded = base64.b64encode(content_resp.content).decode("ascii")
+    new_block = {k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY)}
+    if preserve_acp_metadata:
+        new_block["_acp_file_id"] = file_id
+    stored_name = meta.get("name")
+    if isinstance(stored_name, str) and stored_name:
+        # The stored name decides delivery. The block's own filename comes from
+        # the client and could steer an upload past the upload checks.
+        new_block["filename"] = stored_name
     delivery = source_metadata.get(DELIVERY_KEY) if isinstance(source_metadata, Mapping) else None
     if delivery in (FILESYSTEM_DELIVERY, INLINE_DELIVERY):
         new_block[DELIVERY_KEY] = delivery

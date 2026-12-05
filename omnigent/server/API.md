@@ -137,7 +137,16 @@ Parts:
 
 400 Bad Request — missing file
 404 Not Found — session not found
+413 Payload Too Large — `attachment_too_large` (opted ACP sessions exceed the 25 MiB / 26,214,400-byte per-attachment limit)
 ```
+
+For sessions opted into ACP extensions (`acp_extensions` set on create), file
+uploads accept images, JSON, text, PDF, and binary files up to a uniform
+**25 MiB (`26,214,400` bytes)** per-attachment cap with byte-for-byte
+preservation (no lossy image compression). Files larger than ~7.5 MiB raw must
+be uploaded here and referenced by `file_id` rather than sent as inline base64
+data URIs in `POST /v1/sessions/{session_id}/events` (which enforces a 10 MiB
+JSON request body limit).
 
 ### List Files
 
@@ -1595,6 +1604,58 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
 
 ---
 
+### ACP Extension Prompt Attachment Passthrough
+
+On sessions opted into `acp_extensions`, message content blocks posted to
+`POST /v1/sessions/{session_id}/events` (including queued next-turn messages)
+are forwarded into ACP `session/prompt` as native ACP `ContentBlock` objects
+without flattening or duplication:
+
+| Omnigent input block | ACP `session/prompt` block | Required `promptCapabilities` |
+|---|---|---|
+| `input_text` / `output_text` / `text` | `{"type": "text", "text": "..."}` | (baseline) |
+| `input_image` (`file_id` or `data:` URI) | `{"type": "image", "mimeType": "...", "data": "<raw-base64>"}` | `promptCapabilities.image` |
+| `input_file` (`file_id` or `file_data`) | `{"type": "resource", "resource": {"uri": "omnigent://files/<file_id>/<filename>" \| "omnigent://inline/<filename>", "mimeType": "...", "text": "..." \| "blob": "<raw-base64>"}}` | `promptCapabilities.embeddedContext` |
+| `resource` | `{"type": "resource", "resource": {...}}` | `promptCapabilities.embeddedContext` |
+| `resource_link` | `{"type": "resource_link", "uri": "...", "name": "...", ...}` (accepts `mimeType` or `mime_type`, normalized to `mimeType`) | (baseline) |
+| `input_audio` / `audio` | `{"type": "audio", "mimeType": "...", "data": "<raw-base64>"}` | `promptCapabilities.audio` |
+
+- Text-like `input_file` MIME types (`text/*`, `application/json`,
+  `application/javascript`, `application/jsonl`, `application/x-ndjson`,
+  `application/xml`, `application/*+json`, `application/*+xml`) emit
+  `resource.text` when valid UTF-8 and fall back to `resource.blob` otherwise.
+  Binary MIME types emit `resource.blob`.
+- The agent's advertised `promptCapabilities` are journaled into
+  `acp_session_observation.prompt_capabilities` (`{"image": bool, "embeddedContext": bool, "audio": bool}`)
+  after `initialize`.
+- **Warm turns (after `initialize`)**: once `prompt_capabilities` is observed,
+  `POST /v1/sessions/{session_id}/events` synchronously rejects unadvertised or
+  unsupported attachment block types with HTTP `422`
+  (`acp_prompt_capability_unsupported`) before persisting any user item,
+  emitting `session.input.consumed`, or sending `session/prompt`.
+- **Cold first turn (before `initialize`)**: `POST /v1/sessions/{session_id}/events`
+  accepts the event (`202`), and the executor enforces capabilities right after
+  `initialize` (before `session/prompt`), emitting `response.failed` with
+  `code: "acp_prompt_capability_unsupported"` (`undelivered: true`, preserving
+  the live session) and sending zero `session/prompt` frames. The undelivered
+  user message is marked `status: "failed"` and dropped from runner history so
+  subsequent turns do not replay it, and `undelivered: true` is persisted on
+  the error item and `session.last_task_error`.
+- **Size limits**: `POST /v1/sessions/{session_id}/resources/files` enforces a
+  uniform **25 MiB (`26,214,400` bytes)** per-attachment cap (returning HTTP
+  `413` `attachment_too_large` above that limit), and the event validator and
+  executor enforce the same 25 MiB decoded-byte cap on any attachment that
+  reaches them. Inline base64 `data:` URIs sent directly in
+  `POST /v1/sessions/{session_id}/events` are additionally bounded by the route's
+  existing **10 MiB (`10,485,760` bytes)** HTTP request-body limit (HTTP `400`,
+  roughly ~7.5 MiB raw after base64 expansion); files larger than ~7.5 MiB raw
+  must be uploaded via `POST /v1/sessions/{session_id}/resources/files` and
+  referenced by `file_id`.
+- Non-opted ACP sessions and non-ACP harnesses retain their existing upload,
+  validation, and prompt behavior unchanged.
+
+---
+
 ### ACP Extension Error & Turn Failure Codes
 
 #### HTTP API error codes
@@ -1605,6 +1666,8 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
 | `acp_config_options_invalid` | 400 | `acp_config_options` exceeds bounds (>16 entries, invalid key/value), or attempts to set reserved key `model` |
 | `acp_session_not_observed` | 400 | Config-option change requested on a session that is not ACP-observed |
 | `acp_config_option_unknown` | 422 | Requested config option id or value is not advertised by the ACP agent |
+| `acp_prompt_capability_unsupported` | 422 | Opted ACP message includes an unsupported block type or one whose `promptCapabilities` flag (`image`, `embeddedContext`, `audio`) is not advertised by the agent |
+| `attachment_too_large` | 413 | Attachment exceeds the 25 MiB (`26,214,400` byte) per-attachment limit on an opted ACP session |
 | `elicitation_already_resolved` | 409 | ACP form elicitation was already resolved or withdrawn |
 
 #### Turn failure codes (`response.failed`)
@@ -1616,6 +1679,8 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
 | `acp_extension_not_acknowledged` | executor | ACP agent's `initialize` response lacked a valid version ack for a granted namespace; no `session/new` was sent |
 | `acp_extension_session_lost` | executor / adapter | Opted ACP session ended after binding an epoch; starting a fresh native epoch is refused |
 | `acp_extension_delivery_failed` | executor / runner | Durable extension state delivery failed after the journal latched a fatal error |
+| `acp_prompt_capability_unsupported` | executor | Cold-turn opted ACP message included a block type whose `promptCapabilities` flag was not advertised in `initialize`; no `session/prompt` was sent (`undelivered: true`) |
+| `attachment_too_large` | executor | Opted ACP attachment exceeded the 25 MiB per-attachment limit at prompt build time; no `session/prompt` was sent (`undelivered: true`) |
 
 ---
 
