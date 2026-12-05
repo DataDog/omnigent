@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_standard_subagents import (
     ACTION_FEATURES,
     REPORT_FEATURES,
@@ -24,6 +26,7 @@ from omnigent.inner.executor import (
     SessionReport,
     SessionReportSink,
     SessionReportStatus,
+    TextChunk,
     ToolSpec,
     TurnComplete,
 )
@@ -508,4 +511,319 @@ async def test_adapter_negotiates_report_v3_and_action_v2_before_injecting_sink(
     assert adapter._session_report_journal.root_conversation_id == _PARENT_SESSION_ID
     assert REPORT_PROTOCOL == "acp-session-reports"
     assert REPORT_PROTOCOL_VERSION == 3
+    await adapter.on_shutdown()
+
+
+class _InterruptibleAcpExecutor(AcpExecutor):
+    """Real AcpExecutor negotiation/sink contract with an in-process turn stub."""
+
+    def __init__(
+        self,
+        *,
+        epoch: str,
+        session_id: str,
+        block_until_cancelled: bool,
+        acp_extensions: tuple[str, ...] = (),
+        standard_subagents: bool = True,
+    ) -> None:
+        super().__init__(
+            AcpAgentConfig(
+                command="unused",
+                acp_extensions=acp_extensions,
+                standard_subagents=standard_subagents,
+            )
+        )
+        self.epoch = epoch
+        self.native_session_id = session_id
+        self.block_until_cancelled = block_until_cancelled
+        self.started = asyncio.Event()
+        self.received_prompts: list[str] = []
+        self.lifecycle: list[str] = []
+
+    def enable_standard_subagents(
+        self,
+        report_features: Sequence[str],
+        action_features: Sequence[str],
+    ) -> None:
+        self.lifecycle.append("enable")
+        super().enable_standard_subagents(report_features, action_features)
+
+    def set_session_report_sink(self, sink: SessionReportSink) -> None:
+        self.lifecycle.append("sink")
+        super().set_session_report_sink(sink)
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        del session_key
+        return True
+
+    async def close_session(self, session_key: str) -> None:
+        del session_key
+
+    async def close(self) -> None:
+        return None
+
+    async def run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> Any:
+        del tools, system_prompt, config
+        for msg in messages:
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            content = (
+                msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+            )
+            if role == "user" and isinstance(content, str):
+                self.received_prompts.append(content)
+        assert self._session_report_sink is not None
+        self._native_epoch = self.epoch
+        self._session_id = self.native_session_id
+        self._session_report_sink.begin_native_epoch(self.epoch)
+        self._session_report_sink.bind_native_session(self.epoch, self.native_session_id)
+        self._session_report_sink.append(
+            SessionReport(
+                native_epoch=self.epoch,
+                ingress_sequence=1,
+                source_id=acp_standard_report_source_id(
+                    _SERVER_IDENTITY, _PARENT_SESSION_ID, self.epoch, 1
+                ),
+                kind="observation.patch",
+                data={
+                    "server_identity": _SERVER_IDENTITY,
+                    "root_conversation_id": _PARENT_SESSION_ID,
+                    "context_generation": _CONTEXT_GENERATION,
+                    "root_native_session_id": self.native_session_id,
+                    "target_session_id": self.native_session_id,
+                    "parent_session_id": None,
+                    "operation": {"observation": {"state": f"epoch-{self.epoch}"}},
+                },
+            )
+        )
+        self.started.set()
+        if self.block_until_cancelled:
+            await asyncio.Future()
+        yield TextChunk(text="AFTER")
+        yield TurnComplete(response="AFTER")
+
+
+@pytest.mark.asyncio
+async def test_non_opted_acp_interrupt_re_enables_standard_subagents_on_followup(
+    tmp_path: Path,
+) -> None:
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executors: list[_InterruptibleAcpExecutor] = []
+
+    def make_executor() -> _InterruptibleAcpExecutor:
+        idx = len(executors) + 1
+        instance = _InterruptibleAcpExecutor(
+            epoch=f"native-epoch-{idx}",
+            session_id=f"native-root-{idx}",
+            block_until_cancelled=(idx == 1),
+        )
+        executors.append(instance)
+        return instance
+
+    adapter = ExecutorAdapter(
+        executor_factory=make_executor,
+        session_key=_PARENT_SESSION_ID,
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity=_SERVER_IDENTITY,
+        session_report_subscriber_generation=_SUBSCRIBER_GENERATION,
+        session_report_root=tmp_path,
+    )
+    await adapter.on_startup(_PARENT_SESSION_ID)
+    assert len(executors) == 1
+
+    def _make_request(prompt: str) -> CreateResponseRequest:
+        req = CreateResponseRequest(model="agent", input=prompt)
+        req._standard_acp_report_features = tuple(REPORT_FEATURES)
+        req._standard_acp_action_features = tuple(ACTION_FEATURES)
+        return req
+
+    # Turn 1: negotiate standard subagents, record an epoch-1 report, then interrupt mid-turn.
+    turn1_ctx = TurnContext(
+        response_id="resp-turn-1",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id=_PARENT_SESSION_ID,
+    )
+    turn1_task = asyncio.create_task(adapter.run_turn(_make_request("sleep 60"), turn1_ctx))
+    await asyncio.wait_for(executors[0].started.wait(), timeout=2.0)
+
+    turn1_ctx.cancelled.set()
+    turn1_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn1_task
+
+    # Interrupt abandons the executor while keeping the report journal open.
+    assert adapter._executor is None
+    assert adapter._standard_subagents_negotiated is True
+
+    # Capability probes between interrupt and follow-up must not 404 while the executor is absent.
+    caps = await adapter.session_report_capabilities(_PARENT_SESSION_ID)
+    assert caps is not None
+    assert caps["protocol"] == REPORT_PROTOCOL
+    assert caps["version"] == REPORT_PROTOCOL_VERSION
+    assert caps["native_epoch"] is None
+    assert caps["epoch_ordinal"] is None
+
+    # Turn 2: follow-up rebuilds a fresh AcpExecutor, re-enables standard subagents before
+    # attaching the existing report journal, delivers the prompt, and preserves report continuity.
+    turn2_queue: asyncio.Queue[Any] = asyncio.Queue()
+    turn2_ctx = TurnContext(
+        response_id="resp-turn-2",
+        event_queue=turn2_queue,
+        cancelled=asyncio.Event(),
+        session_id=_PARENT_SESSION_ID,
+    )
+    await adapter.run_turn(_make_request("Reply with AFTER"), turn2_ctx)
+
+    assert len(executors) == 2
+    rebuilt = executors[1]
+    assert rebuilt.lifecycle == ["enable", "sink"]
+    assert rebuilt._standard_subagents_enabled is True
+    assert rebuilt._session_report_sink is adapter._session_report_journal
+    assert "Reply with AFTER" in rebuilt.received_prompts
+
+    deltas: list[str] = []
+    while not turn2_queue.empty():
+        item = turn2_queue.get_nowait()
+        if getattr(item, "type", None) == "response.output_text.delta":
+            deltas.append(item.delta)
+    assert "".join(deltas) == "AFTER"
+
+    # Both pre-interrupt (epoch 1) and post-interrupt (epoch 2) reports persist in order.
+    page = await adapter.read_session_reports(
+        _PARENT_SESSION_ID,
+        after_sequence=0,
+        subscriber_generation=_SUBSCRIBER_GENERATION,
+        limit=10,
+    )
+    assert page is not None
+    assert [(report.native_epoch, report.epoch_ordinal) for report in page.records] == [
+        ("native-epoch-1", 1),
+        ("native-epoch-2", 2),
+    ]
+    await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standard_subagents", [False, True])
+async def test_opted_acp_interrupt_keeps_detached_capabilities_none(
+    tmp_path: Path,
+    standard_subagents: bool,
+) -> None:
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executors: list[_InterruptibleAcpExecutor] = []
+
+    def make_executor() -> _InterruptibleAcpExecutor:
+        instance = _InterruptibleAcpExecutor(
+            epoch="native-epoch-1",
+            session_id="native-root-1",
+            block_until_cancelled=True,
+            acp_extensions=("com.example/demo@1",),
+            standard_subagents=standard_subagents,
+        )
+        executors.append(instance)
+        return instance
+
+    adapter = ExecutorAdapter(
+        executor_factory=make_executor,
+        session_key=_PARENT_SESSION_ID,
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity=_SERVER_IDENTITY,
+        session_report_subscriber_generation=_SUBSCRIBER_GENERATION,
+        session_report_root=tmp_path,
+    )
+    await adapter.on_startup(_PARENT_SESSION_ID)
+
+    req = CreateResponseRequest(model="agent", input="sleep 60")
+    req._standard_acp_report_features = (*REPORT_FEATURES, EXTENSION_RELAY_FEATURE)
+    req._standard_acp_action_features = tuple(ACTION_FEATURES)
+    req._acp_extensions = ("com.example/demo@1",)
+
+    turn1_ctx = TurnContext(
+        response_id="resp-opted-1",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id=_PARENT_SESSION_ID,
+    )
+    turn1_task = asyncio.create_task(adapter.run_turn(req, turn1_ctx))
+    await asyncio.wait_for(executors[0].started.wait(), timeout=2.0)
+
+    turn1_ctx.cancelled.set()
+    turn1_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn1_task
+
+    assert adapter._executor is None
+    assert adapter._opted_epoch_seen is True
+    assert await adapter.session_report_capabilities(_PARENT_SESSION_ID) is None
+    await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_opted_acp_in_flight_orphan_resync_keeps_detached_capabilities_none(
+    tmp_path: Path,
+) -> None:
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executors: list[_InterruptibleAcpExecutor] = []
+
+    def make_executor() -> _InterruptibleAcpExecutor:
+        instance = _InterruptibleAcpExecutor(
+            epoch="native-epoch-1",
+            session_id="native-root-1",
+            block_until_cancelled=True,
+            acp_extensions=("com.example/demo@1",),
+            standard_subagents=True,
+        )
+        executors.append(instance)
+        return instance
+
+    adapter = ExecutorAdapter(
+        executor_factory=make_executor,
+        session_key=_PARENT_SESSION_ID,
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity=_SERVER_IDENTITY,
+        session_report_subscriber_generation=_SUBSCRIBER_GENERATION,
+        session_report_root=tmp_path,
+    )
+    await adapter.on_startup(_PARENT_SESSION_ID)
+
+    req = CreateResponseRequest(model="agent", input="sleep 60")
+    req._standard_acp_report_features = (*REPORT_FEATURES, EXTENSION_RELAY_FEATURE)
+    req._standard_acp_action_features = tuple(ACTION_FEATURES)
+    req._acp_extensions = ("com.example/demo@1",)
+
+    turn1_ctx = TurnContext(
+        response_id="resp-opted-orphan-1",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id=_PARENT_SESSION_ID,
+    )
+    turn1_task = asyncio.create_task(adapter.run_turn(req, turn1_ctx))
+    await asyncio.wait_for(executors[0].started.wait(), timeout=2.0)
+
+    # Detach while the first opted standard_subagents=True turn is still in flight
+    # (before run_turn cleanup sets _opted_epoch_seen).
+    await adapter._maybe_resync_on_orphan(force=True)
+    assert adapter._executor is None
+    assert adapter._standard_subagents_negotiated is True
+    assert adapter._opted_epoch_seen is False
+    assert await adapter.session_report_capabilities(_PARENT_SESSION_ID) is None
+
+    turn1_ctx.cancelled.set()
+    turn1_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn1_task
     await adapter.on_shutdown()
