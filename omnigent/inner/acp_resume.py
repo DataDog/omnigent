@@ -549,17 +549,27 @@ async def start_and_resume_session(
     # never retry or send a second session/resume.
     session_id = target.session_id
     try:
-        if target.native_epoch is not None:
+        active_context_generation = (
+            executor._active_session_action_origin[3]
+            if executor._active_session_action_origin is not None
+            else None
+        )
+        # Reuse the prior report epoch only when its context_generation matches
+        # the active runner's bound action origin. After a runner relaunch
+        # (new runner_id), context_generation changes; keep the resumed ACP
+        # sessionId but open a new report native_epoch under the new context.
+        reuse_existing_epoch = target.native_epoch is not None and (
+            active_context_generation is None
+            or target.context_generation is None
+            or target.context_generation == active_context_generation
+        )
+        if reuse_existing_epoch:
             executor._native_epoch = target.native_epoch
             executor._next_ingress_sequence = target.next_ingress_sequence
             executor._native_context_generation = (
                 target.context_generation
                 if target.context_generation is not None
-                else (
-                    executor._active_session_action_origin[3]
-                    if executor._active_session_action_origin is not None
-                    else None
-                )
+                else active_context_generation
             )
         else:
             sink = executor._session_report_sink
@@ -573,11 +583,7 @@ async def start_and_resume_session(
             else:
                 executor._native_epoch = None
             executor._next_ingress_sequence = 1
-            executor._native_context_generation = (
-                executor._active_session_action_origin[3]
-                if executor._active_session_action_origin is not None
-                else None
-            )
+            executor._native_context_generation = active_context_generation
 
         executor._session_id = session_id
         executor._report_event_count = 0

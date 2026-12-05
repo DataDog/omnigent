@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
@@ -1344,3 +1344,91 @@ def runner_report_support(
     from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
     return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)
+
+
+def _cg_prefix(value: object) -> str | None:
+    """Return a short non-secret prefix of a context_generation hash for logs."""
+    return value[:12] if isinstance(value, str) and value else None
+
+
+def log_report_ctx_403(
+    reason: str,
+    conv: Any,
+    report: Mapping[str, Any],
+    expected: Mapping[str, Any] | Collection[str],
+) -> None:
+    """Log diagnostic context for a 403 ACP report rejection without leaking secrets."""
+    root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
+    runner_id = getattr(conv, "runner_id", None)
+    expected_prefixes = (
+        [_cg_prefix(expected.get("bound_context_generation"))]
+        if isinstance(expected, Mapping)
+        else sorted(p for p in (_cg_prefix(v) for v in expected) if p is not None)
+    )
+    _logger.warning(
+        "Rejecting external_acp_session_report (403 %s) for session %s: "
+        "kind=%s native_epoch=%s runner_id=%s report_cg=%s expected_cg=%s "
+        "action_origin_present=%s",
+        reason,
+        root_id,
+        report.get("kind"),
+        report.get("native_epoch"),
+        runner_id,
+        _cg_prefix(report.get("context_generation")),
+        expected_prefixes,
+        report.get("_omnigent_action_origin") is not None,
+        extra={"session_id": root_id},
+    )
+
+
+async def allow_report_ctx(
+    conversation_store: Any,
+    conv: Any,
+    report: Mapping[str, Any],
+    trusted_context_generations: Collection[str],
+) -> bool:
+    """Allow unacknowledged non-action-origin tail reports from an established prior root epoch.
+
+    Returns ``True`` only when a surviving journal drains an observation/entity
+    report whose ``(root_id, native_epoch, root_native_session_id)`` was already
+    persisted with the exact same ``context_generation`` on a prior runner.
+    Otherwise logs a structured 403 diagnostic warning (no secrets) and returns
+    ``False``.
+    """
+    root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
+    runner_id = getattr(conv, "runner_id", None)
+    kind = report.get("kind")
+    native_epoch = report.get("native_epoch")
+    root_native_session_id = report.get("root_native_session_id")
+    context_generation = report.get("context_generation")
+    action_origin = report.get("_omnigent_action_origin")
+    if (
+        action_origin is None
+        and kind not in ("association.patch", "tool.references")
+        and isinstance(native_epoch, str)
+        and isinstance(root_native_session_id, str)
+        and isinstance(context_generation, str)
+    ):
+        getter = getattr(conversation_store, "get_acp_session_association", None)
+        if callable(getter):
+            existing_root = await asyncio.to_thread(
+                getter, root_id, native_epoch, root_native_session_id
+            )
+            if (
+                isinstance(existing_root, Mapping)
+                and existing_root.get("parent_native_session_id") is None
+                and existing_root.get("context_generation") == context_generation
+            ):
+                _logger.info(
+                    "Allowing historical ACP report tail for established root epoch: "
+                    "session=%s kind=%s native_epoch=%s runner_id=%s report_cg=%s",
+                    root_id,
+                    kind,
+                    native_epoch,
+                    runner_id,
+                    _cg_prefix(context_generation),
+                    extra={"session_id": root_id},
+                )
+                return True
+    log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
+    return False

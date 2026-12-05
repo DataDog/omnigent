@@ -1229,3 +1229,215 @@ async def test_child_session_route_recovers_historical_acp_state_after_epoch_rec
     assert recovered_snapshot["child"]["acp_session_observation"]["transport"] == {
         "state": "disconnected"
     }
+
+
+@pytest.mark.asyncio
+async def test_relaunched_runner_accepts_new_epoch_and_historical_tail_and_logs_403_context(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Relaunched runner accepts E2 reports and E1 tail, and logs 403 mismatch context."""
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    runner1_token = _RUNNER_TOKEN
+    runner1_id = _RUNNER_ID
+    runner2_token = "standard-acp-report-runner-token-relaunched"
+    runner2_id = token_bound_runner_id(runner2_token)
+    secret_token = "0123456789abcdef0123456789abcdef"
+
+    # Runner 1 binds origin O1 via /action-origins/.../bind (cg1) and delivers E1 report.
+    assert conversation_store.set_runner_id(root_id, runner1_id)
+    delivery_r1 = _admit_report_source(
+        conversation_store, root_id, runner_id=runner1_id, native_epoch="epoch-r1"
+    )
+    base_origin = {
+        "session_id": root_id,
+        "workspace_id": current_workspace_id(),
+        "agent_id": agent["id"],
+        "bundle_location": "/tmp/relaunch-bundle",
+        "agent_provenance": "tenant",
+        "operator_authored": False,
+        "operator_environment_digest": "env-digest",
+        "policy_scope_digest": "policy-digest",
+        "mcp_selection_snapshot": {},
+        "effective_spec_digest": "spec-digest",
+        "actor": _OWNER,
+    }
+    conversation_store.register_session_action_origin(
+        root_id, secret_token, {**base_origin, "runner_id": runner1_id, "turn_id": "turn-r1"}
+    )
+    bind1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{secret_token}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+        json={"generation": "gen-r1"},
+    )
+    assert bind1.status_code == 200, bind1.text
+    cg1 = bind1.json()["context_generation"]
+    r1_obs = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 1,
+            **delivery_r1,
+            "native_epoch": "epoch-r1",
+            "ingress_sequence": 1,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, "epoch-r1", 1),
+            "kind": "observation.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg1,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": _ROOT_NATIVE,
+            "parent_session_id": None,
+            "operation": {
+                "observation": {"state": {"present": True, "value": {"state": "running"}}}
+            },
+        },
+    }
+    res1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+        json=r1_obs,
+    )
+    assert res1.status_code == 202, res1.text
+
+    # Runner 2 relaunches with new runner_id, same journal_id, and new bound origin O2 (cg2).
+    conversation_store.replace_runner_id(root_id, runner2_id, expected_runner_id=runner1_id)
+    conn_id_r2 = _server_connection_id(f"relaunch:{root_id}")
+    attempt_r2 = conversation_store.prepare_acp_report_connection_attempt(
+        root_id, runner2_id, _OWNER, conn_id_r2
+    )
+    conversation_store.admit_acp_report_connection(
+        attempt_r2,
+        SimpleNamespace(
+            runner_id=runner2_id,
+            owner=_OWNER,
+            server_connection_id=conn_id_r2,
+            superseded=False,
+        ),
+    )
+    journal_id = delivery_r1["journal_id"]
+    conversation_store.admit_acp_report_owner(root_id, attempt_r2, 2, journal_id)
+    conversation_store.activate_acp_report_epoch(
+        root_id, attempt_r2, 2, journal_id, "epoch-r1", 1, historical_only=True
+    )
+    conversation_store.activate_acp_report_epoch(root_id, attempt_r2, 2, journal_id, "epoch-r2", 2)
+    token_r2 = "fedcba9876543210fedcba9876543210"
+    conversation_store.register_session_action_origin(
+        root_id, token_r2, {**base_origin, "runner_id": runner2_id, "turn_id": "turn-r2"}
+    )
+    bind2 = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{token_r2}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+        json={"generation": "gen-r2"},
+    )
+    assert bind2.status_code == 200, bind2.text
+    cg2 = bind2.json()["context_generation"]
+    assert cg2 != cg1, "Runner relaunch must produce a distinct context_generation"
+
+    # 1. Unacknowledged non-action-origin tail from established prior epoch E1 (cg1) succeeds.
+    r1_tail = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 2,
+            "connection_admission_id": attempt_r2,
+            "runtime_incarnation": 2,
+            "journal_id": journal_id,
+            "epoch_ordinal": 1,
+            "native_epoch": "epoch-r1",
+            "ingress_sequence": 2,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, "epoch-r1", 2),
+            "kind": "observation.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg1,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": _ROOT_NATIVE,
+            "parent_session_id": None,
+            "operation": {"observation": {"state": {"present": True, "value": {"state": "idle"}}}},
+        },
+    }
+    res_tail = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+        json=r1_tail,
+    )
+    assert res_tail.status_code == 202, res_tail.text
+
+    # 2. New report on resumed session under E2 (ordinal=2, cg2) succeeds and advances observation.
+    r2_obs = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 3,
+            "connection_admission_id": attempt_r2,
+            "runtime_incarnation": 2,
+            "journal_id": journal_id,
+            "epoch_ordinal": 2,
+            "native_epoch": "epoch-r2",
+            "ingress_sequence": 1,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, "epoch-r2", 1),
+            "kind": "observation.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg2,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": _ROOT_NATIVE,
+            "parent_session_id": None,
+            "operation": {
+                "observation": {"state": {"present": True, "value": {"state": "running"}}}
+            },
+        },
+    }
+    res2 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+        json=r2_obs,
+    )
+    assert res2.status_code == 202, res2.text
+    obs_after = conversation_store.get_acp_session_observation(root_id)
+    assert obs_after is not None
+    assert obs_after["state"] == {"present": True, "value": {"state": "running"}}
+
+    # 3. Mismatched context_generation on E2 returns 403 and logs reason without secrets.
+    bad_obs = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 4,
+            "connection_admission_id": attempt_r2,
+            "runtime_incarnation": 2,
+            "journal_id": journal_id,
+            "epoch_ordinal": 2,
+            "native_epoch": "epoch-r2",
+            "ingress_sequence": 2,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, "epoch-r2", 2),
+            "kind": "observation.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": "c" * 64,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": _ROOT_NATIVE,
+            "parent_session_id": None,
+            "operation": {"observation": {"state": {"present": True, "value": {"state": "idle"}}}},
+        },
+    }
+    with caplog.at_level("WARNING", logger="omnigent.acp_extensions"):
+        res_bad = await auth_client.post(
+            f"/v1/sessions/{root_id}/events",
+            headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+            json=bad_obs,
+        )
+    assert res_bad.status_code == 403, res_bad.text
+    warn_msgs = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert any(
+        "unbound_context_generation" in m
+        and root_id in m
+        and "epoch-r2" in m
+        and ("c" * 12) in m
+        and cg2[:12] in m
+        for m in warn_msgs
+    ), warn_msgs
+    assert all(
+        secret_token not in m and token_r2 not in m and runner2_token not in m for m in warn_msgs
+    )
