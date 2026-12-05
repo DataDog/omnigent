@@ -845,6 +845,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Numeric tuning knobs, not secrets.
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
+        "OMNIGENT_ACP_EXTENSION_IDLE_TIMEOUT_S",  # acp-ext: idle-exemption
         # Opaque request-routing headers (dev/test): a JSON header map folded by
         # cli_auth.databricks_request_headers into every client→server connection
         # so a request pins to a specific server instance/replica. Must reach the
