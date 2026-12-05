@@ -507,7 +507,11 @@ def _is_worktree_collision_error(stderr: str) -> bool:
     """Return whether ``git worktree add`` reported a path or branch-in-use collision."""
     return any(
         line.startswith("fatal:")
-        and ("already exists" in line or "is already used by worktree" in line)
+        and (
+            "already exists" in line
+            or "is already used by worktree" in line
+            or "is already checked out at" in line
+        )
         for line in stderr.splitlines()
     )
 
@@ -553,6 +557,36 @@ def _cleanup_owned_worktree(
             raise _git_error("git branch -D failed", branch_result)
 
 
+def _checkout_reached_post_checkout(
+    *,
+    worktree_path: Path,
+    branch_name: str,
+    expected_commit: str | None = None,
+) -> bool:
+    """Return whether a failed checkout finished updating HEAD and the index.
+
+    ``git worktree add --no-checkout`` and early/mid-checkout failures (such as
+    ``index.lock``) leave the worktree without an index matching ``HEAD``.
+    """
+    sym = _run_git(["symbolic-ref", "--quiet", "HEAD"], cwd=str(worktree_path))
+    if sym.returncode != 0 or sym.stdout.strip() != f"refs/heads/{branch_name}":
+        return False
+    if expected_commit is not None:
+        head = _run_git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=str(worktree_path))
+        if head.returncode != 0 or head.stdout.strip() != expected_commit:
+            return False
+    idx = _run_git(["rev-parse", "--git-path", "index"], cwd=str(worktree_path))
+    if idx.returncode != 0 or not idx.stdout.strip():
+        return False
+    idx_path = Path(idx.stdout.strip())
+    if not idx_path.is_absolute():
+        idx_path = worktree_path / idx_path
+    if not idx_path.is_file():
+        return False
+    diff_cached = _run_git(["diff", "--cached", "--quiet", "HEAD"], cwd=str(worktree_path))
+    return diff_cached.returncode == 0
+
+
 def _run_worktree_add_with_hook_fallback(
     *,
     add_args: list[str],
@@ -562,15 +596,18 @@ def _run_worktree_add_with_hook_fallback(
     branch_name: str,
     owns_new_branch: bool,
     existing_branch: bool,
+    allow_hook_fallback: bool,
     work_deadline: float,
     deadline: float,
     budget_s: float,
 ) -> None:
-    """Run ``git worktree add``, retrying once with hooks disabled on a hook failure.
+    """Run ``git worktree add``, retrying once with hooks off only on hook failure.
 
-    Only cleans up and retries when this attempt owns the registered worktree
-    for ``branch_name`` and an executable ``post-checkout`` hook exists. Any
-    rollback cleanup on timeout or terminal failure runs within ``deadline``.
+    When ``allow_hook_fallback`` is ``True`` (i.e. not ``--no-checkout``), only
+    cleans up and retries when this attempt owns the registered worktree for
+    ``branch_name``, checkout populated ``HEAD`` and the index, and an
+    executable ``post-checkout`` hook exists. Rollback cleanup on timeout or
+    terminal failure runs within ``deadline``.
     """
 
     def _rollback_owned_state() -> None:
@@ -597,17 +634,31 @@ def _run_worktree_add_with_hook_fallback(
         return
     if _is_worktree_collision_error(result.stderr):
         raise _git_error("git worktree add failed", result)
-    if time.monotonic() >= work_deadline:
+    if not allow_hook_fallback or time.monotonic() >= work_deadline:
         if existing_branch or owns_new_branch:
             _rollback_owned_state()
         raise _git_error("git worktree add failed", result)
 
-    owned_worktree = (existing_branch or owns_new_branch) and _is_registered_worktree_for_branch(
-        repo_root, worktree_path, branch_name
-    )
+    try:
+        owned_worktree = (
+            existing_branch or owns_new_branch
+        ) and _is_registered_worktree_for_branch(repo_root, worktree_path, branch_name)
+        can_retry = (
+            owned_worktree
+            and _has_post_checkout_hook(repo_root, worktree_path=worktree_path)
+            and _checkout_reached_post_checkout(
+                worktree_path=worktree_path,
+                branch_name=branch_name,
+            )
+        )
+    except (WorktreeError, subprocess.TimeoutExpired, OSError):
+        if existing_branch or owns_new_branch:
+            _rollback_owned_state()
+        raise _git_error("git worktree add failed", result) from None
+
     if not owned_worktree:
         raise _git_error("git worktree add failed", result)
-    if not _has_post_checkout_hook(repo_root, worktree_path=worktree_path):
+    if not can_retry:
         _rollback_owned_state()
         raise _git_error("git worktree add failed", result)
 
@@ -622,7 +673,14 @@ def _run_worktree_add_with_hook_fallback(
     except WorktreeError:
         _rollback_owned_state()
         raise _git_error("git worktree add failed", result) from None
-    if time.monotonic() >= work_deadline:
+
+    try:
+        competitor_claimed = worktree_path.exists() or (
+            owns_new_branch and _local_branch_exists(repo_root, branch_name)
+        )
+    except (WorktreeError, subprocess.TimeoutExpired, OSError):
+        raise _git_error("git worktree add failed", result) from None
+    if competitor_claimed or time.monotonic() >= work_deadline:
         raise _git_error("git worktree add failed", result)
 
     with tempfile.TemporaryDirectory(prefix="omnigent-no-hooks-") as empty_hooks_dir:
@@ -647,38 +705,9 @@ def _run_worktree_add_with_hook_fallback(
         )
         return
 
-    _rollback_owned_state()
+    if not _is_worktree_collision_error(retry.stderr):
+        _rollback_owned_state()
     raise _git_error("git worktree add failed", retry)
-
-
-def _pinned_checkout_reached_post_checkout(
-    *,
-    worktree_path: Path,
-    branch_name: str,
-    validated_commit: str,
-) -> bool:
-    """Return whether a failed pinned checkout finished updating HEAD and the index.
-
-    ``git worktree add --no-checkout`` leaves the worktree without an index
-    file, and early checkout failures (such as ``index.lock``) exit before
-    updating ``HEAD`` and populating the index.
-    """
-    sym = _run_git(["symbolic-ref", "--quiet", "HEAD"], cwd=str(worktree_path))
-    if sym.returncode != 0 or sym.stdout.strip() != f"refs/heads/{branch_name}":
-        return False
-    head = _run_git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=str(worktree_path))
-    if head.returncode != 0 or head.stdout.strip() != validated_commit:
-        return False
-    idx = _run_git(["rev-parse", "--git-path", "index"], cwd=str(worktree_path))
-    if idx.returncode != 0 or not idx.stdout.strip():
-        return False
-    idx_path = Path(idx.stdout.strip())
-    if not idx_path.is_absolute():
-        idx_path = worktree_path / idx_path
-    if not idx_path.is_file():
-        return False
-    diff_cached = _run_git(["diff", "--cached", "--quiet", "HEAD"], cwd=str(worktree_path))
-    return diff_cached.returncode == 0
 
 
 def _run_pinned_checkout_with_hook_fallback(
@@ -700,15 +729,19 @@ def _run_pinned_checkout_with_hook_fallback(
     )
     if checkout.returncode == 0:
         return
-    if (
-        time.monotonic() >= deadline
-        or not _has_post_checkout_hook(repo_root, worktree_path=worktree_path)
-        or not _pinned_checkout_reached_post_checkout(
+    if time.monotonic() >= deadline:
+        raise _git_error("could not check out validated worktree revision", checkout)
+    try:
+        can_retry = _has_post_checkout_hook(
+            repo_root, worktree_path=worktree_path
+        ) and _checkout_reached_post_checkout(
             worktree_path=worktree_path,
             branch_name=branch_name,
-            validated_commit=validated_commit,
+            expected_commit=validated_commit,
         )
-    ):
+    except (WorktreeError, subprocess.TimeoutExpired, OSError):
+        raise _git_error("could not check out validated worktree revision", checkout) from None
+    if not can_retry:
         raise _git_error("could not check out validated worktree revision", checkout)
 
     with tempfile.TemporaryDirectory(prefix="omnigent-no-hooks-") as empty_hooks_dir:
@@ -965,13 +998,14 @@ def _create_worktree(
     worktree_path = _resolve_worktree_path(repo_root, branch_name)
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
 
+    uses_no_checkout = not existing_branch and validated_commit is not None
     if existing_branch:
         # --end-of-options: treat the branch as a rev, never a git flag
         # (argv-only, no shell). No ``-b`` — the branch already exists.
         add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
     else:
         add_args = ["worktree", "add", "-b", branch_name, str(worktree_path)]
-        if validated_commit is not None:
+        if uses_no_checkout:
             # Let Git set up tracking from the requested ref before checking out the pinned commit.
             add_args.insert(2, "--no-checkout")
         if base_branch is not None:
@@ -989,6 +1023,7 @@ def _create_worktree(
         branch_name=branch_name,
         owns_new_branch=owns_new_branch,
         existing_branch=existing_branch,
+        allow_hook_fallback=not uses_no_checkout,
         work_deadline=work_deadline,
         deadline=deadline,
         budget_s=budget_s,

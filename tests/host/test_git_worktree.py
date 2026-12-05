@@ -1436,3 +1436,203 @@ def test_pinned_checkout_transient_index_lock_fails_without_disabling_hooks(
     assert not counter.exists()
     assert _worktree_count(git_repo) == 1
     assert not _branch_exists(git_repo, "feature/locked")
+
+
+@pytest.mark.parametrize("race_window", ["pre-retry", "during-retry"])
+def test_create_worktree_same_branch_retry_collision_preserves_competitor(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    race_window: str,
+) -> None:
+    """A concurrent same-branch/same-path winner before or during retry is never deleted."""
+    hooks_dir = (tmp_path / "failing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "post-checkout rejected" >&2\nexit 1\n',
+    )
+    branch = "feature/retry-race"
+    target_path = git_repo.parent / "myrepo-worktrees" / "feature-retry-race"
+    real_exec = git_worktree_module._exec_git
+    competitor_created = False
+
+    def spawn_competitor() -> None:
+        nonlocal competitor_created
+        if competitor_created:
+            return
+        competitor_created = True
+        empty_hooks = tmp_path / "competitor-no-hooks"
+        empty_hooks.mkdir(exist_ok=True)
+        res = real_exec(
+            [
+                "-c",
+                f"core.hooksPath={empty_hooks}",
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                str(target_path),
+            ],
+            cwd=str(git_repo),
+            timeout=30.0,
+        )
+        assert res.returncode == 0, res.stderr
+        (target_path / "competitor.txt").write_text("keep me")
+
+    def race_exec(
+        argv: list[str], *, cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        if (
+            race_window == "during-retry"
+            and argv[:1] == ["-c"]
+            and len(argv) >= 4
+            and argv[2:4] == ["worktree", "add"]
+        ):
+            spawn_competitor()
+        result = real_exec(argv, cwd=cwd, timeout=timeout)
+        if race_window == "pre-retry" and argv[:2] == ["branch", "-D"]:
+            # Competitor wins right after pre-retry cleanup finishes.
+            spawn_competitor()
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", race_exec)
+
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name=branch)
+
+    assert competitor_created
+    assert target_path.is_dir()
+    assert (target_path / "competitor.txt").read_text() == "keep me"
+    assert _current_branch(target_path) == branch
+    assert _branch_exists(git_repo, branch)
+
+
+def test_create_worktree_probe_timeout_rolls_back_and_preserves_original_error(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A diagnostic probe timeout preserves the original add error and rolls back in reserve."""
+    hooks_dir = (tmp_path / "failing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "post-checkout rejected" >&2\nexit 1\n',
+    )
+    clock = [1000.0]
+    bounds: list[tuple[str, float]] = []
+    windows: list[tuple[str, float, float]] = []
+    calls: list[list[str]] = []
+    real_exec = git_worktree_module._exec_git
+    add_seen = False
+    probe_timed_out = False
+    monkeypatch.setattr(git_worktree_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def timeout_probe(
+        argv: list[str], *, cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal add_seen, probe_timed_out
+        calls.append(list(argv))
+        command = f"worktree {argv[1]}" if argv[0] == "worktree" else argv[0]
+        bounds.append((command, timeout))
+        windows.append((command, clock[0], clock[0] + timeout))
+        if argv[:2] == ["worktree", "add"]:
+            add_seen = True
+        if add_seen and argv[:3] == ["worktree", "list", "--porcelain"] and not probe_timed_out:
+            probe_timed_out = True
+            clock[0] = 1880.0
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return real_exec(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", timeout_probe)
+    expected_wt = git_repo.parent / "myrepo-worktrees" / "feature-probe-timeout"
+    with pytest.raises(WorktreeError, match="post-checkout rejected"):
+        create_worktree(
+            repo_path=str(git_repo),
+            branch_name="feature/probe-timeout",
+            timeout_s=1000.0,
+        )
+
+    assert probe_timed_out
+    assert ("worktree remove", 120.0) in bounds
+    assert max(end for _, _, end in windows) <= 2000.0
+    assert not any(argv[:1] == ["-c"] for argv in calls)
+    assert not expected_wt.exists()
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "feature/probe-timeout")
+
+
+def test_create_worktree_late_non_hook_add_failure_fails_without_disabling_hooks(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late non-hook worktree add failure before index checkout does not retry hooks-off."""
+    hooks_dir = (tmp_path / "passing-hooks").resolve()
+    _install_post_checkout_hook(git_repo, hooks_dir, "#!/bin/sh\nexit 0\n")
+    calls: list[list[str]] = []
+    real_exec = git_worktree_module._exec_git
+
+    def fail_mid_checkout(
+        argv: list[str], *, cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[:2] == ["worktree", "add"]:
+            # Register the worktree and branch without populating the index.
+            setup = real_exec(
+                ["worktree", "add", "--no-checkout", *argv[2:]],
+                cwd=cwd,
+                timeout=timeout,
+            )
+            assert setup.returncode == 0, setup.stderr
+            return subprocess.CompletedProcess(argv, 1, "", "fatal: mid-checkout I/O error")
+        return real_exec(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", fail_mid_checkout)
+    with pytest.raises(WorktreeError, match="mid-checkout I/O error"):
+        create_worktree(repo_path=str(git_repo), branch_name="feature/mid-checkout-fail")
+
+    assert not any(argv[:1] == ["-c"] for argv in calls)
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "feature/mid-checkout-fail")
+
+
+def test_create_worktree_no_checkout_add_failure_skips_hook_fallback(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``git worktree add --no-checkout`` never triggers a hooks-off retry."""
+    sub = git_repo / "packages" / "app"
+    sub.mkdir(parents=True)
+    (sub / "index.txt").write_text("hello")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "add subdir")
+
+    hooks_dir = (tmp_path / "failing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "post-checkout rejected" >&2\nexit 1\n',
+    )
+    calls: list[list[str]] = []
+    real_exec = git_worktree_module._exec_git
+
+    def fail_no_checkout(
+        argv: list[str], *, cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[:3] == ["worktree", "add", "--no-checkout"]:
+            setup = real_exec(argv, cwd=cwd, timeout=timeout)
+            assert setup.returncode == 0, setup.stderr
+            return subprocess.CompletedProcess(argv, 1, "", "fatal: simulated no-checkout failure")
+        return real_exec(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", fail_no_checkout)
+    with pytest.raises(WorktreeError, match="simulated no-checkout failure"):
+        create_worktree(repo_path=str(sub), branch_name="feature/no-checkout-fail")
+
+    assert not any(argv[:1] == ["-c"] for argv in calls)
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "feature/no-checkout-fail")
