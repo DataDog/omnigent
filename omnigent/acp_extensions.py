@@ -388,6 +388,7 @@ def cache_runner_acp_settings(
 
 
 ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
+OPTED_SETTLEMENT_TOKEN_KEY = "optedSettlementToken"
 
 
 class AtomicCreateTx:
@@ -438,7 +439,102 @@ def decode_acp_settings(raw_session_state: str | None) -> dict[str, Any] | None:
     if not isinstance(parsed, dict):
         return None
     raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
-    return dict(raw) if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {k: v for k, v in raw.items() if k != OPTED_SETTLEMENT_TOKEN_KEY}
+    return cleaned or None
+
+
+def read_opted_settlement_token(raw_session_state: str | None) -> str | None:
+    """Return the active opted-settlement write token stamped on ``session_state``."""
+    if not raw_session_state or OPTED_SETTLEMENT_TOKEN_KEY not in raw_session_state:
+        return None
+    try:
+        parsed = json.loads(raw_session_state)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    if not isinstance(raw, dict):
+        return None
+    token = raw.get(OPTED_SETTLEMENT_TOKEN_KEY)
+    return token if isinstance(token, str) and token else None
+
+
+def stamp_opted_settlement_token(raw_session_state: str | None, token: str) -> str:
+    """Stamp *token* inside private ACP settings on ``session_state`` JSON."""
+    parsed: dict[str, Any] = {}
+    if raw_session_state:
+        try:
+            loaded = json.loads(raw_session_state)
+        except json.JSONDecodeError:
+            loaded = None
+        if isinstance(loaded, dict):
+            parsed = dict(loaded)
+    existing = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    settings = dict(existing) if isinstance(existing, dict) else {}
+    settings[OPTED_SETTLEMENT_TOKEN_KEY] = token
+    parsed[ACP_SESSION_SETTINGS_STATE_KEY] = settings
+    return json.dumps(parsed, separators=(",", ":"))
+
+
+def clear_opted_settlement_token(raw_session_state: str | None) -> str | None:
+    """Remove any opted-settlement write token from ``session_state`` JSON."""
+    if not raw_session_state or OPTED_SETTLEMENT_TOKEN_KEY not in raw_session_state:
+        return raw_session_state
+    try:
+        parsed = json.loads(raw_session_state)
+    except json.JSONDecodeError:
+        return raw_session_state
+    if not isinstance(parsed, dict):
+        return raw_session_state
+    raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    if not isinstance(raw, dict) or OPTED_SETTLEMENT_TOKEN_KEY not in raw:
+        return raw_session_state
+    updated_settings = {k: v for k, v in raw.items() if k != OPTED_SETTLEMENT_TOKEN_KEY}
+    updated = dict(parsed)
+    if updated_settings:
+        updated[ACP_SESSION_SETTINGS_STATE_KEY] = updated_settings
+    else:
+        updated.pop(ACP_SESSION_SETTINGS_STATE_KEY, None)
+    return json.dumps(updated, separators=(",", ":")) if updated else None
+
+
+def write_live_status(
+    session: Any,
+    meta_model: Any,
+    workspace_id: int,
+    conversation_id: str,
+    encoded_status: int,
+    *,
+    use_for_update: bool = False,
+) -> None:
+    """Persist ``live_status`` and clear any pending opted-settlement write token."""
+    from sqlalchemy import select, update
+
+    sel = select(meta_model.session_state).where(
+        meta_model.workspace_id == workspace_id,
+        meta_model.id == conversation_id,
+    )
+    if use_for_update:
+        sel = sel.with_for_update()
+    row = session.execute(sel).first()
+    if row is None:
+        return
+    raw_state = row[0]
+    cleared_state = clear_opted_settlement_token(raw_state)
+    values: dict[str, Any] = {"live_status": encoded_status}
+    if cleared_state != raw_state:
+        values["session_state"] = cleared_state
+    session.execute(
+        update(meta_model)
+        .where(
+            meta_model.workspace_id == workspace_id,
+            meta_model.id == conversation_id,
+        )
+        .values(**values)
+    )
 
 
 def encode_acp_state(settings: Mapping[str, Any] | None) -> str | None:

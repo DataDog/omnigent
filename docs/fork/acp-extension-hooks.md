@@ -41,7 +41,7 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 | `omnigent/server/runner_session_init.py` | 10 | 1 | Attach persisted ACP session settings on runner session init/recovery (`session-settings`) |
 | `omnigent/server/schemas.py` | 100 | 16 | `AgentObject` (`agent-object`), create/private attrs (`session-settings`, `midturn-queue`), `AcpSessionObservation` (`observation-schema`), `SessionAcpExtensionEvent` (`sse-event`), `SessionAcpConfigOptionsEvent` (`config-options`), `OutputTextDeltaEvent.acp_meta` (`message-identity`), `SessionMessageItem.acp_meta` + `SessionEventInput.reject_framework_blocks` (`prompt-meta`) |
 | `omnigent/stores/conversation_store/__init__.py` | 20 | 5 | `get_acp_session_settings`, `get_latest_root_acp_session_id`, `merge_acp_config_desired`, and atomic create `acp_session_settings` base hooks (`session-settings`, `config-options`) |
-| `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 20 | Private `session_state` atomic create/isolation + root session lookup (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
+| `omnigent/stores/conversation_store/sqlalchemy_store.py` | 65 | 21 | Private `session_state` atomic create/isolation + root session lookup + settlement-token clear on live status (`session-settings`), `_acp_observation_dict` (`observation-projection`), per-key extension CAS and `extensions_applied` (`relay`) |
 | `omnigent/stores/host_store.py` | 30 | 18 | `Host.acp_extensions` read/write/readiness preserve (`host-report`) |
 
 ## New Modules (No Line Budget)
