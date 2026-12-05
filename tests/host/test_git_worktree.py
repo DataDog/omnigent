@@ -8,6 +8,8 @@ root resolution, or removal ordering fails loud here.
 
 from __future__ import annotations
 
+import logging
+import stat
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -783,9 +785,10 @@ def test_failed_pinned_checkout_rolls_back_without_hiding_original_error(
     def fail_checkout(
         args: list[str], *, cwd: str, **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
-        if args[:2] == ["checkout", "--force"]:
+        sub = args[2:] if args[:1] == ["-c"] and len(args) >= 3 else args
+        if sub[:2] == ["checkout", "--force"]:
             return subprocess.CompletedProcess(args, 1, "", "checkout failed")
-        if rollback_fails and args[:2] == ["worktree", "remove"]:
+        if rollback_fails and sub[:2] == ["worktree", "remove"]:
             return subprocess.CompletedProcess(args, 1, "", "rollback failed")
         return real_run(args, cwd=cwd, **kwargs)
 
@@ -851,14 +854,19 @@ def timed_git(monkeypatch: pytest.MonkeyPatch) -> _TimedGit:
     monkeypatch.setattr(git_worktree_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     def run(argv: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
-        command = f"worktree {argv[1]}" if argv[0] == "worktree" else argv[0]
+        is_hooks_off_retry = argv[:1] == ["-c"] and len(argv) >= 3
+        sub = argv[2:] if is_hooks_off_retry else argv
+        command = f"worktree {sub[1]}" if sub[0] == "worktree" else sub[0]
         hangs = command in timed.time_out or timed.hang_after in {c for c, _ in timed.bounds}
         timed.bounds.append((command, timeout))
         timed.windows.append((command, clock[0], clock[0] + timeout))
         if hangs:
             clock[0] += timeout
             raise subprocess.TimeoutExpired(argv, timeout)
-        clock[0] += timed.elapsed_s.get(command, 0.0)
+        # Charge simulated duration once on the primary attempt so hooks-off
+        # retries of a simulated non-hook failure fail fast within the reserve.
+        if not is_hooks_off_retry:
+            clock[0] += timed.elapsed_s.get(command, 0.0)
         if command in timed.fail:
             return subprocess.CompletedProcess(argv, 1, "", f"{command} failed")
         return real_exec(argv, cwd=cwd, timeout=timeout)
@@ -975,3 +983,227 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
     assert not _branch_exists(git_repo, "feature/rollback")
     # Every git call, rollback included, is killed by the deadline at the latest.
     assert max(end for _, _, end in timed_git.windows) <= deadline
+
+
+def _install_post_checkout_hook(repo: Path, hooks_dir: Path, script: str) -> Path:
+    """Configure ``repo`` to use an executable ``post-checkout`` hook in ``hooks_dir``."""
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook = hooks_dir / "post-checkout"
+    hook.write_text(script)
+    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    _git(repo, "config", "core.hooksPath", str(hooks_dir))
+    return hook
+
+
+def _configured_hooks_path(path: Path) -> str:
+    """Return the effective ``core.hooksPath`` configured in ``path``."""
+    import os
+
+    return subprocess.run(
+        ["git", "config", "--get", "core.hooksPath"],
+        cwd=path,
+        env={**os.environ, **_GIT_ENV},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("mode", ["root", "subdir", "existing_branch"])
+def test_create_worktree_retries_with_hooks_off_when_post_checkout_fails(
+    git_repo: Path,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    """Failing post-checkout hooks fall back once to hooks-off and keep repo hooks intact."""
+    sub = git_repo / "packages" / "app"
+    sub.mkdir(parents=True)
+    (sub / "index.txt").write_text("hello")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "add subdir")
+    if mode == "existing_branch":
+        _git(git_repo, "branch", "feature/existing")
+
+    hooks_dir = (tmp_path / "failing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "post-checkout rejected worktree" >&2\nexit 1\n',
+    )
+
+    target_path = sub if mode == "subdir" else git_repo
+    branch = "feature/existing" if mode == "existing_branch" else f"feature/{mode}"
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.git_worktree"):
+        created = create_worktree(
+            repo_path=str(target_path),
+            branch_name=branch,
+            existing_branch=mode == "existing_branch",
+        )
+
+    wt_path = Path(created.worktree_path)
+    assert wt_path.is_dir()
+    assert _current_branch(wt_path) == branch
+    assert (Path(created.workspace) / ("index.txt" if mode == "subdir" else "README.md")).is_file()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "hooks disabled" in message and "post-checkout rejected worktree" in message
+        for message in warnings
+    ), warnings
+    # Repo hooks config stays untouched for normal pre-commit / pre-push / checkout use.
+    assert _configured_hooks_path(git_repo) == str(hooks_dir)
+    assert _configured_hooks_path(wt_path) == str(hooks_dir)
+
+
+@pytest.mark.parametrize("mode", ["root", "subdir", "existing_branch"])
+def test_create_worktree_runs_passing_post_checkout_hook_once_without_retry(
+    git_repo: Path,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    """Passing post-checkout hooks run normally on the first attempt with no retry."""
+    sub = git_repo / "packages" / "app"
+    sub.mkdir(parents=True)
+    (sub / "index.txt").write_text("hello")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "add subdir")
+    if mode == "existing_branch":
+        _git(git_repo, "branch", "feature/pass-existing")
+
+    counter = tmp_path / "hook-runs.log"
+    hooks_dir = (tmp_path / "passing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        f'#!/bin/sh\necho ran >> "{counter}"\nexit 0\n',
+    )
+
+    target_path = sub if mode == "subdir" else git_repo
+    branch = "feature/pass-existing" if mode == "existing_branch" else f"feature/pass-{mode}"
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.git_worktree"):
+        created = create_worktree(
+            repo_path=str(target_path),
+            branch_name=branch,
+            existing_branch=mode == "existing_branch",
+        )
+
+    assert _current_branch(Path(created.worktree_path)) == branch
+    assert counter.read_text().splitlines() == ["ran"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_create_worktree_non_hook_early_failures_never_retry_or_delete_branch(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-existing branch and invalid base_branch fail cleanly with no hooks-off retry."""
+    _git(git_repo, "checkout", "-q", "-b", "feature/preexisting")
+    (git_repo / "keep.txt").write_text("keep")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "preexisting commit")
+    preexisting_sha = _rev_parse(git_repo, "refs/heads/feature/preexisting")
+    _git(git_repo, "checkout", "-q", "main")
+
+    hooks_dir = (tmp_path / "failing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "hook fail" >&2\nexit 1\n',
+    )
+
+    calls: list[list[str]] = []
+    real_exec = git_worktree_module._exec_git
+
+    def spy_exec(args: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        return real_exec(args, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", spy_exec)
+
+    # 1. Existing branch rejected in create mode.
+    with pytest.raises(WorktreeError, match="already exists"):
+        create_worktree(repo_path=str(git_repo), branch_name="feature/preexisting")
+    assert _branch_exists(git_repo, "feature/preexisting")
+    assert _rev_parse(git_repo, "refs/heads/feature/preexisting") == preexisting_sha
+
+    # 2. Invalid base_branch rejected.
+    with pytest.raises(WorktreeError, match="base branch does not exist"):
+        create_worktree(
+            repo_path=str(git_repo),
+            branch_name="feature/bad-base",
+            base_branch="refs/heads/does-not-exist",
+        )
+    assert not _branch_exists(git_repo, "feature/bad-base")
+
+    # 3. Race where the branch appears after pre-check: worktree add fails early
+    # without creating worktree_path, so the branch is never deleted and no retry runs.
+    def create_branch_midflight(*args: Any, **kwargs: Any) -> None:
+        _git(git_repo, "branch", "feature/raced", preexisting_sha)
+
+    monkeypatch.setattr(git_worktree_module, "_ensure_base_resolvable", create_branch_midflight)
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(
+            repo_path=str(git_repo),
+            branch_name="feature/raced",
+            base_branch="main",
+        )
+    assert _branch_exists(git_repo, "feature/raced")
+    assert _rev_parse(git_repo, "refs/heads/feature/raced") == preexisting_sha
+    assert not any(argv[:1] == ["-c"] for argv in calls)
+
+
+@pytest.mark.parametrize("existing_branch", [False, True])
+def test_create_worktree_failure_persisting_with_hooks_off_cleans_up(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_branch: bool,
+) -> None:
+    """A failure that persists on the hooks-off retry cleans up partial state cleanly."""
+    branch = "feature/broken-existing" if existing_branch else "feature/broken-new"
+    existing_sha: str | None = None
+    if existing_branch:
+        _git(git_repo, "branch", branch)
+        existing_sha = _rev_parse(git_repo, f"refs/heads/{branch}")
+
+    hooks_dir = (tmp_path / "failing-hooks").resolve()
+    _install_post_checkout_hook(
+        git_repo,
+        hooks_dir,
+        '#!/bin/sh\necho "post-checkout failed" >&2\nexit 1\n',
+    )
+
+    real_exec = git_worktree_module._exec_git
+    retry_attempts = 0
+
+    def fail_retry(
+        args: list[str], *, cwd: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal retry_attempts
+        result = real_exec(args, cwd=cwd, timeout=timeout)
+        if args[:1] == ["-c"] and len(args) >= 4 and args[2:4] == ["worktree", "add"]:
+            retry_attempts += 1
+            # Simulate a non-hook failure after worktree/branch creation on the retry.
+            return subprocess.CompletedProcess(args, 1, result.stdout, "retry checkout failed")
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", fail_retry)
+
+    expected_wt = git_repo.parent / "myrepo-worktrees" / branch.replace("/", "-")
+    with pytest.raises(WorktreeError, match="retry checkout failed"):
+        create_worktree(
+            repo_path=str(git_repo),
+            branch_name=branch,
+            existing_branch=existing_branch,
+        )
+
+    assert retry_attempts == 1
+    assert not expected_wt.exists()
+    assert _worktree_count(git_repo) == 1
+    if existing_branch:
+        assert _branch_exists(git_repo, branch)
+        assert _rev_parse(git_repo, f"refs/heads/{branch}") == existing_sha
+    else:
+        assert not _branch_exists(git_repo, branch)
