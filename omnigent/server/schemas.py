@@ -1027,7 +1027,7 @@ class ChildSessionSummary(BaseModel):
     current_task_status: str | None = None
     busy: bool = False
     labels: dict[str, str] = Field(default_factory=dict)
-    last_task_error: dict[str, str] | None = None
+    last_task_error: dict[str, Any] | None = None
     last_message_preview: str | None = None
     pending_elicitations_count: int = 0
     routed_model: str | None = None
@@ -2740,7 +2740,7 @@ class SessionResponse(BaseModel):
     token_usage: ModelUsage | None = None
     usage_included: bool = True
     native_usage_baseline: NativeUsageBaseline | None = None
-    last_task_error: dict[str, str] | None = None
+    last_task_error: dict[str, Any] | None = None
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)

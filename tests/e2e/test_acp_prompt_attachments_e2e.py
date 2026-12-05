@@ -501,12 +501,13 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
                         "data": {
                             "role": "user",
                             "content": [
+                                {"type": "input_text", "text": "COLD-REJECT-SENTINEL"},
                                 {
                                     "type": "input_image",
                                     "image_url": (
                                         f"data:image/png;base64,{base64.b64encode(png_bytes).decode()}"
                                     ),
-                                }
+                                },
                             ],
                         },
                     },
@@ -539,6 +540,19 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
             assert (snap_text.get("last_task_error") or {}).get("code") == (
                 ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
             )
+            assert (snap_text.get("last_task_error") or {}).get("undelivered") is True
+            cold_item_id = cold_resp.json()["item_id"]
+            cold_items = client.get(f"/v1/sessions/{text_sid}/items").json()["data"]
+            cold_user_item = next(i for i in cold_items if i["id"] == cold_item_id)
+            assert cold_user_item["status"] == "failed"
+            cold_error_items = [
+                i
+                for i in cold_items
+                if i["type"] == "error"
+                and i.get("code") == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+            ]
+            assert cold_error_items
+            assert cold_error_items[-1].get("undelivered") is True
             assert snap_text["acp_session_observation"]["prompt_capabilities"] == {
                 "image": False,
                 "embeddedContext": False,
@@ -600,7 +614,16 @@ def test_acp_files_images_passthrough_e2e(tmp_path: Path) -> None:
                     interval_s=0.1,
                 )
             _wait_session_idle(client, text_sid)
-            assert len(_read_prompts(text_probe)) == 1
+            recovery_prompts = _read_prompts(text_probe)
+            assert len(recovery_prompts) == 1
+            recovery_prompt_text = " ".join(
+                block.get("text", "")
+                for block in recovery_prompts[0]["prompt"]
+                if block.get("type") == "text"
+            )
+            assert "still alive" in recovery_prompt_text
+            assert "COLD-REJECT-SENTINEL" not in recovery_prompt_text
+            assert "Conversation so far" not in recovery_prompt_text
             text_consumed = [
                 ev for ev in text_sse_events if ev.get("type") == "session.input.consumed"
             ]

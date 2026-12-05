@@ -229,6 +229,31 @@ def _parse_data_uri_payload(
     return _normalize_mime(fallback_mime), normalized_b64, decoded
 
 
+def _extract_acp_mime_type(
+    mapping: Mapping[str, Any],
+    *,
+    label: str,
+    allow_empty: bool = True,
+) -> str | None:
+    camel = mapping.get("mimeType")
+    snake = mapping.get("mime_type")
+    for key, val in (("mimeType", camel), ("mime_type", snake)):
+        if val is None:
+            continue
+        if not isinstance(val, str) or (not allow_empty and not val.strip()):
+            qualifier = "a string" if allow_empty else "a non-empty string"
+            raise AcpPromptBlockError(
+                ErrorCode.INVALID_INPUT,
+                f"{label}.{key} must be {qualifier}.",
+            )
+    if camel is not None and snake is not None and camel != snake:
+        raise AcpPromptBlockError(
+            ErrorCode.INVALID_INPUT,
+            f"{label} cannot specify conflicting 'mimeType' and 'mime_type'.",
+        )
+    return camel if camel is not None else snake
+
+
 def _validate_resource_link_block(block: Mapping[str, Any]) -> dict[str, Any]:
     uri = block.get("uri")
     name = block.get("name")
@@ -247,7 +272,10 @@ def _validate_resource_link_block(block: Mapping[str, Any]) -> dict[str, Any]:
         "uri": uri,
         "name": name,
     }
-    for key in ("mimeType", "title", "description"):
+    mime_type = _extract_acp_mime_type(block, label="resource_link")
+    if mime_type is not None:
+        out["mimeType"] = mime_type
+    for key in ("title", "description"):
         val = block.get(key)
         if val is not None:
             if not isinstance(val, str):
@@ -308,13 +336,8 @@ def _validate_embedded_resource_block(
             "resource.resource must provide exactly one of 'text' or 'blob'.",
         )
     res_out: dict[str, Any] = {"uri": uri}
-    mime = raw_res.get("mimeType")
+    mime = _extract_acp_mime_type(raw_res, label="resource.resource", allow_empty=False)
     if mime is not None:
-        if not isinstance(mime, str) or not mime.strip():
-            raise AcpPromptBlockError(
-                ErrorCode.INVALID_INPUT,
-                "resource.resource.mimeType must be a non-empty string.",
-            )
         res_out["mimeType"] = mime
     if has_text:
         text = raw_res["text"]

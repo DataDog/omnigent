@@ -853,3 +853,342 @@ async def test_copy_from_opted_acp_parent_rolls_back_on_cancel_before_reading_ga
     assert png_id not in artifact_store.get_keys
     assert file_store.get(notes_id, session_id=opted_parent.id) is not None
     assert file_store.get(png_id, session_id=opted_parent.id) is not None
+
+
+def test_undelivered_failure_history_cleanup_and_store_mark_failed(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    from omnigent.entities import ErrorData, MessageData, NewConversationItem
+    from omnigent.runner.app_support import (
+        drop_undelivered_history_message,
+        stamp_failed_persisted_item_id,
+    )
+    from omnigent.runner.session_history import build_session_history
+
+    _client, conv_store, _file_store, _artifact_store, opted_id, _plain_id = acp_upload_env
+
+    history: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "id": "item_ok",
+            "content": [{"type": "input_text", "text": "ok"}],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "id": "item_bad",
+            "content": [{"type": "input_text", "text": "bad"}],
+        },
+    ]
+    # Delivered failures leave history intact; undelivered failures pop the matching user item.
+    assert not drop_undelivered_history_message(
+        {"code": "other"}, history, {"persisted_item_id": "item_bad"}
+    )
+    assert len(history) == 2
+    assert drop_undelivered_history_message(
+        {"code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, "undelivered": True},
+        history,
+        {"persisted_item_id": "item_bad"},
+    )
+    assert [item["id"] for item in history] == ["item_ok"]
+
+    # A supplied persisted_item_id that is missing MUST NOT fall back to content matching
+    # and drop an earlier delivered user message that happens to share identical text.
+    assert not drop_undelivered_history_message(
+        {"code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, "undelivered": True},
+        history,
+        {
+            "persisted_item_id": "item_missing",
+            "content": [{"type": "input_text", "text": "ok"}],
+        },
+    )
+    assert [item["id"] for item in history] == ["item_ok"]
+
+    # When no persisted_item_id is supplied, trailing content match still drops the item.
+    history_no_id: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "retry me"}],
+        }
+    ]
+    assert drop_undelivered_history_message(
+        {"code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED, "undelivered": True},
+        history_no_id,
+        {"content": [{"type": "input_text", "text": "retry me"}]},
+    )
+    assert history_no_id == []
+
+    # Ordinary failed responses (undelivered absent or False) are returned byte-for-byte untouched.
+    raw_ordinary = (
+        b'event: response.failed\ndata: {"type":"response.failed","error":{"code":"boom"}}\n\n'
+    )
+    ordinary_absent: dict[str, Any] = {"type": "response.failed", "error": {"code": "boom"}}
+    assert (
+        stamp_failed_persisted_item_id(
+            ordinary_absent, {"persisted_item_id": "item_bad"}, raw_ordinary
+        )
+        == raw_ordinary
+    )
+    assert "persisted_item_id" not in ordinary_absent
+
+    raw_false = b"raw-false-frame"
+    ordinary_false: dict[str, Any] = {
+        "type": "response.failed",
+        "response": {"error": {"code": "boom", "undelivered": False}},
+    }
+    assert (
+        stamp_failed_persisted_item_id(
+            ordinary_false, {"persisted_item_id": "item_bad"}, raw_false
+        )
+        == raw_false
+    )
+    assert "persisted_item_id" not in ordinary_false
+
+    # Undelivered failures (top-level or nested under response.error) stamp persisted_item_id.
+    failed_ev: dict[str, Any] = {"type": "response.failed", "error": {"undelivered": True}}
+    encoded = stamp_failed_persisted_item_id(failed_ev, {"persisted_item_id": "item_bad"}, b"raw")
+    assert failed_ev["persisted_item_id"] == "item_bad"
+    assert b"item_bad" in encoded
+
+    nested_failed_ev: dict[str, Any] = {
+        "type": "response.failed",
+        "response": {"error": {"code": "err", "undelivered": True}},
+    }
+    nested_encoded = stamp_failed_persisted_item_id(
+        nested_failed_ev, {"persisted_item_id": "item_nested"}, b"raw"
+    )
+    assert nested_failed_ev["persisted_item_id"] == "item_nested"
+    assert b"item_nested" in nested_encoded
+
+    # Session history rebuild skips user messages marked status="failed".
+    async def _noop_persist(_cid: str, _items: list[dict[str, Any]]) -> None:
+        return None
+
+    sh = build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id={},
+        _persist_cancellation_items=_noop_persist,
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=httpx.AsyncClient(),
+    )
+    rebuilt = sh.convert_raw_items_to_input(
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "id": "u1",
+                "status": "failed",
+                "content": [{"type": "input_text", "text": "skip"}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "id": "u2",
+                "status": "completed",
+                "content": [{"type": "input_text", "text": "keep"}],
+            },
+        ]
+    )
+    assert [item["id"] for item in rebuilt] == ["u2"]
+
+    # Store mark_item_failed marks user messages failed and refuses assistant/error items.
+    persisted = conv_store.append(
+        opted_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_test",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "u"}]),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_test",
+                data=MessageData(
+                    role="assistant",
+                    agent="assistant",
+                    content=[{"type": "output_text", "text": "a"}],
+                ),
+            ),
+            NewConversationItem(
+                type="error",
+                response_id="resp_test",
+                data=ErrorData(source="execution", code="err", message="boom"),
+            ),
+        ],
+    )
+    user_item, assistant_item, error_item = persisted
+    assert conv_store.mark_item_failed(opted_id, user_item.id) is True
+    assert conv_store.get_item(opted_id, user_item.id).status == "failed"
+    assert conv_store.mark_item_failed(opted_id, assistant_item.id) is False
+    assert conv_store.mark_item_failed(opted_id, error_item.id) is False
+
+
+@pytest.mark.asyncio
+async def test_undelivered_flag_persisted_in_last_task_error_and_error_item(
+    acp_upload_env: tuple[Any, ...],
+) -> None:
+    from omnigent.entities import ErrorData
+    from omnigent.server.routes._sessions.helpers import (
+        _error_item_from_sse,
+        _last_task_error_from_labels,
+        _persist_session_status_error_labels,
+    )
+    from omnigent.server.schemas import ErrorDetail
+
+    _client, conv_store, _file_store, _artifact_store, opted_id, _plain_id = acp_upload_env
+
+    await _persist_session_status_error_labels(
+        opted_id,
+        ErrorDetail(
+            code=ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED,
+            message="not supported",
+            undelivered=True,
+        ),
+        conv_store,
+    )
+    conv = conv_store.get_conversation(opted_id)
+    assert conv is not None
+    projected = _last_task_error_from_labels(conv.labels)
+    assert projected is not None
+    assert projected["code"] == ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED
+    assert projected["undelivered"] is True
+
+    # Clearing error labels clears undelivered as well.
+    await _persist_session_status_error_labels(opted_id, None, conv_store)
+    conv_cleared = conv_store.get_conversation(opted_id)
+    assert conv_cleared is not None
+    assert _last_task_error_from_labels(conv_cleared.labels) is None
+
+    # Error item built from response.failed preserves undelivered=True.
+    err_item = _error_item_from_sse(
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_1",
+                "error": {
+                    "code": ErrorCode.ACP_PROMPT_CAPABILITY_UNSUPPORTED,
+                    "message": "not supported",
+                    "undelivered": True,
+                },
+            },
+        },
+    )
+    assert err_item is not None
+    assert isinstance(err_item.data, ErrorData)
+    assert err_item.data.undelivered is True
+
+
+@pytest.mark.asyncio
+async def test_config_only_acp_session_retains_legacy_content_resolution(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Config-only ACP sessions (no extensions) must not take the opted attachment path."""
+    import json as _json
+
+    from omnigent.server.acp_session_settings import is_opted_acp_session
+    from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
+    from omnigent.server.schemas import SessionEventInput
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(db_uri, artifact_store=artifact_store)
+    file_store = SqlAlchemyFileStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    agent_store.create(
+        agent_id=_AGENT_ID,
+        name="acp-test-agent",
+        bundle_location=f"{_AGENT_ID}/bundle",
+    )
+
+    config_only_conv = conv_store.create_conversation(
+        title="config-only acp session",
+        agent_id=_AGENT_ID,
+        acp_session_settings=AcpSessionSettings(config_desired={"mode": "safe"}).to_dict(),
+    )
+    opted_conv = conv_store.create_conversation(
+        title="opted acp session",
+        agent_id=_AGENT_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/attach@1",)).to_dict(),
+    )
+
+    assert await is_opted_acp_session(conv_store, config_only_conv.id) is False
+    assert await is_opted_acp_session(conv_store, opted_conv.id) is True
+
+    app = FastAPI()
+    app.include_router(
+        create_sessions_router(
+            conversation_store=conv_store,
+            agent_store=agent_store,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        ),
+        prefix="/v1",
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        cfg_up = await client.post(
+            f"/v1/sessions/{config_only_conv.id}/resources/files",
+            files={"file": ("settings.yaml", b"mode: safe\n", "text/yaml")},
+        )
+        assert cfg_up.status_code == 201, cfg_up.text
+        cfg_file_id = cfg_up.json()["id"]
+
+        opt_up = await client.post(
+            f"/v1/sessions/{opted_conv.id}/resources/files",
+            files={"file": ("settings.yaml", b"mode: safe\n", "text/yaml")},
+        )
+        assert opt_up.status_code == 201, opt_up.text
+        opt_file_id = opt_up.json()["id"]
+
+    forwarded_payloads: dict[str, dict[str, Any]] = {}
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        forwarded_payloads[request.url.path] = _json.loads(request.content.decode())
+        return httpx.Response(202, json={"status": "accepted"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler),
+        base_url="http://runner",
+    ) as runner_client:
+        await _forward_event_to_runner(
+            config_only_conv.id,
+            config_only_conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": cfg_file_id}],
+                },
+            ),
+            conv_store,
+            runner_client,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        )
+        await _forward_event_to_runner(
+            opted_conv.id,
+            opted_conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": opt_file_id}],
+                },
+            ),
+            conv_store,
+            runner_client,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        )
+
+    cfg_forwarded = forwarded_payloads[f"/v1/sessions/{config_only_conv.id}/events"]["content"][0]
+    assert ACP_SOURCE_FILE_ID_KEY not in cfg_forwarded
+    assert cfg_forwarded["file_data"].startswith("data:text/plain;base64,")
+
+    opt_forwarded = forwarded_payloads[f"/v1/sessions/{opted_conv.id}/events"]["content"][0]
+    assert opt_forwarded[ACP_SOURCE_FILE_ID_KEY] == opt_file_id
+    assert opt_forwarded["file_data"].startswith("data:text/yaml;base64,")

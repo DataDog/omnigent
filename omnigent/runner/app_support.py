@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -176,6 +177,7 @@ async def _resolve_forwarded_message_content(
     session_id: str,
     server_client: httpx.AsyncClient,
     preserve_acp_metadata: bool = False,
+    acp_context: tuple[Mapping[str, Any], Any] | None = None,
 ) -> list[_JsonObject]:
     """Resolve server-uploaded ``file_id`` blocks inside the runner.
 
@@ -187,6 +189,15 @@ async def _resolve_forwarded_message_content(
     """
     if not any(isinstance(block, dict) and has_unresolved_file_id(block) for block in content):
         return content
+
+    if not preserve_acp_metadata and acp_context is not None:
+        import omnigent.acp_extensions as _acp
+
+        message_body, acp_cfg = acp_context
+        preserve_acp_metadata = bool(
+            message_body.get("_omnigent_acp_extensions")
+            or _acp.is_opted_runner_session(acp_cfg, session_id)
+        )
 
     resolved: list[_JsonObject] = []
     changed = False
@@ -209,3 +220,70 @@ async def _resolve_forwarded_message_content(
             changed = True
 
     return resolved if changed else content
+
+
+def drop_undelivered_history_message(
+    error: Mapping[str, object] | None,
+    history: list[_JsonObject] | None,
+    body: Mapping[str, Any] | None,
+) -> bool:
+    """Remove an undelivered user message from runner history so later turns do not replay it."""
+    if not error or error.get("undelivered") is not True or not history or body is None:
+        return False
+    persisted_item_id = body.get("persisted_item_id")
+    if isinstance(persisted_item_id, str) and persisted_item_id:
+        for index in range(len(history) - 1, -1, -1):
+            item = history[index]
+            if (
+                item.get("type") == "message"
+                and item.get("role") == "user"
+                and item.get("id") == persisted_item_id
+            ):
+                history.pop(index)
+                return True
+        return False
+    last = history[-1]
+    if (
+        last.get("type") == "message"
+        and last.get("role") == "user"
+        and last.get("content") == body.get("content", [])
+    ):
+        history.pop()
+        return True
+    return False
+
+
+def finalize_failed_turn(
+    conv_id: str,
+    error: Mapping[str, object],
+    normalize: Callable[[Mapping[str, object]], dict[str, str]],
+    histories: Mapping[str, list[_JsonObject]],
+    bodies: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Drop undelivered user input from history and preserve ``undelivered`` on the error."""
+    drop_undelivered_history_message(error, histories.get(conv_id), bodies.get(conv_id))
+    result: dict[str, Any] = dict(normalize(error))
+    if error.get("undelivered") is True:
+        result["undelivered"] = True
+    return result
+
+
+def stamp_failed_persisted_item_id(
+    event: dict[str, Any],
+    body: Mapping[str, Any] | None,
+    raw_sse_bytes: bytes,
+) -> bytes:
+    """Attach the persisted user item id to undelivered failed responses."""
+    if body is None or event.get("type") != "response.failed" or "persisted_item_id" in event:
+        return raw_sse_bytes
+    raw_response = event.get("response")
+    raw_error = raw_response.get("error") if isinstance(raw_response, dict) else None
+    if not isinstance(raw_error, dict):
+        raw_error = event.get("error")
+    if not (isinstance(raw_error, dict) and raw_error.get("undelivered") is True):
+        return raw_sse_bytes
+    persisted_item_id = body.get("persisted_item_id")
+    if not isinstance(persisted_item_id, str) or not persisted_item_id:
+        return raw_sse_bytes
+    event["persisted_item_id"] = persisted_item_id
+    return f"event: response.failed\ndata: {json.dumps(event)}\n\n".encode()

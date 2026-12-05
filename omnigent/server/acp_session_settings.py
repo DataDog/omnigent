@@ -662,6 +662,9 @@ async def is_opted_acp_session(
     return bool(settings is not None and settings.is_opted)
 
 
+is_opted = is_opted_acp_session
+
+
 def resolve_opted_acp_upload_content_type(
     declared_type: str | None,
     filename: str,

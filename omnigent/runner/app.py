@@ -78,6 +78,7 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.runner import app_support as _app_support
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -6101,7 +6102,9 @@ def create_runner_app(
             elif (hold := _sign_in_holds.get(conv_id)) is not None:
                 # The resend failed, so no resend is in flight any more.
                 hold.resent = False
-            normalized_error = _normalize_turn_error(error)
+            normalized_error = _app_support.finalize_failed_turn(
+                conv_id, error, _normalize_turn_error, _session_histories, _turn_message_bodies
+            )
             if not _suppress_status:
                 _publish_turn_status(
                     conv_id,
@@ -9713,6 +9716,9 @@ def create_runner_app(
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
+                            raw_sse_bytes = _app_support.stamp_failed_persisted_item_id(
+                                event, _turn_message_bodies.get(conv_id) or body, raw_sse_bytes
+                            )
                             if not _defer_publish and event.get("type") != "response.created":
                                 _publish_event(conv_id, event)
                             if dispatch is not None and event.get(_RUNNER_DISPATCHED_FIELD):
@@ -10082,10 +10088,7 @@ def create_runner_app(
                         _raw_content,
                         session_id=conversation_id,
                         server_client=server_client,
-                        preserve_acp_metadata=bool(
-                            message_body.get("_omnigent_acp_extensions")
-                            or _acp.is_opted_runner_session(_acp_cfg, conversation_id)
-                        ),
+                        acp_context=(message_body, _acp_cfg),
                     )
 
                 if conversation_id in _active_turns:

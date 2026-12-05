@@ -564,6 +564,10 @@ class ConversationStore(ABC):
         """Compare-and-set delivery state; None discards a canceled, unsent input."""
         raise NotImplementedError
 
+    def mark_item_failed(self, conversation_id: str, item_id: str) -> bool:  # noqa: ARG002
+        """Mark a persisted user message failed when its turn never reached the agent."""
+        return False
+
     def list_host_conversation_ids(
         self,
         host_id: str,  # noqa: ARG002
