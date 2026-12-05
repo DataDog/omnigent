@@ -278,7 +278,7 @@ class TestResolveHostLaunch:
 
 class TestHostAbsentError:
     def test_sharded_live_host_is_wrong_replica(self) -> None:
-        """On a sharded deployment a live-but-absent host re-addresses (400)."""
+        """On a sharded deployment a live-but-absent host re-addresses (503)."""
         host = _FakeHost(host_id="host_1", status="online", updated_at=now_epoch())
         err = host_absent_error(host, sharded=True)
         assert err.code == ErrorCode.WRONG_REPLICA

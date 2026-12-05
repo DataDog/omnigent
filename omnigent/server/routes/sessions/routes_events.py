@@ -166,6 +166,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_user as _require_user,
 )
+from omnigent.server.routes._errors import WRONG_REPLICA_RESPONSE
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
     _ACP_SUBAGENT_DESCRIPTION_LABEL_KEY,
@@ -5276,6 +5277,7 @@ def register_events_routes(
                     },
                 },
             },
+            **WRONG_REPLICA_RESPONSE,
         },
     )
     async def stream_session(
@@ -5309,7 +5311,8 @@ def register_events_routes(
             idle *flip* mid-view arrives as a reconnect carrying the
             new value — there is no separate update endpoint.
         :returns: An SSE :class:`StreamingResponse`.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 404 if no session exists; 503 (``wrong_replica``)
+            if the session's bound runner is live on another replica.
         """
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(

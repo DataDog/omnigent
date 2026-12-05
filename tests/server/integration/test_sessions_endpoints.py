@@ -5097,9 +5097,9 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
         json={"terminal": "zsh", "session_key": "shell-1"},
     )
 
-    assert agent_response.status_code == 400
+    assert agent_response.status_code == 503
     assert agent_response.json()["error"]["code"] == "wrong_replica"
-    assert terminal_response.status_code == 400
+    assert terminal_response.status_code == 503
     assert terminal_response.json()["error"]["code"] == "wrong_replica"
 
     custom_agent = await create_test_agent(
@@ -14348,8 +14348,8 @@ async def test_runner_re_tunnelled_to_sibling_returns_wrong_replica(
             "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
         },
     )
-    # WRONG_REPLICA → HTTP 400; the turn is NOT recorded as failed.
-    assert resp.status_code == 400, resp.text
+    # WRONG_REPLICA → HTTP 503; the turn is NOT recorded as failed.
+    assert resp.status_code == 503, resp.text
     assert "wrong_replica" in resp.text
 
     items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]

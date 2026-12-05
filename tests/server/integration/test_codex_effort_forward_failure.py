@@ -587,7 +587,7 @@ async def test_refusal_after_the_runner_re_tunnelled_keeps_the_new_replicas_sele
         resume.set()
     response = await asyncio.wait_for(pending, timeout=5.0)
 
-    assert response.status_code == 400, response.text
+    assert response.status_code == 503, response.text
     assert "wrong_replica" in response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None

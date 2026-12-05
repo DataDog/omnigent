@@ -485,7 +485,7 @@ async def test_live_mcp_status_maps_each_runner_answer(
     # A runner on another replica keeps its routing error so the client re-addresses.
     answers.append(OmnigentError("Session is on another replica.", code=ErrorCode.WRONG_REPLICA))
     misrouted = await client.get(url)
-    assert misrouted.status_code == 400, misrouted.text
+    assert misrouted.status_code == 503, misrouted.text
     assert misrouted.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
 
 
@@ -565,7 +565,7 @@ async def test_live_mcp_reconnect_maps_each_runner_answer(
         (httpx.ReadTimeout("slow"), 503, "did not answer in time"),
         (httpx.ConnectError("refused"), 503, "Could not reach"),
         (ConnectionError("host tunnel closed"), 503, "Could not reach"),
-        (OmnigentError("on another replica", code=ErrorCode.WRONG_REPLICA), 400, "replica"),
+        (OmnigentError("on another replica", code=ErrorCode.WRONG_REPLICA), 503, "replica"),
     ]
     for answer, status_code, message in cases:
         answers.append(answer)
