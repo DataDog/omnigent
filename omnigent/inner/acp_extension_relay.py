@@ -100,6 +100,8 @@ class ExtensionRelay:
         self._namespaces: tuple[str, ...] = tuple(grant.namespace for grant in grants)
         self._max_seq: dict[str, int] = {}
         self._keys_by_namespace: dict[str, set[str]] = {}
+        self._stale_count = 0
+        self._invalid_params_count = 0
 
     def _matched_namespace(self, method: object) -> str | None:
         if not isinstance(method, str) or not method.startswith("_"):
@@ -119,9 +121,15 @@ class ExtensionRelay:
         return self._matched_namespace(msg.get("method")) is not None
 
     def reset_epoch(self) -> None:
-        """Clear per-epoch seq watermarks and namespace key sets."""
+        """Clear per-epoch seq watermarks, namespace key sets, and relay stats."""
         self._max_seq.clear()
         self._keys_by_namespace.clear()
+        self._stale_count = 0
+        self._invalid_params_count = 0
+
+    async def _reply_invalid_params(self, req_id: Any, message: str, reason: str) -> None:
+        self._invalid_params_count += 1
+        await self._port.reply_error(req_id, -32602, message, {"reason": reason})
 
     async def handle(self, msg: Mapping[str, Any]) -> None:
         """Validate, CAS-check, durably append, and reply inline to one extension request."""
@@ -134,49 +142,40 @@ class ExtensionRelay:
 
         params = msg.get("params")
         if not isinstance(params, dict):
-            await self._port.reply_error(
-                req_id,
-                -32602,
-                "Extension request params must be an object",
-                {"reason": "bad_envelope"},
+            await self._reply_invalid_params(
+                req_id, "Extension request params must be an object", "bad_envelope"
             )
             return
 
         session_id = params.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
-            await self._port.reply_error(
+            await self._reply_invalid_params(
                 req_id,
-                -32602,
                 "Extension request sessionId must be a non-empty string",
-                {"reason": "bad_session"},
+                "bad_session",
             )
             return
         if self._port.root_session_id is not None and session_id != self._port.root_session_id:
-            await self._port.reply_error(
+            await self._reply_invalid_params(
                 req_id,
-                -32602,
                 "Extension request sessionId does not match the root ACP session",
-                {"reason": "bad_session"},
+                "bad_session",
             )
             return
 
         seq = params.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or not (1 <= seq <= MAX_SEQ):
-            await self._port.reply_error(
+            await self._reply_invalid_params(
                 req_id,
-                -32602,
                 "Extension request seq must be an integer in [1, 2^53 - 1]",
-                {"reason": "bad_envelope"},
+                "bad_envelope",
             )
             return
 
         state = params.get("state")
         if not isinstance(state, dict):
-            await self._port.reply_error(
-                req_id,
-                -32602,
-                "Extension request state must be an object",
-                {"reason": "bad_envelope"},
+            await self._reply_invalid_params(
+                req_id, "Extension request state must be an object", "bad_envelope"
             )
             return
 
@@ -184,11 +183,10 @@ class ExtensionRelay:
         if "slot" in params:
             raw_slot = params["slot"]
             if not isinstance(raw_slot, str) or not SLOT_RE.fullmatch(raw_slot):
-                await self._port.reply_error(
+                await self._reply_invalid_params(
                     req_id,
-                    -32602,
                     "Extension request slot must match ^[A-Za-z0-9._-]{1,64}$",
-                    {"reason": "bad_envelope"},
+                    "bad_envelope",
                 )
                 return
             slot = raw_slot
@@ -202,20 +200,16 @@ class ExtensionRelay:
                 allow_nan=False,
             ).encode("utf-8")
         except (TypeError, ValueError):
-            await self._port.reply_error(
-                req_id,
-                -32602,
-                "Extension request params are not valid JSON",
-                {"reason": "bad_envelope"},
+            await self._reply_invalid_params(
+                req_id, "Extension request params are not valid JSON", "bad_envelope"
             )
             return
 
         if len(encoded) > MAX_PARAMS_BYTES:
-            await self._port.reply_error(
+            await self._reply_invalid_params(
                 req_id,
-                -32602,
                 f"Extension request params exceed {MAX_PARAMS_BYTES} bytes",
-                {"reason": "too_large"},
+                "too_large",
             )
             return
 
@@ -226,11 +220,10 @@ class ExtensionRelay:
             and ns_keys is not None
             and len(ns_keys) >= MAX_KEYS_PER_NAMESPACE
         ):
-            await self._port.reply_error(
+            await self._reply_invalid_params(
                 req_id,
-                -32602,
                 f"Extension namespace {namespace!r} reached max {MAX_KEYS_PER_NAMESPACE} keys",
-                {"reason": "too_many_keys"},
+                "too_many_keys",
             )
             return
 
@@ -249,6 +242,7 @@ class ExtensionRelay:
 
         current_max = self._max_seq.get(key)
         if current_max is not None and seq <= current_max:
+            self._stale_count += 1
             await self._port.send_raw(
                 {"jsonrpc": "2.0", "id": req_id, "result": {"persistedSeq": current_max}}
             )
@@ -260,9 +254,16 @@ class ExtensionRelay:
             SessionReportJournalError,
         )
 
+        observation: dict[str, Any] = {"extensions": {key: {"seq": seq, "value": state}}}
+        if self._stale_count > 0 or self._invalid_params_count > 0:
+            observation["extension_relay_stats"] = {
+                "stale": self._stale_count,
+                "invalid_params": self._invalid_params_count,
+            }
+
         try:
             await self._port.append_root_observation(
-                {"extensions": {key: {"seq": seq, "value": state}}},
+                observation,
                 latch_on_failure=False,
             )
         except SessionReportJournalBusy:

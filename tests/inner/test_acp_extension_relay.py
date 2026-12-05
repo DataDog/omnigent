@@ -144,7 +144,8 @@ async def test_relay_stale_duplicate_second_key_and_slot_matrix() -> None:
     )
     assert len(port.appends) == 2
     assert port.appends[1] == {
-        "extensions": {f"{_NS}/artifact#plan": {"seq": 1, "value": {"body": "md"}}}
+        "extensions": {f"{_NS}/artifact#plan": {"seq": 1, "value": {"body": "md"}}},
+        "extension_relay_stats": {"stale": 2, "invalid_params": 0},
     }
     assert port.sent[-1] == {"jsonrpc": "2.0", "id": 4, "result": {"persistedSeq": 1}}
 
