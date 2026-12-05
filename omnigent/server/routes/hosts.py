@@ -84,6 +84,7 @@ from omnigent.server.host_registry import (
     HostRegistry,
     update_harness_accounts,
 )
+from omnigent.server.routes import _host_worktree
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -1151,9 +1152,7 @@ def create_hosts_router(
         set_current_session_id(body.session_id)
         add_audit_attrs(session_id=body.session_id, host_id=host_id)
         if body.git is not None:
-            from omnigent.server.routes._host_worktree import validate_runner_git_options
-
-            validate_runner_git_options(body.git, conn)
+            _host_worktree.validate_runner_git_options(body.git, conn)
 
         # W6: validate the requested workspace against the agent's
         # os_env.cwd sandbox boundary BEFORE binding — the same check
@@ -1178,7 +1177,10 @@ def create_hosts_router(
                     workspace=body.workspace,
                     spec_cwd=spec_cwd,
                     host_name_for_errors=target.host.name,
+                    creation_env=body.git.creation_env if body.git is not None else None,
                 )
+            except _host_worktree.WorktreeHostUnavailableError as exc:
+                raise HTTPException(status_code=409, detail=exc.message) from exc
             except WorkspaceValidationError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
         else:

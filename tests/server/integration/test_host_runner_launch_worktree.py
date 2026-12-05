@@ -915,3 +915,49 @@ async def test_launch_runner_threads_creation_env_and_gates_on_capability(
         assert "synthetic-redaction-marker" not in resp_422.text
     assert old_cap.stats == []
     assert old_cap.create == []
+
+
+async def test_launch_runner_rejects_creation_env_when_host_downgrades_during_spec_load(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a host downgrades during workspace spec resolution, launch_runner sends zero stats."""
+    from omnigent.server.routes import _workspace_validation
+
+    register_host(capabilities=HOST_CAPABILITIES)
+    session_id = await _bare_session(client, "runner-downgrade-race-agent")
+    older_caps = [c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
+    old_cap_box: list[_HostCapture] = []
+    validate_workspace_called = False
+    original_resolve = hosts_routes._resolve_agent_spec_cwd
+    original_validate_workspace = _workspace_validation.validate_workspace
+
+    async def _swap_during_spec_resolve(*args: object, **kwargs: object) -> str | None:
+        result = await original_resolve(*args, **kwargs)  # type: ignore[arg-type]
+        if not old_cap_box:
+            old_cap_box.append(register_host(capabilities=older_caps))
+        return result
+
+    async def _track_validate_workspace(*args: object, **kwargs: object) -> str:
+        nonlocal validate_workspace_called
+        validate_workspace_called = True
+        return await original_validate_workspace(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hosts_routes, "_resolve_agent_spec_cwd", _swap_during_spec_resolve)
+    monkeypatch.setattr(_workspace_validation, "validate_workspace", _track_validate_workspace)
+
+    resp = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners",
+        json={
+            "session_id": session_id,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/runner-downgrade", "creation_env": {"HUSKY": "0"}},
+        },
+    )
+    assert resp.status_code == 409, resp.text
+    assert CAP_WORKTREE_CREATION_ENV in resp.json()["detail"]
+    assert validate_workspace_called
+    assert len(old_cap_box) == 1
+    assert old_cap_box[0].stats == []
+    assert old_cap_box[0].create == []

@@ -1044,16 +1044,29 @@ async def test_create_session_rejects_creation_env_when_host_downgrades_during_s
 
     from omnigent.host.frames import CAP_WORKTREE_CREATION_ENV
     from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.routes import _host_worktree, _workspace_validation
 
     register_worktree_host(capabilities=HOST_CAPABILITIES)
     agent = await create_test_agent(client, name="wt-downgrade-race-agent")
     older_caps = [c for c in HOST_CAPABILITIES if c != CAP_WORKTREE_CREATION_ENV]
     old_cap_box: list[_HostCapture] = []
+    precheck_done = False
+    validate_workspace_called = False
     loop = asyncio.get_running_loop()
+    original_precheck = _host_worktree.validate_worktree_request_for_host
     original_load = AgentCache.load
+    original_validate_workspace = _workspace_validation.validate_workspace
 
-    def _swap_to_older_host_during_load(self: AgentCache, *args: Any, **kwargs: Any) -> Any:
-        if not old_cap_box:
+    def _track_precheck(*args: Any, **kwargs: Any) -> Any:
+        nonlocal precheck_done
+        result = original_precheck(*args, **kwargs)
+        precheck_done = True
+        return result
+
+    def _swap_to_older_host_during_workspace_load(
+        self: AgentCache, *args: Any, **kwargs: Any
+    ) -> Any:
+        if precheck_done and not old_cap_box:
             swapped = threading.Event()
 
             def _register_older() -> None:
@@ -1064,7 +1077,14 @@ async def test_create_session_rejects_creation_env_when_host_downgrades_during_s
             assert swapped.wait(timeout=5.0)
         return original_load(self, *args, **kwargs)
 
-    monkeypatch.setattr(AgentCache, "load", _swap_to_older_host_during_load)
+    async def _track_validate_workspace(*args: Any, **kwargs: Any) -> str:
+        nonlocal validate_workspace_called
+        validate_workspace_called = True
+        return await original_validate_workspace(*args, **kwargs)
+
+    monkeypatch.setattr(_host_worktree, "validate_worktree_request_for_host", _track_precheck)
+    monkeypatch.setattr(AgentCache, "load", _swap_to_older_host_during_workspace_load)
+    monkeypatch.setattr(_workspace_validation, "validate_workspace", _track_validate_workspace)
 
     resp = await client.post(
         "/v1/sessions",
@@ -1078,6 +1098,8 @@ async def test_create_session_rejects_creation_env_when_host_downgrades_during_s
     assert resp.status_code == 409, resp.text
     assert resp.json()["error"]["code"] == "conflict"
     assert CAP_WORKTREE_CREATION_ENV in resp.json()["error"]["message"]
+    assert precheck_done
+    assert validate_workspace_called
     assert len(old_cap_box) == 1
     assert old_cap_box[0].stats == []
     assert old_cap_box[0].create == []
