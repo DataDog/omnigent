@@ -1308,7 +1308,9 @@ def register_core_routes(
             # JSONResponse cannot serialize — every model_validator 422
             # on this route 500'd as internal_error. The human-readable
             # message survives in each entry's `msg`.
-            raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
+            from omnigent.server.routes._host_worktree import redacted_validation_errors
+
+            raise HTTPException(status_code=422, detail=redacted_validation_errors(exc)) from exc
 
         orchestration_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
         source = None
@@ -1792,6 +1794,7 @@ def register_core_routes(
                 spec_cwd=getattr(os_env, "cwd", None) if os_env is not None else None,
                 host_store=getattr(request.app.state, "host_store", None),
                 host_registry=getattr(request.app.state, "host_registry", None),
+                git=parsed_metadata.git,
             )
             parsed_metadata = parsed_metadata.model_copy(update={"workspace": canonical_workspace})
 
@@ -1845,12 +1848,10 @@ def register_core_routes(
         created_worktree_path: str | None = None
         if git_options is not None:
             if git_options.existing_worktree:
-                from omnigent.host.git_worktree import WorktreeError, validate_worktree_options
+                from omnigent.host.git_worktree import WorktreeError, validate_branch_name
 
                 try:
-                    validate_worktree_options(
-                        git_options.branch_name, True, git_options.creation_env
-                    )
+                    validate_branch_name(git_options.branch_name)
                 except WorktreeError as exc:
                     raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
                 git_branch = git_options.branch_name

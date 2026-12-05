@@ -13,9 +13,12 @@ import asyncio
 import hashlib
 import logging
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any
+
+from pydantic import ValidationError
 
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
@@ -44,6 +47,153 @@ _WORKTREE_CREATE_TIMEOUT_S: float = WORKTREE_CREATE_BUDGET_S + _WORKTREE_TIMEOUT
 
 
 WORKTREE_ROOT_LABEL_KEY = "omnigent.git.worktree_root_sha256"
+_REDACTED_CREATION_ENV = "[redacted]"
+
+
+def _redact_creation_env_value(value: Any) -> Any:
+    """Recursively redact any creation_env field inside validation inputs."""
+    if isinstance(value, Mapping):
+        return {
+            key: _REDACTED_CREATION_ENV
+            if key == "creation_env"
+            else _redact_creation_env_value(val)
+            for key, val in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_creation_env_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_creation_env_value(item) for item in value)
+    if isinstance(value, str) and '"creation_env"' in value:
+        return _REDACTED_CREATION_ENV
+    return value
+
+
+def _contains_creation_env(value: Any) -> bool:
+    """Return True when value recursively contains a creation_env entry."""
+    if isinstance(value, Mapping):
+        return "creation_env" in value or any(_contains_creation_env(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_creation_env(item) for item in value)
+    return isinstance(value, str) and '"creation_env"' in value
+
+
+def redact_creation_env_in_validation_errors(
+    errors: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return validation error dicts with creation_env inputs redacted."""
+    redacted: list[dict[str, Any]] = []
+    for err in errors:
+        item = dict(err)
+        loc = item.get("loc", ())
+        loc_has_env = isinstance(loc, (list, tuple)) and "creation_env" in loc
+        if "input" in item:
+            item["input"] = (
+                _REDACTED_CREATION_ENV
+                if loc_has_env
+                else _redact_creation_env_value(item["input"])
+            )
+        if "ctx" in item:
+            item["ctx"] = _redact_creation_env_value(item["ctx"])
+        redacted.append(item)
+    return redacted
+
+
+def redacted_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    """Return JSON-safe Pydantic validation errors with creation_env redacted."""
+    return redact_creation_env_in_validation_errors(exc.errors(include_context=False))
+
+
+def redacted_request_validation_response(_request: Any, exc: Any) -> Any:
+    """Return FastAPI's 422 JSONResponse with creation_env values redacted."""
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": jsonable_encoder(redact_creation_env_in_validation_errors(exc.errors()))
+        },
+    )
+
+
+def format_redacted_validation_error(exc: Exception) -> str:
+    """Format a validation error string without echoing creation_env values."""
+    if isinstance(exc, ValidationError):
+        raw_errors = exc.errors(include_context=False)
+        mentions_env = any(
+            (isinstance(e.get("loc", ()), (list, tuple)) and "creation_env" in e.get("loc", ()))
+            or _contains_creation_env(e.get("input"))
+            for e in raw_errors
+        )
+        if mentions_env:
+            parts = []
+            for err in raw_errors:
+                loc = ".".join(str(part) for part in err.get("loc", ()))
+                msg = str(err.get("msg", "invalid value"))
+                parts.append(f"{loc}: {msg}" if loc else msg)
+            return "; ".join(parts)
+    return str(exc)
+
+
+def require_worktree_creation_env_support(
+    host_conn: HostConnection,
+    creation_env: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    """Validate creation_env and verify the host advertises capability support."""
+    try:
+        normalized_env = validate_creation_env(creation_env)
+    except WorktreeError as exc:
+        raise WorktreeProxyError(exc.message) from exc
+    if normalized_env and CAP_WORKTREE_CREATION_ENV not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError(
+            f"host '{host_conn.host_id}' does not support worktree creation_env "
+            f"(missing capability '{CAP_WORKTREE_CREATION_ENV}'); upgrade the host daemon"
+        )
+    return normalized_env
+
+
+def validate_worktree_request_for_host(
+    *,
+    host_registry: HostRegistry | None,
+    host_id: str,
+    git: Any,
+) -> None:
+    """Validate git worktree options and host capability before host.stat."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.host.git_worktree import validate_worktree_options
+
+    try:
+        normalized_env = validate_worktree_options(
+            git.branch_name, git.existing_worktree, git.creation_env
+        )
+    except WorktreeError as exc:
+        raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+    if not git.existing_worktree and normalized_env and host_registry is not None:
+        host_conn = host_registry.get(host_id)
+        if host_conn is not None:
+            try:
+                require_worktree_creation_env_support(host_conn, normalized_env)
+            except WorktreeHostUnavailableError as exc:
+                raise OmnigentError(exc.message, code=ErrorCode.CONFLICT) from exc
+
+
+def validate_runner_git_options(git: Any, host_conn: HostConnection) -> None:
+    """Validate runner-launch git options and capability before host.stat."""
+    from fastapi import HTTPException
+
+    from omnigent.host.git_worktree import validate_worktree_options
+
+    try:
+        normalized_env = validate_worktree_options(
+            git.branch_name, git.existing_worktree, git.creation_env
+        )
+    except WorktreeError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    if not git.existing_worktree and normalized_env:
+        try:
+            require_worktree_creation_env_support(host_conn, normalized_env)
+        except WorktreeHostUnavailableError as exc:
+            raise HTTPException(status_code=409, detail=exc.message) from exc
 
 
 def worktree_root_fingerprint(path: str) -> str:
@@ -229,15 +379,7 @@ async def create_worktree_on_host(
     :raises WorktreeProxyError: If ``creation_env`` is invalid or the host
         reports a worktree failure.
     """
-    try:
-        normalized_env = validate_creation_env(creation_env)
-    except WorktreeError as exc:
-        raise WorktreeProxyError(exc.message) from exc
-    if normalized_env and CAP_WORKTREE_CREATION_ENV not in host_conn.hello.capabilities:
-        raise WorktreeHostUnavailableError(
-            f"host '{host_conn.host_id}' does not support worktree creation_env "
-            f"(missing capability '{CAP_WORKTREE_CREATION_ENV}'); upgrade the host daemon"
-        )
+    normalized_env = require_worktree_creation_env_support(host_conn, creation_env)
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(
         HostCreateWorktreeFrame(

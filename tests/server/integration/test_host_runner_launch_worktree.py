@@ -114,6 +114,7 @@ class _HostCapture:
         list proves the rollback path fired).
     """
 
+    stats: list[HostStatFrame] = field(default_factory=list)
     create: list[HostCreateWorktreeFrame] = field(default_factory=list)
     launch: list[HostLaunchRunnerFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
@@ -209,6 +210,7 @@ async def register_host(
                     return
                 frame = decode_host_frame(frame_text.data)
                 if isinstance(frame, HostStatFrame):
+                    cap.stats.append(frame)
                     fut = conn.pending_stats.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(
@@ -846,6 +848,7 @@ async def test_launch_runner_threads_creation_env_and_gates_on_capability(
     )
     assert old_resp.status_code == 409, old_resp.text
     assert CAP_WORKTREE_CREATION_ENV in old_resp.json()["detail"]
+    assert old_cap.stats == []
     assert old_cap.create == []
 
     # Disallowed creation_env and bind-mode creation_env return 400 without echoing values.
@@ -880,4 +883,35 @@ async def test_launch_runner_threads_creation_env_and_gates_on_capability(
         )
         assert bad_resp.status_code == 400, bad_resp.text
         assert secret not in bad_resp.text
+    assert old_cap.stats == []
+    assert old_cap.create == []
+
+    # FastAPI 422 schema errors also redact creation_env values (nested, list, contradictory).
+    for malformed_git in (
+        {
+            "branch_name": "feature/bad-dict",
+            "creation_env": {"HUSKY": {"nested": "synthetic-redaction-marker"}},
+        },
+        {
+            "branch_name": "feature/bad-list",
+            "creation_env": {"HUSKY": ["synthetic-redaction-marker"]},
+        },
+        {
+            "branch_name": "feature/bad-combo",
+            "existing_worktree": True,
+            "base_branch": "main",
+            "creation_env": {"AWS_SECRET_ACCESS_KEY": "synthetic-redaction-marker"},
+        },
+    ):
+        resp_422 = await client.post(
+            f"/v1/hosts/{_HOST_ID}/runners",
+            json={
+                "session_id": session_id_old,
+                "workspace": _SOURCE_REPO,
+                "git": malformed_git,
+            },
+        )
+        assert resp_422.status_code == 422, resp_422.text
+        assert "synthetic-redaction-marker" not in resp_422.text
+    assert old_cap.stats == []
     assert old_cap.create == []

@@ -12890,6 +12890,7 @@ async def _create_session_from_existing_agent(
             agent=agent,
             agent_cache=agent_cache,
             request=request,
+            git=body.git,
         )
 
     from omnigent.server.routes._session_harness_readiness import (
@@ -12951,10 +12952,10 @@ async def _create_session_from_existing_agent(
             # record its branch so the sidebar shows it and the opt-in delete
             # flow can offer to remove it. Validate the name (the host never
             # runs git for this path, so the server is the only gate).
-            from omnigent.host.git_worktree import WorktreeError, validate_worktree_options
+            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
 
             try:
-                validate_worktree_options(body.git.branch_name, True, body.git.creation_env)
+                validate_branch_name(body.git.branch_name)
             except WorktreeError as exc:
                 raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
             git_branch = body.git.branch_name

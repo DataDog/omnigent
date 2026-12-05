@@ -63,6 +63,7 @@ class _HostCapture:
         list proves the create-rollback path fired).
     """
 
+    stats: list[HostStatFrame] = field(default_factory=list)
     create: list[HostCreateWorktreeFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
     launches: list[HostLaunchRunnerFrame] = field(default_factory=list)
@@ -126,6 +127,7 @@ async def register_worktree_host(
                     return
                 frame = decode_host_frame(frame_text.data)
                 if isinstance(frame, HostStatFrame):
+                    cap.stats.append(frame)
                     fut = conn.pending_stats.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(
@@ -900,9 +902,35 @@ async def test_create_session_rejects_creation_env_on_host_without_capability(
     body = response.json()
     assert body["error"]["code"] == "conflict"
     assert CAP_WORKTREE_CREATION_ENV in body["error"]["message"]
+    assert cap.stats == []
     assert cap.create == []
     after_ids = {conv.id for conv in store.list_conversations(agent_id=agent["id"]).data}
     assert after_ids == before_ids
+
+    # Multipart create also fails with 409 before sending host.stat or create_worktree.
+    multipart_resp = await client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {
+                    "host_id": _HOST_ID,
+                    "workspace": _SOURCE_REPO,
+                    "git": {"branch_name": "feature/husky-mp", "creation_env": {"HUSKY": "0"}},
+                }
+            )
+        },
+        files={
+            "bundle": (
+                "agent.tar.gz",
+                build_agent_bundle("wt-old-host-mp-worker"),
+                "application/gzip",
+            )
+        },
+    )
+    assert multipart_resp.status_code == 409, multipart_resp.text
+    assert multipart_resp.json()["error"]["code"] == "conflict"
+    assert cap.stats == []
+    assert cap.create == []
 
     # Empty creation_env={} is treated as unset and still succeeds on older hosts.
     empty_resp = await client.post(
@@ -917,3 +945,194 @@ async def test_create_session_rejects_creation_env_on_host_without_capability(
     assert empty_resp.status_code == 201, empty_resp.text
     assert len(cap.create) == 1
     assert cap.create[0].creation_env is None
+
+
+@pytest.mark.parametrize(
+    "bad_git",
+    [
+        {
+            "branch_name": "feature/bad-dict",
+            "creation_env": {"HUSKY": {"nested": "synthetic-redaction-marker"}},
+        },
+        {
+            "branch_name": "feature/bad-list",
+            "creation_env": {"HUSKY": ["synthetic-redaction-marker"]},
+        },
+        {
+            "branch_name": "feature/bad-combo",
+            "existing_worktree": True,
+            "base_branch": "main",
+            "creation_env": {"AWS_SECRET_ACCESS_KEY": "synthetic-redaction-marker"},
+        },
+    ],
+    ids=["nested-dict", "list-value", "contradictory-existing-worktree-base-branch"],
+)
+async def test_create_session_redacts_creation_env_in_schema_validation_errors(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    bad_git: dict[str, Any],
+) -> None:
+    """Schema validation errors never echo creation_env values on JSON (422) or multipart (400)."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-redact-agent")
+
+    json_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": bad_git,
+        },
+    )
+    assert json_resp.status_code == 422, json_resp.text
+    assert "synthetic-redaction-marker" not in json_resp.text
+
+    multipart_resp = await client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {"host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": bad_git}
+            )
+        },
+        files={
+            "bundle": (
+                "agent.tar.gz",
+                build_agent_bundle("wt-redact-mp-worker"),
+                "application/gzip",
+            )
+        },
+    )
+    assert multipart_resp.status_code == 400, multipart_resp.text
+    assert multipart_resp.json()["error"]["code"] == "invalid_input"
+    assert "synthetic-redaction-marker" not in multipart_resp.text
+    assert cap.stats == []
+    assert cap.create == []
+
+
+async def test_create_session_real_host_handler_with_failing_post_checkout_hook(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Any,
+) -> None:
+    """Full server -> tunnel frame -> HostProcess._handle_create_worktree -> real git hook."""
+    import os
+    import stat
+    import subprocess
+    from pathlib import Path
+
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.frames import encode_host_frame
+    from omnigent.host.identity import HostIdentity
+
+    repo = Path(tmp_path) / "real-repo"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True)
+    (repo / "README.md").write_text("hello\n")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True)
+
+    hooks_dir = Path(tmp_path) / "hooks"
+    hooks_dir.mkdir()
+    hook = hooks_dir / "post-checkout"
+    hook.write_text(
+        '#!/bin/sh\nif [ "$HUSKY" != "0" ]; then echo "hook blocked" >&2; exit 1; fi\n'
+    )
+    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    subprocess.run(
+        ["git", "config", "core.hooksPath", str(hooks_dir)],
+        cwd=repo,
+        env=git_env,
+        check=True,
+    )
+
+    real_host = HostProcess(
+        identity=HostIdentity(host_id=_HOST_ID, name="real-wt-host"),
+        server_url="http://localhost:8000",
+    )
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "real-wt-host", RESERVED_USER_LOCAL)
+    conn = app.state.host_registry.register(
+        host_id=_HOST_ID,
+        ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
+        hello=HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="real-wt-host",
+            capabilities=HOST_CAPABILITIES,
+        ),
+        owner=RESERVED_USER_LOCAL,
+    )
+
+    async def _real_drain() -> None:
+        while True:
+            frame_text = await conn.outbound_queue.get()
+            if frame_text is None:
+                return
+            frame = decode_host_frame(frame_text.data)
+            if isinstance(frame, HostStatFrame):
+                fut = conn.pending_stats.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        {
+                            "status": "ok",
+                            "exists": True,
+                            "type": "directory",
+                            "canonical_path": str(Path(frame.path).resolve()),
+                            "error": None,
+                        }
+                    )
+            elif isinstance(frame, HostCreateWorktreeFrame):
+                res_frame = await real_host._handle_create_worktree(frame)
+                wire_payload = json.loads(encode_host_frame(res_frame))
+                fut = conn.pending_create_worktrees.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(wire_payload)
+
+    drain_task = asyncio.create_task(_real_drain())
+    try:
+        agent = await create_test_agent(client, name="wt-real-handler-agent")
+
+        # Without creation_env: failing post-checkout hook aborts worktree creation.
+        fail_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "host_id": _HOST_ID,
+                "workspace": str(repo),
+                "git": {"branch_name": "feature/real-hook-fail"},
+            },
+        )
+        assert fail_resp.status_code == 400, fail_resp.text
+        assert fail_resp.json()["error"]["code"] == "invalid_input"
+        assert "hook blocked" in fail_resp.json()["error"]["message"]
+
+        # With creation_env={"HUSKY": "0"}: hook sees HUSKY=0 and worktree succeeds.
+        ok_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "host_id": _HOST_ID,
+                "workspace": str(repo),
+                "git": {
+                    "branch_name": "feature/real-hook-ok",
+                    "creation_env": {"HUSKY": "0"},
+                },
+            },
+        )
+        assert ok_resp.status_code == 201, ok_resp.text
+        created_ws = Path(ok_resp.json()["workspace"])
+        assert created_ws.is_dir()
+        assert (created_ws / "README.md").read_text() == "hello\n"
+    finally:
+        await conn.outbound_queue.put(None)
+        with contextlib.suppress(asyncio.CancelledError):
+            await drain_task
+        app.state.host_registry.deregister(_HOST_ID, conn=conn)

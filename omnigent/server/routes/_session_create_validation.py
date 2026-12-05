@@ -343,6 +343,7 @@ async def validate_existing_host_workspace(
     agent_cache: AgentCache | None,
     host_store: Any | None,
     host_registry: Any | None,
+    git: Any | None = None,
 ) -> str:
     """Validate a connected-host workspace against the agent's os_env boundary."""
     workspace = _require_absolute_host_workspace(workspace)
@@ -366,6 +367,14 @@ async def validate_existing_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    if git is not None:
+        from omnigent.server.routes._host_worktree import validate_worktree_request_for_host
+
+        validate_worktree_request_for_host(
+            host_registry=host_registry,
+            host_id=host_id,
+            git=git,
+        )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block
     # (headless agents). Headless agents have no filesystem access at all but
@@ -405,6 +414,7 @@ async def validate_uploaded_bundle_host_workspace(
     spec_cwd: str | None,
     host_store: Any | None,
     host_registry: Any | None,
+    git: Any | None = None,
 ) -> str:
     """
     Validate a connected-host workspace for a bundle-upload create.
@@ -442,6 +452,14 @@ async def validate_uploaded_bundle_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    if git is not None:
+        from omnigent.server.routes._host_worktree import validate_worktree_request_for_host
+
+        validate_worktree_request_for_host(
+            host_registry=host_registry,
+            host_id=host_id,
+            git=git,
+        )
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,
         host_id=host_id,
