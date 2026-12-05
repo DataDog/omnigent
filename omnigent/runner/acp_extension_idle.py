@@ -89,11 +89,14 @@ class AcpExtensionIdleLeaseManager:
         # turn or relay on a still-live harness can re-arm after cap expiry.
         self._negotiated: set[str] = set()
         self._lease_active: set[str] = set()
+        self._active_lease_seq: dict[str, int] = {}
+        self._next_op_seq: int = 0
         self._last_activity: dict[str, float] = {}
         self._activity_seq: dict[str, int] = {}
         self._timer_tasks: dict[str, asyncio.Task[None]] = {}
         self._rearm_tasks: dict[str, asyncio.Task[bool]] = {}
         self._release_tasks: set[asyncio.Task[None]] = set()
+        self._closed: bool = False
         self._lock = asyncio.Lock()
 
     @property
@@ -107,14 +110,24 @@ class AcpExtensionIdleLeaseManager:
             return False
         return self._is_lease_live(session_id)
 
+    def _bump_op_seq(self) -> int:
+        self._next_op_seq += 1
+        return self._next_op_seq
+
     async def on_negotiated(self, session_id: str) -> bool:
         """Acquire or refresh the ``acp-extension-relay`` lease after negotiation."""
-        if self._timeout_s <= 0 or self._process_manager is None:
+        if self._closed or self._timeout_s <= 0 or self._process_manager is None:
             return False
+        op_seq = self._bump_op_seq()
         async with self._lock:
+            if self._closed:
+                return False
             self._negotiated.add(session_id)
             self._bump_activity(session_id)
-            return await self._arm_locked(session_id)
+            armed = await self._arm_locked(session_id)
+            if armed:
+                self._active_lease_seq[session_id] = op_seq
+            return armed
 
     def note_activity(self, session_id: str) -> None:
         """Refresh the idle-cap deadline on turn or extension-relay activity.
@@ -124,7 +137,7 @@ class AcpExtensionIdleLeaseManager:
         immediately by the conditional clear predicate. If the cap previously
         expired while the negotiated session stayed live, schedules re-arming.
         """
-        if session_id not in self._negotiated:
+        if self._closed or session_id not in self._negotiated:
             return
         self._bump_activity(session_id)
         if session_id not in self._lease_active:
@@ -137,7 +150,7 @@ class AcpExtensionIdleLeaseManager:
         elif event == "relay":
             # Bump synchronously before awaiting _lock so an in-flight expiry
             # clear sees this activity inside process_manager._registry_lock.
-            if session_id not in self._negotiated:
+            if self._closed or session_id not in self._negotiated:
                 return
             self._bump_activity(session_id)
             if session_id not in self._lease_active:
@@ -147,42 +160,33 @@ class AcpExtensionIdleLeaseManager:
 
     async def release(self, session_id: str, *, refresh_last_used: bool = False) -> None:
         """Release the ``acp-extension-relay`` lease and forget the negotiated session."""
-        await self._lock.acquire()
-        if (
-            session_id not in self._lease_active
-            and session_id not in self._negotiated
-            and session_id not in self._timer_tasks
-            and session_id not in self._rearm_tasks
-        ):
-            self._last_activity.pop(session_id, None)
-            self._activity_seq.pop(session_id, None)
-            self._lock.release()
-            return
-        # Hand lock ownership to a shielded task so caller cancellation while waiting
-        # on process_manager._registry_lock still completes the clear before any later
-        # on_negotiated() or release() acquires self._lock.
-        try:
-            task = asyncio.create_task(
-                self._release_while_holding_lock(
-                    session_id,
-                    refresh_last_used=refresh_last_used,
-                ),
-                name=f"acp-extension-idle-release:{session_id}",
-            )
-        except BaseException:
-            self._lock.release()
-            raise
+        release_seq = self._bump_op_seq()
+        # Spawn and shield immediately so caller cancellation while queued on self._lock
+        # or process_manager._registry_lock still completes the clear without cross-task
+        # lock ownership handoff.
+        task = asyncio.create_task(
+            self._do_release(
+                session_id,
+                refresh_last_used=refresh_last_used,
+                release_seq=release_seq,
+            ),
+            name=f"acp-extension-idle-release:{session_id}",
+        )
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
         await asyncio.shield(task)
 
-    async def _release_while_holding_lock(
+    async def _do_release(
         self,
         session_id: str,
         *,
         refresh_last_used: bool,
+        release_seq: int,
     ) -> None:
-        try:
+        async with self._lock:
+            if self._active_lease_seq.get(session_id, 0) > release_seq:
+                # A newer on_negotiated() already acquired the lease after this release().
+                return
             had_lease = session_id in self._lease_active
             self._negotiated.discard(session_id)
             self._last_activity.pop(session_id, None)
@@ -200,17 +204,18 @@ class AcpExtensionIdleLeaseManager:
             # Only clear _lease_active once process_manager finishes clearing so
             # is_holding() stays aligned with has_active_background_activity().
             self._lease_active.discard(session_id)
-        finally:
-            self._lock.release()
+            self._active_lease_seq.pop(session_id, None)
 
     async def shutdown(self) -> None:
         """Cancel all active cap and re-arm tasks during runner shutdown."""
+        self._closed = True
         async with self._lock:
             tasks = [*self._timer_tasks.values(), *self._rearm_tasks.values()]
             self._timer_tasks.clear()
             self._rearm_tasks.clear()
             self._negotiated.clear()
             self._lease_active.clear()
+            self._active_lease_seq.clear()
             self._last_activity.clear()
             self._activity_seq.clear()
             release_tasks = list(self._release_tasks)
@@ -247,10 +252,10 @@ class AcpExtensionIdleLeaseManager:
         task.add_done_callback(_cleanup)
 
     async def _rearm_if_live(self, session_id: str) -> bool:
-        if self._timeout_s <= 0 or self._process_manager is None:
+        if self._closed or self._timeout_s <= 0 or self._process_manager is None:
             return False
         async with self._lock:
-            if session_id not in self._negotiated:
+            if self._closed or session_id not in self._negotiated:
                 return False
             if session_id in self._lease_active and self._is_lease_live(session_id):
                 self._ensure_watchdog_locked(session_id)
@@ -258,13 +263,17 @@ class AcpExtensionIdleLeaseManager:
             return await self._arm_locked(session_id)
 
     async def _arm_locked(self, session_id: str) -> bool:
+        if self._closed:
+            return False
         raw_register = getattr(self._process_manager, "register_background_activity", None)
         if not callable(raw_register):
             self._forget_negotiated_locked(session_id)
             return False
         register = cast(Callable[[str, str], Awaitable[bool]], raw_register)
         registered = await register(session_id, ACP_EXTENSION_RELAY_ACTIVITY_ID)
-        if not registered:
+        if not registered or self._closed:
+            if registered and self._closed:
+                await self._clear_lease(session_id, refresh_last_used=False)
             self._forget_negotiated_locked(session_id)
             return False
         self._lease_active.add(session_id)
@@ -282,6 +291,7 @@ class AcpExtensionIdleLeaseManager:
     def _forget_negotiated_locked(self, session_id: str) -> None:
         self._negotiated.discard(session_id)
         self._lease_active.discard(session_id)
+        self._active_lease_seq.pop(session_id, None)
         self._last_activity.pop(session_id, None)
         self._activity_seq.pop(session_id, None)
 
@@ -329,13 +339,15 @@ class AcpExtensionIdleLeaseManager:
 
     async def _cap_watchdog(self, session_id: str) -> None:
         while True:
-            if session_id not in self._lease_active:
+            if self._closed or session_id not in self._lease_active:
                 return
             last = self._last_activity.get(session_id)
             if last is None:
                 return
             if not self._is_lease_live(session_id):
                 async with self._lock:
+                    if self._closed:
+                        return
                     if not self._is_lease_live(session_id):
                         self._forget_negotiated_locked(session_id)
                         if self._timer_tasks.get(session_id) is asyncio.current_task():
@@ -350,7 +362,7 @@ class AcpExtensionIdleLeaseManager:
                 await self._sleep(min(self._active_turn_poll_s, self._timeout_s))
                 continue
             async with self._lock:
-                if session_id not in self._lease_active:
+                if self._closed or session_id not in self._lease_active:
                     return
                 current_last = self._last_activity.get(session_id)
                 if current_last is None:
