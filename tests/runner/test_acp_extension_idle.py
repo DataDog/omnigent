@@ -1937,3 +1937,53 @@ async def test_shutdown_rejects_queued_on_negotiated_behind_blocked_release(
     assert pm.has_active_background_activity(session_b) is False
     assert idle_mgr._timer_tasks == {}
     assert idle_mgr._rearm_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_release_does_not_clear_newer_on_negotiated_lease(
+    tmp_path: Path,
+) -> None:
+    """An older pending release() must not clear a lease installed by a newer on_negotiated()."""
+    session_id = "conv_stale_release_seq"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_id] = _make_live_entry()[0]
+
+    clear_calls = 0
+    orig_clear = pm.clear_background_activity
+
+    async def _counting_clear(*args: Any, **kwargs: Any) -> bool:
+        nonlocal clear_calls
+        clear_calls += 1
+        return await orig_clear(*args, **kwargs)
+
+    pm.clear_background_activity = _counting_clear  # type: ignore[method-assign]
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    try:
+        assert await idle_mgr.on_negotiated(session_id) is True
+        first_seq = idle_mgr._active_lease_seq[session_id]
+
+        # Schedule release() (bumping release_seq) so _do_release is pending on the loop
+        # without having acquired self._lock yet, then close the caller.
+        rel_coro = idle_mgr.release(session_id)
+        rel_coro.send(None)
+        assert len(idle_mgr._release_tasks) == 1
+        stale_release = next(iter(idle_mgr._release_tasks))
+        rel_coro.close()
+
+        # Newer on_negotiated() acquires self._lock first and records a higher op_seq.
+        assert await idle_mgr.on_negotiated(session_id) is True
+        assert idle_mgr._active_lease_seq[session_id] > first_seq
+
+        # Now let the stale _do_release task run; the sequence guard must preserve the new lease.
+        await asyncio.wait_for(stale_release, timeout=2.0)
+        assert clear_calls == 0
+        assert idle_mgr.is_holding(session_id) is True
+        assert pm.has_active_background_activity(session_id) is True
+        assert session_id in idle_mgr._timer_tasks
+        assert not idle_mgr._timer_tasks[session_id].done()
+    finally:
+        await idle_mgr.shutdown()
