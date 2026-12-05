@@ -1700,3 +1700,142 @@ async def test_opted_reconnect_profiled_host_binding_captures_and_settles(
         monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
         sessions._session_status_cache.pop(opted.id, None)
         _session_active_response_cache.pop(opted.id, None)
+
+
+async def test_opted_reconnect_same_runner_superseded_while_writer_paused_preserves_db_status(
+    app: FastAPI, agent: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Superseded tunnel B cannot overwrite tunnel C's DB live_status for the same runner_id."""
+    from omnigent.runtime import session_stream
+    from omnigent.server import acp_session_settings, session_live_state
+    from omnigent.server.acp_session_settings import AcpSessionSettings
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    registry = app.state.tunnel_registry
+    store = app.state.runner_router._conversation_store
+    opted = store.create_conversation(
+        agent_id=agent.id,
+        runner_id=_RUNNER_ID,
+        acp_session_settings=AcpSessionSettings(extensions=("com.example/ext@1",)).to_dict(),
+    )
+
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def record_publish(sid: str, event: dict[str, Any]) -> None:
+        if sid == opted.id:
+            published.append(event)
+        real_publish(sid, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 5.0)
+
+    a_ready, b_done, c_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    writer_entered = threading.Event()
+    release_writer = threading.Event()
+    init_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal init_count
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            sid = json.loads(request.content)["session_id"]
+            init_count += 1
+            # Tunnel C observes running so its init does not queue on the paused writer.
+            status = "running" if init_count == 3 else "idle"
+            return httpx.Response(201, json={"id": sid, "status": status})
+        return httpx.Response(200, json={})
+
+    real_settle_db = acp_session_settings._settle_opted_live_status_if_owned
+    paused_b = False
+    b_db_results: list[bool] = []
+    b_db_finished = threading.Event()
+
+    def pausing_settle_db(*args: Any, **kwargs: Any) -> bool:
+        nonlocal paused_b
+        is_target = not paused_b and len(args) >= 2 and args[1] == opted.id
+        if is_target:
+            paused_b = True
+            # Pause on the worker thread AFTER this job starts running so tunnel
+            # cancellation cannot cancel the future before the DB transaction runs.
+            writer_entered.set()
+            release_writer.wait(timeout=10.0)
+        res = real_settle_db(*args, **kwargs)
+        if is_target:
+            b_db_results.append(res)
+            b_db_finished.set()
+        return res
+
+    monkeypatch.setattr(
+        acp_session_settings, "_settle_opted_live_status_if_owned", pausing_settle_db
+    )
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def track_connect(hook: Any, connection: Any) -> None:
+        cid = connection.hello.connection_id
+        try:
+            await real_hook(hook, connection)
+        finally:
+            if cid == "fence-a":
+                a_ready.set()
+            elif cid == "fence-b":
+                b_done.set()
+            elif cid == "fence-c":
+                c_done.set()
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", track_connect)
+    tunnel_a = tunnel_b = tunnel_c = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://runner"
+        ) as client:
+            app.state.runner_router._clients[_RUNNER_ID] = client
+            tunnel_a = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_a, registry, connection_id="fence-a")
+            await asyncio.wait_for(a_ready.wait(), budget(5))
+
+            published.clear()
+            store.set_session_live_status(opted.id, "running")
+            sessions._session_status_cache[opted.id] = "running"
+            _session_active_response_cache[opted.id] = "resp_turn_1"
+            session_live_state._last_status[opted.id] = "running"
+
+            # Tunnel B supersedes A on the same runner_id and enters its DB
+            # settlement job on the session_live_state worker thread.
+            tunnel_b = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_b, registry, connection_id="fence-b")
+            assert await asyncio.to_thread(writer_entered.wait, 5.0)
+
+            # While B's DB writer job is mid-flight, Tunnel C registers on the SAME
+            # runner_id (superseding B) while live_status and response cache remain active.
+            tunnel_c = await _connect_route(app, _TUNNEL_PATH)
+            await _send_hello(tunnel_c, registry, connection_id="fence-c")
+            await asyncio.wait_for(c_done.wait(), budget(5))
+
+            # Release B's running DB job; the in-transaction fence must reject the UPDATE.
+            release_writer.set()
+            await asyncio.wait_for(b_done.wait(), budget(5))
+            assert await asyncio.to_thread(b_db_finished.wait, 5.0)
+
+        assert paused_b is True
+        assert b_db_results == [False]
+        persisted = store.get_conversation(opted.id)
+        assert persisted is not None
+        assert persisted.runner_id == _RUNNER_ID
+        assert persisted.live_status == "running"
+        assert sessions._session_status_cache[opted.id] == "running"
+        assert _session_active_response_cache.get(opted.id) == "resp_turn_1"
+        assert session_live_state._last_status.get(opted.id) == "running"
+        assert persisted.labels.get("omnigent.last_task_error_code") is None
+        assert not any(
+            ev.get("type") == "session.status" and ev.get("status") == "failed" for ev in published
+        )
+    finally:
+        release_writer.set()
+        for comm in (tunnel_a, tunnel_b, tunnel_c):
+            if comm is not None:
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait(timeout=budget(5))
+        monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 0)
+        sessions._session_status_cache.pop(opted.id, None)
+        _session_active_response_cache.pop(opted.id, None)

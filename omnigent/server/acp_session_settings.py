@@ -11,9 +11,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -465,7 +466,8 @@ async def attach_runner_body_acp_settings(
         if callable(getter):
             conv = await asyncio.to_thread(getter, session_id)
             if conv is not None:
-                _opted_session_runners[session_id] = getattr(conv, "runner_id", None)
+                with _opted_tunnel_lock:
+                    _opted_session_runners[session_id] = getattr(conv, "runner_id", None)
         resume_sid = await _load_persisted_root_acp_session_id(conversation_store, session_id)
         if resume_sid is not None:
             private_keys[RUNNER_ACP_RESUME_SESSION_ID_KEY] = resume_sid
@@ -755,6 +757,7 @@ class _LazyWorkspaceCache:
 _disconnected_opted_turns = _LazyWorkspaceCache()
 _opted_session_runners = _LazyWorkspaceCache()
 _tracked_registries: weakref.WeakSet[Any] = weakref.WeakSet()
+_opted_tunnel_lock = threading.RLock()
 
 
 def _prune_expired_disconnected_turns(now: float) -> None:
@@ -845,7 +848,8 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
             conv = _resolve("create_conversation", inst_create)(*args, **kwargs)
             settings = AcpSessionSettings.from_dict(kwargs.get("acp_session_settings"))
             if settings is not None and settings.is_opted:
-                _opted_session_runners[conv.id] = conv.runner_id
+                with _opted_tunnel_lock:
+                    _opted_session_runners[conv.id] = conv.runner_id
             return conv
 
         conversation_store.create_conversation = tracked_create
@@ -855,8 +859,10 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
 
         def tracked_set_runner(conversation_id: str, runner_id: str) -> Any:
             updated = _resolve("set_runner_id", inst_set)(conversation_id, runner_id)
-            if updated and conversation_id in _opted_session_runners:
-                _opted_session_runners[conversation_id] = runner_id
+            if updated:
+                with _opted_tunnel_lock:
+                    if conversation_id in _opted_session_runners:
+                        _opted_session_runners[conversation_id] = runner_id
             return updated
 
         conversation_store.set_runner_id = tracked_set_runner
@@ -870,8 +876,9 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
             conv = _resolve("replace_runner_id", inst_replace)(
                 conversation_id, runner_id, *args, **kwargs
             )
-            if conversation_id in _opted_session_runners:
-                _opted_session_runners[conversation_id] = conv.runner_id
+            with _opted_tunnel_lock:
+                if conversation_id in _opted_session_runners:
+                    _opted_session_runners[conversation_id] = conv.runner_id
             return conv
 
         conversation_store.replace_runner_id = tracked_replace_runner
@@ -881,8 +888,9 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
 
         def tracked_clear_runner(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
             conv = _resolve("clear_runner_id", inst_clear)(conversation_id, *args, **kwargs)
-            if conversation_id in _opted_session_runners:
-                _opted_session_runners[conversation_id] = None
+            with _opted_tunnel_lock:
+                if conversation_id in _opted_session_runners:
+                    _opted_session_runners[conversation_id] = None
             return conv
 
         conversation_store.clear_runner_id = tracked_clear_runner
@@ -900,8 +908,9 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
             res = _resolve("reassign_runner_with_host", inst_reassign)(
                 conversation_id, host_id, runner_id, *args, **kwargs
             )
-            if conversation_id in _opted_session_runners:
-                _opted_session_runners[conversation_id] = runner_id
+            with _opted_tunnel_lock:
+                if conversation_id in _opted_session_runners:
+                    _opted_session_runners[conversation_id] = runner_id
             return res
 
         conversation_store.reassign_runner_with_host = tracked_reassign
@@ -913,8 +922,10 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
             restored = _resolve("rollback_runner_reassignment", inst_rollback)(
                 previous, *args, **kwargs
             )
-            if restored and previous.id in _opted_session_runners:
-                _opted_session_runners[previous.id] = previous.runner_id
+            if restored:
+                with _opted_tunnel_lock:
+                    if previous.id in _opted_session_runners:
+                        _opted_session_runners[previous.id] = previous.runner_id
             return restored
 
         conversation_store.rollback_runner_reassignment = tracked_rollback
@@ -927,8 +938,10 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
                 conversation_id, *args, **kwargs
             )
             bound_runner_id = kwargs.get("runner_id")
-            if bound_runner_id is not None and conversation_id in _opted_session_runners:
-                _opted_session_runners[conversation_id] = bound_runner_id
+            if bound_runner_id is not None:
+                with _opted_tunnel_lock:
+                    if conversation_id in _opted_session_runners:
+                        _opted_session_runners[conversation_id] = bound_runner_id
             return previous
 
         conversation_store.bind_profiled_host = tracked_bind_profiled
@@ -941,8 +954,10 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
                 previous, *args, **kwargs
             )
             conv_id = getattr(previous, "conversation_id", None)
-            if restored and conv_id and conv_id in _opted_session_runners:
-                _opted_session_runners[conv_id] = getattr(previous, "runner_id", None)
+            if restored and conv_id:
+                with _opted_tunnel_lock:
+                    if conv_id in _opted_session_runners:
+                        _opted_session_runners[conv_id] = getattr(previous, "runner_id", None)
             return restored
 
         conversation_store.rollback_profiled_host = tracked_rollback_profiled
@@ -954,7 +969,8 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
             deleted = await _resolve("delete_conversation", inst_delete)(
                 conversation_id, *args, **kwargs
             )
-            _opted_session_runners.pop(conversation_id, None)
+            with _opted_tunnel_lock:
+                _opted_session_runners.pop(conversation_id, None)
             return deleted
 
         conversation_store.delete_conversation = tracked_delete
@@ -962,7 +978,8 @@ def _track_opted_conversation_store(conversation_store: Any) -> None:
 
 def track_opted_tunnels(tunnel_registry: Any, conversation_store: Any = None) -> None:
     """Capture mid-turn state synchronously on tunnel disconnect and supersession."""
-    _tracked_registries.add(tunnel_registry)
+    with _opted_tunnel_lock:
+        _tracked_registries.add(tunnel_registry)
     _track_opted_conversation_store(conversation_store)
     orig_register = tunnel_registry.register
     orig_deregister = tunnel_registry.deregister
@@ -974,14 +991,15 @@ def track_opted_tunnels(tunnel_registry: Any, conversation_store: Any = None) ->
         *,
         owner: str | None = None,
     ) -> Any:
-        replacing = tunnel_registry.get(runner_id) is not None
-        if replacing:
-            record_disconnected_turns(runner_id)
-        session = orig_register(runner_id, ws, hello, owner=owner)
-        bucket = _disconnected_opted_turns.get(runner_id)
-        if bucket is not None:
-            bucket.owner_generation = getattr(session, "generation", None)
-        return session
+        with _opted_tunnel_lock:
+            replacing = tunnel_registry.get(runner_id) is not None
+            if replacing:
+                record_disconnected_turns(runner_id)
+            session = orig_register(runner_id, ws, hello, owner=owner)
+            bucket = _disconnected_opted_turns.get(runner_id)
+            if bucket is not None:
+                bucket.owner_generation = getattr(session, "generation", None)
+            return session
 
     def tracked_deregister(
         runner_id: str,
@@ -989,16 +1007,19 @@ def track_opted_tunnels(tunnel_registry: Any, conversation_store: Any = None) ->
         *,
         retire: bool = True,
     ) -> Any:
-        removed = orig_deregister(runner_id, session, retire=retire)
-        if removed is not None:
-            record_disconnected_turns(runner_id)
-        return removed
+        with _opted_tunnel_lock:
+            removed = orig_deregister(runner_id, session, retire=retire)
+            if removed is not None:
+                record_disconnected_turns(runner_id)
+            return removed
 
     tunnel_registry.register = tracked_register
     tunnel_registry.deregister = tracked_deregister
 
 
-def _is_current_connection(tunnel_registry: Any, runner_id: str | None, connection: Any) -> bool:
+def _is_current_connection_unlocked(
+    tunnel_registry: Any, runner_id: str | None, connection: Any
+) -> bool:
     if connection is None or not runner_id:
         return True
     if getattr(connection, "superseded", False):
@@ -1008,6 +1029,11 @@ def _is_current_connection(tunnel_registry: Any, runner_id: str | None, connecti
     if not _tracked_registries:
         return True
     return any(reg.get(runner_id) is connection for reg in list(_tracked_registries))
+
+
+def _is_current_connection(tunnel_registry: Any, runner_id: str | None, connection: Any) -> bool:
+    with _opted_tunnel_lock:
+        return _is_current_connection_unlocked(tunnel_registry, runner_id, connection)
 
 
 def _pop_disconnected_turn(
@@ -1108,28 +1134,35 @@ async def settle_opted_reconnect(
         fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if fresh is None:
         return False
-    _opted_session_runners[session_id] = fresh.runner_id
+    with _opted_tunnel_lock:
+        _opted_session_runners[session_id] = fresh.runner_id
     if fresh.runner_id != runner_id:
         return False
 
-    if prior_turn.cached_status is None:
-        if fresh.live_status not in _MID_TURN_STATUSES:
-            return False
-        if (
-            _session_status_cache.get(session_id) is not None
-            or _session_active_response_cache.get(session_id) is not None
-        ):
-            return False
-    elif (
-        _session_status_cache.get(session_id) not in _MID_TURN_STATUSES
-        or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
-    ):
+    if prior_turn.cached_status is None and fresh.live_status not in _MID_TURN_STATUSES:
         return False
-    if not _is_current_connection(tunnel_registry, runner_id, connection):
-        return False
-
     if not runner_id:
         return False
+
+    def _fence() -> bool:
+        if not _is_current_connection_unlocked(tunnel_registry, runner_id, connection):
+            return False
+        if _opted_session_runners.get(session_id) != runner_id:
+            return False
+        if prior_turn.cached_status is None:
+            return (
+                _session_status_cache.get(session_id) is None
+                and _session_active_response_cache.get(session_id) is None
+            )
+        return (
+            _session_status_cache.get(session_id) in _MID_TURN_STATUSES
+            and _session_active_response_cache.get(session_id) == prior_turn.active_response_id
+        )
+
+    with _opted_tunnel_lock:
+        if not _fence():
+            return False
+
     require_mid_turn = prior_turn.cached_status is None
     if session_live_state.conversation_store() is conversation_store:
         settled_fut = session_live_state.submit(
@@ -1139,6 +1172,7 @@ async def settle_opted_reconnect(
             session_id,
             runner_id,
             require_mid_turn,
+            _fence,
             propagate_errors=True,
         )
         settled = bool(await asyncio.wrap_future(settled_fut))
@@ -1149,27 +1183,16 @@ async def settle_opted_reconnect(
             session_id,
             runner_id,
             require_mid_turn,
+            _fence,
         )
     if not settled:
         return False
+
+    with _opted_tunnel_lock:
+        if not _fence():
+            return False
     if session_live_state.conversation_store() is conversation_store:
         session_live_state._last_status[session_id] = "failed"
-
-    if not _is_current_connection(tunnel_registry, runner_id, connection):
-        return False
-    if _opted_session_runners.get(session_id) != runner_id:
-        return False
-    if prior_turn.cached_status is None:
-        if (
-            _session_status_cache.get(session_id) is not None
-            or _session_active_response_cache.get(session_id) is not None
-        ):
-            return False
-    elif (
-        _session_status_cache.get(session_id) not in _MID_TURN_STATUSES
-        or _session_active_response_cache.get(session_id) != prior_turn.active_response_id
-    ):
-        return False
 
     error = ErrorDetail(
         code="runner_interrupted",
@@ -1212,17 +1235,21 @@ def _settle_opted_live_status_if_owned(
     session_id: str,
     runner_id: str,
     require_mid_turn: bool,
+    fence: Callable[[], bool] | None = None,
 ) -> bool:
-    """Atomically set live_status=failed only while *runner_id* still owns *session_id*."""
+    """Atomically set live_status=failed while *runner_id* and *fence* still hold."""
     session_immediate = getattr(conversation_store, "_session_immediate", None)
     if session_immediate is None:
-        fresh = conversation_store.get_conversation(session_id)
-        if fresh is None or fresh.runner_id != runner_id:
-            return False
-        if require_mid_turn and fresh.live_status not in ("running", "queued", "in_progress"):
-            return False
-        conversation_store.set_session_live_status(session_id, "failed")
-        return True
+        with _opted_tunnel_lock:
+            if fence is not None and not fence():
+                return False
+            fresh = conversation_store.get_conversation(session_id)
+            if fresh is None or fresh.runner_id != runner_id:
+                return False
+            if require_mid_turn and fresh.live_status not in ("running", "queued", "in_progress"):
+                return False
+            conversation_store.set_session_live_status(session_id, "failed")
+            return True
 
     from sqlalchemy import update
 
@@ -1235,6 +1262,8 @@ def _settle_opted_live_status_if_owned(
     )
 
     def write(session: Any) -> bool:
+        if fence is not None and not fence():
+            return False
         stmt = update(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.id == session_id,
@@ -1249,6 +1278,9 @@ def _settle_opted_live_status_if_owned(
         result = session.execute(stmt.values(live_status=encode_session_live_status("failed")))
         return getattr(result, "rowcount", 0) == 1
 
-    return bool(
-        run_write_transaction(session_immediate, "settle_opted_reconnect_live_status", write)
-    )
+    with _opted_tunnel_lock:
+        if fence is not None and not fence():
+            return False
+        return bool(
+            run_write_transaction(session_immediate, "settle_opted_reconnect_live_status", write)
+        )

@@ -868,6 +868,15 @@ async def test_runner_returns_503_on_live_model_switch_probe_error_without_forwa
     assert harness.posted_bodies == []
 
 
+async def _drain_origin_cleanup_tasks(session_id: str) -> None:
+    """Wait for post-turn background ACP action-origin cleanup tasks to finish."""
+    target_name = f"acp-action-origin-cleanup:{session_id}"
+    await asyncio.sleep(0)
+    tasks = [t for t in asyncio.all_tasks() if t.get_name() == target_name and not t.done()]
+    if tasks:
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+
+
 class _FlakyCapabilitiesHarnessClient(_ReportingHarnessClient):
     """Reporting harness client that can inject ReadErrors or delays on /reports/capabilities."""
 
@@ -998,6 +1007,7 @@ async def test_report_subscriber_refresh_retries_transient_read_error(
             assert turn1.status_code == 200, turn1.text
             assert len(harness.posted_bodies) == 1
             await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            await _drain_origin_cleanup_tasks(session_id)
             refresh_calls = 0
 
             # Inject a transient httpx.ReadError on turn 2's refresh_delivery_owner call.
@@ -1111,6 +1121,7 @@ async def test_report_subscriber_refresh_exhausted_read_error_returns_fatal_sess
             assert turn1.status_code == 200, turn1.text
             assert len(harness.posted_bodies) == 1
             await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            await _drain_origin_cleanup_tasks(session_id)
             refresh_calls = 0
 
             # Fail every attempt so the bounded retry budget (initial + 2 retries) exhausts.
@@ -1211,6 +1222,7 @@ async def test_report_subscriber_refresh_retries_transient_get_client_oserror(
             assert turn1.status_code == 200, turn1.text
             assert len(harness.posted_bodies) == 1
             await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            await _drain_origin_cleanup_tasks(session_id)
 
             # First turn-2 get_client() succeeds (initial subscriber check), then capabilities
             # fails, first retry get_client() raises OSError, and second retry recovers.
@@ -1327,6 +1339,7 @@ async def test_report_subscriber_refresh_exhausted_get_client_oserror_returns_fa
             assert turn1.status_code == 200, turn1.text
             assert len(harness.posted_bodies) == 1
             await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            await _drain_origin_cleanup_tasks(session_id)
 
             # First turn-2 get_client() succeeds (initial subscriber check), then capabilities
             # fails and both reacquisition retries fail with OSError / TimeoutError.
@@ -1601,10 +1614,11 @@ async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fata
             assert turn1.status_code == 200, turn1.text
             assert len(harness.posted_bodies) == 1
             await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            await _drain_origin_cleanup_tasks(session_id)
 
-            # Attempt 1 fails with ReadError; retry's /reports/capabilities delays 400ms (> 200ms).
+            # Attempt 1 fails with ReadError; retry's /reports/capabilities delays 500ms (> 200ms).
             harness.fail_next_capabilities = 1
-            harness.delay_next_capabilities_s = 0.4
+            harness.delay_next_capabilities_s = 0.5
             turn2 = await client.post(
                 f"/v1/sessions/{session_id}/events?stream=true",
                 headers=turn_headers,
@@ -1787,6 +1801,7 @@ async def test_stream_phase_report_subscriber_failure_emits_response_failed_sess
             assert turn1.status_code == 200, turn1.text
             assert len(harness.posted_bodies) == 1
             await asyncio.wait_for(harness.poll_parked.wait(), timeout=5.0)
+            await _drain_origin_cleanup_tasks(session_id)
 
             # On turn 2, arm the capabilities delay right when proxy_stream enters
             # ensure_stream_report_subscriber (so pre-stream readiness succeeds and

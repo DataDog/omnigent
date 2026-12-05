@@ -149,6 +149,29 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
     }
 
 
+def live_model_switch_capabilities(adapter: Any) -> dict[str, object]:
+    """Report whether *adapter*'s live executor can switch models without respawning."""
+    executor = adapter._executor
+    ext_policy = getattr(executor, "_ext_policy", None) if executor is not None else None
+    opted_session = bool(adapter._opted_epoch_seen or (ext_policy and ext_policy.grants))
+    advertises_model_option = bool(
+        executor is not None
+        and getattr(executor, "_model_switch_supported", False)
+        and (
+            getattr(executor, "_model_config_option_id", None) is not None
+            or bool(getattr(executor, "_session_model_ids", ()))
+        )
+    )
+    payload: dict[str, object] = {
+        "advertises_model_option": advertises_model_option,
+        "opted_session": opted_session,
+    }
+    active_model = getattr(executor, "_active_model", None) if executor is not None else None
+    if isinstance(active_model, str) and active_model:
+        payload["active_model"] = active_model
+    return payload
+
+
 async def prepare_adapter_executor(adapter: Any, request: Any) -> Any:
     """Resolve any opted-session resume target and attach it to the adapter's executor."""
     from omnigent.runtime.harnesses._executor_adapter import InnerExecutorError

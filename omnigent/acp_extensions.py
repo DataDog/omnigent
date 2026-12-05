@@ -368,6 +368,11 @@ RUNNER_PRIVATE_KEYS: tuple[str, ...] = (
     "_omnigent_acp_initial_config_options",
     "_omnigent_acp_resume_session_id",
 )
+HARNESS_FORWARD_KEYS: tuple[str, ...] = (
+    "_omnigent_action_origin_token",
+    "caller_user_id",
+    *RUNNER_PRIVATE_KEYS,
+)
 
 
 def cache_runner_acp_settings(
@@ -1437,7 +1442,13 @@ def runner_report_support(
         scope["_on_proxy_stream_end"],
         scope["_desynced_sessions"],
     )
-    return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)
+    return RunnerAcpReportSupport(
+        core,
+        tracking,
+        session_state,
+        wait_seconds,
+        turn_live_model_switch=scope.get("_turn_live_model_switch"),
+    )
 
 
 def report_ctl(
@@ -1607,6 +1618,28 @@ async def allow_report_ctx(
                 return True
     log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
     return False
+
+
+def idle(app: Any, process_manager: Any, active_turns: Mapping[str, Any]) -> Any:
+    """Install ``AcpExtensionIdleLeaseManager`` on *app* and return it."""
+    from omnigent.runner.acp_extension_idle import AcpExtensionIdleLeaseManager
+
+    mgr = AcpExtensionIdleLeaseManager(
+        process_manager=process_manager,
+        is_turn_active=lambda sid: (
+            sid in active_turns
+            or (process_manager is not None and process_manager.has_active_turn(sid))
+        ),
+    )
+    app.state.acp_extension_idle = mgr
+    return mgr
+
+
+def elicit(app: Any, session_event_queues: Any) -> Any:
+    """Install the ACP elicitation reconnect ledger on *app* and return it."""
+    import omnigent.runner.acp_elicitation_ledger as _acp_ledger
+
+    return _acp_ledger.install(app, session_event_queues)
 
 
 class InitSessionLostError(Exception):

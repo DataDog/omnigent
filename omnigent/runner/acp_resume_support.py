@@ -59,6 +59,8 @@ class RunnerAcpReportSupport:
             dict[str, Any], dict[str, dict[str, Any]], Callable[..., None], set[str]
         ],
         wait_seconds: Callable[[], float],
+        *,
+        turn_live_model_switch: dict[str, tuple[str | None, httpx.AsyncClient]] | None = None,
     ) -> None:
         self._ensure_once, self._recovery_pending_cls, self._process_manager = core
         self._recovery_tasks, self._readiness_barriers, self._publish_event = tracking
@@ -68,6 +70,7 @@ class RunnerAcpReportSupport:
             self._on_proxy_stream_end,
             self._desynced_sessions,
         ) = session_state
+        self._turn_live_model_switch = turn_live_model_switch
         self._wait_seconds = wait_seconds
         self._verified_handoffs: dict[tuple[int, str], int] = {}
 
@@ -237,6 +240,16 @@ class RunnerAcpReportSupport:
         body: Mapping[str, Any],
     ) -> tuple[httpx.AsyncClient, dict[str, str] | None]:
         """Acquire pre-stream client and (for opted ACP) verify report-subscriber readiness."""
+        if harness_name == "acp" or harness_name.startswith("acp:"):
+            set_acp_opted = getattr(manager, "set_acp_opted_session", None)
+            if set_acp_opted is not None:
+                await set_acp_opted(
+                    conv_id,
+                    bool(
+                        body.get("_omnigent_acp_extensions")
+                        or self._acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
+                    ),
+                )
         if not _acp._is_opted_acp_harness(self._acp_cfg, conv_id, body, harness_name):
             return await manager.get_client(conv_id, harness_name, env=spawn_env), None
 
@@ -315,6 +328,16 @@ class RunnerAcpReportSupport:
             )
         self._record_verified_handoff(conv_id, stream_client)
         return stream_client, None
+
+    def settle_model(self, conv_id: str, succeeded: bool) -> None:
+        """Settle any in-flight live model switch tracking when a turn ends."""
+        if self._turn_live_model_switch is None:
+            return
+        live_switch = self._turn_live_model_switch.pop(conv_id, None)
+        settle = getattr(self._process_manager, "settle_live_model_switch", None)
+        if settle is not None and live_switch is not None:
+            target_model, turn_client = live_switch
+            settle(conv_id, succeeded=succeeded, target_model=target_model, client=turn_client)
 
     async def grace(
         self,
