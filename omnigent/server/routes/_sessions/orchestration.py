@@ -7955,7 +7955,7 @@ async def _forward_event_to_runner(
                     file_store,
                     artifact_store,
                     session_id=session_id,
-                    conversation_store=conversation_store,
+                    preserve_acp_metadata=await _acp_set.is_opted(conversation_store, session_id),
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",
