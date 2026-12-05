@@ -485,6 +485,7 @@ def test_runner_env_preserves_claude_telemetry_opt_in() -> None:
 _IDLE_TIMEOUT_KNOBS: Final = {
     "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "0",
     "OMNIGENT_HARNESS_IDLE_TIMEOUT_S": "0",
+    "OMNIGENT_ACP_EXTENSION_IDLE_TIMEOUT_S": "3600",
 }
 
 

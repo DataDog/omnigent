@@ -102,6 +102,7 @@ class ExtensionRelay:
         self._keys_by_namespace: dict[str, set[str]] = {}
         self._stale_count = 0
         self._invalid_params_count = 0
+        self.activity_count: int = 0
 
     def _matched_namespace(self, method: object) -> str | None:
         if not isinstance(method, str) or not method.startswith("_"):
@@ -243,6 +244,7 @@ class ExtensionRelay:
         current_max = self._max_seq.get(key)
         if current_max is not None and seq <= current_max:
             self._stale_count += 1
+            self.activity_count += 1
             await self._port.send_raw(
                 {"jsonrpc": "2.0", "id": req_id, "result": {"persistedSeq": current_max}}
             )
@@ -292,6 +294,7 @@ class ExtensionRelay:
 
         self._max_seq[key] = seq
         self._keys_by_namespace.setdefault(namespace, set()).add(key)
+        self.activity_count += 1
         record_relay_journal_bytes(len(encoded), namespace=namespace)
         await self._port.send_raw(
             {"jsonrpc": "2.0", "id": req_id, "result": {"persistedSeq": seq}}
@@ -342,6 +345,13 @@ class AgentRequestRouter:
             reset_midturn = getattr(self.midturn_queue, "reset_epoch", None)
             if callable(reset_midturn):
                 reset_midturn()
+
+
+def router_relay_activity_count(router: Any) -> int:
+    """Return the monotonic count of accepted relay requests for *router*."""
+    relay = getattr(router, "relay", None)
+    count = getattr(relay, "activity_count", 0)
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
 
 def build_agent_request_router(
@@ -515,5 +525,6 @@ __all__ = [
     "report_failure_executor_error",
     "reset_router",
     "router_elicitation_bridge",
+    "router_relay_activity_count",
     "store_key",
 ]

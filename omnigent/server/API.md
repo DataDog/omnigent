@@ -1681,6 +1681,13 @@ without flattening or duplication:
 
 When an opted ACP session's executor is discarded, its agent/harness process restarts, a replacement runner takes over, or a harness watchdog reaps an in-flight turn, the in-flight turn terminates cleanly first and the next turn automatically sends ACP `session/resume` (`{ sessionId, cwd, mcpServers }`) with the persisted original `sessionId` and no conversation text replay whenever the agent advertises `agentCapabilities.sessionCapabilities.resume`. Transient process-start or connection failures retry automatically with bounded backoff; unadvertised resume, JSON-RPC refusal, or exhausted retries terminate with `acp_extension_session_lost` and never silently fork a fresh native epoch.
 
+#### ACP extension environment variables
+
+| Variable | Scope | Default | Meaning |
+|---|---|---|---|
+| `OMNIGENT_ACP_EXTENSION_RELAY` | server / runner | `1` (enabled) | Set to `0` to disable ACP extension relay negotiation and session creation with `acp_extensions` |
+| `OMNIGENT_ACP_EXTENSION_IDLE_TIMEOUT_S` | host / runner | `86400` (24 h) | Maximum idle window (seconds) that a runner holds the `acp-extension-relay` background activity for a live opted ACP session (root extension negotiated) without turn or relay activity; `0` disables the idle exemption |
+
 ---
 
 ## Not Yet

@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner import app as runner_app
 from omnigent.runner import background_work_reports
 from omnigent.runner.app import create_runner_app
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
@@ -381,8 +382,11 @@ async def test_runner_app_keeps_combined_shell_or_acp_state_until_both_finish(
 
 
 @pytest.mark.asyncio
-async def test_catch_up_scan_reasserts_quiet_active_acp_state_after_reconnect() -> None:
+async def test_catch_up_scan_reasserts_quiet_active_acp_state_after_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Reconnect resends the known combined state even without a new ACP edge."""
+    monkeypatch.setattr(runner_app, "_session_histories_ref", {})
     server = _AppBackgroundServer()
     app = _background_app(server)
     await app.state.publish_acp_background("conv_1", True)
