@@ -1413,14 +1413,28 @@ report_res = acp_report_result
 
 
 def runner_report_support(
-    core: tuple[Any, type[BaseException], Any],
-    tracking: tuple[dict[str, Any], dict[str, Any], Callable[[str, Mapping[str, object]], None]],
-    session_state: tuple[dict[str, Any], dict[str, dict[str, Any]], Callable[..., None], set[str]],
+    scope: Mapping[str, Any],
     wait_seconds: Callable[[], float],
 ) -> RunnerAcpReportSupport:
     """Build a ``RunnerAcpReportSupport`` instance without extra imports in ``runner/app.py``."""
     from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
+    core = (
+        scope["_ensure_acp_report_subscriber_once"],
+        scope["_AcpReportRecoveryPending"],
+        scope["process_manager"],
+    )
+    tracking = (
+        scope["_acp_report_recovery_tasks"],
+        scope["_acp_report_readiness_barriers"],
+        scope["_publish_event"],
+    )
+    session_state = (
+        scope["_acp_session_report_subscribers"],
+        scope["_acp_cfg"],
+        scope["_on_proxy_stream_end"],
+        scope["_desynced_sessions"],
+    )
     return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)
 
 
@@ -1459,19 +1473,62 @@ def log_report_ctx_403(
     )
 
 
+def _is_superseded_report_epoch(
+    conversation_store: Any,
+    root_id: str,
+    journal_id: str,
+    epoch_ordinal: int,
+    native_epoch: str,
+) -> bool:
+    """Return True iff ``(journal_id, epoch_ordinal, native_epoch)`` is a persisted prior epoch."""
+    session_maker: Any = getattr(conversation_store, "_conv_session", None)
+    if not callable(session_maker):
+        return False
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlAcpReportEpoch,
+        SqlAcpReportRootState,
+        current_workspace_id,
+    )
+
+    workspace_id = current_workspace_id()
+    session_cm: Any = session_maker("check_acp_historical_report_epoch")
+    with session_cm as session:
+        state = session.get(SqlAcpReportRootState, (workspace_id, root_id))
+        if state is None or state.current_native_epoch == native_epoch:
+            return False
+        if (
+            state.current_epoch_ordinal is not None
+            and epoch_ordinal >= state.current_epoch_ordinal
+        ):
+            return False
+        epoch_row = session.scalar(
+            select(SqlAcpReportEpoch).where(
+                SqlAcpReportEpoch.workspace_id == workspace_id,
+                SqlAcpReportEpoch.root_conversation_id == root_id,
+                SqlAcpReportEpoch.journal_id == journal_id,
+                SqlAcpReportEpoch.epoch_ordinal == epoch_ordinal,
+                SqlAcpReportEpoch.native_epoch == native_epoch,
+            )
+        )
+        return epoch_row is not None
+
+
 async def allow_report_ctx(
     conversation_store: Any,
     conv: Any,
     report: Mapping[str, Any],
     trusted_context_generations: Collection[str],
 ) -> bool:
-    """Allow unacknowledged non-action-origin tail reports from an established prior root epoch.
+    """Allow unacknowledged non-action-origin tail reports from a superseded opted root epoch.
 
-    Returns ``True`` only when a surviving journal drains an observation/entity
-    report whose ``(root_id, native_epoch, root_native_session_id)`` was already
-    persisted with the exact same ``context_generation`` on a prior runner.
-    Otherwise logs a structured 403 diagnostic warning (no secrets) and returns
-    ``False``.
+    Returns ``True`` only when an opted ACP session's surviving journal drains
+    an observation/entity report whose ``(root_id, native_epoch,
+    root_native_session_id)`` was already persisted with the exact same
+    ``context_generation`` on a strictly prior/superseded delivery epoch (never
+    the current active epoch). Otherwise logs a structured 403 diagnostic
+    warning (no secrets) and returns ``False``.
     """
     root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
     runner_id = getattr(conv, "runner_id", None)
@@ -1479,26 +1536,49 @@ async def allow_report_ctx(
     native_epoch = report.get("native_epoch")
     root_native_session_id = report.get("root_native_session_id")
     context_generation = report.get("context_generation")
+    journal_id = report.get("journal_id")
+    epoch_ordinal = report.get("epoch_ordinal")
     action_origin = report.get("_omnigent_action_origin")
+    settings_getter = getattr(conversation_store, "get_acp_session_settings", None)
+    assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
     if (
         action_origin is None
         and kind not in ("association.patch", "tool.references")
         and isinstance(native_epoch, str)
         and isinstance(root_native_session_id, str)
         and isinstance(context_generation, str)
+        and isinstance(journal_id, str)
+        and journal_id
+        and isinstance(epoch_ordinal, int)
+        and not isinstance(epoch_ordinal, bool)
+        and epoch_ordinal >= 1
+        and callable(settings_getter)
+        and callable(assoc_getter)
     ):
-        getter = getattr(conversation_store, "get_acp_session_association", None)
-        if callable(getter):
+        settings = await asyncio.to_thread(settings_getter, root_id)
+        exts = settings.get("extensions") if isinstance(settings, Mapping) else None
+        is_opted = isinstance(exts, list | tuple) and any(
+            isinstance(item, str) and bool(item.strip()) for item in exts
+        )
+        if is_opted:
             existing_root = await asyncio.to_thread(
-                getter, root_id, native_epoch, root_native_session_id
+                assoc_getter, root_id, native_epoch, root_native_session_id
             )
             if (
                 isinstance(existing_root, Mapping)
                 and existing_root.get("parent_native_session_id") is None
                 and existing_root.get("context_generation") == context_generation
+                and await asyncio.to_thread(
+                    _is_superseded_report_epoch,
+                    conversation_store,
+                    root_id,
+                    journal_id,
+                    epoch_ordinal,
+                    native_epoch,
+                )
             ):
                 _logger.info(
-                    "Allowing historical ACP report tail for established root epoch: "
+                    "Allowing historical ACP report tail for superseded opted root epoch: "
                     "session=%s kind=%s native_epoch=%s runner_id=%s report_cg=%s",
                     root_id,
                     kind,
