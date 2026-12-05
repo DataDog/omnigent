@@ -1520,43 +1520,6 @@ async def test_retry_report_subscriber_transport_bounds_get_client_by_deadline()
     assert pm_expired.get_client_calls == 0
 
 
-def _set_report_recovery_wait_seconds(app: Any, seconds: float) -> None:
-    """Lower create_runner_app's local _ACP_REPORT_RECOVERY_WAIT_SECONDS cell for fast tests."""
-    seen: set[int] = set()
-    stack: list[Any] = [route.endpoint for route in app.routes if hasattr(route, "endpoint")]
-    found = 0
-    while stack:
-        fn = stack.pop()
-        if not callable(fn) or id(fn) in seen:
-            continue
-        seen.add(id(fn))
-        closure = getattr(fn, "__closure__", None)
-        code = getattr(fn, "__code__", None)
-        if not closure or not code:
-            continue
-        for name, cell in zip(code.co_freevars, closure, strict=True):
-            if name == "_ACP_REPORT_RECOVERY_WAIT_SECONDS":
-                cell.cell_contents = seconds
-                found += 1
-            else:
-                try:
-                    value = cell.cell_contents
-                except ValueError:
-                    continue
-                if callable(value):
-                    stack.append(value)
-                owner = getattr(value, "__self__", None)
-                if owner is not None and hasattr(owner, "__dict__"):
-                    for attr in vars(owner).values():
-                        if callable(attr):
-                            stack.append(attr)
-                elif hasattr(value, "__dict__"):
-                    for attr in vars(value).values():
-                        if callable(attr):
-                            stack.append(attr)
-    assert found >= 1, "_ACP_REPORT_RECOVERY_WAIT_SECONDS closure cell not found"
-
-
 @pytest.mark.asyncio
 async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fatal_session_lost(
     tmp_path: Path,
@@ -1595,7 +1558,7 @@ async def test_report_subscriber_retry_exceeding_readiness_deadline_returns_fata
         spec_resolver=resolve,
         server_client=_RelayInfoServerClient(relay_version=1),
     )
-    _set_report_recovery_wait_seconds(app, 0.2)
+    app.state.acp_report_recovery_wait_seconds = 0.2
     session_id = "sess_retry_deadline_exceeded"
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -1781,7 +1744,7 @@ async def test_stream_phase_report_subscriber_failure_emits_response_failed_sess
         spec_resolver=resolve,
         server_client=_RelayInfoServerClient(relay_version=1),
     )
-    _set_report_recovery_wait_seconds(app, 0.05)
+    app.state.acp_report_recovery_wait_seconds = 0.05
     session_id = "sess_stream_phase_sub_fail"
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -1912,7 +1875,7 @@ async def test_stream_phase_get_client_retry_exhaustion_and_timeout(
         spec_resolver=resolve,
         server_client=_RelayInfoServerClient(relay_version=1),
     )
-    _set_report_recovery_wait_seconds(app, 0.05 if mode == "slow_timeout" else 1.0)
+    app.state.acp_report_recovery_wait_seconds = 0.05 if mode == "slow_timeout" else 1.0
     session_id = f"sess_stream_get_client_{mode}"
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -2060,7 +2023,7 @@ async def test_prestream_opted_get_client_retry_exhaustion_and_timeout(
         spec_resolver=resolve,
         server_client=_RelayInfoServerClient(relay_version=1),
     )
-    _set_report_recovery_wait_seconds(app, 0.05 if mode == "slow_timeout" else 1.0)
+    app.state.acp_report_recovery_wait_seconds = 0.05 if mode == "slow_timeout" else 1.0
     session_id = f"sess_prestream_get_client_{mode}"
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -2646,3 +2609,305 @@ async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaus
     finally:
         await manager.shutdown()
         shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_eager_reconnect_with_trailing_user_message_defers_to_authorized_session_resume(
+    tmp_path: Path,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager reconnect skips unbound history recovery so the next turn runs session/resume."""
+    import contextlib
+    import hashlib
+    from types import SimpleNamespace
+
+    from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.inner.acp_standard_subagents import (
+        REPORT_FEATURES,
+        acp_standard_report_source_id,
+    )
+    from omnigent.runner.app import ResolvedSpec
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import MessageEvent, TurnContext
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from tests.acp_fakes.scripted_agent import build_scripted_acp_command
+
+    monkeypatch.delenv("OMNIGENT_ACP_EXTENSION_RELAY", raising=False)
+    spec = _write_demo_acp_config(tmp_path, monkeypatch)
+    store = SqlAlchemyConversationStore(
+        db_uri, artifact_store=LocalArtifactStore(str(tmp_path / "artifacts"))
+    )
+    agent_id = generate_agent_id()
+    conv = store.create_conversation(
+        agent_id=agent_id,
+        runner_id="runner-reconnect",
+        acp_session_settings={"extensions": ["com.example/demo@1"]},
+    )
+    conn_id = hashlib.sha256(f"conn:{conv.id}".encode()).hexdigest()[:32]
+    attempt_id = store.prepare_acp_report_connection_attempt(
+        conv.id, "runner-reconnect", "alice@example.com", conn_id
+    )
+    store.admit_acp_report_connection(
+        attempt_id,
+        SimpleNamespace(
+            runner_id="runner-reconnect",
+            owner="alice@example.com",
+            server_connection_id=conn_id,
+            superseded=False,
+        ),
+    )
+    journal_id = hashlib.sha256(f"j:{conv.id}".encode()).hexdigest()[:32]
+    store.admit_acp_report_owner(conv.id, attempt_id, 1, journal_id)
+    store.activate_acp_report_epoch(conv.id, attempt_id, 1, journal_id, "ep-orig", 1)
+    operation = {"observation": {"extension_negotiation": {}}}
+    payload_hash = hashlib.sha256(
+        json.dumps({"sequence": 1, "operation": operation}, sort_keys=True).encode()
+    ).hexdigest()
+    store.apply_acp_session_report(
+        root_conversation_id=conv.id,
+        connection_admission_id=attempt_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=1,
+        epoch_ordinal=1,
+        native_epoch="ep-orig",
+        ingress_sequence=1,
+        source_id=acp_standard_report_source_id("srv-1", conv.id, "ep-orig", 1),
+        payload_hash=payload_hash,
+        context_generation="ctx-orig",
+        root_native_session_id="acp-orig-reconnect-1",
+        target_session_id="acp-orig-reconnect-1",
+        parent_session_id=None,
+        conversation_id=conv.id,
+        kind="observation.patch",
+        operation=operation,
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    history_items = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "interrupted user prompt"}],
+        }
+    ]
+    from omnigent.session_action_origin import (
+        effective_policy_scope_digest,
+        session_action_context_generation,
+    )
+    from tests.runner.test_acp_session_actions import _complete_action_origin_bind_result
+
+    class _ReconnectServerClient(_RelayInfoServerClient):
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/bind"):
+                req = httpx.Request("POST", f"http://server{url}")
+                snap = _complete_action_origin_bind_result(conv.id)
+                policy_digest = effective_policy_scope_digest(spec)
+                snap["agent_id"] = agent_id
+                snap["policy_scope_digest"] = policy_digest
+                snap["credential_identity_refs"] = {
+                    **snap["credential_identity_refs"],
+                    "agent_id": agent_id,
+                }
+                snap["context_generation"] = session_action_context_generation(
+                    workspace_id=snap["workspace_id"],
+                    root_conversation_id=conv.id,
+                    runner_id=snap["runner_id"],
+                    actor=snap["actor"],
+                    credential_principal=snap["credential_principal"],
+                    agent_id=agent_id,
+                    bundle_location=snap["bundle_location"],
+                    agent_provenance=snap["agent_provenance"],
+                    operator_authored=snap["operator_authored"],
+                    effective_spec_digest=snap["effective_spec_digest"],
+                    operator_environment_digest=snap["operator_environment_digest"],
+                    policy_scope_digest=policy_digest,
+                    mcp_selection_snapshot=snap["mcp_selection_snapshot"],
+                    access_scope=snap["access_scope"],
+                    credential_identity_refs=snap["credential_identity_refs"],
+                )
+                return httpx.Response(200, json=snap, request=req)
+            return await super().post(url, **kwargs)
+
+    harness = _ReportingHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"resp-resumed","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _ReportCapableProcessManager(harness)
+    runner_app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_ReconnectServerClient(relay_version=1, history_items=history_items),
+    )
+
+    class _Conn:
+        generation = 1
+        owner = "alice@example.com"
+        server_connection_id = "0" * 32
+        superseded = False
+        hello = SimpleNamespace(capabilities=[])
+
+    conn_obj = _Conn()
+
+    class _Registry:
+        def get(self, runner_id: str) -> Any:
+            return conn_obj if runner_id == "runner-reconnect" else None
+
+    captured_inits: list[dict[str, Any]] = []
+    async with _runner_client(runner_app) as runner_http:
+
+        class _RecordingRunnerClient:
+            async def post(
+                self, path: str, *, json: dict[str, Any], timeout: float = 10.0, **_kwargs: Any
+            ) -> httpx.Response:
+                captured_inits.append(dict(json))
+                return await runner_http.post(path, json=json, timeout=timeout)
+
+        initializer = RunnerSessionInitializer(
+            _Registry(),  # type: ignore[arg-type]
+            server_version="0.0.0.dev0",
+            conversation_store=store,
+        )
+        # Eager runner reconnect calls initialize() without suppress_recovery_turn.
+        init_resp = await initializer.initialize(
+            conv,
+            _RecordingRunnerClient(),  # type: ignore[arg-type]
+            timeout=10.0,
+            generation=1,
+            trigger="runner_connect",
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        assert conv.id not in runner_app.state.active_turns
+        assert harness.posted_bodies == []
+        assert len(captured_inits) == 1
+        assert captured_inits[0]["session_init"]["suppress_recovery_turn"] is True
+        assert captured_inits[0]["_omnigent_acp_resume_session_id"] == "acp-orig-reconnect-1"
+
+        # Next authorized turn carries an action origin -> runner enables relay features.
+        turn_resp = await runner_http.post(
+            f"/v1/sessions/{conv.id}/events?stream=true",
+            headers={ACP_SESSION_SETTINGS_HEADER: "1"},
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": agent_id,
+                "caller_user_id": "alice@example.com",
+                "content": [{"type": "input_text", "text": "follow-up after reconnect"}],
+                "_omnigent_action_origin_token": "1" * 32,
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+                "_omnigent_acp_resume_session_id": "acp-orig-reconnect-1",
+            },
+        )
+        assert turn_resp.status_code == 200, turn_resp.text
+        await runner_http.delete(f"/v1/sessions/{conv.id}")
+
+    assert len(harness.posted_bodies) == 1
+    forwarded = harness.posted_bodies[0]
+    assert EXTENSION_RELAY_FEATURE in forwarded["_omnigent_acp_report_features"]
+    assert forwarded["_omnigent_acp_resume_session_id"] == "acp-orig-reconnect-1"
+
+    # Drive the exact forwarded event into a real ExecutorAdapter + scripted resumable agent.
+    cmd, wire_log = build_scripted_acp_command(
+        tmp_path,
+        name="resumable_reconnect",
+        session_id="acp-orig-reconnect-1",
+        extension_ack={"com.example/demo": {"version": 1, "features": ["f1"]}},
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "resumed ok"}, {"op": "done"}]],
+    )
+    journal = SessionReportJournal(
+        conv.id,
+        server_identity="srv-1",
+        subscriber_generation="sub-1",
+        root=tmp_path / "journal_reconnect",
+    )
+    journal.acquire_owner()
+
+    async def _ack_loop() -> None:
+        while True:
+            page = await asyncio.to_thread(journal.get_after, 0, subscriber_generation="sub-1")
+            if page.highest_sequence > 0:
+                await asyncio.to_thread(
+                    journal.ack,
+                    page.highest_sequence,
+                    subscriber_generation="sub-1",
+                )
+            await asyncio.sleep(0.01)
+
+    acker = asyncio.create_task(_ack_loop())
+    adapter = ExecutorAdapter(
+        lambda: AcpExecutor(
+            AcpAgentConfig(command=cmd, acp_extensions=("com.example/demo@1",)),
+            cwd=str(tmp_path),
+        ),
+        harness_label="ACP",
+        session_report_protocol="acp-session-reports",
+        session_report_server_identity="srv-1",
+        session_report_subscriber_generation="sub-1",
+        session_report_root=tmp_path / "journal_reconnect",
+    )
+    adapter._session_report_journal = journal
+    adapter._session_report_conversation_id = conv.id
+    try:
+        forwarded_for_adapter = dict(forwarded)
+        forwarded_for_adapter.setdefault("model", "demo")
+        forwarded_for_adapter["_omnigent_acp_report_features"] = [
+            *REPORT_FEATURES,
+            EXTENSION_RELAY_FEATURE,
+        ]
+        req = MessageEvent.model_validate(forwarded_for_adapter).to_create_request()
+        req.input = [
+            *history_items,
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "follow-up after reconnect"}],
+            },
+        ]
+        ctx = TurnContext(
+            response_id="resp-after-reconnect",
+            session_id=conv.id,
+            event_queue=asyncio.Queue(),
+            cancelled=asyncio.Event(),
+        )
+        ctx._session_action_origin_token = "1" * 32
+        ctx._session_action_origin_generation = "gen-reconnect"
+        ctx._session_action_context_generation = "ctx-reconnect"
+        await adapter.run_turn(req, ctx)
+    finally:
+        acker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await acker
+        await adapter.on_shutdown()
+
+    frames = [
+        json.loads(json.loads(line)["raw"])
+        for line in wire_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    methods = [f.get("method") for f in frames if "method" in f]
+    assert "session/resume" in methods
+    assert "session/new" not in methods
+    resume_req = next(f for f in frames if f.get("method") == "session/resume")
+    assert resume_req["params"]["sessionId"] == "acp-orig-reconnect-1"
+    prompt_req = next(f for f in frames if f.get("method") == "session/prompt")
+    prompt_text = " ".join(blk.get("text", "") for blk in prompt_req["params"].get("prompt", []))
+    assert "follow-up after reconnect" in prompt_text
+    assert "interrupted user prompt" not in prompt_text

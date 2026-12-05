@@ -1443,23 +1443,13 @@ def runner_report_support(
 def report_ctl(
     scope: Mapping[str, Any],
 ) -> tuple[RunnerAcpReportSupport, Callable[..., Awaitable[httpx.AsyncClient]]]:
-    """Return ``(support, support.ensure_subscriber)`` sharing the runner wait cell."""
-    orig = scope.get("_ensure_acp_report_subscriber")
-    closure = getattr(orig, "__closure__", None) or ()
-    freevars = getattr(getattr(orig, "__code__", None), "co_freevars", ())
-    wait_cell = next(
-        (
-            cell
-            for name, cell in zip(freevars, closure, strict=True)
-            if name == "_ACP_REPORT_RECOVERY_WAIT_SECONDS"
-        ),
-        None,
-    )
-    fallback = float(scope["_ACP_REPORT_RECOVERY_WAIT_SECONDS"])
+    """Return ``(support, support.ensure_subscriber)`` with explicit readiness timeout."""
+    app = scope.get("app")
+    default_wait = float(scope["_ACP_REPORT_RECOVERY_WAIT_SECONDS"])
 
     def _read_wait() -> float:
-        _ = orig
-        return float(wait_cell.cell_contents) if wait_cell is not None else fallback
+        override = getattr(getattr(app, "state", None), "acp_report_recovery_wait_seconds", None)
+        return float(override) if override is not None else default_wait
 
     support = runner_report_support(scope, _read_wait)
     return support, support.ensure_subscriber

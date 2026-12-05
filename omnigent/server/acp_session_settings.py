@@ -458,6 +458,11 @@ async def attach_runner_body_acp_settings(
         resume_sid = await _load_persisted_root_acp_session_id(conversation_store, session_id)
         if resume_sid is not None:
             private_keys[RUNNER_ACP_RESUME_SESSION_ID_KEY] = resume_sid
+        session_init = runner_body.get("session_init")
+        if isinstance(session_init, dict):
+            # Opted ACP sessions need a bound action origin for extension relay;
+            # suppress unbound history recovery so session/resume runs on the next turn.
+            session_init["suppress_recovery_turn"] = True
     runner_body.update(private_keys)
     return {ACP_SESSION_SETTINGS_HEADER: "1"}
 
