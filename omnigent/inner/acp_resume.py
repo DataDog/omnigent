@@ -141,99 +141,166 @@ def _router_weakref(router: Any) -> Callable[[], Any] | None:
         return None
 
 
-def session_report_poll_state(
-    adapter: Any,
-    *,
-    native_epoch: str | None = None,
-) -> tuple[bool, int]:
-    """Return ``(executor_retired, relay_activity_count)`` monotonic within one report epoch.
+_MAX_TRACKED_RELAY_EPOCHS = 16
+_RelayEpochEntry = tuple[int, Callable[[], Any] | None, int | None, int]
 
-    Preserves a non-decreasing ``relay_activity_count`` across opted executor abandonment
-    and replacement on the same report epoch, while resetting the carried-over offset when
-    a new report ``native_epoch`` begins (even if no executor is live or a concurrent
-    replacement executor has not bound its native epoch yet). Never performs disk I/O.
-    """
-    executor = getattr(adapter, "_executor", None)
-    passed_epoch = native_epoch if isinstance(native_epoch, str) and native_epoch else None
-    tracker = getattr(adapter, "_relay_activity_tracker", None)
-    if tracker is None:
-        tracked_epoch: str | None = None
+
+def _get_relay_activity_map(adapter: Any) -> dict[str, _RelayEpochEntry]:
+    by_epoch = getattr(adapter, "_relay_activity_by_epoch", None)
+    if not isinstance(by_epoch, dict):
+        by_epoch = {}
+        adapter._relay_activity_by_epoch = by_epoch
+    return by_epoch
+
+
+def _put_relay_epoch_entry(
+    by_epoch: dict[str, _RelayEpochEntry],
+    epoch_key: str,
+    entry: _RelayEpochEntry,
+) -> None:
+    by_epoch.pop(epoch_key, None)
+    by_epoch[epoch_key] = entry
+    while len(by_epoch) > _MAX_TRACKED_RELAY_EPOCHS:
+        by_epoch.pop(next(iter(by_epoch)))
+
+
+def _fold_relay_entry(
+    entry: _RelayEpochEntry | None,
+    router: Any,
+    raw_count: int,
+) -> _RelayEpochEntry:
+    if entry is None:
         offset = 0
         last_router_ref: Callable[[], Any] | None = None
         last_router_id: int | None = None
         last_raw = 0
     else:
-        tracked_epoch, offset, last_router_ref, last_router_id, last_raw = tracker
+        offset, last_router_ref, last_router_id, last_raw = entry
+
+    if router is None:
+        return (offset + last_raw, None, None, 0)
+
+    same_router = (last_router_ref is not None and last_router_ref() is router) or (
+        last_router_ref is None and last_router_id is not None and last_router_id == id(router)
+    )
+    if not same_router or raw_count < last_raw:
+        offset += last_raw
+        last_router_ref = _router_weakref(router)
+        last_router_id = id(router)
+    return (offset, last_router_ref, last_router_id, raw_count)
+
+
+def _maybe_advance_latest_relay_epoch(
+    adapter: Any,
+    by_epoch: dict[str, _RelayEpochEntry],
+    epoch: str,
+    ordinal: int | None,
+    *,
+    from_live_executor: bool,
+) -> None:
+    latest_epoch = getattr(adapter, "_latest_relay_epoch", None)
+    latest_ordinal = getattr(adapter, "_latest_relay_epoch_ordinal", None)
+    if epoch == latest_epoch:
+        if ordinal is not None and (latest_ordinal is None or ordinal > latest_ordinal):
+            adapter._latest_relay_epoch_ordinal = ordinal
+        return
+    if from_live_executor:
+        adapter._latest_relay_epoch = epoch
+        if ordinal is not None and (latest_ordinal is None or ordinal > latest_ordinal):
+            adapter._latest_relay_epoch_ordinal = ordinal
+        return
+    # Delayed capabilities query for an older epoch must never rewind _latest_relay_epoch.
+    if ordinal is not None and latest_ordinal is not None:
+        if ordinal > latest_ordinal:
+            adapter._latest_relay_epoch = epoch
+            adapter._latest_relay_epoch_ordinal = ordinal
+        return
+    if latest_epoch is None or epoch not in by_epoch:
+        adapter._latest_relay_epoch = epoch
+        if ordinal is not None:
+            adapter._latest_relay_epoch_ordinal = ordinal
+
+
+def session_report_poll_state(
+    adapter: Any,
+    *,
+    native_epoch: str | None = None,
+    epoch_ordinal: int | None = None,
+) -> tuple[bool, int]:
+    """Return ``(executor_retired, relay_activity_count)`` monotonic per report epoch.
+
+    Tracks relay activity in a bounded per-epoch map so delayed capabilities requests for
+    an older epoch can never overwrite a newer epoch's count or rewind the active epoch,
+    while preserving non-decreasing counts across opted executor abandonment/replacement
+    within the same epoch. Never performs disk I/O.
+    """
+    executor = getattr(adapter, "_executor", None)
+    passed_epoch = native_epoch if isinstance(native_epoch, str) and native_epoch else None
+    passed_ordinal = epoch_ordinal if isinstance(epoch_ordinal, int) else None
+    by_epoch = _get_relay_activity_map(adapter)
 
     if executor is None:
         if not is_abandoned_opted_awaiting_resume(adapter):
             return True, 0
-        if (
-            passed_epoch is not None
-            and tracked_epoch is not None
-            and passed_epoch != tracked_epoch
-        ):
-            adapter._relay_activity_tracker = (passed_epoch, 0, None, None, 0)
+        if passed_epoch is not None:
+            _maybe_advance_latest_relay_epoch(
+                adapter, by_epoch, passed_epoch, passed_ordinal, from_live_executor=False
+            )
+            entry = by_epoch.get(passed_epoch)
+            if entry is None:
+                return False, 0
+            folded = _fold_relay_entry(entry, None, 0)
+            _put_relay_epoch_entry(by_epoch, passed_epoch, folded)
+            return False, folded[0]
+        latest_epoch = getattr(adapter, "_latest_relay_epoch", None)
+        target_key = latest_epoch if isinstance(latest_epoch, str) and latest_epoch else ""
+        entry = by_epoch.get(target_key)
+        if entry is None:
             return False, 0
-        if tracked_epoch is None and passed_epoch is not None:
-            tracked_epoch = passed_epoch
-        if last_raw > 0:
-            offset += last_raw
-            last_raw = 0
-            last_router_ref = None
-            last_router_id = None
-        adapter._relay_activity_tracker = (
-            tracked_epoch,
-            offset,
-            last_router_ref,
-            last_router_id,
-            last_raw,
-        )
-        return False, offset
+        folded = _fold_relay_entry(entry, None, 0)
+        _put_relay_epoch_entry(by_epoch, target_key, folded)
+        return False, folded[0]
 
     current_epoch_raw = getattr(executor, "_native_epoch", None)
     executor_epoch = (
         current_epoch_raw if isinstance(current_epoch_raw, str) and current_epoch_raw else None
     )
-    current_epoch = executor_epoch or passed_epoch
     router = getattr(executor, "_agent_request_router", None)
     raw_count = _acp_relay.router_relay_activity_count(router)
 
-    if current_epoch is not None and tracked_epoch is not None and current_epoch != tracked_epoch:
-        tracked_epoch = current_epoch
-        offset = 0
-        last_router_ref = _router_weakref(router)
-        last_router_id = id(router) if router is not None else None
-        last_raw = raw_count
-    else:
-        if tracked_epoch is None and current_epoch is not None:
-            tracked_epoch = current_epoch
-        if router is None:
-            if last_raw > 0:
-                offset += last_raw
-                last_raw = 0
-            last_router_ref = None
-            last_router_id = None
-        else:
-            same_router = (last_router_ref is not None and last_router_ref() is router) or (
-                last_router_ref is None
-                and last_router_id is not None
-                and last_router_id == id(router)
+    if passed_epoch is not None:
+        if executor_epoch == passed_epoch:
+            _maybe_advance_latest_relay_epoch(
+                adapter, by_epoch, passed_epoch, passed_ordinal, from_live_executor=True
             )
-            if not same_router or raw_count < last_raw:
-                offset += last_raw
-                last_router_ref = _router_weakref(router)
-                last_router_id = id(router)
-            last_raw = raw_count
+            updated = _fold_relay_entry(by_epoch.get(passed_epoch), router, raw_count)
+            _put_relay_epoch_entry(by_epoch, passed_epoch, updated)
+            return False, updated[0] + updated[3]
+        # Executor is unbound or already on a different epoch: read strictly passed_epoch
+        # without attributing another epoch's router or rewinding _latest_relay_epoch.
+        _maybe_advance_latest_relay_epoch(
+            adapter, by_epoch, passed_epoch, passed_ordinal, from_live_executor=False
+        )
+        entry = by_epoch.get(passed_epoch)
+        return False, (entry[0] + entry[3]) if entry is not None else 0
 
-    adapter._relay_activity_tracker = (
-        tracked_epoch,
-        offset,
-        last_router_ref,
-        last_router_id,
-        last_raw,
-    )
-    return False, offset + last_raw
+    if executor_epoch is not None:
+        _maybe_advance_latest_relay_epoch(
+            adapter, by_epoch, executor_epoch, passed_ordinal, from_live_executor=True
+        )
+        updated = _fold_relay_entry(by_epoch.get(executor_epoch), router, raw_count)
+        _put_relay_epoch_entry(by_epoch, executor_epoch, updated)
+        return False, updated[0] + updated[3]
+
+    # Live executor has not bound its native_epoch yet (startup or mid-resume):
+    # preserve any already-active epoch's watermark without mutating its router slot.
+    latest_epoch = getattr(adapter, "_latest_relay_epoch", None)
+    if isinstance(latest_epoch, str) and latest_epoch:
+        entry = by_epoch.get(latest_epoch)
+        return False, (entry[0] + entry[3]) if entry is not None else 0
+    updated = _fold_relay_entry(by_epoch.get(""), router, raw_count)
+    _put_relay_epoch_entry(by_epoch, "", updated)
+    return False, updated[0] + updated[3]
 
 
 async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str, object] | None:
@@ -267,7 +334,9 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
         "acknowledged_sequence": acknowledged,
         "source_status": source_status,
     }
-    _, relay_count = session_report_poll_state(adapter, native_epoch=native_epoch)
+    _, relay_count = session_report_poll_state(
+        adapter, native_epoch=native_epoch, epoch_ordinal=epoch_ordinal
+    )
     if relay_count > 0:
         caps["relay_activity_count"] = relay_count
     return caps

@@ -481,7 +481,7 @@ class ExecutorAdapter(HarnessApp):
             "source_status": source_status,
         }
         _, relay_count = _acp_resume.session_report_poll_state(
-            self, native_epoch=native_epoch
+            self, native_epoch=native_epoch, epoch_ordinal=epoch_ordinal
         )  # acp-ext: idle-exemption
         if relay_count > 0:
             caps["relay_activity_count"] = relay_count
