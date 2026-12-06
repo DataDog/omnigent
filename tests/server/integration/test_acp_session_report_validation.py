@@ -1237,6 +1237,7 @@ async def test_relaunched_runner_accepts_new_epoch_and_historical_tail_and_logs_
     db_uri: str,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Relaunched runner accepts E2 reports and E1 tail, and logs 403 mismatch context."""
     from omnigent.acp_extensions import encode_acp_state
@@ -1433,13 +1434,32 @@ async def test_relaunched_runner_accepts_new_epoch_and_historical_tail_and_logs_
             "operation": {"observation": {"state": {"present": True, "value": {"state": "idle"}}}},
         },
     }
-    with caplog.at_level("WARNING", logger="omnigent.acp_extensions"):
+    origin_list_calls = 0
+    original_list_origins = SqlAlchemyConversationStore.list_session_action_origins
+
+    def _counting_list_origins(
+        self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal origin_list_calls
+        origin_list_calls += 1
+        return original_list_origins(self, *args, **kwargs)
+
+    with (
+        monkeypatch.context() as spy,
+        caplog.at_level("WARNING", logger="omnigent.acp_extensions"),
+    ):
+        spy.setattr(
+            SqlAlchemyConversationStore,
+            "list_session_action_origins",
+            _counting_list_origins,
+        )
         res_bad = await auth_client.post(
             f"/v1/sessions/{root_id}/events",
             headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
             json=bad_obs,
         )
     assert res_bad.status_code == 403, res_bad.text
+    assert origin_list_calls == 1
     warn_msgs = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
     assert any(
         "unbound_context_generation" in m
