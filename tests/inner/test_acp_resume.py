@@ -2000,3 +2000,67 @@ async def test_resume_rolls_report_epoch_when_runner_context_generation_changes(
     assert [
         f["method"] for f in frames if f.get("method") in ("session/new", "session/resume")
     ] == ["session/new", "session/resume", "session/resume"]
+
+
+@pytest.mark.asyncio
+async def test_same_context_resume_ignores_transient_busy_on_optional_identity_lookup(
+    tmp_path: Path,
+) -> None:
+    """A transient SessionReportJournalBusy on the optional same-context identity lookup during
+    resume must not go through _call_report_sink or fail/kill the resumed session."""
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+    cmd, _log_path = build_scripted_acp_command(
+        tmp_path,
+        name="busy_identity_lookup",
+        session_id="orig-sid-busy-id",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [{"op": "chunk", "text": "ok"}, {"op": "done"}],
+            [{"op": "chunk", "text": "ok"}, {"op": "done"}],
+        ],
+    )
+    conv_id = "conv-resume-busy-identity"
+    journal = _make_journal(tmp_path, conv_id)
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req1 = _make_turn_request("turn 1")
+        await adapter.run_turn(req1, _make_ctx(conv_id, "resp_1", ctx_gen="cg-busy-1"))
+        bound = journal.bound_epoch()
+        assert bound is not None
+        epoch1, sid1, _, _ = bound
+        assert sid1 == "orig-sid-busy-id"
+
+        assert adapter._executor is not None
+        adapter._abandon_executor(adapter._executor)
+        await adapter._prepare_turn_retry()
+
+        orig_identity_for_epoch = journal.identity_for_epoch
+        injected_busy = 0
+
+        def _busy_once(native_epoch: str | None) -> tuple[str, int | None]:
+            nonlocal injected_busy
+            if injected_busy == 0:
+                injected_busy += 1
+                raise SessionReportJournalBusy("simulated busy lock on optional identity lookup")
+            return orig_identity_for_epoch(native_epoch)
+
+        journal.identity_for_epoch = _busy_once  # type: ignore[method-assign]
+        try:
+            req2 = _make_turn_request("turn 2")
+            await adapter.run_turn(req2, _make_ctx(conv_id, "resp_2", ctx_gen="cg-busy-1"))
+        finally:
+            journal.identity_for_epoch = orig_identity_for_epoch  # type: ignore[method-assign]
+
+        assert injected_busy == 1
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-busy-id"
+        assert created[1]._native_epoch == epoch1
+        assert created[1].session_report_status().state != "failed"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()

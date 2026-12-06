@@ -193,6 +193,7 @@ class SessionReportJournal(SessionReportSink):
             / f"{hashlib.sha256(parent_session_id.encode('utf-8')).hexdigest()}.json"
         )
         self._closed = False
+        self._committed_epoch: tuple[str, str, int] | None = None
 
     @property
     def root_conversation_id(self) -> str:
@@ -298,6 +299,8 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalConflict("native epoch is already bound")
             binding.native_session_id = native_session_id
             self._write(state)
+            if not self._committed_epoch or binding.epoch_ordinal >= self._committed_epoch[2]:
+                self._committed_epoch = (state.journal_id, native_epoch, binding.epoch_ordinal)
 
     def append(self, report: SessionReport) -> SessionReportAppendResult:
         """Persist a report before it can be returned by the read route."""

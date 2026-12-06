@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
@@ -50,13 +51,25 @@ _MAX_PENDING_RECORDS = SESSION_REPORT_MAX_RECORDS
 
 
 ActivityCallback = Callable[[str, bool], Awaitable[None]]
-LeaseCallback = Callable[[str, str, bool], Awaitable[None]]
+LeaseCallback = Callable[..., Awaitable[bool | None]]
 RecoveryCallback = Callable[[str, str, str], Awaitable[None]]
 ChildLookupCallback = Callable[[str], Awaitable[dict[str, dict[str, Any]]]]
 AssociationLookupCallback = Callable[[str], Awaitable[list[dict[str, Any]]]]
 ChildTerminalCallback = Callable[[str], Awaitable[None]]
 SourceFailureCallback = Callable[[str, str, str], Awaitable[None]]
 ExtensionActivityCallback = Callable[[str, str], Awaitable[None]]
+
+
+def _accepts_can_clear(func: object) -> bool:
+    if not callable(func):
+        return False
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if "can_clear" in parameters:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values())
 
 
 def acp_session_child_key(parent_id: str, native_epoch: str, native_session_id: str) -> str:
@@ -129,6 +142,7 @@ class AcpSessionReportSubscriber:
         self._child_id_available = asyncio.Event()
         self._association_changed = asyncio.Event()
         self._active_children: set[str] = set()
+        self._lease_callback_accepts_can_clear = _accepts_can_clear(lease_callback)
         self._pending: dict[int, dict[str, Any]] = {}
         self._processed: set[int] = set()
         self._read_through = 0
@@ -143,6 +157,7 @@ class AcpSessionReportSubscriber:
         self._reactivation_epoch: str | None = None
         self._historical_native_epochs: set[str] = set()
         self._source_failed = False
+        self._source_failure_settling = False
         self._source_failure_settled = False
         self._source_failure_reason: str | None = None
         self._ready = False
@@ -151,6 +166,7 @@ class AcpSessionReportSubscriber:
         self._extension_session_active = False
         self._last_relay_activity_count = 0
         self._relay_activity_epoch: str | None = None
+        self._owner_transition_seq = 0
 
     @property
     def is_busy(self) -> bool:
@@ -321,6 +337,8 @@ class AcpSessionReportSubscriber:
     async def refresh_source_status(self) -> bool:
         """Check whether the current producer failed since the last report page."""
         capabilities = await self._get_capabilities()
+        if capabilities is None:
+            return self._source_failed
         source_status = capabilities.get("source_status")
         if not isinstance(source_status, dict):
             raise RuntimeError("harness returned malformed ACP source status")
@@ -340,20 +358,29 @@ class AcpSessionReportSubscriber:
             or runtime_incarnation < 1
         ):
             raise ValueError("ACP report delivery owner identity is invalid")
-        if (
+        owner_changed = (
             connection_admission_id != self._connection_admission_id
             or runtime_incarnation != self._runtime_incarnation
-        ):
+        )
+        self._owner_transition_seq += 1
+        my_seq = self._owner_transition_seq
+        if owner_changed:
+            self._connection_admission_id = connection_admission_id
+            self._runtime_incarnation = runtime_incarnation
+            self._delivery_grant = None
+            self._active_epoch_grant = None
             if self._native_epoch is not None:
                 self._reactivation_epoch = self._native_epoch
             await self._set_native_epoch(None)
-        self._connection_admission_id = connection_admission_id
-        self._runtime_incarnation = runtime_incarnation
+            if self._owner_transition_seq != my_seq or self._stopped.is_set():
+                return
         await self._get_capabilities()
 
     async def start(self) -> None:
         """Negotiate v3, replay the advertised prefix, and begin polling."""
         capabilities = await self._get_capabilities()
+        if capabilities is None:
+            raise RuntimeError("harness returned stale ACP report capabilities on startup")
         acknowledged = _nonnegative_int(
             capabilities.get("acknowledged_sequence"), "acknowledgment"
         )
@@ -475,6 +502,8 @@ class AcpSessionReportSubscriber:
         current = asyncio.current_task()
         for _ in range(16):
             capabilities = await self._get_capabilities()
+            if capabilities is None:
+                continue
             high_water = _nonnegative_int(capabilities.get("highest_sequence"), "high-water mark")
             source_status = capabilities.get("source_status")
             if not isinstance(source_status, dict):
@@ -524,7 +553,7 @@ class AcpSessionReportSubscriber:
                 await asyncio.wait_for(task, timeout=3.0)
         for child_key in tuple(self._active_children):
             with contextlib.suppress(Exception):
-                await self._lease_callback(self.parent_id, child_key, False)
+                await self._clear_child_lease(child_key)
         self._active_children.clear()
         self._extension_session_active = False
         self._last_relay_activity_count = 0
@@ -536,10 +565,64 @@ class AcpSessionReportSubscriber:
             await self._publish_activity(False)
         self._ready = False
 
-    async def _set_native_epoch(self, native_epoch: str | None) -> None:
+    def _is_stale_same_journal_capabilities(
+        self,
+        journal_id: str,
+        native_epoch: str | None,
+        epoch_ordinal: int | None,
+    ) -> bool:
+        if self._journal_id != journal_id:
+            return False
+        if self._native_epoch is None or native_epoch == self._native_epoch:
+            return False
+        if native_epoch is not None and native_epoch == self._reactivation_epoch:
+            return False
+        if (
+            epoch_ordinal is not None
+            and self._epoch_ordinal is not None
+            and epoch_ordinal < self._epoch_ordinal
+        ):
+            return True
+        return (
+            native_epoch is not None
+            and native_epoch in self._historical_native_epochs
+            and (
+                epoch_ordinal is None
+                or self._epoch_ordinal is None
+                or epoch_ordinal <= self._epoch_ordinal
+            )
+        )
+
+    def _is_epoch_superseded(
+        self,
+        journal_id: str,
+        native_epoch: str | None,
+        epoch_ordinal: int | None,
+    ) -> bool:
+        if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
+            return True
+        if self._journal_id != journal_id or self._native_epoch != native_epoch:
+            return True
+        return epoch_ordinal is not None and self._epoch_ordinal != epoch_ordinal
+
+    async def _set_native_epoch(
+        self,
+        native_epoch: str | None,
+        *,
+        journal_id: str | None = None,
+        epoch_ordinal: int | None = None,
+    ) -> bool:
         if native_epoch == self._native_epoch:
+            if journal_id is not None:
+                self._journal_id = journal_id
+            if epoch_ordinal is not None:
+                self._epoch_ordinal = epoch_ordinal
             await self._release_inactive_epoch_children()
-            return
+            return (
+                self._native_epoch == native_epoch
+                and (journal_id is None or self._journal_id == journal_id)
+                and (epoch_ordinal is None or self._epoch_ordinal == epoch_ordinal)
+            )
         reactivating = native_epoch is not None and native_epoch == self._reactivation_epoch
         if (
             native_epoch is not None
@@ -553,12 +636,23 @@ class AcpSessionReportSubscriber:
         if reactivating:
             self._historical_native_epochs.discard(native_epoch)
         self._native_epoch = native_epoch
+        if journal_id is not None:
+            self._journal_id = journal_id
+        if epoch_ordinal is not None:
+            self._epoch_ordinal = epoch_ordinal
         if native_epoch is not None and native_epoch != self._relay_activity_epoch:
             self._relay_activity_epoch = native_epoch
             self._last_relay_activity_count = 0
         self._refresh_active_origins()
         await self._release_inactive_epoch_children()
+        if (
+            self._native_epoch != native_epoch
+            or (journal_id is not None and self._journal_id != journal_id)
+            or (epoch_ordinal is not None and self._epoch_ordinal != epoch_ordinal)
+        ):
+            return False
         self._association_changed.set()
+        return True
 
     def _refresh_active_origins(self) -> None:
         self._child_origin_tokens.clear()
@@ -582,18 +676,49 @@ class AcpSessionReportSubscriber:
             child_key = acp_session_child_key(self.parent_id, native_epoch, target_session_id)
             self._child_origin_tokens[child_key] = origin["token"]
 
+    def _can_clear_child_lease(self, child_key: str) -> bool:
+        return (
+            self._stopped.is_set()
+            or self._source_failure_settling
+            or self._source_failure_settled
+            or self._child_native_epochs.get(child_key) != self._native_epoch
+        )
+
+    async def _clear_child_lease(
+        self,
+        child_key: str,
+        *,
+        can_clear: Callable[[], bool] | None = None,
+    ) -> bool:
+        if self._lease_callback_accepts_can_clear:
+            result = await self._lease_callback(
+                self.parent_id, child_key, False, can_clear=can_clear
+            )
+            return result is not False
+        if can_clear is not None and not can_clear():
+            return False
+        result = await self._lease_callback(self.parent_id, child_key, False)
+        return result is not False
+
     async def _release_inactive_epoch_children(self) -> None:
         changed = False
         for child_key in tuple(self._active_children):
-            if self._child_native_epochs.get(child_key) == self._native_epoch:
+
+            def _can_clear(key: str = child_key) -> bool:
+                return self._can_clear_child_lease(key)
+
+            if not _can_clear():
                 continue
-            await self._lease_callback(self.parent_id, child_key, False)
-            self._active_children.discard(child_key)
-            changed = True
+            cleared = await self._clear_child_lease(child_key, can_clear=_can_clear)
+            if not cleared:
+                continue
+            if _can_clear():
+                self._active_children.discard(child_key)
+                changed = True
         if changed:
             await self._activity_callback(self.parent_id, bool(self._active_children))
 
-    async def _get_capabilities(self) -> dict[str, Any]:
+    async def _get_capabilities(self) -> dict[str, Any] | None:
         response = await self._harness_client.get(
             f"/v1/sessions/{quote(self.parent_id, safe='')}/reports/capabilities",
             timeout=10.0,
@@ -633,33 +758,79 @@ class AcpSessionReportSubscriber:
         proven_features = frozenset(feature for feature in features if isinstance(feature, str))
         if not _REQUIRED_FEATURES.issubset(proven_features):
             raise RuntimeError("harness lacks required standard ACP report features")
-        self._journal_id = journal_id
-        self._epoch_ordinal = epoch_ordinal
-        await self._admit_delivery_owner(journal_id)
+
+        if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
+            return None
+        admitted = await self._admit_delivery_owner(journal_id)
+        if not admitted:
+            return None
+        owner_admission_id = self._connection_admission_id
+        owner_incarnation = self._runtime_incarnation
+        if owner_admission_id is None or owner_incarnation is None:
+            return None
+        if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
+            return None
         if native_epoch is None and self._native_epoch is not None:
             # A transient null capability is not authority to clear the epoch
             # that this same admitted owner already activated.
             return value
-        await self._set_native_epoch(native_epoch)
+        still_current = await self._set_native_epoch(
+            native_epoch, journal_id=journal_id, epoch_ordinal=epoch_ordinal
+        )
+        if not still_current or not self._is_delivery_activation_current(
+            owner_admission_id, owner_incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
+            return None
         if native_epoch is not None and epoch_ordinal is not None:
-            await self._activate_delivery_epoch(journal_id, native_epoch, epoch_ordinal)
+            activated = await self._activate_delivery_epoch(
+                journal_id, native_epoch, epoch_ordinal
+            )
+            if not activated or not self._is_delivery_activation_current(
+                owner_admission_id, owner_incarnation, journal_id, native_epoch, epoch_ordinal
+            ):
+                return None
             if native_epoch == self._reactivation_epoch:
                 self._reactivation_epoch = None
         self._features = proven_features
         await self._observe_relay_activity(value)
+        if not self._is_delivery_activation_current(
+            owner_admission_id, owner_incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
+            return None
         return value
 
-    async def _admit_delivery_owner(self, journal_id: str) -> None:
+    def _is_delivery_owner_current(self, admission_id: str, incarnation: int) -> bool:
+        return (
+            not self._stopped.is_set()
+            and self._connection_admission_id == admission_id
+            and self._runtime_incarnation == incarnation
+        )
+
+    def _is_delivery_activation_current(
+        self,
+        admission_id: str,
+        incarnation: int,
+        journal_id: str,
+        native_epoch: str | None,
+        epoch_ordinal: int | None,
+    ) -> bool:
+        return self._is_delivery_owner_current(
+            admission_id, incarnation
+        ) and not self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal)
+
+    async def _admit_delivery_owner(self, journal_id: str) -> bool:
         admission_id = self._connection_admission_id
         incarnation = self._runtime_incarnation
         if admission_id is None or incarnation is None:
             raise RuntimeError("ACP report delivery has no server-admitted runtime owner")
         grant = (admission_id, incarnation, journal_id)
         if grant == self._delivery_grant:
-            return
+            return self._is_delivery_owner_current(admission_id, incarnation)
         async with self._delivery_grant_lock:
+            if not self._is_delivery_owner_current(admission_id, incarnation):
+                return False
             if grant == self._delivery_grant:
-                return
+                return True
             response = await self._server_client.post(
                 f"/v1/sessions/{quote(self.parent_id, safe='')}/events",
                 json={
@@ -672,20 +843,27 @@ class AcpSessionReportSubscriber:
                 },
                 timeout=30.0,
             )
+            if not self._is_delivery_owner_current(admission_id, incarnation):
+                return False
             response.raise_for_status()
             self._delivery_grant = grant
             self._active_epoch_grant = None
+            return True
 
     async def _activate_delivery_epoch(
         self, journal_id: str, native_epoch: str, epoch_ordinal: int
-    ) -> None:
+    ) -> bool:
         admission_id = self._connection_admission_id
         incarnation = self._runtime_incarnation
         if admission_id is None or incarnation is None:
             raise RuntimeError("ACP report epoch has no admitted runtime owner")
+        if not self._is_delivery_activation_current(
+            admission_id, incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
+            return False
         grant = (admission_id, incarnation, journal_id, epoch_ordinal, native_epoch)
         if grant == self._active_epoch_grant:
-            return
+            return True
         response = await self._server_client.post(
             f"/v1/sessions/{quote(self.parent_id, safe='')}/events",
             json={
@@ -700,8 +878,13 @@ class AcpSessionReportSubscriber:
             },
             timeout=30.0,
         )
+        if not self._is_delivery_activation_current(
+            admission_id, incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
+            return False
         response.raise_for_status()
         self._active_epoch_grant = grant
+        return True
 
     async def _bind_historical_delivery_epoch(
         self, journal_id: str, native_epoch: str, epoch_ordinal: int
@@ -781,6 +964,7 @@ class AcpSessionReportSubscriber:
         if self._last_relay_activity_count > prev_relay_count:
             had_activity = True
         while True:
+            epoch_before_get = self._native_epoch
             response = await self._harness_client.get(
                 f"/v1/sessions/{quote(self.parent_id, safe='')}/reports",
                 params={
@@ -809,7 +993,7 @@ class AcpSessionReportSubscriber:
                 await self._forward_record(record)
                 self._read_through = sequence
             await self._ack_ready_prefix()
-            if isinstance(page, dict):
+            if isinstance(page, dict) and self._native_epoch == epoch_before_get:
                 await self._observe_relay_activity(page)
                 if self._last_relay_activity_count > prev_relay_count:
                     had_activity = True
@@ -1025,14 +1209,34 @@ class AcpSessionReportSubscriber:
         if state_name not in {"running", "idle"}:
             return
         active = state_name == "running"
+        if (
+            self._stopped.is_set()
+            or self._source_failure_settling
+            or self._source_failure_settled
+            or record.get("native_epoch") != self._native_epoch
+        ):
+            return
         was_active = child_key in self._active_children
         if active == was_active:
             return
         if active:
+            await self._lease_callback(self.parent_id, child_key, True)
+            if (
+                self._stopped.is_set()
+                or self._source_failure_settling
+                or self._source_failure_settled
+                or record.get("native_epoch") != self._native_epoch
+            ):
+                cleared = await self._clear_child_lease(
+                    child_key,
+                    can_clear=lambda: self._can_clear_child_lease(child_key),
+                )
+                if cleared:
+                    return
             self._active_children.add(child_key)
         else:
+            await self._clear_child_lease(child_key)
             self._active_children.discard(child_key)
-        await self._lease_callback(self.parent_id, child_key, active)
         await self._activity_callback(self.parent_id, bool(self._active_children))
 
     async def _apply_extension_activity(
@@ -1060,6 +1264,14 @@ class AcpSessionReportSubscriber:
             await self._extension_activity_callback(self.parent_id, "relay")
 
     async def _observe_relay_activity(self, payload: Mapping[str, Any]) -> None:
+        payload_epoch = payload.get("native_epoch")
+        if (
+            isinstance(payload_epoch, str)
+            and payload_epoch
+            and self._native_epoch is not None
+            and payload_epoch != self._native_epoch
+        ):
+            return
         raw_count = payload.get("relay_activity_count")
         if isinstance(raw_count, bool) or not isinstance(raw_count, int):
             return
@@ -1119,20 +1331,25 @@ class AcpSessionReportSubscriber:
     async def _settle_source_failure(self, reason: str) -> None:
         if self._source_failure_settled:
             return
-        for child_key in tuple(self._active_children):
-            with contextlib.suppress(Exception):
-                await self._lease_callback(self.parent_id, child_key, False)
-        self._active_children.clear()
-        self._extension_session_active = False
-        self._last_relay_activity_count = 0
-        self._relay_activity_epoch = None
-        if self._extension_activity_callback is not None:
-            with contextlib.suppress(Exception):
-                await self._extension_activity_callback(self.parent_id, "release")
-        with contextlib.suppress(Exception):
-            await self._activity_callback(self.parent_id, False)
         self._source_failure_reason = reason
-        self._source_failure_settled = True
+        self._source_failure_settling = True
+        try:
+            for child_key in tuple(self._active_children):
+                with contextlib.suppress(Exception):
+                    if await self._clear_child_lease(child_key):
+                        self._active_children.discard(child_key)
+            self._active_children.clear()
+            with contextlib.suppress(Exception):
+                await self._activity_callback(self.parent_id, False)
+            self._extension_session_active = False
+            self._last_relay_activity_count = 0
+            self._relay_activity_epoch = None
+            if self._extension_activity_callback is not None:
+                with contextlib.suppress(Exception):
+                    await self._extension_activity_callback(self.parent_id, "release")
+            self._source_failure_settled = True
+        finally:
+            self._source_failure_settling = False
 
     async def _publish_activity(self, _running: bool) -> None:
         await self._activity_callback(self.parent_id, bool(self._active_children))
