@@ -295,7 +295,9 @@ class _ScriptedAgentRuntime:
         if isinstance(extra, dict):
             result.update(copy.deepcopy(extra))
         with self._state_lock:
-            if self._config_options_from_session_new and self._config_options is not None:
+            if self._config_options is not None and (
+                not self._compat_config_options or self._config_options_from_session_new
+            ):
                 result["configOptions"] = copy.deepcopy(self._config_options)
         self._send({"jsonrpc": "2.0", "id": mid, "result": result})
 
@@ -472,8 +474,9 @@ class _ScriptedAgentRuntime:
             )
         elif op == "config_option_update":
             options = copy.deepcopy(step["config_options"])
-            with self._state_lock:
-                self._config_options = copy.deepcopy(options)
+            if not self._compat_config_options:
+                with self._state_lock:
+                    self._config_options = copy.deepcopy(options)
             self._send(
                 {
                     "jsonrpc": "2.0",
