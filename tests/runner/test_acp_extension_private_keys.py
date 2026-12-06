@@ -5143,18 +5143,22 @@ async def test_delayed_e2_child_lease_release_never_overwrites_e3_ordinal_or_gra
             exec3 = _OptedExecutorStub(native_epoch="epoch-lp-3")
             adapter._executor = cast(Any, exec3)
 
-            await subscriber._read_available_reports(wait_ms=0)
+            e3_task = asyncio.create_task(subscriber._read_available_reports(wait_ms=0))
+            for _ in range(100):
+                if subscriber.active_native_epoch == "epoch-lp-3":
+                    break
+                await asyncio.sleep(0.01)
+            assert subscriber.active_native_epoch == "epoch-lp-3"
+            assert subscriber._epoch_ordinal == 3
+
+            # 4. Release paused E2 lease callback: must stay at E3 with ordinal 3 and E3's grant.
+            e2_lease_release.set()
+            e2_result, _ = await asyncio.gather(e2_task, e3_task)
+            assert e2_result is False
             assert subscriber.active_native_epoch == "epoch-lp-3"
             assert subscriber._epoch_ordinal == 3
             e3_grant = subscriber._active_epoch_grant
             assert e3_grant is not None and e3_grant[4] == "epoch-lp-3"
-
-            # 4. Release paused E2 lease callback: must stay at E3 with ordinal 3 and E3's grant.
-            e2_lease_release.set()
-            assert await e2_task is False
-            assert subscriber.active_native_epoch == "epoch-lp-3"
-            assert subscriber._epoch_ordinal == 3
-            assert subscriber._active_epoch_grant == e3_grant
     finally:
         e2_lease_release.set()
         await adapter.on_shutdown()
@@ -5887,21 +5891,20 @@ async def test_refresh_delivery_owner_superseded_during_lease_cleanup_keeps_new_
             owner_b_task = asyncio.create_task(subscriber.refresh_delivery_owner("adm-owner-b", 2))
             await asyncio.wait_for(lease_b_entered.wait(), timeout=5.0)
 
-            # 3. Reconnect C/3 arrives and completes, installing C/3 owner and grant.
-            await subscriber.refresh_delivery_owner("adm-owner-c", 3)
+            # 3. Reconnect C/3 arrives while B/2 is paused in serialized lease cleanup,
+            # synchronously superseding the delivery owner before waiting on the lease lock.
+            owner_c_task = asyncio.create_task(subscriber.refresh_delivery_owner("adm-owner-c", 3))
+            for _ in range(50):
+                if subscriber._connection_admission_id == "adm-owner-c":
+                    break
+                await asyncio.sleep(0.01)
             assert subscriber._connection_admission_id == "adm-owner-c"
             assert subscriber._runtime_incarnation == 3
-            assert subscriber._active_epoch_grant == (
-                "adm-owner-c",
-                3,
-                journal.journal_id,
-                1,
-                "epoch-ref-1",
-            )
 
-            # 4. Release B/2: must exit cleanly without overwriting C/3 or POSTing B/2 (409).
+            # 4. Release B/2: B/2 exits cleanly without overwriting C/3 or POSTing B/2 (409),
+            # and C/3 finishes activating its delivery owner and epoch grant.
             lease_b_release.set()
-            await owner_b_task
+            await asyncio.gather(owner_b_task, owner_c_task)
             assert stale_b_posts == []
             assert subscriber._connection_admission_id == "adm-owner-c"
             assert subscriber._runtime_incarnation == 3
@@ -5914,4 +5917,181 @@ async def test_refresh_delivery_owner_superseded_during_lease_cleanup_keeps_new_
             )
     finally:
         lease_b_release.set()
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_child_lease_cleanup_serialized_with_same_epoch_reactivation(
+    tmp_path: Path,
+) -> None:
+    """When reconnect B's child-lease cleanup overlaps with a concurrent refresh_source_status()
+    reactivating the same epoch E1, both the subscriber and the real HarnessProcessManager must
+    keep the active child lease in sync."""
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants={"com.example/demo@1": object()})
+            self._native_epoch = native_epoch
+            self._agent_request_router = None
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-lease-sync"
+    generation = "gen-lease-1"
+    root_native = "native-lease-sync"
+    child_key = "child-live"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-lease-1")
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-lease-sync",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-lease-1")
+    journal.bind_native_session("epoch-lease-1", root_native)
+
+    process_manager = HarnessProcessManager(tmp_parent=tmp_path / "pm")
+    process_manager._entries[session_id] = cast(
+        Any,
+        SimpleNamespace(
+            process=SimpleNamespace(returncode=None),
+            last_used_at=time.monotonic(),
+        ),
+    )
+
+    clear_entered = asyncio.Event()
+    clear_release = asyncio.Event()
+    paused_once = False
+
+    async def _server_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _active: bool) -> None:
+        return None
+
+    async def _real_pm_lease(sid: str, key: str, running: bool) -> None:
+        nonlocal paused_once
+        if not running and key == child_key and not paused_once:
+            paused_once = True
+            clear_entered.set()
+            await clear_release.wait()
+        if running:
+            registered = await process_manager.register_background_activity(sid, key)
+            assert registered is True
+        else:
+            await process_manager.clear_background_activity(sid, key)
+
+    async def _noop_lookup_children(_parent_id: str) -> list[dict[str, Any]]:
+        return []
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=_real_pm_lease,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-lease-a",
+                runtime_incarnation=1,
+            )
+
+            # 1. Establish owner A/1 on E1 with a live child lease in subscriber & ProcessManager.
+            assert await subscriber.refresh_source_status() is False
+            assert (
+                await process_manager.register_background_activity(session_id, child_key) is True
+            )
+            subscriber._active_children.add(child_key)
+            subscriber._child_native_epochs[child_key] = "epoch-lease-1"
+            assert child_key in process_manager._background_activities.get(session_id, set())
+
+            # 2. Start reconnect B/2 and pause it right before clear_background_activity runs.
+            owner_b_task = asyncio.create_task(subscriber.refresh_delivery_owner("adm-lease-b", 2))
+            await asyncio.wait_for(clear_entered.wait(), timeout=5.0)
+
+            # 3. Concurrent refresh_source_status() reactivates E1 while B's cleanup is paused.
+            refresh_task = asyncio.create_task(subscriber.refresh_source_status())
+            for _ in range(100):
+                if subscriber._native_epoch == "epoch-lease-1":
+                    break
+                await asyncio.sleep(0.01)
+            assert subscriber._native_epoch == "epoch-lease-1"
+
+            # 4. Release B's cleanup and wait for both tasks to settle.
+            clear_release.set()
+            await asyncio.gather(owner_b_task, refresh_task)
+
+            # Both subscriber and real HarnessProcessManager must agree on the active child lease!
+            assert subscriber.is_busy is True
+            assert child_key in subscriber._active_children
+            assert child_key in process_manager._background_activities.get(session_id, set())
+
+            # A subsequent refresh must also keep both in sync.
+            assert await subscriber.refresh_source_status() is False
+            assert subscriber.is_busy is True
+            assert child_key in subscriber._active_children
+            assert child_key in process_manager._background_activities.get(session_id, set())
+    finally:
+        clear_release.set()
         await adapter.on_shutdown()
