@@ -2338,13 +2338,15 @@ async def test_sink_eof_error_fails_with_delivery_failed_while_transport_eof_can
     assert should_abandon_dead_opted_executor(_FakeExec(transport_eof)) is True
     assert should_abandon_dead_opted_executor(_FakeExec(sink_eof)) is False
 
-    # End-to-end: journal.append raising EOFError right before stopReason=cancelled fails.
-    cmd, _log_path = build_scripted_acp_command(
+    # End-to-end: fail ONLY the in-turn extension observation append so setup completes,
+    # session/prompt runs, and SIGTERM causes the agent to reply stopReason=cancelled.
+    cmd, log_path = build_scripted_acp_command(
         tmp_path,
         name="sink_eof_cancel",
         session_id="orig-sid-sink-eof",
         extension_ack=_EXT_ACK,
         resume_capability={},
+        sigterm_cancel_exit_delay=0.0,
         turns=[
             [
                 {
@@ -2357,20 +2359,26 @@ async def test_sink_eof_error_fails_with_delivery_failed_while_transport_eof_can
                         "state": {"stage": "working"},
                     },
                 },
-                {"op": "sleep", "seconds": 0.05},
-                {"op": "done", "stop_reason": "cancelled"},
+                {"op": "wait_notification", "method": "never/sent"},
             ]
         ],
     )
     conv_id = "conv-sink-eof-cancel"
     journal = _make_journal(tmp_path, conv_id)
     orig_append = journal.append
+    injected_sink_eof = 0
 
-    def _failing_append(*args: Any, **kwargs: Any) -> Any:
-        raise EOFError("simulated journal EOF")
+    def _failing_in_turn_append(report: Any) -> Any:
+        nonlocal injected_sink_eof
+        obs = report.data.get("operation", {}).get("observation", {})
+        if report.kind == "observation.patch" and isinstance(obs, dict) and "extensions" in obs:
+            injected_sink_eof += 1
+            raise EOFError("simulated journal EOF")
+        return orig_append(report)
 
-    journal.append = _failing_append  # type: ignore[method-assign]
+    journal.append = _failing_in_turn_append  # type: ignore[method-assign]
     adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
     try:
         req = _make_turn_request("turn 1")
         ctx = _make_ctx(conv_id, "resp_1", ctx_gen="cg-sink-eof")
@@ -2378,11 +2386,15 @@ async def test_sink_eof_error_fails_with_delivery_failed_while_transport_eof_can
         task = asyncio.create_task(adapter.run_turn(req, ctx))
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10.0)
         terminal = await adapter._build_terminal_event(ctx, "demo", task, sequence=1)
+        assert injected_sink_eof == 1
+        assert any(f.get("method") == "session/prompt" for f in _read_wire_log(log_path))
         assert ctx.cancelled.is_set() is False
         assert terminal.type == "response.failed"
         assert terminal.response.error is not None
         assert terminal.response.error.code == "acp_extension_delivery_failed"
     finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
         journal.append = orig_append  # type: ignore[method-assign]
         for ex in created:
             await ex.close()
