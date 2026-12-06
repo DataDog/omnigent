@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, cast
 
 import httpx
@@ -214,29 +214,12 @@ class RunnerAcpReportSupport:
             expected_generation=expected_generation,
         )
 
-    def install_exception_handlers(self, app: Any) -> None:
-        """Register HTTP error handlers for opted-ACP startup failures on the runner app."""
-        add_handler = getattr(app, "add_exception_handler", None)
-        if not callable(add_handler):
-            return
-
-        async def _handle_init_session_lost(_request: Any, exc: Exception) -> JSONResponse:
-            assert isinstance(exc, _acp.InitSessionLostError)
+    async def wrap_init_task(self, coro: Coroutine[Any, Any, JSONResponse]) -> JSONResponse:
+        """Convert opted-ACP InitSessionLostError inside shared init tasks into HTTP 503."""
+        try:
+            return await coro
+        except _acp.InitSessionLostError as exc:
             return JSONResponse(status_code=503, content=exc.payload)
-
-        add_handler(_acp.InitSessionLostError, _handle_init_session_lost)
-
-    def consume_init_exception(self, done: asyncio.Task[Any]) -> None:
-        """Retrieve InitSessionLostError on done init tasks while preserving other diagnostics."""
-        if done.cancelled():
-            return
-        if hasattr(done, "_exception"):
-            if isinstance(getattr(done, "_exception", None), _acp.InitSessionLostError):
-                done.exception()
-            return
-        exc = done.exception()
-        if exc is not None and not isinstance(exc, _acp.InitSessionLostError):
-            _logger.error("Shared session init failed: %s", exc, exc_info=exc)
 
     async def init_client(
         self,

@@ -43,6 +43,9 @@ _READ_LIMIT = 100
 _WAIT_MS = 25_000
 _RETRY_INITIAL_S = 0.5
 _RETRY_MAX_S = 15.0
+_FAST_EMPTY_POLL_THRESHOLD_S = 0.05
+_FAST_EMPTY_POLL_INITIAL_S = 0.1
+_FAST_EMPTY_POLL_MAX_S = 1.0
 _MAX_PENDING_RECORDS = SESSION_REPORT_MAX_RECORDS
 
 
@@ -733,15 +736,34 @@ class AcpSessionReportSubscriber:
 
     async def _poll(self) -> None:
         delay = _RETRY_INITIAL_S
+        consecutive_fast_empty = 0
+        fast_empty_delay = 0.0
         while not self._stopped.is_set():
             try:
-                await self._read_available_reports(wait_ms=_WAIT_MS)
+                started_at = asyncio.get_running_loop().time()
+                had_activity = await self._read_available_reports(wait_ms=_WAIT_MS)
+                elapsed = asyncio.get_running_loop().time() - started_at
                 delay = _RETRY_INITIAL_S
                 if self._source_failed:
                     return
+                if not had_activity and elapsed < _FAST_EMPTY_POLL_THRESHOLD_S:
+                    consecutive_fast_empty += 1
+                    if consecutive_fast_empty >= 2:
+                        fast_empty_delay = (
+                            _FAST_EMPTY_POLL_INITIAL_S
+                            if fast_empty_delay <= 0.0
+                            else min(fast_empty_delay * 2, _FAST_EMPTY_POLL_MAX_S)
+                        )
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(self._stopped.wait(), timeout=fast_empty_delay)
+                else:
+                    consecutive_fast_empty = 0
+                    fast_empty_delay = 0.0
             except asyncio.CancelledError:
                 raise
             except Exception:
+                consecutive_fast_empty = 0
+                fast_empty_delay = 0.0
                 _logger.exception(
                     "ACP session-report delivery failed",
                     extra={"session_id": self.parent_id},
@@ -752,8 +774,12 @@ class AcpSessionReportSubscriber:
 
     async def _read_available_reports(
         self, *, wait_ms: int, notify_source_failure: bool = True
-    ) -> None:
+    ) -> bool:
+        prev_relay_count = self._last_relay_activity_count
+        had_activity = False
         await self._get_capabilities()
+        if self._last_relay_activity_count > prev_relay_count:
+            had_activity = True
         while True:
             response = await self._harness_client.get(
                 f"/v1/sessions/{quote(self.parent_id, safe='')}/reports",
@@ -771,6 +797,8 @@ class AcpSessionReportSubscriber:
             response.raise_for_status()
             page = response.json()
             records = self._validate_page(page)
+            if records:
+                had_activity = True
             for record in records:
                 sequence = record["sequence"]
                 if sequence != self._read_through + 1:
@@ -783,6 +811,8 @@ class AcpSessionReportSubscriber:
             await self._ack_ready_prefix()
             if isinstance(page, dict):
                 await self._observe_relay_activity(page)
+                if self._last_relay_activity_count > prev_relay_count:
+                    had_activity = True
             source_status = page.get("source_status") if isinstance(page, dict) else None
             if isinstance(source_status, dict) and source_status.get("state") == "failed":
                 self._mark_source_failed(source_status.get("error"))
@@ -797,7 +827,7 @@ class AcpSessionReportSubscriber:
                             self.generation,
                             self._source_failure_reason or "ACP report source failed.",
                         )
-                return
+                return had_activity
             wait_ms = 0
 
     def _validate_page(self, page: Any) -> list[dict[str, Any]]:

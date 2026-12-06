@@ -1573,7 +1573,6 @@ def report_ctl(
         return float(override) if override is not None else default_wait
 
     support = runner_report_support(scope, _read_wait)
-    support.install_exception_handlers(app)
     return support, support.ensure_subscriber
 
 
