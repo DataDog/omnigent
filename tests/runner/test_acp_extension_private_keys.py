@@ -2625,6 +2625,130 @@ async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaus
 
 
 @pytest.mark.asyncio
+async def test_post_sessions_opted_canceled_waiter_retrieves_init_session_lost_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Canceling the sole POST /v1/sessions waiter retrieves InitSessionLostError cleanly."""
+    import gc
+    import shutil
+    import sys
+    import tempfile
+
+    import omnigent.acp_extensions as acp_ext_mod
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(acp_ext_mod, "_REPORT_TRANSPORT_RETRY_DELAYS", (0.01, 0.01))
+    _write_demo_acp_config(tmp_path, monkeypatch)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="oa_", dir="/tmp"))
+    manager = HarnessProcessManager(tmp_parent=sock_dir)
+    await manager.start()
+    spawn_calls = 0
+    first_spawn_started = asyncio.Event()
+    release_spawns = asyncio.Event()
+
+    async def _gated_early_exit_spawn(
+        _runner_argv: list[str], _effective_env: dict[str, str]
+    ) -> Any:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        if spawn_calls == 1:
+            first_spawn_started.set()
+            await release_spawns.wait()
+        return await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; sys.exit(42)",
+        )
+
+    monkeypatch.setattr(manager, "_spawn_harness_process", _gated_early_exit_spawn)
+
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=NullServerClient(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    session_id = "sess_init_canceled_waiter"
+
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+    loop_errors: list[dict[str, Any]] = []
+
+    def _capture_loop_exception(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        loop_errors.append(dict(context))
+
+    loop.set_exception_handler(_capture_loop_exception)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            req_task = asyncio.create_task(
+                client.post(
+                    "/v1/sessions",
+                    json={
+                        "session_id": session_id,
+                        "agent_id": "agent-1",
+                        "_omnigent_acp_extensions": ["com.example/demo@1"],
+                        "_omnigent_acp_resume_session_id": "orig-acp-sid",
+                    },
+                )
+            )
+            await asyncio.wait_for(first_spawn_started.wait(), timeout=5.0)
+            init_tasks = [
+                t for t in asyncio.all_tasks() if t.get_name() == f"session-init-{session_id}"
+            ]
+            assert len(init_tasks) == 1
+            init_task = init_tasks[0]
+
+            req_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await req_task
+
+            release_spawns.set()
+            done, _ = await asyncio.wait({init_task}, timeout=10.0)
+            assert init_task in done
+
+            del done
+            del init_task
+            del init_tasks
+            gc.collect()
+            await asyncio.sleep(0)
+            gc.collect()
+
+        assert spawn_calls == 3
+        unretrieved = [
+            err
+            for err in loop_errors
+            if "never retrieved" in str(err.get("message", "")).lower()
+            or isinstance(err.get("exception"), acp_ext_mod.InitSessionLostError)
+        ]
+        assert unretrieved == [], f"Unexpected unretrieved task exceptions: {unretrieved}"
+    finally:
+        loop.set_exception_handler(prev_handler)
+        await manager.shutdown()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
 async def test_eager_reconnect_with_trailing_user_message_defers_to_authorized_session_resume(
     tmp_path: Path,
     db_uri: str,
