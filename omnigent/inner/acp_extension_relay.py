@@ -488,6 +488,10 @@ def reset_router(router: AgentRequestRouter | None) -> None:
         router.reset_epoch()
 
 
+class AcpTransportEofError(EOFError):
+    """Subprocess stdout EOF while session reporting was active (distinct from sink EOFError)."""
+
+
 def opted_fatal_error(
     policy: SessionExtensionPolicy | None,
     report_failure: BaseException | None,
@@ -498,10 +502,11 @@ def opted_fatal_error(
 
     When the agent ends the prompt with ``stopReason == "cancelled"`` and then
     closes stdout, let the caller surface ``TurnCancelled`` instead of racing
-    into ``acp_extension_delivery_failed``. Genuine journal failures still fail.
+    into ``acp_extension_delivery_failed``. Genuine sink/journal failures
+    (including a plain ``EOFError`` from the journal) still fail.
     """
     if report_failure is not None and is_opted(policy):
-        if stop_reason == "cancelled" and isinstance(report_failure, EOFError):
+        if stop_reason == "cancelled" and isinstance(report_failure, AcpTransportEofError):
             return None
         return report_failure_executor_error(
             policy,
@@ -512,11 +517,27 @@ def opted_fatal_error(
     return None
 
 
+def opted_cancelled_reason(
+    policy: SessionExtensionPolicy | None,
+    *,
+    stop_reason: object,
+    client_cancel_active: bool,
+) -> str | None:
+    """Return the TurnCancelled reason for an opted cancelled stopReason, else None.
+
+    Non-opted sessions preserve base ACP completion behavior unchanged.
+    """
+    if stop_reason != "cancelled" or not is_opted(policy):
+        return None
+    return "user_cancelled" if client_cancel_active else "agent_cancelled"
+
+
 __all__ = [
     "MAX_KEYS_PER_NAMESPACE",
     "MAX_PARAMS_BYTES",
     "MAX_SEQ",
     "SLOT_RE",
+    "AcpTransportEofError",
     "AgentRequestRouter",
     "ElicitationDeadlineTracker",
     "ExtensionRelay",
@@ -529,6 +550,7 @@ __all__ = [
     "get_relay_journal_bytes_total",
     "is_opted",
     "merge_extension_observation",
+    "opted_cancelled_reason",
     "opted_fatal_error",
     "record_relay_journal_bytes",
     "report_failure_executor_error",

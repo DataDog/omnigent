@@ -33,6 +33,7 @@ from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 _SCRIPTED_AGENT_PROGRAM = r"""
 import json
 import os
+import signal
 import sys
 import time
 
@@ -65,6 +66,8 @@ if FAIL_STATE_PATH and FAIL_START_COUNT > 0:
 
 SESSION_ID = SPEC.get("session_id", "scripted-session-1")
 TURNS = SPEC.get("turns") or [SPEC.get("prompt_steps", [])]
+RESUME_TURNS = SPEC.get("resume_turns")
+SIGTERM_CANCEL_EXIT_DELAY = SPEC.get("sigterm_cancel_exit_delay")
 EXTENSION_ACK = SPEC.get("extension_ack")
 HAS_RESUME_CAP = "resume_capability" in SPEC
 RESUME_CAP = SPEC.get("resume_capability")
@@ -178,7 +181,22 @@ def run_step(step, prompt_id, sid):
 
 
 turn_index = 0
+resumed_session = False
 active_prompt_id = None
+
+
+def _on_sigterm(_signum, _frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if active_prompt_id is not None:
+        send({"jsonrpc": "2.0", "id": active_prompt_id, "result": {"stopReason": "cancelled"}})
+    delay = float(SIGTERM_CANCEL_EXIT_DELAY or 0.0)
+    if delay > 0:
+        time.sleep(delay)
+    os._exit(0)
+
+
+if SIGTERM_CANCEL_EXIT_DELAY is not None:
+    signal.signal(signal.SIGTERM, _on_sigterm)
 active_sid = SESSION_ID
 remaining_steps = []
 waiting_reply_ids = set()
@@ -248,6 +266,7 @@ for raw_line in sys.stdin:
                 sfh.flush()
             if seen < FAIL_BEFORE_RESUME_COUNT:
                 sys.exit(1)
+        resumed_session = True
         if RESUME_ERROR is not None:
             send({"jsonrpc": "2.0", "id": mid, "error": RESUME_ERROR})
         elif isinstance(RESUME_RESULT, dict):
@@ -279,9 +298,10 @@ for raw_line in sys.stdin:
     elif method == "session/prompt":
         active_prompt_id = mid
         active_sid = msg["params"]["sessionId"]
-        idx = min(turn_index, len(TURNS) - 1)
+        active_turns = RESUME_TURNS if (resumed_session and RESUME_TURNS) else TURNS
+        idx = min(turn_index, len(active_turns) - 1)
         turn_index += 1
-        remaining_steps = list(TURNS[idx])
+        remaining_steps = list(active_turns[idx])
         waiting_reply_ids = set()
         waiting_notification = None
         drain_steps()
@@ -380,6 +400,8 @@ def build_scripted_acp_command(
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
+    resume_turns: list[list[dict[str, Any]]] | None = None,
+    sigterm_cancel_exit_delay: float | None = None,
 ) -> tuple[str, Path]:
     """Write a scripted fake ACP agent to *tmp_path* and return ``(cmd, log_path)``."""
     agent_path = tmp_path / f"scripted_agent_{name}.py"
@@ -408,6 +430,10 @@ def build_scripted_acp_command(
         spec["fail_before_resume_count"] = fail_before_resume_count
     if pid_path is not None:
         spec["pid_path"] = str(pid_path)
+    if resume_turns is not None:
+        spec["resume_turns"] = resume_turns
+    if sigterm_cancel_exit_delay is not None:
+        spec["sigterm_cancel_exit_delay"] = sigterm_cancel_exit_delay
     script_path.write_text(json.dumps(spec), encoding="utf-8")
     cmd = shlex.join([sys.executable, str(agent_path), str(script_path), str(log_path)])
     return cmd, log_path
