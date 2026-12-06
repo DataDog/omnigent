@@ -5362,25 +5362,29 @@ async def test_monotonic_relay_epoch_blocks_e1_leak_and_delayed_e2_rewind(
             assert len(e2_epoch_box) == 1
             e2_epoch = e2_epoch_box[0]
 
-            # Part A: BEFORE releasing E2's bind worker, capabilities sees committed E2 (count 0)
-            # and direct /reports must NOT leak stale E1 count 8!
-            caps2 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
-            assert caps2.status_code == 200
-            assert caps2.json()["native_epoch"] == e2_epoch
-            assert caps2.json().get("relay_activity_count", 0) == 0
-
-            direct_before_release = await client.get(
+            # Part A: BEFORE any /reports/capabilities fetch and BEFORE E2's bind worker returns,
+            # direct /reports must immediately see committed E2 (count 0, NOT E1's stale 8) and
+            # honor wait_ms instead of falsely waking on E1's count 8.
+            t_direct = time.monotonic()
+            direct_before_caps = await client.get(
                 f"/v1/sessions/{session_id}/reports",
                 params={
                     "after": 0,
                     "subscriber_generation": generation,
                     "limit": 100,
-                    "wait_ms": 0,
+                    "wait_ms": 250,
                     "after_relay_activity": 0,
                 },
             )
-            assert direct_before_release.status_code == 200
-            assert direct_before_release.json().get("relay_activity_count", 0) == 0
+            elapsed_direct = time.monotonic() - t_direct
+            assert direct_before_caps.status_code == 200
+            assert direct_before_caps.json().get("relay_activity_count", 0) == 0
+            assert elapsed_direct >= 0.15
+
+            caps2 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps2.status_code == 200
+            assert caps2.json()["native_epoch"] == e2_epoch
+            assert caps2.json().get("relay_activity_count", 0) == 0
 
             # Give E2 a known relay watermark of 8 (from activity recorded under E2),
             # then bind & observe E3 (ordinal 3, count 3) and abandon E3.
@@ -5738,4 +5742,176 @@ async def test_delayed_e1_activation_409_superseded_by_e2_does_not_fail_refresh_
             assert exc_info.value.response.status_code == 409
     finally:
         e1_act_release.set()
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_refresh_delivery_owner_superseded_during_lease_cleanup_keeps_new_owner(
+    tmp_path: Path,
+) -> None:
+    """When reconnect B/2 pauses inside child-lease release while reconnect C/3 installs its owner
+    and grant, releasing B/2 must not overwrite owner back to B/2 or POST a stale admission."""
+    import json
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants={"com.example/demo@1": object()})
+            self._native_epoch = native_epoch
+            self._agent_request_router = None
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-refresh-owner-fence"
+    generation = "gen-ref-1"
+    root_native = "native-ref-owner"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-ref-1")
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-ref-owner",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-ref-1")
+    journal.bind_native_session("epoch-ref-1", root_native)
+
+    lease_b_entered = asyncio.Event()
+    lease_b_release = asyncio.Event()
+    paused_once = False
+    stale_b_posts: list[dict[str, Any]] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        data = payload.get("data", {})
+        if data.get("connection_admission_id") == "adm-owner-b":
+            stale_b_posts.append(payload)
+            return httpx.Response(409, json={"detail": "superseded admission B"})
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _active: bool) -> None:
+        return None
+
+    async def _pausing_lease(_parent_id: str, child_key: str, active: bool) -> None:
+        nonlocal paused_once
+        if not active and child_key == "child-stale" and not paused_once:
+            paused_once = True
+            lease_b_entered.set()
+            await lease_b_release.wait()
+
+    async def _noop_lookup_children(_parent_id: str) -> list[dict[str, Any]]:
+        return []
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=_pausing_lease,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-owner-a",
+                runtime_incarnation=1,
+            )
+
+            # 1. Establish owner A/1 on E1 with an active child lease.
+            assert await subscriber.refresh_source_status() is False
+            assert subscriber._active_epoch_grant == (
+                "adm-owner-a",
+                1,
+                journal.journal_id,
+                1,
+                "epoch-ref-1",
+            )
+            subscriber._active_children.add("child-stale")
+            subscriber._child_native_epochs["child-stale"] = "epoch-ref-1"
+
+            # 2. Start reconnect B/2 and pause it inside child-lease release.
+            owner_b_task = asyncio.create_task(subscriber.refresh_delivery_owner("adm-owner-b", 2))
+            await asyncio.wait_for(lease_b_entered.wait(), timeout=5.0)
+
+            # 3. Reconnect C/3 arrives and completes, installing C/3 owner and grant.
+            await subscriber.refresh_delivery_owner("adm-owner-c", 3)
+            assert subscriber._connection_admission_id == "adm-owner-c"
+            assert subscriber._runtime_incarnation == 3
+            assert subscriber._active_epoch_grant == (
+                "adm-owner-c",
+                3,
+                journal.journal_id,
+                1,
+                "epoch-ref-1",
+            )
+
+            # 4. Release B/2: must exit cleanly without overwriting C/3 or POSTing B/2 (409).
+            lease_b_release.set()
+            await owner_b_task
+            assert stale_b_posts == []
+            assert subscriber._connection_admission_id == "adm-owner-c"
+            assert subscriber._runtime_incarnation == 3
+            assert subscriber._active_epoch_grant == (
+                "adm-owner-c",
+                3,
+                journal.journal_id,
+                1,
+                "epoch-ref-1",
+            )
+    finally:
+        lease_b_release.set()
         await adapter.on_shutdown()

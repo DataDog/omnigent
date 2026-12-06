@@ -294,6 +294,24 @@ def session_report_poll_state(
     capabilities queries (``native_epoch`` passed) read/update only their own epoch entry
     and never rewind ``_latest_relay_epoch``. Never performs disk I/O.
     """
+    journal = getattr(adapter, "_session_report_journal", None)
+    committed = getattr(journal, "_committed_epoch", None)
+    if (
+        isinstance(committed, tuple)
+        and len(committed) == 3
+        and isinstance(committed[0], str)
+        and isinstance(committed[1], str)
+        and committed[1]
+        and isinstance(committed[2], int)
+        and not isinstance(committed[2], bool)
+    ):
+        _advance_latest_relay_epoch(
+            adapter,
+            committed[1],
+            journal_id=committed[0],
+            epoch_ordinal=committed[2],
+        )
+
     executor = getattr(adapter, "_executor", None)
     passed_epoch = native_epoch if isinstance(native_epoch, str) and native_epoch else None
     by_epoch = _get_relay_activity_map(adapter)
@@ -352,20 +370,27 @@ def session_report_poll_state(
     if executor_epoch is not None:
         exec_order = getattr(executor, "_native_epoch_order", None)
         if isinstance(exec_order, tuple) and len(exec_order) == 2:
-            _advance_latest_relay_epoch(
+            advanced = _advance_latest_relay_epoch(
                 adapter,
                 executor_epoch,
                 journal_id=exec_order[0],
                 epoch_ordinal=exec_order[1],
             )
         else:
-            _advance_latest_relay_epoch(
+            advanced = _advance_latest_relay_epoch(
                 adapter,
                 executor_epoch,
                 allow_unordered_live=True,
             )
         updated = _fold_relay_entry(by_epoch.get(executor_epoch), router, raw_count)
         _put_relay_epoch_entry(by_epoch, executor_epoch, updated)
+        if not advanced:
+            latest = getattr(adapter, "_latest_relay_epoch", None)
+            if isinstance(latest, str) and latest and latest != executor_epoch:
+                latest_entry = by_epoch.get(latest)
+                return False, (
+                    latest_entry[0] + latest_entry[3]
+                ) if latest_entry is not None else 0
         return False, updated[0] + updated[3]
 
     # Live executor has not bound its native_epoch yet (startup or mid-resume):
@@ -871,13 +896,19 @@ async def start_and_resume_session(
                 identity_fn = getattr(sink, "identity_for_epoch", None)
                 if callable(identity_fn):
                     try:
-                        identity = await executor._call_report_sink(
-                            identity_fn, target.native_epoch
-                        )
+                        identity = await asyncio.to_thread(identity_fn, target.native_epoch)
                         if isinstance(identity, tuple) and len(identity) == 2:
                             reuse_jid, reuse_ord = identity
                     except (OSError, RuntimeError, ValueError):
                         pass
+                if reuse_ord is None:
+                    committed = getattr(sink, "_committed_epoch", None)
+                    if (
+                        isinstance(committed, tuple)
+                        and len(committed) == 3
+                        and committed[1] == target.native_epoch
+                    ):
+                        reuse_jid, reuse_ord = committed[0], committed[2]
                 note_committed_native_epoch(
                     executor,
                     target.native_epoch,
@@ -902,14 +933,22 @@ async def start_and_resume_session(
                     binding = sink.bind_native_session(epoch, sid)
                     bind_jid: str | None = None
                     bind_ord: int | None = None
-                    identity_fn = getattr(sink, "identity_for_epoch", None)
-                    if callable(identity_fn):
-                        try:
-                            identity = identity_fn(epoch)
-                            if isinstance(identity, tuple) and len(identity) == 2:
-                                bind_jid, bind_ord = identity
-                        except (OSError, RuntimeError, ValueError):
-                            pass
+                    committed = getattr(sink, "_committed_epoch", None)
+                    if (
+                        isinstance(committed, tuple)
+                        and len(committed) == 3
+                        and committed[1] == epoch
+                    ):
+                        bind_jid, bind_ord = committed[0], committed[2]
+                    else:
+                        identity_fn = getattr(sink, "identity_for_epoch", None)
+                        if callable(identity_fn):
+                            try:
+                                identity = identity_fn(epoch)
+                                if isinstance(identity, tuple) and len(identity) == 2:
+                                    bind_jid, bind_ord = identity
+                            except (OSError, RuntimeError, ValueError):
+                                pass
                     note_committed_native_epoch(
                         executor,
                         epoch,

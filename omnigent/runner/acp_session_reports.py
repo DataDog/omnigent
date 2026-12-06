@@ -151,6 +151,7 @@ class AcpSessionReportSubscriber:
         self._extension_session_active = False
         self._last_relay_activity_count = 0
         self._relay_activity_epoch: str | None = None
+        self._owner_transition_seq = 0
 
     @property
     def is_busy(self) -> bool:
@@ -342,15 +343,22 @@ class AcpSessionReportSubscriber:
             or runtime_incarnation < 1
         ):
             raise ValueError("ACP report delivery owner identity is invalid")
-        if (
+        owner_changed = (
             connection_admission_id != self._connection_admission_id
             or runtime_incarnation != self._runtime_incarnation
-        ):
+        )
+        self._owner_transition_seq += 1
+        my_seq = self._owner_transition_seq
+        if owner_changed:
+            self._connection_admission_id = connection_admission_id
+            self._runtime_incarnation = runtime_incarnation
+            self._delivery_grant = None
+            self._active_epoch_grant = None
             if self._native_epoch is not None:
                 self._reactivation_epoch = self._native_epoch
             await self._set_native_epoch(None)
-        self._connection_admission_id = connection_admission_id
-        self._runtime_incarnation = runtime_incarnation
+            if self._owner_transition_seq != my_seq or self._stopped.is_set():
+                return
         await self._get_capabilities()
 
     async def start(self) -> None:
@@ -659,7 +667,8 @@ class AcpSessionReportSubscriber:
             if self._child_native_epochs.get(child_key) == self._native_epoch:
                 continue
             await self._lease_callback(self.parent_id, child_key, False)
-            self._active_children.discard(child_key)
+            if self._child_native_epochs.get(child_key) != self._native_epoch:
+                self._active_children.discard(child_key)
             changed = True
         if changed:
             await self._activity_callback(self.parent_id, bool(self._active_children))
