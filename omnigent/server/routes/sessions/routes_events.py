@@ -3956,7 +3956,9 @@ def register_events_routes(
                 if (
                     trusted_context_generations
                     and context_generation not in trusted_context_generations
-                    and not await report_context.allow(conversation_store, conv, report, user_id)
+                    and not await report_context.allow(
+                        conversation_store, conv, report, trusted_context_generations
+                    )
                 ):
                     raise OmnigentError(
                         "ACP report context does not match a bound action origin.",
@@ -4233,11 +4235,7 @@ def register_events_routes(
                     )
             operation_observation = operation.get("observation")
             if kind == "observation.patch" and child_id == root_id:  # acp-ext: config-options
-                from omnigent.server.acp_config_option_events import publish_config_option_events
-
-                await publish_config_option_events(
-                    conversation_store, root_id, operation_observation
-                )
+                await report_context.publish_config_options(conversation_store, root_id, operation)
             association_patch = operation.get("patch")
             state_was_reported = (
                 kind == "observation.patch"
