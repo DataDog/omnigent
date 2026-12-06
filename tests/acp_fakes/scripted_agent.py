@@ -203,7 +203,8 @@ class _ScriptedAgentRuntime:
         batch = list(outbound)
         outbound.clear()
         with self._io_lock:
-            self._log_frames_locked("out", batch)
+            if self._log_outbound:
+                self._log_frames_locked("out", batch)
             sys.stdout.write("".join(f"{raw}\n" for raw in batch))
             sys.stdout.flush()
 
