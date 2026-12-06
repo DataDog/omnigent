@@ -139,12 +139,45 @@ def _router_weakref(router: Any) -> Callable[[], Any] | None:
         return None
 
 
-def session_report_poll_state(adapter: Any) -> tuple[bool, int]:
+def _abandoned_journal_epoch(adapter: Any) -> str | None:
+    """Resolve the latest bound journal epoch with mtime/size caching to avoid repeated I/O."""
+    journal = getattr(adapter, "_session_report_journal", None)
+    if journal is None:
+        return None
+    bound_fn = getattr(journal, "bound_epoch", None)
+    if not callable(bound_fn):
+        return None
+    path = getattr(journal, "path", None)
+    sig: tuple[int, int] | None = None
+    if path is not None:
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        cached = getattr(adapter, "_relay_activity_journal_epoch", None)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        bound = bound_fn()
+    except OSError:
+        return None
+    epoch = bound[0] if isinstance(bound, tuple) and bound and isinstance(bound[0], str) else None
+    if sig is not None:
+        adapter._relay_activity_journal_epoch = (sig, epoch)
+    return epoch
+
+
+def session_report_poll_state(
+    adapter: Any,
+    *,
+    native_epoch: str | None = None,
+) -> tuple[bool, int]:
     """Return ``(executor_retired, relay_activity_count)`` monotonic within one report epoch.
 
     Preserves a non-decreasing ``relay_activity_count`` across opted executor abandonment
     and replacement on the same report epoch, while resetting the carried-over offset when
-    a new report ``native_epoch`` begins.
+    a new report ``native_epoch`` begins (even if no executor is live yet).
     """
     executor = getattr(adapter, "_executor", None)
     tracker = getattr(adapter, "_relay_activity_tracker", None)
@@ -160,18 +193,32 @@ def session_report_poll_state(adapter: Any) -> tuple[bool, int]:
     if executor is None:
         if not is_abandoned_opted_awaiting_resume(adapter):
             return True, 0
+        advertised_epoch = (
+            native_epoch
+            if isinstance(native_epoch, str) and native_epoch
+            else _abandoned_journal_epoch(adapter)
+        )
+        if (
+            advertised_epoch is not None
+            and tracked_epoch is not None
+            and advertised_epoch != tracked_epoch
+        ):
+            adapter._relay_activity_tracker = (advertised_epoch, 0, None, None, 0)
+            return False, 0
+        if tracked_epoch is None and advertised_epoch is not None:
+            tracked_epoch = advertised_epoch
         if last_raw > 0:
             offset += last_raw
             last_raw = 0
             last_router_ref = None
             last_router_id = None
-            adapter._relay_activity_tracker = (
-                tracked_epoch,
-                offset,
-                last_router_ref,
-                last_router_id,
-                last_raw,
-            )
+        adapter._relay_activity_tracker = (
+            tracked_epoch,
+            offset,
+            last_router_ref,
+            last_router_id,
+            last_raw,
+        )
         return False, offset
 
     current_epoch_raw = getattr(executor, "_native_epoch", None)
@@ -249,7 +296,7 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
         "acknowledged_sequence": acknowledged,
         "source_status": source_status,
     }
-    _, relay_count = session_report_poll_state(adapter)
+    _, relay_count = session_report_poll_state(adapter, native_epoch=native_epoch)
     if relay_count > 0:
         caps["relay_activity_count"] = relay_count
     return caps

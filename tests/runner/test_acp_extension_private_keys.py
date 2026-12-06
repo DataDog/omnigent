@@ -3580,9 +3580,54 @@ async def test_same_epoch_resume_preserves_monotonic_relay_activity_count(tmp_pa
             assert body["relay_activity_count"] == 8
             assert elapsed < 0.8, f"Expected immediate wakeup after resume, waited {elapsed:.2f}s"
 
-            # 5. Moving to a brand-new report epoch resets the offset cleanly.
+            # 5. Binding a new report epoch E2 and abandoning its executor BEFORE any live poll
+            #    must reset the tracker so E2's abandoned capabilities do not inherit E1's 8.
             journal.begin_native_epoch("epoch-monotonic-2")
             journal.bind_native_session("epoch-monotonic-2", root_native)
+            exec_e2_abandoned = _OptedExecutorStub(
+                initial_relay_count=0, native_epoch="epoch-monotonic-2"
+            )
+            adapter._executor = cast(Any, exec_e2_abandoned)
+            adapter._abandon_executor(cast(Any, exec_e2_abandoned))
+            caps_e2_abandoned = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_e2_abandoned.status_code == 200
+            assert caps_e2_abandoned.json()["native_epoch"] == "epoch-monotonic-2"
+            assert caps_e2_abandoned.json().get("relay_activity_count", 0) == 0
+
+            # 6. Installing a fresh E2 executor starts at 0 and wakes long-polls on 0 -> 1.
+            exec_e2_resumed = _OptedExecutorStub(
+                initial_relay_count=0, native_epoch="epoch-monotonic-2"
+            )
+            adapter._executor = cast(Any, exec_e2_resumed)
+
+            async def _trigger_e2_relay_event() -> None:
+                await asyncio.sleep(0.05)
+                exec_e2_resumed._relay.activity_count += 1
+
+            t_e2 = time.monotonic()
+            e2_trigger_task = asyncio.create_task(_trigger_e2_relay_event())
+            e2_reports_resp = await client.get(
+                f"/v1/sessions/{session_id}/reports",
+                params={
+                    "after": 0,
+                    "subscriber_generation": generation,
+                    "limit": 100,
+                    "wait_ms": 1500,
+                    "after_relay_activity": 0,
+                },
+            )
+            await e2_trigger_task
+            e2_elapsed = time.monotonic() - t_e2
+            assert e2_reports_resp.status_code == 200
+            e2_body = e2_reports_resp.json()
+            assert e2_body["records"] == []
+            assert e2_body["relay_activity_count"] == 1
+            assert e2_elapsed < 0.8, f"Expected immediate E2 wakeup, waited {e2_elapsed:.2f}s"
+
+            # 7. Moving to a brand-new report epoch live also resets the offset cleanly.
+            journal.begin_native_epoch("epoch-monotonic-3")
+            journal.bind_native_session("epoch-monotonic-3", root_native)
+            exec3._native_epoch = "epoch-monotonic-3"
             adapter._executor = cast(Any, exec3)
             caps_new_epoch = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
             assert caps_new_epoch.status_code == 200
