@@ -4572,3 +4572,589 @@ async def test_subscriber_discards_stale_same_journal_capabilities_after_epoch_a
                 journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
     finally:
         await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_resume_after_bind_native_session_advances_direct_reports_to_e2(
+    tmp_path: Path,
+) -> None:
+    """Canceling resume right after bind_native_session commits E2 must advance /reports to E2."""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner import acp_resume as _acp_resume
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(
+            self,
+            *,
+            initial_relay_count: int,
+            native_epoch: str | None,
+            session_id: str | None,
+            sink: Any,
+        ) -> None:
+            self._config = SimpleNamespace(name="fake-acp", acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = session_id
+            self._session_report_sink = sink
+            self._active_session_action_origin = ("act-1", "root", "conv", "ctx-gen-2")
+            self._resume_target: Any = None
+            self._expected_resume_session_id: str | None = None
+            self._resume_supported = True
+            self._cwd = str(tmp_path)
+            self._proc = None
+            self._standard_associations: dict[str, Any] = {}
+            self._session_translation_contexts: dict[str, Any] = {}
+            self._root_tool_call_scopes: dict[str, Any] = {}
+            self._standard_subagents_enabled = False
+            self._session_reports_enabled = True
+            self._session_reports_negotiated = False
+            self._extension_negotiation = None
+            self._extension_negotiation_committed = False
+            self._active_model = None
+            self._initial_model = None
+            self._authenticated = False
+            self._initialized = False
+            self._reader_task = None
+            self._pending: dict[Any, Any] = {}
+            self._queue: asyncio.Queue[Any] = asyncio.Queue()
+            self._process_exit_error = None
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, sink: Any) -> None:
+            self._session_report_sink = sink
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        def _session_mcp_servers(self) -> list[Any]:
+            return []
+
+        async def _start_process(self) -> None:
+            return None
+
+        async def _ensure_initialized(self) -> None:
+            self._resume_supported = True
+
+        async def _rpc(
+            self, _method: str, _params: dict[str, Any], *, timeout: float = 30.0
+        ) -> dict[str, Any]:
+            return {"result": {"sessionId": "native-cancel-bind"}}
+
+        async def _call_report_sink(self, operation: Any, *args: Any) -> Any:
+            done = getattr(self, "_last_sink_done", None)
+
+            def _run() -> Any:
+                try:
+                    return operation(*args)
+                finally:
+                    if isinstance(done, threading.Event):
+                        done.set()
+
+            return await asyncio.to_thread(_run)
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-cancel-bind"
+    generation = "gen-cancel-bind"
+    root_native = "native-cancel-bind"
+    exec_holder: list[_OptedExecutorStub] = []
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec_holder.pop(0)),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-cancel-bind",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+
+    exec1 = _OptedExecutorStub(
+        initial_relay_count=8, native_epoch="epoch-cb-1", session_id=root_native, sink=None
+    )
+    exec_holder.append(exec1)
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-cb-1")
+    journal.bind_native_session("epoch-cb-1", root_native)
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.ASGITransport(app=harness_app),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            # 1. Prime E1 at relay_activity_count == 8, then abandon E1.
+            caps1 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps1.status_code == 200
+            assert caps1.json()["relay_activity_count"] == 8
+            adapter._abandon_executor(cast(Any, exec1))
+
+            # 2. Prepare a replacement executor resuming on a new context_generation
+            #    so resume_acp_session opens a new report epoch E2 via bind_native_session.
+            exec2 = _OptedExecutorStub(
+                initial_relay_count=0, native_epoch=None, session_id=None, sink=journal
+            )
+            exec_holder.append(exec2)
+            from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
+
+            req = SimpleNamespace(
+                _acp_extensions=("com.example/demo@1",),
+                _acp_resume_session_id=root_native,
+                _standard_acp_report_features=frozenset({EXTENSION_RELAY_FEATURE}),
+            )
+            prepared = await _acp_resume.prepare_adapter_executor(adapter, req)
+            assert prepared is exec2
+            target = exec2._resume_target
+            assert target is not None
+            # Force new context_generation mismatch so Phase 2 opens a new epoch E2.
+            exec2._resume_target = _acp_resume.ResumeTarget(
+                session_id=target.session_id,
+                native_epoch="epoch-cb-1",
+                context_generation="ctx-gen-1",
+                next_ingress_sequence=target.next_ingress_sequence,
+            )
+
+            bind_committed = threading.Event()
+            release_bind = threading.Event()
+            orig_bind = journal.bind_native_session
+            committed_epochs: list[str] = []
+
+            def _pause_after_bind(native_epoch: str, native_session_id: str) -> None:
+                orig_bind(native_epoch, native_session_id)
+                committed_epochs.append(native_epoch)
+                bind_committed.set()
+                release_bind.wait(timeout=5.0)
+
+            journal.bind_native_session = _pause_after_bind  # type: ignore[method-assign]
+            bind_worker_done = threading.Event()
+            try:
+                resume_task = asyncio.create_task(
+                    _acp_resume.start_and_resume_session(exec2, exec2._resume_target)
+                )
+                assert await asyncio.to_thread(bind_committed.wait, 5.0)
+                exec2._last_sink_done = bind_worker_done  # type: ignore[attr-defined]
+                # Cancel resume_task while to_thread is still paused right after bind commits,
+                # then release the worker thread so it finishes recording E2 without resuming
+                # the canceled coroutine.
+                resume_task.cancel()
+                release_bind.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await resume_task
+                # Wait briefly for the already-released worker thread to exit _bind_and_record.
+                for _ in range(50):
+                    if exec2._native_epoch is not None:
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                release_bind.set()
+                journal.bind_native_session = orig_bind  # type: ignore[method-assign]
+
+            assert len(committed_epochs) == 1
+            e2_epoch = committed_epochs[0]
+            assert e2_epoch != "epoch-cb-1"
+            adapter._abandon_executor(cast(Any, exec2))
+
+            # 3. Both capabilities AND direct /reports must report E2 at count 0 (not E1's 8).
+            caps2 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps2.status_code == 200
+            assert caps2.json()["native_epoch"] == e2_epoch
+            assert caps2.json().get("relay_activity_count", 0) == 0
+
+            started = time.monotonic()
+            reports_resp = await client.get(
+                f"/v1/sessions/{session_id}/reports",
+                params={
+                    "after": 0,
+                    "subscriber_generation": generation,
+                    "limit": 100,
+                    "wait_ms": 500,
+                    "after_relay_activity": 0,
+                },
+            )
+            elapsed = time.monotonic() - started
+            assert reports_resp.status_code == 200
+            assert reports_resp.json().get("relay_activity_count", 0) == 0
+            assert elapsed >= 0.35, (
+                f"Direct /reports woke prematurely ({elapsed:.2f}s) with stale E1 count"
+            )
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_delayed_e1_activation_ack_never_overwrites_e2_grant_or_relay_cursor(
+    tmp_path: Path,
+) -> None:
+    """Delayed E1 activation HTTP ack must not overwrite E2's grant or relay_activity_count."""
+    import json
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, initial_relay_count: int, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-act-ack"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-act-ack"
+    generation = "gen-act-ack"
+    root_native = "native-act-ack"
+    exec1 = _OptedExecutorStub(initial_relay_count=8, native_epoch="epoch-aa-1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-act-ack",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-aa-1")
+    journal.bind_native_session("epoch-aa-1", root_native)
+
+    e1_act_entered = asyncio.Event()
+    e1_act_release = asyncio.Event()
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if (
+            body.get("type") == "external_acp_report_epoch_activate"
+            and body.get("data", {}).get("native_epoch") == "epoch-aa-1"
+        ):
+            e1_act_entered.set()
+            await e1_act_release.wait()
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lease(_parent_id: str, _child_key: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lookup_children(_parent_id: str) -> list[dict[str, Any]]:
+        return []
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=_noop_lease,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-act-ack",
+                runtime_incarnation=1,
+            )
+
+            # 1. Start E1 capabilities (count 8) and pause inside E1's activation HTTP POST.
+            e1_task = asyncio.create_task(subscriber.refresh_source_status())
+            await asyncio.wait_for(e1_act_entered.wait(), timeout=5.0)
+
+            # 2. Advance to E2 (count 3) and activate it cleanly.
+            adapter._abandon_executor(cast(Any, exec1))
+            journal.begin_native_epoch("epoch-aa-2")
+            journal.bind_native_session("epoch-aa-2", root_native)
+            exec2 = _OptedExecutorStub(initial_relay_count=3, native_epoch="epoch-aa-2")
+            adapter._executor = cast(Any, exec2)
+
+            await subscriber._read_available_reports(wait_ms=0)
+            assert subscriber.active_native_epoch == "epoch-aa-2"
+            assert subscriber._epoch_ordinal == 2
+            assert subscriber._last_relay_activity_count == 3
+            e2_grant = subscriber._active_epoch_grant
+            assert e2_grant is not None and e2_grant[4] == "epoch-aa-2"
+
+            # 3. Release delayed E1 activation HTTP ack.
+            e1_act_release.set()
+            assert await e1_task is False
+
+            # E2 must keep its grant and relay cursor 3 (not overwritten to E1's grant / 8).
+            assert subscriber.active_native_epoch == "epoch-aa-2"
+            assert subscriber._epoch_ordinal == 2
+            assert subscriber._active_epoch_grant == e2_grant
+            assert subscriber._last_relay_activity_count == 3
+
+            # 4. E2 count 3 -> 4 must wake a waiting 500ms /reports poll immediately.
+            async def _bump_e2() -> None:
+                await asyncio.sleep(0.05)
+                exec2._relay.activity_count += 1
+
+            started = time.monotonic()
+            bump_task = asyncio.create_task(_bump_e2())
+            had_activity = await subscriber._read_available_reports(wait_ms=500)
+            await bump_task
+            elapsed = time.monotonic() - started
+            assert had_activity is True
+            assert subscriber._last_relay_activity_count == 4
+            assert elapsed < 0.35, f"Expected immediate E2 wakeup at 4, waited {elapsed:.2f}s"
+    finally:
+        e1_act_release.set()
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_delayed_e2_child_lease_release_never_overwrites_e3_ordinal_or_grant(
+    tmp_path: Path,
+) -> None:
+    """Pausing E2 in child lease release until E3 is active must leave E3 ordinal/grant intact."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(0)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-lease-pause"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-lease-pause"
+    generation = "gen-lease-pause"
+    root_native = "native-lease-pause"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-lp-1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-lease-pause",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-lp-1")
+    journal.bind_native_session("epoch-lp-1", root_native)
+
+    e2_lease_entered = asyncio.Event()
+    e2_lease_release = asyncio.Event()
+    paused_once = False
+
+    async def _server_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _active: bool) -> None:
+        return None
+
+    async def _lease_cb(_parent_id: str, child_key: str, active: bool) -> None:
+        nonlocal paused_once
+        if not active and child_key == "child-e1" and not paused_once:
+            paused_once = True
+            e2_lease_entered.set()
+            await e2_lease_release.wait()
+
+    async def _noop_lookup_children(_parent_id: str) -> list[dict[str, Any]]:
+        return []
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=_lease_cb,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-lease-pause",
+                runtime_incarnation=1,
+            )
+
+            # 1. Activate E1 and attach an active E1 child lease.
+            assert await subscriber.refresh_source_status() is False
+            assert subscriber.active_native_epoch == "epoch-lp-1"
+            subscriber._active_children.add("child-e1")
+            subscriber._child_native_epochs["child-e1"] = "epoch-lp-1"
+
+            # 2. Switch harness to E2 and pause E2 inside child lease release.
+            adapter._abandon_executor(cast(Any, exec1))
+            journal.begin_native_epoch("epoch-lp-2")
+            journal.bind_native_session("epoch-lp-2", root_native)
+            exec2 = _OptedExecutorStub(native_epoch="epoch-lp-2")
+            adapter._executor = cast(Any, exec2)
+
+            e2_task = asyncio.create_task(subscriber.refresh_source_status())
+            await asyncio.wait_for(e2_lease_entered.wait(), timeout=5.0)
+
+            # 3. While E2 is paused, advance harness to E3 and activate E3 cleanly.
+            adapter._abandon_executor(cast(Any, exec2))
+            journal.begin_native_epoch("epoch-lp-3")
+            journal.bind_native_session("epoch-lp-3", root_native)
+            exec3 = _OptedExecutorStub(native_epoch="epoch-lp-3")
+            adapter._executor = cast(Any, exec3)
+
+            await subscriber._read_available_reports(wait_ms=0)
+            assert subscriber.active_native_epoch == "epoch-lp-3"
+            assert subscriber._epoch_ordinal == 3
+            e3_grant = subscriber._active_epoch_grant
+            assert e3_grant is not None and e3_grant[4] == "epoch-lp-3"
+
+            # 4. Release paused E2 lease callback: must stay at E3 with ordinal 3 and E3's grant.
+            e2_lease_release.set()
+            assert await e2_task is False
+            assert subscriber.active_native_epoch == "epoch-lp-3"
+            assert subscriber._epoch_ordinal == 3
+            assert subscriber._active_epoch_grant == e3_grant
+    finally:
+        e2_lease_release.set()
+        await adapter.on_shutdown()

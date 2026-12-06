@@ -102,10 +102,23 @@ def attach_resume_target(executor: Any, target: ResumeTarget | None) -> None:
     executor._expected_resume_session_id = target.session_id
 
 
+def note_committed_native_epoch(executor: Any, native_epoch: str) -> None:
+    """Record a durably bound native epoch on the executor and its adapter."""
+    executor._native_epoch = native_epoch
+    adapter_ref = getattr(executor, "_report_adapter_ref", None)
+    adapter: Any = adapter_ref() if callable(adapter_ref) else None
+    if adapter is None:
+        return
+    current_executor = getattr(adapter, "_executor", None)
+    if current_executor is None or current_executor is executor:
+        adapter._latest_relay_epoch = native_epoch
+
+
 def note_adapter_report_source(adapter: Any, executor: Any) -> None:
     """Latch report-source and relay-feature support across executor abandonment."""
     if executor is None or not adapter._supports_standard_report_source(executor):
         return
+    executor._report_adapter_ref = _router_weakref(adapter)
     adapter._standard_report_source_supported = True
     ext_policy = getattr(executor, "_ext_policy", None)
     if getattr(ext_policy, "grants", None):
@@ -332,6 +345,7 @@ async def prepare_adapter_executor(adapter: Any, request: Any) -> Any:
     except AcpExtensionError as exc:
         raise InnerExecutorError(str(exc), code=exc.code, remediation=exc.remediation) from exc
     executor = adapter._ensure_executor()
+    executor._report_adapter_ref = _router_weakref(adapter)
     attach_resume_target(executor, resume_target)
     return executor
 
@@ -738,7 +752,10 @@ async def start_and_resume_session(
             or target.context_generation == active_context_generation
         )
         if reuse_existing_epoch:
-            executor._native_epoch = target.native_epoch
+            if isinstance(target.native_epoch, str) and target.native_epoch:
+                note_committed_native_epoch(executor, target.native_epoch)
+            else:
+                executor._native_epoch = target.native_epoch
             executor._next_ingress_sequence = target.next_ingress_sequence
             executor._native_context_generation = (
                 target.context_generation
@@ -750,10 +767,13 @@ async def start_and_resume_session(
             if sink is not None:
                 native_epoch = secrets.token_urlsafe(24)
                 await executor._call_report_sink(sink.begin_native_epoch, native_epoch)
-                await executor._call_report_sink(
-                    sink.bind_native_session, native_epoch, session_id
-                )
-                executor._native_epoch = native_epoch
+
+                def _bind_and_record(epoch: str, sid: str) -> Any:
+                    binding = sink.bind_native_session(epoch, sid)
+                    note_committed_native_epoch(executor, epoch)
+                    return binding
+
+                await executor._call_report_sink(_bind_and_record, native_epoch, session_id)
             else:
                 executor._native_epoch = None
             executor._next_ingress_sequence = 1

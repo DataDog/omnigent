@@ -542,10 +542,64 @@ class AcpSessionReportSubscriber:
             await self._publish_activity(False)
         self._ready = False
 
-    async def _set_native_epoch(self, native_epoch: str | None) -> None:
+    def _is_stale_same_journal_capabilities(
+        self,
+        journal_id: str,
+        native_epoch: str | None,
+        epoch_ordinal: int | None,
+    ) -> bool:
+        if self._journal_id != journal_id:
+            return False
+        if self._native_epoch is None or native_epoch == self._native_epoch:
+            return False
+        if native_epoch is not None and native_epoch == self._reactivation_epoch:
+            return False
+        if (
+            epoch_ordinal is not None
+            and self._epoch_ordinal is not None
+            and epoch_ordinal < self._epoch_ordinal
+        ):
+            return True
+        return (
+            native_epoch is not None
+            and native_epoch in self._historical_native_epochs
+            and (
+                epoch_ordinal is None
+                or self._epoch_ordinal is None
+                or epoch_ordinal <= self._epoch_ordinal
+            )
+        )
+
+    def _is_epoch_superseded(
+        self,
+        journal_id: str,
+        native_epoch: str | None,
+        epoch_ordinal: int | None,
+    ) -> bool:
+        if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
+            return True
+        if self._journal_id != journal_id or self._native_epoch != native_epoch:
+            return True
+        return epoch_ordinal is not None and self._epoch_ordinal != epoch_ordinal
+
+    async def _set_native_epoch(
+        self,
+        native_epoch: str | None,
+        *,
+        journal_id: str | None = None,
+        epoch_ordinal: int | None = None,
+    ) -> bool:
         if native_epoch == self._native_epoch:
+            if journal_id is not None:
+                self._journal_id = journal_id
+            if epoch_ordinal is not None:
+                self._epoch_ordinal = epoch_ordinal
             await self._release_inactive_epoch_children()
-            return
+            return (
+                self._native_epoch == native_epoch
+                and (journal_id is None or self._journal_id == journal_id)
+                and (epoch_ordinal is None or self._epoch_ordinal == epoch_ordinal)
+            )
         reactivating = native_epoch is not None and native_epoch == self._reactivation_epoch
         if (
             native_epoch is not None
@@ -559,12 +613,23 @@ class AcpSessionReportSubscriber:
         if reactivating:
             self._historical_native_epochs.discard(native_epoch)
         self._native_epoch = native_epoch
+        if journal_id is not None:
+            self._journal_id = journal_id
+        if epoch_ordinal is not None:
+            self._epoch_ordinal = epoch_ordinal
         if native_epoch is not None and native_epoch != self._relay_activity_epoch:
             self._relay_activity_epoch = native_epoch
             self._last_relay_activity_count = 0
         self._refresh_active_origins()
         await self._release_inactive_epoch_children()
+        if (
+            self._native_epoch != native_epoch
+            or (journal_id is not None and self._journal_id != journal_id)
+            or (epoch_ordinal is not None and self._epoch_ordinal != epoch_ordinal)
+        ):
+            return False
         self._association_changed.set()
+        return True
 
     def _refresh_active_origins(self) -> None:
         self._child_origin_tokens.clear()
@@ -640,47 +705,32 @@ class AcpSessionReportSubscriber:
         if not _REQUIRED_FEATURES.issubset(proven_features):
             raise RuntimeError("harness lacks required standard ACP report features")
 
-        def _is_stale_same_journal() -> bool:
-            if self._journal_id != journal_id:
-                return False
-            if self._native_epoch is None or native_epoch == self._native_epoch:
-                return False
-            if native_epoch is not None and native_epoch == self._reactivation_epoch:
-                return False
-            if (
-                epoch_ordinal is not None
-                and self._epoch_ordinal is not None
-                and epoch_ordinal < self._epoch_ordinal
-            ):
-                return True
-            return (
-                native_epoch is not None
-                and native_epoch in self._historical_native_epochs
-                and (
-                    epoch_ordinal is None
-                    or self._epoch_ordinal is None
-                    or epoch_ordinal <= self._epoch_ordinal
-                )
-            )
-
-        if _is_stale_same_journal():
+        if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
             return None
         await self._admit_delivery_owner(journal_id)
-        if _is_stale_same_journal():
+        if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
             return None
         if native_epoch is None and self._native_epoch is not None:
             # A transient null capability is not authority to clear the epoch
             # that this same admitted owner already activated.
             return value
-        await self._set_native_epoch(native_epoch)
-        self._journal_id = journal_id
-        self._epoch_ordinal = epoch_ordinal
+        still_current = await self._set_native_epoch(
+            native_epoch, journal_id=journal_id, epoch_ordinal=epoch_ordinal
+        )
+        if not still_current or self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+            return None
         if native_epoch is not None and epoch_ordinal is not None:
-            await self._activate_delivery_epoch(journal_id, native_epoch, epoch_ordinal)
+            activated = await self._activate_delivery_epoch(
+                journal_id, native_epoch, epoch_ordinal
+            )
+            if not activated or self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+                return None
             if native_epoch == self._reactivation_epoch:
                 self._reactivation_epoch = None
         self._features = proven_features
         await self._observe_relay_activity(value)
+        if self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+            return None
         return value
 
     async def _admit_delivery_owner(self, journal_id: str) -> None:
@@ -712,14 +762,16 @@ class AcpSessionReportSubscriber:
 
     async def _activate_delivery_epoch(
         self, journal_id: str, native_epoch: str, epoch_ordinal: int
-    ) -> None:
+    ) -> bool:
         admission_id = self._connection_admission_id
         incarnation = self._runtime_incarnation
         if admission_id is None or incarnation is None:
             raise RuntimeError("ACP report epoch has no admitted runtime owner")
+        if self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+            return False
         grant = (admission_id, incarnation, journal_id, epoch_ordinal, native_epoch)
         if grant == self._active_epoch_grant:
-            return
+            return True
         response = await self._server_client.post(
             f"/v1/sessions/{quote(self.parent_id, safe='')}/events",
             json={
@@ -735,7 +787,10 @@ class AcpSessionReportSubscriber:
             timeout=30.0,
         )
         response.raise_for_status()
+        if self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+            return False
         self._active_epoch_grant = grant
+        return True
 
     async def _bind_historical_delivery_epoch(
         self, journal_id: str, native_epoch: str, epoch_ordinal: int
@@ -815,6 +870,7 @@ class AcpSessionReportSubscriber:
         if self._last_relay_activity_count > prev_relay_count:
             had_activity = True
         while True:
+            epoch_before_get = self._native_epoch
             response = await self._harness_client.get(
                 f"/v1/sessions/{quote(self.parent_id, safe='')}/reports",
                 params={
@@ -843,7 +899,7 @@ class AcpSessionReportSubscriber:
                 await self._forward_record(record)
                 self._read_through = sequence
             await self._ack_ready_prefix()
-            if isinstance(page, dict):
+            if isinstance(page, dict) and self._native_epoch == epoch_before_get:
                 await self._observe_relay_activity(page)
                 if self._last_relay_activity_count > prev_relay_count:
                     had_activity = True
@@ -1094,6 +1150,14 @@ class AcpSessionReportSubscriber:
             await self._extension_activity_callback(self.parent_id, "relay")
 
     async def _observe_relay_activity(self, payload: Mapping[str, Any]) -> None:
+        payload_epoch = payload.get("native_epoch")
+        if (
+            isinstance(payload_epoch, str)
+            and payload_epoch
+            and self._native_epoch is not None
+            and payload_epoch != self._native_epoch
+        ):
+            return
         raw_count = payload.get("relay_activity_count")
         if isinstance(raw_count, bool) or not isinstance(raw_count, int):
             return
