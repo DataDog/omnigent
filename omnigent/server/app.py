@@ -80,6 +80,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.server import acp_session_settings as _acp_ext  # acp-ext: session-settings
 from omnigent.server import (
     managed_host_keepalive,
     session_live_state,
@@ -1959,6 +1960,7 @@ def create_app(
         on_retire=shutdown_state.note_runner_tunnel_retired,
         on_work_dispatched=managed_host_keepalive.record_work_dispatched,
     )
+    _acp_ext.track_opted_tunnels(tunnel_registry, conversation_store)  # acp-ext: session-settings
     host_registry = HostRegistry(
         mcp_disabled_servers=app_mcp_disabled_servers, feature_flags=resolved_feature_flags
     )
@@ -4708,6 +4710,7 @@ def create_app(
         def _clear_grace_slot(t: asyncio.Task[None]) -> None:
             if _disconnect_grace_tasks.get(runner_id) is t:
                 _disconnect_grace_tasks.pop(runner_id, None)
+            _acp_ext.clear_grace_turns(runner_id, tunnel_registry, t)  # acp-ext: session-settings
 
         task.add_done_callback(_clear_grace_slot)
 
@@ -5176,6 +5179,9 @@ def create_app(
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
+                        await _acp_ext.settle_opted_reconnect(  # acp-ext: session-settings
+                            conv, response, conversation_store, store_slots, connection
+                        )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.
@@ -5236,6 +5242,7 @@ def create_app(
         async with asyncio.TaskGroup() as recoveries:
             for conv, client in roots:
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
+        _acp_ext.finish_opted_reconnect(runner_id, connection)  # acp-ext: session-settings
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None

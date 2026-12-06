@@ -1218,6 +1218,8 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
         if code == ErrorCode.SESSION_AGENT_MISSING:
             # A lifecycle condition the web UI explains; keep its code and text.
             return {"code": code, "message": detail or SESSION_AGENT_MISSING_MESSAGE}
+        if code == "acp_extension_session_lost":  # acp-ext: session-settings
+            return {"code": code, "message": detail or code}
         if code and detail:
             return {"message": f"{code}: {detail}"}
         if detail:
@@ -1611,18 +1613,8 @@ def create_runner_app(
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
     import omnigent.acp_extensions as _acp  # acp-ext: session-settings
-    import omnigent.runner.acp_elicitation_ledger as _acp_ledger  # acp-ext: elicitation-ledger
-    import omnigent.runner.acp_extension_idle as _acp_idle  # acp-ext: idle-exemption
 
-    _acp_ext_idle = _acp_idle.AcpExtensionIdleLeaseManager(  # acp-ext: idle-exemption
-        process_manager=process_manager,
-        is_turn_active=lambda sid: (
-            sid in _active_turns
-            or (process_manager is not None and process_manager.has_active_turn(sid))
-        ),
-    )
-    app.state.acp_extension_idle = _acp_ext_idle
-
+    _acp_ext_idle = _acp.idle(app, process_manager, _active_turns)  # acp-ext: idle-exemption
     _acp_cfg: dict[str, dict[str, Any]] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
@@ -1690,7 +1682,7 @@ def create_runner_app(
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
-    _acp_elicit = _acp_ledger.install(app, _session_event_queues)
+    _acp_elicit = _acp.elicit(app, _session_event_queues)  # acp-ext: elicitation-ledger
     app.state.session_event_queues = _session_event_queues
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
@@ -4713,7 +4705,7 @@ def create_runner_app(
                 session_id,
                 is_acp_harness and await _server_supports_acp_session_reporting(),
             )
-            harness_client = await process_manager.get_client(
+            harness_client = await _acp_r.init_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
@@ -5293,7 +5285,7 @@ def create_runner_app(
         task = _session_init_tasks.get(key)
         if task is None:
             task = asyncio.create_task(
-                _initialize_session(body),
+                _acp_r.wrap_init_task(_initialize_session(body)),
                 name=f"session-init-{session_id}",
             )
             _session_init_tasks[key] = task
@@ -6052,16 +6044,7 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
-        _live_switch = _turn_live_model_switch.pop(conv_id, None)
-        settle_live_model = getattr(process_manager, "settle_live_model_switch", None)
-        if settle_live_model is not None and _live_switch is not None:
-            _target_model, _turn_client = _live_switch
-            settle_live_model(
-                conv_id,
-                succeeded=error is None and not cancelled and not sign_in_hold,
-                target_model=_target_model,
-                client=_turn_client,
-            )
+        _acp_r.settle_model(conv_id, error is None and not cancelled and not sign_in_hold)
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
         # compact, or the turn failed before/without streaming). Clear the
@@ -6317,6 +6300,7 @@ def create_runner_app(
             return
         if not drain or not _acp_elicit.pending(conv_id):
             await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            await _acp_r.grace(target, conv_id, _session_harness_name)  # acp-ext: session-settings
             await _cancel_active_turn(conv_id, expected_task=target)
             return
 
@@ -6570,6 +6554,7 @@ def create_runner_app(
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
     if process_manager is not None and hasattr(process_manager, "set_process_exit_hook"):
         process_manager.set_process_exit_hook(_recover_acp_harness_exit)
+    _acp_r, _ensure_acp_report_subscriber, _set_acp_child_lease = _acp.report_ctl(locals())
 
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""
@@ -8274,16 +8259,9 @@ def create_runner_app(
                     conv_id,
                     _server_reporting_supported,
                 )
-                set_acp_opted = getattr(manager, "set_acp_opted_session", None)
-                if set_acp_opted is not None:
-                    await set_acp_opted(
-                        conv_id,
-                        bool(
-                            body.get("_omnigent_acp_extensions")
-                            or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
-                        ),
-                    )
-            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+            _ra = (manager, conv_id, harness_name, spawn_env, body)  # acp-ext: session-settings
+            if isinstance(client := await _acp_r.prestream(*_ra), JSONResponse):
+                return client  # acp-ext: session-settings
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8533,7 +8511,9 @@ def create_runner_app(
             # MCP credentials. Action polling is independent of durable reports.
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
-                stream_client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+                if isinstance(stream_client := await _acp_r.stream(*_ra), bytes):
+                    yield stream_client  # acp-ext: session-settings
+                    return
                 stream_client = await _ensure_acp_report_subscriber(
                     conv_id,
                     stream_client,

@@ -193,6 +193,7 @@ class SessionReportJournal(SessionReportSink):
             / f"{hashlib.sha256(parent_session_id.encode('utf-8')).hexdigest()}.json"
         )
         self._closed = False
+        self._committed_epoch: tuple[str, str, int] | None = None
 
     @property
     def root_conversation_id(self) -> str:
@@ -247,6 +248,18 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalConflict("native epoch was not started")
             return state.journal_id, binding.epoch_ordinal
 
+    def bound_epoch(self) -> tuple[str, str, str | None, int] | None:  # acp-ext: continuity
+        """Return latest bound (epoch, session_id, context_generation, next_seq)."""
+        if not self.path.exists():
+            return None
+        with self._locked() as state:
+            epochs = state.native_epochs
+            bound = [(b.epoch_ordinal, e, b) for e, b in epochs.items() if b.native_session_id]
+            if not bound:
+                return None
+            _, ep, b = max(bound)
+            return ep, str(b.native_session_id), b.context_generation, b.next_ingress_sequence
+
     def has_bound_epoch(self) -> bool:  # acp-ext: continuity
         """Return whether any native epoch in this journal bound a native session id."""
         if not self.path.exists():
@@ -286,6 +299,8 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalConflict("native epoch is already bound")
             binding.native_session_id = native_session_id
             self._write(state)
+            if not self._committed_epoch or binding.epoch_ordinal >= self._committed_epoch[2]:
+                self._committed_epoch = (state.journal_id, native_epoch, binding.epoch_ordinal)
 
     def append(self, report: SessionReport) -> SessionReportAppendResult:
         """Persist a report before it can be returned by the read route."""
