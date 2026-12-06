@@ -5293,6 +5293,7 @@ def create_runner_app(
             def _drop_completed_init(done: asyncio.Task[JSONResponse]) -> None:
                 if _session_init_tasks.get(key) is done:
                     _session_init_tasks.pop(key, None)
+                _acp_r.consume_init_exception(done)
 
             task.add_done_callback(_drop_completed_init)
         response = await asyncio.shield(task)
