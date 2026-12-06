@@ -1674,7 +1674,9 @@ async def allow_report_ctx(
     conversation_store: Any,
     conv: Any,
     report: Mapping[str, Any],
-    trusted_context_generations: Collection[str] = (),
+    trusted_context_generations: Collection[str] | None = None,
+    *,
+    credential_principal: str | None = None,
 ) -> bool:
     """Allow unacknowledged non-action-origin tail reports from a superseded opted root epoch.
 
@@ -1743,8 +1745,54 @@ async def allow_report_ctx(
                     extra={"session_id": root_id},
                 )
                 return True
-    log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
+    expected_generations = trusted_context_generations
+    if expected_generations is None:
+        list_origins = getattr(conversation_store, "list_session_action_origins", None)
+        if callable(list_origins) and root_id:
+            active_origins = await asyncio.to_thread(list_origins, root_id)
+            if isinstance(active_origins, Mapping):
+                expected_generations = {
+                    rec["bound_context_generation"]
+                    for rec in active_origins.values()
+                    if isinstance(rec, Mapping)
+                    and rec.get("bound_runner_id") == runner_id
+                    and rec.get("bound_credential_principal") == credential_principal
+                    and isinstance(rec.get("bound_context_generation"), str)
+                }
+        if expected_generations is None:
+            expected_generations = ()
+    log_report_ctx_403("unbound_context_generation", conv, report, expected_generations)
     return False
+
+
+class _ReportContextHelper:
+    """Thin facade keeping report-context 403 hooks compact in ``routes_events.py``."""
+
+    @staticmethod
+    def log_403(
+        reason: str,
+        conv: Any,
+        report: Mapping[str, Any],
+        expected: Any,
+    ) -> None:
+        log_report_ctx_403(reason, conv, report, expected)
+
+    @staticmethod
+    async def allow(
+        conversation_store: Any,
+        conv: Any,
+        report: Mapping[str, Any],
+        credential_principal: str | None,
+    ) -> bool:
+        return await allow_report_ctx(
+            conversation_store,
+            conv,
+            report,
+            credential_principal=credential_principal,
+        )
+
+
+report_context = _ReportContextHelper()
 
 
 def latest_root_acp_session_id(

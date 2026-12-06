@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.acp_extensions import (
     advertised_option_values,
-    allow_report_ctx,  # noqa: F401
     clear_opted_settlement_token,
     find_config_option,
     host_allows,
@@ -32,6 +31,7 @@ from omnigent.acp_extensions import (
     parse_acp_extensions,
     read_opted_settlement_token,
     relay_enabled_by_env,
+    report_context,  # noqa: F401
     stamp_opted_settlement_token,
     to_grants,
 )
