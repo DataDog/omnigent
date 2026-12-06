@@ -1563,8 +1563,14 @@ def runner_report_support(
 
 def report_ctl(
     scope: Mapping[str, Any],
-) -> tuple[RunnerAcpReportSupport, Callable[..., Awaitable[httpx.AsyncClient]]]:
-    """Return ``(support, support.ensure_subscriber)`` with explicit readiness timeout."""
+) -> tuple[
+    RunnerAcpReportSupport,
+    Callable[..., Awaitable[httpx.AsyncClient]],
+    Callable[..., Awaitable[bool]],
+]:
+    """Return ``(support, ensure_subscriber, child_lease_callback)`` for runner wiring."""
+    from omnigent.runner.acp_resume_support import make_child_lease_callback
+
     app = scope.get("app")
     default_wait = float(scope["_ACP_REPORT_RECOVERY_WAIT_SECONDS"])
 
@@ -1573,7 +1579,8 @@ def report_ctl(
         return float(override) if override is not None else default_wait
 
     support = runner_report_support(scope, _read_wait)
-    return support, support.ensure_subscriber
+    lease_cb = make_child_lease_callback(scope.get("process_manager"))
+    return support, support.ensure_subscriber, lease_cb
 
 
 def _cg_prefix(value: object) -> str | None:

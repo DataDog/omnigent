@@ -6483,3 +6483,291 @@ async def test_slow_background_work_ack_does_not_block_refresh_source_status(
     finally:
         post_release.set()
         await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_source_failure_cleanup_cancellation_retries_and_notifies_once(
+    tmp_path: Path,
+) -> None:
+    """Canceling _read_available_reports during source-failure lease cleanup must retry cleanly."""
+    import contextlib
+    import time
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_resume_support import make_child_lease_callback
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    class _RelayStub:
+        def __init__(self) -> None:
+            self.activity_count = 0
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub()
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-fail-cancel"
+            self.failed = False
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            if self.failed:
+                return SessionReportStatus(
+                    state="failed",
+                    error="agent process crashed",
+                    prompt_started=True,
+                )
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-fail-cancel"
+    generation = "gen-fail-cancel"
+    root_native = "native-fail-cancel"
+    child_key = "child-fail-cancel"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-fail-1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-fail-cancel",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-fail-1")
+    journal.bind_native_session("epoch-fail-1", root_native)
+
+    process_manager = HarnessProcessManager()
+    process_manager._entries[session_id] = cast(
+        Any,
+        SimpleNamespace(
+            process=SimpleNamespace(returncode=None),
+            last_used_at=time.monotonic(),
+        ),
+    )
+
+    notifications: list[tuple[str, str, str]] = []
+
+    async def _on_source_failure(parent_id: str, gen: str, reason: str) -> None:
+        notifications.append((parent_id, gen, reason))
+
+    async def _server_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _running: bool) -> None:
+        return None
+
+    async def _noop_lookup_children(_parent_id: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=make_child_lease_callback(process_manager),
+                note_activity=process_manager.note_activity,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                source_failure_callback=_on_source_failure,
+                generation=generation,
+                connection_admission_id="adm-fail-1",
+                runtime_incarnation=1,
+            )
+            assert await subscriber.refresh_source_status() is False
+            assert (
+                await process_manager.register_background_activity(session_id, child_key) is True
+            )
+            subscriber._active_children.add(child_key)
+            subscriber._child_native_epochs[child_key] = "epoch-fail-1"
+
+            exec1.failed = True
+            # Hold _registry_lock so _settle_source_failure queues while clearing child_key.
+            async with process_manager._registry_lock:
+                read_task = asyncio.create_task(subscriber._read_available_reports(wait_ms=0))
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while not getattr(subscriber, "_source_failure_settling", False) and (
+                    not subscriber._source_failure_settled
+                ):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise AssertionError("subscriber did not enter _settle_source_failure")
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+                read_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await read_task
+
+            assert notifications == []
+            assert child_key in process_manager._background_activities.get(session_id, set())
+
+            # Retry after releasing the lock must finish cleanup and notify exactly once.
+            await subscriber._read_available_reports(wait_ms=0)
+            assert len(notifications) == 1
+            assert notifications[0][0] == session_id
+            assert notifications[0][1] == generation
+            assert child_key not in subscriber._active_children
+            assert child_key not in process_manager._background_activities.get(session_id, set())
+
+            # A subsequent poll must remain settled and not notify a second time.
+            await subscriber._read_available_reports(wait_ms=0)
+            assert len(notifications) == 1
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runner_app_wires_atomic_child_lease_callback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_runner_app wires make_child_lease_callback(process_manager) into subscribers."""
+    import time
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    import omnigent.runner.app as runner_app_mod
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    session_id = "conv-wire-lease"
+    child_key = "child-wire-lease"
+    harness = _ReportingHarnessClient([])
+    captured_subscribers: list[AcpSessionReportSubscriber] = []
+    real_cls = runner_app_mod.AcpSessionReportSubscriber
+
+    class _CapturingSubscriber(real_cls):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            captured_subscribers.append(self)
+
+    monkeypatch.setattr(runner_app_mod, "AcpSessionReportSubscriber", _CapturingSubscriber)
+
+    class _WiredProcessManager(HarnessProcessManager):
+        async def set_session_report_opt_in(self, _session_id: str, _opted_in: bool) -> None:
+            return None
+
+        async def get_client(
+            self,
+            _session_id: str,
+            _harness_name: str,
+            *,
+            env: dict[str, str] | None = None,
+        ) -> Any:
+            del env
+            return harness
+
+        async def release(self, session_id: str) -> None:
+            self._entries.pop(session_id, None)
+            self._background_activities.pop(session_id, None)
+
+    pm = _WiredProcessManager()
+    spec = _write_demo_acp_config(tmp_path, monkeypatch)
+
+    async def _resolve(_agent_name: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    runner_app = create_runner_app(
+        process_manager=pm,
+        spec_resolver=_resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    pm._entries[session_id] = cast(
+        Any,
+        SimpleNamespace(
+            process=SimpleNamespace(returncode=None),
+            last_used_at=time.monotonic(),
+            session_report_subscriber_generation="sub-gen-1",
+            session_report_runtime_incarnation=1,
+        ),
+    )
+
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session_id,
+        agent_id="demo",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        suppress_recovery_turn=True,
+        acp_report_connection_attempt_id="conn-wire-1",
+    )
+    async with _runner_client(runner_app) as runner_http:
+        init_resp = await runner_http.post(
+            "/v1/sessions",
+            headers={ACP_SESSION_SETTINGS_HEADER: "1"},
+            json={
+                "session_id": session_id,
+                "agent_id": "demo",
+                "session_init": envelope.model_dump(mode="json"),
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert init_resp.status_code == 201, init_resp.text
+
+        assert len(captured_subscribers) == 1
+        sub = captured_subscribers[0]
+        assert sub._lease_callback_accepts_can_clear is True
+        await sub._lease_callback(session_id, child_key, True)
+        assert child_key in pm._background_activities.get(session_id, set())
+
+        # Atomic can_clear=False must preserve the lease in ProcessManager.
+        assert await sub._clear_child_lease(child_key, can_clear=lambda: False) is False
+        assert child_key in pm._background_activities.get(session_id, set())
+
+        # Atomic can_clear=True clears the lease.
+        assert await sub._clear_child_lease(child_key, can_clear=lambda: True) is True
+        assert child_key not in pm._background_activities.get(session_id, set())
+
+        await runner_http.delete(f"/v1/sessions/{session_id}")

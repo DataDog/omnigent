@@ -143,16 +143,6 @@ class AcpSessionReportSubscriber:
         self._association_changed = asyncio.Event()
         self._active_children: set[str] = set()
         self._lease_callback_accepts_can_clear = _accepts_can_clear(lease_callback)
-        self._atomic_clear_background_activity: Callable[..., Awaitable[bool]] | None = None
-        if (
-            not self._lease_callback_accepts_can_clear
-            and getattr(lease_callback, "__module__", None) == "omnigent.runner.app"
-            and getattr(lease_callback, "__name__", None) == "_set_acp_child_lease"
-        ):
-            owner = getattr(note_activity, "__self__", None)
-            clear_fn = getattr(owner, "clear_background_activity", None)
-            if _accepts_can_clear(clear_fn):
-                self._atomic_clear_background_activity = clear_fn
         self._pending: dict[int, dict[str, Any]] = {}
         self._processed: set[int] = set()
         self._read_through = 0
@@ -167,6 +157,7 @@ class AcpSessionReportSubscriber:
         self._reactivation_epoch: str | None = None
         self._historical_native_epochs: set[str] = set()
         self._source_failed = False
+        self._source_failure_settling = False
         self._source_failure_settled = False
         self._source_failure_reason: str | None = None
         self._ready = False
@@ -688,6 +679,7 @@ class AcpSessionReportSubscriber:
     def _can_clear_child_lease(self, child_key: str) -> bool:
         return (
             self._stopped.is_set()
+            or self._source_failure_settling
             or self._source_failure_settled
             or self._child_native_epochs.get(child_key) != self._native_epoch
         )
@@ -703,12 +695,6 @@ class AcpSessionReportSubscriber:
                 self.parent_id, child_key, False, can_clear=can_clear
             )
             return result is not False
-        if self._atomic_clear_background_activity is not None:
-            return bool(
-                await self._atomic_clear_background_activity(
-                    self.parent_id, child_key, can_clear=can_clear
-                )
-            )
         if can_clear is not None and not can_clear():
             return False
         result = await self._lease_callback(self.parent_id, child_key, False)
@@ -1225,6 +1211,7 @@ class AcpSessionReportSubscriber:
         active = state_name == "running"
         if (
             self._stopped.is_set()
+            or self._source_failure_settling
             or self._source_failure_settled
             or record.get("native_epoch") != self._native_epoch
         ):
@@ -1236,6 +1223,7 @@ class AcpSessionReportSubscriber:
             await self._lease_callback(self.parent_id, child_key, True)
             if (
                 self._stopped.is_set()
+                or self._source_failure_settling
                 or self._source_failure_settled
                 or record.get("native_epoch") != self._native_epoch
             ):
@@ -1344,19 +1332,24 @@ class AcpSessionReportSubscriber:
         if self._source_failure_settled:
             return
         self._source_failure_reason = reason
-        self._source_failure_settled = True
-        for child_key in tuple(self._active_children):
+        self._source_failure_settling = True
+        try:
+            for child_key in tuple(self._active_children):
+                with contextlib.suppress(Exception):
+                    if await self._clear_child_lease(child_key):
+                        self._active_children.discard(child_key)
+            self._active_children.clear()
             with contextlib.suppress(Exception):
-                await self._clear_child_lease(child_key)
-        self._active_children.clear()
-        with contextlib.suppress(Exception):
-            await self._activity_callback(self.parent_id, False)
-        self._extension_session_active = False
-        self._last_relay_activity_count = 0
-        self._relay_activity_epoch = None
-        if self._extension_activity_callback is not None:
-            with contextlib.suppress(Exception):
-                await self._extension_activity_callback(self.parent_id, "release")
+                await self._activity_callback(self.parent_id, False)
+            self._extension_session_active = False
+            self._last_relay_activity_count = 0
+            self._relay_activity_epoch = None
+            if self._extension_activity_callback is not None:
+                with contextlib.suppress(Exception):
+                    await self._extension_activity_callback(self.parent_id, "release")
+            self._source_failure_settled = True
+        finally:
+            self._source_failure_settling = False
 
     async def _publish_activity(self, _running: bool) -> None:
         await self._activity_callback(self.parent_id, bool(self._active_children))

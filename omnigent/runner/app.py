@@ -6551,7 +6551,7 @@ def create_runner_app(
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
     if process_manager is not None and hasattr(process_manager, "set_process_exit_hook"):
         process_manager.set_process_exit_hook(_recover_acp_harness_exit)
-    _acp_r, _ensure_acp_report_subscriber = _acp.report_ctl(locals())  # acp-ext: session-settings
+    _acp_r, _ensure_acp_report_subscriber, _set_acp_child_lease = _acp.report_ctl(locals())
 
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""
@@ -8258,7 +8258,7 @@ def create_runner_app(
                 )
             _ra = (manager, conv_id, harness_name, spawn_env, body)  # acp-ext: session-settings
             if isinstance(client := await _acp_r.prestream(*_ra), JSONResponse):
-                return client
+                return client  # acp-ext: session-settings
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
