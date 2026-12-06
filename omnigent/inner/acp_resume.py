@@ -112,6 +112,8 @@ def note_adapter_report_source(adapter: Any, executor: Any) -> None:
         adapter._opted_report_source_supported = True
     if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
         adapter._relay_feature_supported = True
+    if getattr(adapter, "_executor", None) is executor:
+        session_report_poll_state(adapter)
 
 
 def is_abandoned_opted_awaiting_resume(adapter: Any, journal: Any = None) -> bool:
