@@ -707,7 +707,13 @@ class AcpSessionReportSubscriber:
 
         if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
             return None
-        await self._admit_delivery_owner(journal_id)
+        admitted = await self._admit_delivery_owner(journal_id)
+        if not admitted:
+            return None
+        owner_admission_id = self._connection_admission_id
+        owner_incarnation = self._runtime_incarnation
+        if owner_admission_id is None or owner_incarnation is None:
+            return None
         if self._is_stale_same_journal_capabilities(journal_id, native_epoch, epoch_ordinal):
             return None
         if native_epoch is None and self._native_epoch is not None:
@@ -717,33 +723,60 @@ class AcpSessionReportSubscriber:
         still_current = await self._set_native_epoch(
             native_epoch, journal_id=journal_id, epoch_ordinal=epoch_ordinal
         )
-        if not still_current or self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+        if not still_current or not self._is_delivery_activation_current(
+            owner_admission_id, owner_incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
             return None
         if native_epoch is not None and epoch_ordinal is not None:
             activated = await self._activate_delivery_epoch(
                 journal_id, native_epoch, epoch_ordinal
             )
-            if not activated or self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+            if not activated or not self._is_delivery_activation_current(
+                owner_admission_id, owner_incarnation, journal_id, native_epoch, epoch_ordinal
+            ):
                 return None
             if native_epoch == self._reactivation_epoch:
                 self._reactivation_epoch = None
         self._features = proven_features
         await self._observe_relay_activity(value)
-        if self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+        if not self._is_delivery_activation_current(
+            owner_admission_id, owner_incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
             return None
         return value
 
-    async def _admit_delivery_owner(self, journal_id: str) -> None:
+    def _is_delivery_owner_current(self, admission_id: str, incarnation: int) -> bool:
+        return (
+            not self._stopped.is_set()
+            and self._connection_admission_id == admission_id
+            and self._runtime_incarnation == incarnation
+        )
+
+    def _is_delivery_activation_current(
+        self,
+        admission_id: str,
+        incarnation: int,
+        journal_id: str,
+        native_epoch: str | None,
+        epoch_ordinal: int | None,
+    ) -> bool:
+        return self._is_delivery_owner_current(
+            admission_id, incarnation
+        ) and not self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal)
+
+    async def _admit_delivery_owner(self, journal_id: str) -> bool:
         admission_id = self._connection_admission_id
         incarnation = self._runtime_incarnation
         if admission_id is None or incarnation is None:
             raise RuntimeError("ACP report delivery has no server-admitted runtime owner")
         grant = (admission_id, incarnation, journal_id)
         if grant == self._delivery_grant:
-            return
+            return self._is_delivery_owner_current(admission_id, incarnation)
         async with self._delivery_grant_lock:
+            if not self._is_delivery_owner_current(admission_id, incarnation):
+                return False
             if grant == self._delivery_grant:
-                return
+                return True
             response = await self._server_client.post(
                 f"/v1/sessions/{quote(self.parent_id, safe='')}/events",
                 json={
@@ -756,9 +789,12 @@ class AcpSessionReportSubscriber:
                 },
                 timeout=30.0,
             )
+            if not self._is_delivery_owner_current(admission_id, incarnation):
+                return False
             response.raise_for_status()
             self._delivery_grant = grant
             self._active_epoch_grant = None
+            return True
 
     async def _activate_delivery_epoch(
         self, journal_id: str, native_epoch: str, epoch_ordinal: int
@@ -767,7 +803,9 @@ class AcpSessionReportSubscriber:
         incarnation = self._runtime_incarnation
         if admission_id is None or incarnation is None:
             raise RuntimeError("ACP report epoch has no admitted runtime owner")
-        if self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+        if not self._is_delivery_activation_current(
+            admission_id, incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
             return False
         grant = (admission_id, incarnation, journal_id, epoch_ordinal, native_epoch)
         if grant == self._active_epoch_grant:
@@ -786,9 +824,11 @@ class AcpSessionReportSubscriber:
             },
             timeout=30.0,
         )
-        response.raise_for_status()
-        if self._is_epoch_superseded(journal_id, native_epoch, epoch_ordinal):
+        if not self._is_delivery_activation_current(
+            admission_id, incarnation, journal_id, native_epoch, epoch_ordinal
+        ):
             return False
+        response.raise_for_status()
         self._active_epoch_grant = grant
         return True
 

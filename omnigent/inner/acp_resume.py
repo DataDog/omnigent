@@ -102,16 +102,94 @@ def attach_resume_target(executor: Any, target: ResumeTarget | None) -> None:
     executor._expected_resume_session_id = target.session_id
 
 
-def note_committed_native_epoch(executor: Any, native_epoch: str) -> None:
+def _extract_epoch_order(
+    journal_id: str | None, epoch_ordinal: int | None
+) -> tuple[str | None, int] | None:
+    if isinstance(epoch_ordinal, bool) or not isinstance(epoch_ordinal, int) or epoch_ordinal < 1:
+        return None
+    valid_jid = journal_id if isinstance(journal_id, str) and journal_id else None
+    return (valid_jid, epoch_ordinal)
+
+
+def _advance_latest_relay_epoch(
+    adapter: Any,
+    native_epoch: str,
+    *,
+    journal_id: str | None = None,
+    epoch_ordinal: int | None = None,
+    allow_unordered_live: bool = False,
+) -> bool:
+    """Advance adapter._latest_relay_epoch monotonically by (journal_id, epoch_ordinal)."""
+    current_epoch = getattr(adapter, "_latest_relay_epoch", None)
+    current_order = getattr(adapter, "_latest_relay_epoch_order", None)
+    new_order = _extract_epoch_order(journal_id, epoch_ordinal)
+    if new_order is not None:
+        new_jid, new_ord = new_order
+        if isinstance(current_order, tuple) and len(current_order) == 2:
+            cur_jid, cur_ord = current_order
+            same_journal = cur_jid is None or new_jid is None or cur_jid == new_jid
+            if same_journal:
+                if new_ord < cur_ord:
+                    return False
+                if (
+                    new_ord == cur_ord
+                    and isinstance(current_epoch, str)
+                    and current_epoch
+                    and current_epoch != native_epoch
+                ):
+                    return False
+                merged_jid = new_jid if new_jid is not None else cur_jid
+                adapter._latest_relay_epoch = native_epoch
+                adapter._latest_relay_epoch_order = (merged_jid, new_ord)
+                return True
+        adapter._latest_relay_epoch = native_epoch
+        adapter._latest_relay_epoch_order = new_order
+        return True
+
+    if current_order is None or allow_unordered_live:
+        adapter._latest_relay_epoch = native_epoch
+        return True
+    return current_epoch == native_epoch
+
+
+def note_committed_native_epoch(
+    executor: Any,
+    native_epoch: str,
+    *,
+    journal_id: str | None = None,
+    epoch_ordinal: int | None = None,
+) -> None:
     """Record a durably bound native epoch on the executor and its adapter."""
     executor._native_epoch = native_epoch
+    order = _extract_epoch_order(journal_id, epoch_ordinal)
+    if order is not None:
+        executor._native_epoch_order = order
     adapter_ref = getattr(executor, "_report_adapter_ref", None)
     adapter: Any = adapter_ref() if callable(adapter_ref) else None
     if adapter is None:
         return
+    adapter_journal = getattr(adapter, "_session_report_journal", None)
+    executor_sink = getattr(executor, "_session_report_sink", None)
+    if (
+        adapter_journal is not None
+        and executor_sink is not None
+        and adapter_journal is not executor_sink
+    ):
+        return
     current_executor = getattr(adapter, "_executor", None)
-    if current_executor is None or current_executor is executor:
-        adapter._latest_relay_epoch = native_epoch
+    if order is not None:
+        _advance_latest_relay_epoch(
+            adapter,
+            native_epoch,
+            journal_id=order[0],
+            epoch_ordinal=order[1],
+        )
+    elif current_executor is None or current_executor is executor:
+        _advance_latest_relay_epoch(
+            adapter,
+            native_epoch,
+            allow_unordered_live=current_executor is executor,
+        )
 
 
 def note_adapter_report_source(adapter: Any, executor: Any) -> None:
@@ -216,7 +294,6 @@ def session_report_poll_state(
     capabilities queries (``native_epoch`` passed) read/update only their own epoch entry
     and never rewind ``_latest_relay_epoch``. Never performs disk I/O.
     """
-    del epoch_ordinal
     executor = getattr(adapter, "_executor", None)
     passed_epoch = native_epoch if isinstance(native_epoch, str) and native_epoch else None
     by_epoch = _get_relay_activity_map(adapter)
@@ -249,6 +326,21 @@ def session_report_poll_state(
 
     if passed_epoch is not None:
         if executor_epoch == passed_epoch:
+            existing_order = getattr(executor, "_native_epoch_order", None)
+            existing_jid = (
+                existing_order[0]
+                if isinstance(existing_order, tuple) and len(existing_order) == 2
+                else None
+            )
+            order = _extract_epoch_order(existing_jid, epoch_ordinal)
+            if order is not None:
+                executor._native_epoch_order = order
+                _advance_latest_relay_epoch(
+                    adapter,
+                    passed_epoch,
+                    journal_id=order[0],
+                    epoch_ordinal=order[1],
+                )
             updated = _fold_relay_entry(by_epoch.get(passed_epoch), router, raw_count)
             _put_relay_epoch_entry(by_epoch, passed_epoch, updated)
             return False, updated[0] + updated[3]
@@ -258,7 +350,20 @@ def session_report_poll_state(
         return False, (entry[0] + entry[3]) if entry is not None else 0
 
     if executor_epoch is not None:
-        adapter._latest_relay_epoch = executor_epoch
+        exec_order = getattr(executor, "_native_epoch_order", None)
+        if isinstance(exec_order, tuple) and len(exec_order) == 2:
+            _advance_latest_relay_epoch(
+                adapter,
+                executor_epoch,
+                journal_id=exec_order[0],
+                epoch_ordinal=exec_order[1],
+            )
+        else:
+            _advance_latest_relay_epoch(
+                adapter,
+                executor_epoch,
+                allow_unordered_live=True,
+            )
         updated = _fold_relay_entry(by_epoch.get(executor_epoch), router, raw_count)
         _put_relay_epoch_entry(by_epoch, executor_epoch, updated)
         return False, updated[0] + updated[3]
@@ -290,6 +395,13 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
     bound = await asyncio.to_thread(journal.bound_epoch)
     native_epoch = bound[0] if isinstance(bound, tuple) and bound else None
     journal_id, epoch_ordinal = await asyncio.to_thread(journal.identity_for_epoch, native_epoch)
+    if isinstance(native_epoch, str) and native_epoch and epoch_ordinal is not None:
+        _advance_latest_relay_epoch(
+            adapter,
+            native_epoch,
+            journal_id=journal_id,
+            epoch_ordinal=epoch_ordinal,
+        )
     features = list(SESSION_REPORT_FEATURES)
     if getattr(adapter, "_relay_feature_supported", False):
         features.append(EXTENSION_RELAY_FEATURE)
@@ -753,7 +865,25 @@ async def start_and_resume_session(
         )
         if reuse_existing_epoch:
             if isinstance(target.native_epoch, str) and target.native_epoch:
-                note_committed_native_epoch(executor, target.native_epoch)
+                sink = executor._session_report_sink
+                reuse_jid: str | None = None
+                reuse_ord: int | None = None
+                identity_fn = getattr(sink, "identity_for_epoch", None)
+                if callable(identity_fn):
+                    try:
+                        identity = await executor._call_report_sink(
+                            identity_fn, target.native_epoch
+                        )
+                        if isinstance(identity, tuple) and len(identity) == 2:
+                            reuse_jid, reuse_ord = identity
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                note_committed_native_epoch(
+                    executor,
+                    target.native_epoch,
+                    journal_id=reuse_jid,
+                    epoch_ordinal=reuse_ord,
+                )
             else:
                 executor._native_epoch = target.native_epoch
             executor._next_ingress_sequence = target.next_ingress_sequence
@@ -770,7 +900,22 @@ async def start_and_resume_session(
 
                 def _bind_and_record(epoch: str, sid: str) -> Any:
                     binding = sink.bind_native_session(epoch, sid)
-                    note_committed_native_epoch(executor, epoch)
+                    bind_jid: str | None = None
+                    bind_ord: int | None = None
+                    identity_fn = getattr(sink, "identity_for_epoch", None)
+                    if callable(identity_fn):
+                        try:
+                            identity = identity_fn(epoch)
+                            if isinstance(identity, tuple) and len(identity) == 2:
+                                bind_jid, bind_ord = identity
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+                    note_committed_native_epoch(
+                        executor,
+                        epoch,
+                        journal_id=bind_jid,
+                        epoch_ordinal=bind_ord,
+                    )
                     return binding
 
                 await executor._call_report_sink(_bind_and_record, native_epoch, session_id)
