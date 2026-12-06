@@ -3634,3 +3634,294 @@ async def test_same_epoch_resume_preserves_monotonic_relay_activity_count(tmp_pa
             assert caps_new_epoch.json()["relay_activity_count"] == 1
     finally:
         await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_capabilities_honors_native_epoch_with_concurrent_unbound_executor(
+    tmp_path: Path,
+) -> None:
+    """Concurrent replacement executor with native_epoch=None must not inherit E1's count."""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, initial_relay_count: int, native_epoch: str | None) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-concurrent-1"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-concurrent-unbound"
+    generation = "gen-concurrent-unbound"
+    root_native = "native-concurrent-1"
+    exec1 = _OptedExecutorStub(initial_relay_count=8, native_epoch="epoch-c1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-concurrent",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-c1")
+    journal.bind_native_session("epoch-c1", root_native)
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.ASGITransport(app=harness_app),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            # 1. Record E1 at relay_activity_count = 8 and abandon exec1.
+            caps1 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps1.status_code == 200
+            assert caps1.json()["relay_activity_count"] == 8
+            adapter._abandon_executor(cast(Any, exec1))
+
+            # 2. Bind E2 while abandoned, then pause inside identity_for_epoch so a concurrent
+            #    replacement executor with native_epoch=None is installed mid-request.
+            journal.begin_native_epoch("epoch-c2")
+            journal.bind_native_session("epoch-c2", root_native)
+
+            entered = threading.Event()
+            release = threading.Event()
+            orig_identity = journal.identity_for_epoch
+
+            def _paused_identity(native_epoch: str | None) -> tuple[str, int | None]:
+                entered.set()
+                release.wait(timeout=5.0)
+                return orig_identity(native_epoch)
+
+            journal.identity_for_epoch = _paused_identity  # type: ignore[method-assign]
+            try:
+                caps_task = asyncio.create_task(
+                    client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+                )
+                assert await asyncio.to_thread(entered.wait, 5.0)
+                exec_concurrent = _OptedExecutorStub(initial_relay_count=0, native_epoch=None)
+                adapter._executor = cast(Any, exec_concurrent)
+                release.set()
+                caps2 = await caps_task
+            finally:
+                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+
+            assert caps2.status_code == 200
+            assert caps2.json()["native_epoch"] == "epoch-c2"
+            assert caps2.json().get("relay_activity_count", 0) == 0
+
+            # 3. Once the replacement executor binds E2, a 0 -> 1 relay event wakes /reports.
+            exec_concurrent._native_epoch = "epoch-c2"
+
+            async def _bump_relay() -> None:
+                await asyncio.sleep(0.05)
+                exec_concurrent._relay.activity_count += 1
+
+            started = time.monotonic()
+            bump_task = asyncio.create_task(_bump_relay())
+            reports_resp = await client.get(
+                f"/v1/sessions/{session_id}/reports",
+                params={
+                    "after": 0,
+                    "subscriber_generation": generation,
+                    "limit": 100,
+                    "wait_ms": 1500,
+                    "after_relay_activity": 0,
+                },
+            )
+            await bump_task
+            elapsed = time.monotonic() - started
+            assert reports_resp.status_code == 200
+            assert reports_resp.json()["relay_activity_count"] == 1
+            assert elapsed < 0.8, f"Expected immediate E2 wakeup, waited {elapsed:.2f}s"
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_direct_reports_poll_never_blocks_event_loop_on_journal_lock(
+    tmp_path: Path,
+) -> None:
+    """Direct /reports poll while abandoned must not block the event loop on journal FileLock."""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, initial_relay_count: int, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-lock-1"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-lock-nonblock"
+    generation = "gen-lock-nonblock"
+    root_native = "native-lock-1"
+    exec1 = _OptedExecutorStub(initial_relay_count=5, native_epoch="epoch-lock-1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-lock",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-lock-1")
+    journal.bind_native_session("epoch-lock-1", root_native)
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.ASGITransport(app=harness_app),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            caps1 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps1.status_code == 200
+            adapter._abandon_executor(cast(Any, exec1))
+
+            # Advance journal on disk so any mtime-based sync read would hit FileLock.
+            journal.begin_native_epoch("epoch-lock-2")
+            journal.bind_native_session("epoch-lock-2", root_native)
+
+            lock_acquired = threading.Event()
+
+            def _hold_journal_lock() -> None:
+                with journal._locked():
+                    lock_acquired.set()
+                    time.sleep(0.25)
+
+            holder = threading.Thread(target=_hold_journal_lock, daemon=True)
+            holder.start()
+            assert await asyncio.to_thread(lock_acquired.wait, 5.0)
+
+            max_gap = 0.0
+            stop_heartbeat = False
+            heartbeat_started = asyncio.Event()
+
+            async def _heartbeat() -> None:
+                nonlocal max_gap
+                prev = time.monotonic()
+                heartbeat_started.set()
+                while not stop_heartbeat:
+                    await asyncio.sleep(0.01)
+                    now = time.monotonic()
+                    max_gap = max(max_gap, now - prev)
+                    prev = now
+
+            hb_task = asyncio.create_task(_heartbeat())
+            await heartbeat_started.wait()
+            try:
+                resp = await client.get(
+                    f"/v1/sessions/{session_id}/reports",
+                    params={
+                        "after": 0,
+                        "subscriber_generation": generation,
+                        "limit": 100,
+                        "wait_ms": 0,
+                    },
+                )
+                assert resp.status_code == 200
+            finally:
+                stop_heartbeat = True
+                await hb_task
+                holder.join(timeout=5.0)
+
+            assert max_gap < 0.15, (
+                f"Event loop stalled for {max_gap * 1000:.1f}ms while journal FileLock was held"
+            )
+    finally:
+        await adapter.on_shutdown()
