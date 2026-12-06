@@ -5,6 +5,7 @@ from tests.acp_fakes.scripted_agent import (
     ScriptedAcpAgent,
     ScriptedAgentSpecFiles,
     WireLog,
+    build_scripted_acp_command,
     make_scripted_acp_agent,
     write_scripted_agent_spec,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "ScriptedAcpAgent",
     "ScriptedAgentSpecFiles",
     "WireLog",
+    "build_scripted_acp_command",
     "make_scripted_acp_agent",
     "write_scripted_agent_spec",
 ]
