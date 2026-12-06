@@ -3452,3 +3452,140 @@ async def test_report_subscriber_backs_off_on_consecutive_fast_empty_polls() -> 
         )
     finally:
         await sub.stop()
+
+
+@pytest.mark.asyncio
+async def test_same_epoch_resume_preserves_monotonic_relay_activity_count(tmp_path: Path) -> None:
+    """Post-resume relay-only activity wakes long-polls past the pre-resume high-water mark."""
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    session_id = "sess-monotonic-relay"
+    server_id = "srv-monotonic-relay"
+    generation = "gen-monotonic-relay"
+    epoch = "epoch-monotonic-1"
+    root_native = "acp-root-monotonic-1"
+
+    class _FakeRelay:
+        def __init__(self, initial: int = 0) -> None:
+            self.activity_count = initial
+
+    class _OptedExecutorStub:
+        def __init__(self, initial_relay_count: int, native_epoch: str | None) -> None:
+            self._native_epoch = native_epoch
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _FakeRelay(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    exec1 = _OptedExecutorStub(initial_relay_count=7, native_epoch=epoch)
+    exec2 = _OptedExecutorStub(initial_relay_count=0, native_epoch=epoch)
+    exec3 = _OptedExecutorStub(initial_relay_count=1, native_epoch="epoch-monotonic-2")
+    created = iter([exec1, exec2, exec3])
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, next(created)),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity=server_id,
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch(epoch)
+    journal.bind_native_session(epoch, root_native)
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.ASGITransport(app=harness_app),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            # 1. Pre-resume subscriber observes relay_activity_count == 7 on epoch 1.
+            caps_before = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_before.status_code == 200
+            assert caps_before.json()["relay_activity_count"] == 7
+
+            # 2. Watchdog reap abandons exec1; capabilities preserve monotonic count == 7.
+            adapter._abandon_executor(cast(Any, exec1))
+            caps_abandoned = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_abandoned.status_code == 200
+            assert caps_abandoned.json()["relay_activity_count"] == 7
+
+            # 3. Replacement exec2 resumes on the SAME report epoch with a fresh router (count 0).
+            adapter._executor = cast(Any, exec2)
+            caps_resumed = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_resumed.status_code == 200
+            assert caps_resumed.json()["relay_activity_count"] == 7
+
+            # 4. A waiting GET /reports?wait_ms=1500&after_relay_activity=7 wakes immediately
+            #    when a relay-only event increments exec2's router from 0 -> 1 (effective 8 > 7).
+            async def _trigger_relay_only_event() -> None:
+                await asyncio.sleep(0.05)
+                exec2._relay.activity_count += 1
+
+            t0 = time.monotonic()
+            trigger_task = asyncio.create_task(_trigger_relay_only_event())
+            reports_resp = await client.get(
+                f"/v1/sessions/{session_id}/reports",
+                params={
+                    "after": 0,
+                    "subscriber_generation": generation,
+                    "limit": 100,
+                    "wait_ms": 1500,
+                    "after_relay_activity": 7,
+                },
+            )
+            await trigger_task
+            elapsed = time.monotonic() - t0
+            assert reports_resp.status_code == 200
+            body = reports_resp.json()
+            assert body["records"] == []
+            assert body["relay_activity_count"] == 8
+            assert elapsed < 0.8, f"Expected immediate wakeup after resume, waited {elapsed:.2f}s"
+
+            # 5. Moving to a brand-new report epoch resets the offset cleanly.
+            journal.begin_native_epoch("epoch-monotonic-2")
+            journal.bind_native_session("epoch-monotonic-2", root_native)
+            adapter._executor = cast(Any, exec3)
+            caps_new_epoch = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_new_epoch.status_code == 200
+            assert caps_new_epoch.json()["relay_activity_count"] == 1
+    finally:
+        await adapter.on_shutdown()
