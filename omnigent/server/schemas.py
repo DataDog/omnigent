@@ -1027,7 +1027,7 @@ class ChildSessionSummary(BaseModel):
     current_task_status: str | None = None
     busy: bool = False
     labels: dict[str, str] = Field(default_factory=dict)
-    last_task_error: dict[str, str] | None = None
+    last_task_error: dict[str, Any] | None = None
     last_message_preview: str | None = None
     pending_elicitations_count: int = 0
     routed_model: str | None = None
@@ -2375,6 +2375,7 @@ class AcpSessionObservation(BaseModel):
     extension_negotiation: Any | None = None
     config_option_desired: dict[str, str] | None = None
     config_option_results: dict[str, str] | None = None
+    prompt_capabilities: dict[str, bool] | None = None
     transport_unconfirmed: Literal[True] = True
 
     @model_serializer(mode="wrap")
@@ -2392,6 +2393,7 @@ class AcpSessionObservation(BaseModel):
             "extension_negotiation",
             "config_option_desired",
             "config_option_results",
+            "prompt_capabilities",
         ):
             if name not in self.model_fields_set:
                 data.pop(name, None)
@@ -2736,7 +2738,7 @@ class SessionResponse(BaseModel):
     token_usage: ModelUsage | None = None
     usage_included: bool = True
     native_usage_baseline: NativeUsageBaseline | None = None
-    last_task_error: dict[str, str] | None = None
+    last_task_error: dict[str, Any] | None = None
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
