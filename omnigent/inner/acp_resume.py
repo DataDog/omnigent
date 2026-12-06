@@ -106,13 +106,19 @@ def note_adapter_report_source(adapter: Any, executor: Any) -> None:
     if executor is None or not adapter._supports_standard_report_source(executor):
         return
     adapter._standard_report_source_supported = True
+    ext_policy = getattr(executor, "_ext_policy", None)
+    if getattr(ext_policy, "grants", None):
+        adapter._opted_report_source_supported = True
     if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
         adapter._relay_feature_supported = True
 
 
 async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str, object] | None:
     """Serve v3 report capabilities while an opted executor is abandoned awaiting resume."""
-    if journal is None:
+    if journal is None or not (
+        getattr(adapter, "_opted_report_source_supported", False)
+        or getattr(adapter, "_opted_epoch_seen", False)
+    ):
         return None
     from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
     from omnigent.runtime.harnesses.session_reports import SESSION_REPORT_FEATURES
@@ -141,6 +147,29 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
         "acknowledged_sequence": acknowledged,
         "source_status": source_status,
     }
+
+
+def live_model_switch_capabilities(adapter: Any) -> dict[str, object]:
+    """Report whether *adapter*'s live executor can switch models without respawning."""
+    executor = adapter._executor
+    ext_policy = getattr(executor, "_ext_policy", None) if executor is not None else None
+    opted_session = bool(adapter._opted_epoch_seen or (ext_policy and ext_policy.grants))
+    advertises_model_option = bool(
+        executor is not None
+        and getattr(executor, "_model_switch_supported", False)
+        and (
+            getattr(executor, "_model_config_option_id", None) is not None
+            or bool(getattr(executor, "_session_model_ids", ()))
+        )
+    )
+    payload: dict[str, object] = {
+        "advertises_model_option": advertises_model_option,
+        "opted_session": opted_session,
+    }
+    active_model = getattr(executor, "_active_model", None) if executor is not None else None
+    if isinstance(active_model, str) and active_model:
+        payload["active_model"] = active_model
+    return payload
 
 
 async def prepare_adapter_executor(adapter: Any, request: Any) -> Any:
@@ -543,17 +572,27 @@ async def start_and_resume_session(
     # never retry or send a second session/resume.
     session_id = target.session_id
     try:
-        if target.native_epoch is not None:
+        active_context_generation = (
+            executor._active_session_action_origin[3]
+            if executor._active_session_action_origin is not None
+            else None
+        )
+        # Reuse the prior report epoch only when its context_generation matches
+        # the active runner's bound action origin. After a runner relaunch
+        # (new runner_id), context_generation changes; keep the resumed ACP
+        # sessionId but open a new report native_epoch under the new context.
+        reuse_existing_epoch = target.native_epoch is not None and (
+            active_context_generation is None
+            or target.context_generation is None
+            or target.context_generation == active_context_generation
+        )
+        if reuse_existing_epoch:
             executor._native_epoch = target.native_epoch
             executor._next_ingress_sequence = target.next_ingress_sequence
             executor._native_context_generation = (
                 target.context_generation
                 if target.context_generation is not None
-                else (
-                    executor._active_session_action_origin[3]
-                    if executor._active_session_action_origin is not None
-                    else None
-                )
+                else active_context_generation
             )
         else:
             sink = executor._session_report_sink
@@ -567,11 +606,7 @@ async def start_and_resume_session(
             else:
                 executor._native_epoch = None
             executor._next_ingress_sequence = 1
-            executor._native_context_generation = (
-                executor._active_session_action_origin[3]
-                if executor._active_session_action_origin is not None
-                else None
-            )
+            executor._native_context_generation = active_context_generation
 
         executor._session_id = session_id
         executor._report_event_count = 0

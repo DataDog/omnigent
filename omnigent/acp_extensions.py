@@ -13,12 +13,14 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 if TYPE_CHECKING:
+    import httpx
+
     from omnigent.onboarding.acp_auth import AcpAgentEntry
     from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
@@ -381,6 +383,7 @@ def cache_runner_acp_settings(
 
 
 ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
+OPTED_SETTLEMENT_TOKEN_KEY = "optedSettlementToken"
 
 
 class AtomicCreateTx:
@@ -431,7 +434,121 @@ def decode_acp_settings(raw_session_state: str | None) -> dict[str, Any] | None:
     if not isinstance(parsed, dict):
         return None
     raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
-    return dict(raw) if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {k: v for k, v in raw.items() if k != OPTED_SETTLEMENT_TOKEN_KEY}
+    return cleaned or None
+
+
+def read_opted_settlement_token(raw_session_state: str | None) -> str | None:
+    """Return the active opted-settlement write token stamped on ``session_state``."""
+    if not raw_session_state or OPTED_SETTLEMENT_TOKEN_KEY not in raw_session_state:
+        return None
+    try:
+        parsed = json.loads(raw_session_state)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    if not isinstance(raw, dict):
+        return None
+    token = raw.get(OPTED_SETTLEMENT_TOKEN_KEY)
+    return token if isinstance(token, str) and token else None
+
+
+def stamp_opted_settlement_token(raw_session_state: str | None, token: str) -> str:
+    """Stamp *token* inside private ACP settings on ``session_state`` JSON."""
+    parsed: dict[str, Any] = {}
+    if raw_session_state:
+        try:
+            loaded = json.loads(raw_session_state)
+        except json.JSONDecodeError:
+            loaded = None
+        if isinstance(loaded, dict):
+            parsed = dict(loaded)
+    existing = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    settings = dict(existing) if isinstance(existing, dict) else {}
+    settings[OPTED_SETTLEMENT_TOKEN_KEY] = token
+    parsed[ACP_SESSION_SETTINGS_STATE_KEY] = settings
+    return json.dumps(parsed, separators=(",", ":"))
+
+
+def clear_opted_settlement_token(raw_session_state: str | None) -> str | None:
+    """Remove any opted-settlement write token from ``session_state`` JSON."""
+    if not raw_session_state or OPTED_SETTLEMENT_TOKEN_KEY not in raw_session_state:
+        return raw_session_state
+    try:
+        parsed = json.loads(raw_session_state)
+    except json.JSONDecodeError:
+        return raw_session_state
+    if not isinstance(parsed, dict):
+        return raw_session_state
+    raw = parsed.get(ACP_SESSION_SETTINGS_STATE_KEY)
+    if not isinstance(raw, dict) or OPTED_SETTLEMENT_TOKEN_KEY not in raw:
+        return raw_session_state
+    updated_settings = {k: v for k, v in raw.items() if k != OPTED_SETTLEMENT_TOKEN_KEY}
+    updated = dict(parsed)
+    if updated_settings:
+        updated[ACP_SESSION_SETTINGS_STATE_KEY] = updated_settings
+    else:
+        updated.pop(ACP_SESSION_SETTINGS_STATE_KEY, None)
+    return json.dumps(updated, separators=(",", ":")) if updated else None
+
+
+def write_live_status(
+    session: Any,
+    meta_model: Any,
+    workspace_id: int,
+    conversation_id: str,
+    encoded_status: int,
+    *,
+    use_for_update: bool = False,
+) -> None:
+    """Persist ``live_status`` and clear any pending opted-settlement write token."""
+    from sqlalchemy import or_, select, update
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+
+    failed_code = encode_session_live_status("failed")
+    # Only failed rows with session_state can hold an active settlement token.
+    fast_result = session.execute(
+        update(meta_model)
+        .where(
+            meta_model.workspace_id == workspace_id,
+            meta_model.id == conversation_id,
+            or_(
+                meta_model.session_state.is_(None),
+                meta_model.live_status.is_(None),
+                meta_model.live_status != failed_code,
+            ),
+        )
+        .values(live_status=encoded_status)
+    )
+    if getattr(fast_result, "rowcount", 0) > 0:
+        return
+    sel = select(meta_model.session_state).where(
+        meta_model.workspace_id == workspace_id,
+        meta_model.id == conversation_id,
+    )
+    if use_for_update:
+        sel = sel.with_for_update()
+    row = session.execute(sel).first()
+    if row is None:
+        return
+    raw_state = row[0]
+    cleared_state = clear_opted_settlement_token(raw_state)
+    values: dict[str, Any] = {"live_status": encoded_status}
+    if cleared_state != raw_state:
+        values["session_state"] = cleared_state
+    session.execute(
+        update(meta_model)
+        .where(
+            meta_model.workspace_id == workspace_id,
+            meta_model.id == conversation_id,
+        )
+        .values(**values)
+    )
 
 
 def encode_acp_state(settings: Mapping[str, Any] | None) -> str | None:
@@ -989,6 +1106,15 @@ class _ReadinessDeadlineExpired(TimeoutError):
     """Internal TimeoutError subclass marking that the outer readiness deadline expired."""
 
 
+def transient_client_errors() -> tuple[type[BaseException], ...]:
+    """Return transient client/spawn error types retriable for opted ACP sessions."""
+    import httpx
+
+    from omnigent.runtime.harnesses.process_manager import HarnessSpawnStartupError
+
+    return (httpx.TransportError, OSError, TimeoutError, HarnessSpawnStartupError)
+
+
 async def within_deadline(
     deadline: float,
     awaitable: Awaitable[_DeadlineResultT],
@@ -1095,7 +1221,7 @@ async def retry_report_subscriber_transport(
                 process_manager.get_client(session_id, harness_name, env=dict(spawn_env)),
                 loop=loop,
             )
-        except (httpx.TransportError, OSError, TimeoutError) as client_exc:
+        except transient_client_errors() as client_exc:
             last_exc = client_exc
             generation_before = generation_after
             continue
@@ -1212,6 +1338,7 @@ async def _acquire_stream_client(
     """Acquire a harness client within *deadline*, retrying transient spawn/transport errors."""
     import httpx
 
+    transient = transient_client_errors()
     attempt = 0
     while True:
         try:
@@ -1220,7 +1347,7 @@ async def _acquire_stream_client(
                 manager.get_client(session_id, harness_name, env=spawn_env),
                 loop=loop,
             )
-        except (httpx.TransportError, OSError, TimeoutError) as exc:
+        except transient as exc:
             remaining = deadline - loop.time()
             if (
                 isinstance(exc, _ReadinessDeadlineExpired)
@@ -1289,7 +1416,7 @@ async def acquire_prestream_client(
             delays=retry_delays,
         )
         return deadline, client, None
-    except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, *transient_client_errors()) as exc:
         _logger.error(
             "ACP session-report channel is unavailable for %s",
             session_id,
@@ -1338,6 +1465,9 @@ async def ensure_stream_report_subscriber(
     terminal ``response.failed`` SSE event instead of crashing the ASGI body.
     """
     import httpx
+
+    if not _is_opted_acp_harness(cache, session_id, body, harness_name):
+        return await manager.get_client(session_id, harness_name, env=spawn_env), None
 
     env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
     loop = asyncio.get_running_loop()
@@ -1410,12 +1540,234 @@ report_res = acp_report_result
 
 
 def runner_report_support(
-    core: tuple[Any, type[BaseException], Any],
-    tracking: tuple[dict[str, Any], dict[str, Any], Callable[[str, Mapping[str, object]], None]],
-    session_state: tuple[dict[str, Any], dict[str, dict[str, Any]], Callable[..., None], set[str]],
+    scope: Mapping[str, Any],
     wait_seconds: Callable[[], float],
 ) -> RunnerAcpReportSupport:
     """Build a ``RunnerAcpReportSupport`` instance without extra imports in ``runner/app.py``."""
     from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
 
-    return RunnerAcpReportSupport(core, tracking, session_state, wait_seconds)
+    core = (
+        scope["_ensure_acp_report_subscriber_once"],
+        scope["_AcpReportRecoveryPending"],
+        scope["process_manager"],
+    )
+    tracking = (
+        scope["_acp_report_recovery_tasks"],
+        scope["_acp_report_readiness_barriers"],
+        scope["_publish_event"],
+    )
+    session_state = (
+        scope["_acp_session_report_subscribers"],
+        scope["_acp_cfg"],
+        scope["_on_proxy_stream_end"],
+        scope["_desynced_sessions"],
+    )
+    return RunnerAcpReportSupport(
+        core,
+        tracking,
+        session_state,
+        wait_seconds,
+        turn_live_model_switch=scope.get("_turn_live_model_switch"),
+    )
+
+
+def report_ctl(
+    scope: Mapping[str, Any],
+) -> tuple[RunnerAcpReportSupport, Callable[..., Awaitable[httpx.AsyncClient]]]:
+    """Return ``(support, support.ensure_subscriber)`` with explicit readiness timeout."""
+    app = scope.get("app")
+    default_wait = float(scope["_ACP_REPORT_RECOVERY_WAIT_SECONDS"])
+
+    def _read_wait() -> float:
+        override = getattr(getattr(app, "state", None), "acp_report_recovery_wait_seconds", None)
+        return float(override) if override is not None else default_wait
+
+    support = runner_report_support(scope, _read_wait)
+    support.install_exception_handlers(app)
+    return support, support.ensure_subscriber
+
+
+def _cg_prefix(value: object) -> str | None:
+    """Return a short non-secret prefix of a context_generation hash for logs."""
+    return value[:12] if isinstance(value, str) and value else None
+
+
+def log_report_ctx_403(
+    reason: str,
+    conv: Any,
+    report: Mapping[str, Any],
+    expected: Mapping[str, Any] | Collection[str],
+) -> None:
+    """Log diagnostic context for a 403 ACP report rejection without leaking secrets."""
+    root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
+    runner_id = getattr(conv, "runner_id", None)
+    expected_prefixes = (
+        [_cg_prefix(expected.get("bound_context_generation"))]
+        if isinstance(expected, Mapping)
+        else sorted(p for p in (_cg_prefix(v) for v in expected) if p is not None)
+    )
+    _logger.warning(
+        "Rejecting external_acp_session_report (403 %s) for session %s: "
+        "kind=%s native_epoch=%s runner_id=%s report_cg=%s expected_cg=%s "
+        "action_origin_present=%s",
+        reason,
+        root_id,
+        report.get("kind"),
+        report.get("native_epoch"),
+        runner_id,
+        _cg_prefix(report.get("context_generation")),
+        expected_prefixes,
+        report.get("_omnigent_action_origin") is not None,
+        extra={"session_id": root_id},
+    )
+
+
+def _is_superseded_report_epoch(
+    conversation_store: Any,
+    root_id: str,
+    journal_id: str,
+    epoch_ordinal: int,
+    native_epoch: str,
+) -> bool:
+    """Return True iff ``(journal_id, epoch_ordinal, native_epoch)`` is a persisted prior epoch."""
+    session_maker: Any = getattr(conversation_store, "_conv_session", None)
+    if not callable(session_maker):
+        return False
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlAcpReportEpoch,
+        SqlAcpReportRootState,
+        current_workspace_id,
+    )
+
+    workspace_id = current_workspace_id()
+    session_cm: Any = session_maker("check_acp_historical_report_epoch")
+    with session_cm as session:
+        state = session.get(SqlAcpReportRootState, (workspace_id, root_id))
+        if state is None or state.current_native_epoch == native_epoch:
+            return False
+        if (
+            state.current_epoch_ordinal is not None
+            and epoch_ordinal >= state.current_epoch_ordinal
+        ):
+            return False
+        epoch_row = session.scalar(
+            select(SqlAcpReportEpoch).where(
+                SqlAcpReportEpoch.workspace_id == workspace_id,
+                SqlAcpReportEpoch.root_conversation_id == root_id,
+                SqlAcpReportEpoch.journal_id == journal_id,
+                SqlAcpReportEpoch.epoch_ordinal == epoch_ordinal,
+                SqlAcpReportEpoch.native_epoch == native_epoch,
+            )
+        )
+        return epoch_row is not None
+
+
+async def allow_report_ctx(
+    conversation_store: Any,
+    conv: Any,
+    report: Mapping[str, Any],
+    trusted_context_generations: Collection[str],
+) -> bool:
+    """Allow unacknowledged non-action-origin tail reports from a superseded opted root epoch.
+
+    Returns ``True`` only when an opted ACP session's surviving journal drains
+    an observation/entity report whose ``(root_id, native_epoch,
+    root_native_session_id)`` was already persisted with the exact same
+    ``context_generation`` on a strictly prior/superseded delivery epoch (never
+    the current active epoch). Otherwise logs a structured 403 diagnostic
+    warning (no secrets) and returns ``False``.
+    """
+    root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
+    runner_id = getattr(conv, "runner_id", None)
+    kind = report.get("kind")
+    native_epoch = report.get("native_epoch")
+    root_native_session_id = report.get("root_native_session_id")
+    context_generation = report.get("context_generation")
+    journal_id = report.get("journal_id")
+    epoch_ordinal = report.get("epoch_ordinal")
+    action_origin = report.get("_omnigent_action_origin")
+    settings_getter = getattr(conversation_store, "get_acp_session_settings", None)
+    assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
+    if (
+        action_origin is None
+        and kind not in ("association.patch", "tool.references")
+        and isinstance(native_epoch, str)
+        and isinstance(root_native_session_id, str)
+        and isinstance(context_generation, str)
+        and isinstance(journal_id, str)
+        and journal_id
+        and isinstance(epoch_ordinal, int)
+        and not isinstance(epoch_ordinal, bool)
+        and epoch_ordinal >= 1
+        and callable(settings_getter)
+        and callable(assoc_getter)
+    ):
+        settings = await asyncio.to_thread(settings_getter, root_id)
+        exts = settings.get("extensions") if isinstance(settings, Mapping) else None
+        is_opted = isinstance(exts, list | tuple) and any(
+            isinstance(item, str) and bool(item.strip()) for item in exts
+        )
+        if is_opted:
+            existing_root = await asyncio.to_thread(
+                assoc_getter, root_id, native_epoch, root_native_session_id
+            )
+            if (
+                isinstance(existing_root, Mapping)
+                and existing_root.get("parent_native_session_id") is None
+                and existing_root.get("context_generation") == context_generation
+                and await asyncio.to_thread(
+                    _is_superseded_report_epoch,
+                    conversation_store,
+                    root_id,
+                    journal_id,
+                    epoch_ordinal,
+                    native_epoch,
+                )
+            ):
+                _logger.info(
+                    "Allowing historical ACP report tail for superseded opted root epoch: "
+                    "session=%s kind=%s native_epoch=%s runner_id=%s report_cg=%s",
+                    root_id,
+                    kind,
+                    native_epoch,
+                    runner_id,
+                    _cg_prefix(context_generation),
+                    extra={"session_id": root_id},
+                )
+                return True
+    log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
+    return False
+
+
+def idle(app: Any, process_manager: Any, active_turns: Mapping[str, Any]) -> Any:
+    """Install ``AcpExtensionIdleLeaseManager`` on *app* and return it."""
+    from omnigent.runner.acp_extension_idle import AcpExtensionIdleLeaseManager
+
+    mgr = AcpExtensionIdleLeaseManager(
+        process_manager=process_manager,
+        is_turn_active=lambda sid: (
+            sid in active_turns
+            or (process_manager is not None and process_manager.has_active_turn(sid))
+        ),
+    )
+    app.state.acp_extension_idle = mgr
+    return mgr
+
+
+def elicit(app: Any, session_event_queues: Any) -> Any:
+    """Install the ACP elicitation reconnect ledger on *app* and return it."""
+    import omnigent.runner.acp_elicitation_ledger as _acp_ledger
+
+    return _acp_ledger.install(app, session_event_queues)
+
+
+class InitSessionLostError(Exception):
+    """Fatal opted ACP startup failure raised from runner session init."""
+
+    def __init__(self, payload: dict[str, str]) -> None:
+        self.payload = payload
+        super().__init__(
+            payload.get("detail") or payload.get("error") or "acp_extension_session_lost"
+        )

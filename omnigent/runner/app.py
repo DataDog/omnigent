@@ -1613,18 +1613,8 @@ def create_runner_app(
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
     import omnigent.acp_extensions as _acp  # acp-ext: session-settings
-    import omnigent.runner.acp_elicitation_ledger as _acp_ledger  # acp-ext: elicitation-ledger
-    import omnigent.runner.acp_extension_idle as _acp_idle  # acp-ext: idle-exemption
 
-    _acp_ext_idle = _acp_idle.AcpExtensionIdleLeaseManager(  # acp-ext: idle-exemption
-        process_manager=process_manager,
-        is_turn_active=lambda sid: (
-            sid in _active_turns
-            or (process_manager is not None and process_manager.has_active_turn(sid))
-        ),
-    )
-    app.state.acp_extension_idle = _acp_ext_idle
-
+    _acp_ext_idle = _acp.idle(app, process_manager, _active_turns)  # acp-ext: idle-exemption
     _acp_cfg: dict[str, dict[str, Any]] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
@@ -1692,7 +1682,7 @@ def create_runner_app(
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
-    _acp_elicit = _acp_ledger.install(app, _session_event_queues)
+    _acp_elicit = _acp.elicit(app, _session_event_queues)  # acp-ext: elicitation-ledger
     app.state.session_event_queues = _session_event_queues
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
@@ -4715,7 +4705,7 @@ def create_runner_app(
                 session_id,
                 is_acp_harness and await _server_supports_acp_session_reporting(),
             )
-            harness_client = await process_manager.get_client(
+            harness_client = await _acp_r.init_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
@@ -6054,16 +6044,7 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
-        _live_switch = _turn_live_model_switch.pop(conv_id, None)
-        settle_live_model = getattr(process_manager, "settle_live_model_switch", None)
-        if settle_live_model is not None and _live_switch is not None:
-            _target_model, _turn_client = _live_switch
-            settle_live_model(
-                conv_id,
-                succeeded=error is None and not cancelled and not sign_in_hold,
-                target_model=_target_model,
-                client=_turn_client,
-            )
+        _acp_r.settle_model(conv_id, error is None and not cancelled and not sign_in_hold)
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
         # compact, or the turn failed before/without streaming). Clear the
@@ -6179,12 +6160,6 @@ def create_runner_app(
             _background_tasks.add(_cont)
         except RuntimeError:
             pass
-
-    _s1 = (_ensure_acp_report_subscriber_once, _AcpReportRecoveryPending, process_manager)
-    _s2 = (_acp_report_recovery_tasks, _acp_report_readiness_barriers, _publish_event)
-    _s3 = (_acp_session_report_subscribers, _acp_cfg, _on_proxy_stream_end, _desynced_sessions)
-    _acp_r = _acp.runner_report_support(_s1, _s2, _s3, lambda: _ACP_REPORT_RECOVERY_WAIT_SECONDS)
-    _ensure_acp_report_subscriber = _acp_r.ensure_subscriber  # acp-ext: session-settings
 
     async def _cancel_active_turn(
         conv_id: str, expected_task: asyncio.Task[None] | None = None
@@ -6579,6 +6554,7 @@ def create_runner_app(
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
     if process_manager is not None and hasattr(process_manager, "set_process_exit_hook"):
         process_manager.set_process_exit_hook(_recover_acp_harness_exit)
+    _acp_r, _ensure_acp_report_subscriber = _acp.report_ctl(locals())  # acp-ext: session-settings
 
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""
@@ -8283,19 +8259,9 @@ def create_runner_app(
                     conv_id,
                     _server_reporting_supported,
                 )
-                set_acp_opted = getattr(manager, "set_acp_opted_session", None)
-                if set_acp_opted is not None:
-                    await set_acp_opted(
-                        conv_id,
-                        bool(
-                            body.get("_omnigent_acp_extensions")
-                            or _acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
-                        ),
-                    )
-            _ra = (manager, conv_id, harness_name, spawn_env, body)
-            client, _pe = await _acp_r.prestream(*_ra)
-            if _pe is not None:  # acp-ext: session-settings
-                return JSONResponse(status_code=503, content=_pe)
+            _ra = (manager, conv_id, harness_name, spawn_env, body)  # acp-ext: session-settings
+            if isinstance(client := await _acp_r.prestream(*_ra), JSONResponse):
+                return client
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8320,12 +8286,10 @@ def create_runner_app(
             )
             return JSONResponse(
                 status_code=503,
-                content=_acp.runner_report_unavailable_payload(  # acp-ext: session-settings
-                    _acp_cfg,
-                    conv_id,
-                    body,
-                    _client_safe_error_detail(exc, context="ACP session reporting"),
-                ),
+                content={
+                    "error": "acp_session_reports_unavailable",
+                    "detail": _client_safe_error_detail(exc, context="ACP session reporting"),
+                },
             )
 
         _acp_req_model = (
@@ -8547,9 +8511,8 @@ def create_runner_app(
             # MCP credentials. Action polling is independent of durable reports.
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
-                stream_client, _fe = await _acp_r.stream(*_ra, turn_input_identity)
-                if _fe is not None:  # acp-ext: session-settings
-                    yield _fe
+                if isinstance(stream_client := await _acp_r.stream(*_ra), bytes):
+                    yield stream_client  # acp-ext: session-settings
                     return
                 stream_client = await _ensure_acp_report_subscriber(
                     conv_id,

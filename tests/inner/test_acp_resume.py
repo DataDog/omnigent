@@ -261,9 +261,10 @@ async def test_resume_chosen_when_advertised_keeps_epoch_and_skips_replay(tmp_pa
         assert adapter._executor is None
         await adapter._prepare_turn_retry()
 
-        # Turn 2 carries prior conversation messages + instructions in request.input,
-        # and a fresh action-origin context generation — resume must keep orig_epoch,
-        # keep orig_ctx_gen, use session/resume, and NOT replay turn 1 text or system prompt.
+        # Turn 2 carries prior conversation messages + instructions in request.input
+        # on the same runner (same action-origin context generation) — resume must
+        # keep orig_epoch, keep orig_ctx_gen, use session/resume, and NOT replay
+        # turn 1 text or system prompt.
         req2 = _make_turn_request(
             [
                 _msg_item("user", "first message"),
@@ -272,7 +273,7 @@ async def test_resume_chosen_when_advertised_keeps_epoch_and_skips_replay(tmp_pa
             ],
             instructions="SYSTEM INSTRUCTIONS DO NOT REPLAY",
         )
-        await adapter.run_turn(req2, _make_ctx(conv_id, "resp_2", ctx_gen="ctx-2"))
+        await adapter.run_turn(req2, _make_ctx(conv_id, "resp_2", ctx_gen="ctx-1"))
         assert len(created) == 2
         resumed_ex = created[1]
         assert resumed_ex._session_id == "orig-sid-42"
@@ -1838,3 +1839,164 @@ async def test_resume_populates_config_options_journals_patch_and_reconciles_des
         "session/resume",
         "session/resume",
     ]
+
+
+@pytest.mark.asyncio
+async def test_non_opted_acp_abandoned_executor_returns_none_capabilities(
+    tmp_path: Path,
+) -> None:
+    """Non-opted ACP sessions (no grants) return None capabilities after abandonment."""
+    conv_id = "conv_non_opted_abandoned"
+    journal = _make_journal(tmp_path, conv_id)
+    cmd, _ = build_scripted_acp_command(
+        tmp_path,
+        name="non_opted_abandon",
+        session_id="orig-sid-non-opted",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[[{"op": "chunk", "text": "hello"}, {"op": "done"}]],
+    )
+    # Agent config advertises acp_extensions, but the turn carries NO per-session grants.
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req = _make_turn_request("turn 1", opted=False)
+        await adapter.run_turn(req, _make_ctx(conv_id, "resp_1"))
+        caps_before = await adapter.session_report_capabilities(conv_id)
+        assert caps_before is not None
+        assert adapter._executor is not None
+        adapter._abandon_executor(adapter._executor)
+        assert adapter._executor is None
+        assert await adapter.session_report_capabilities(conv_id) is None
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_rolls_report_epoch_when_runner_context_generation_changes(
+    tmp_path: Path,
+) -> None:
+    """Relaunched runner (new context_generation) opens a fresh report epoch on session/resume."""
+    conv_id = "conv_relaunch_cg"
+    journal_r1 = _make_journal(tmp_path, conv_id, subdir="shared_journal")
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="relaunch_cg",
+        session_id="orig-sid-relaunch",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [{"op": "chunk", "text": "t1"}, {"op": "done"}],
+            [{"op": "chunk", "text": "t2-same-runner"}, {"op": "done"}],
+            [{"op": "chunk", "text": "t3-new-runner"}, {"op": "done"}],
+        ],
+    )
+
+    # Capture every durable journal record emitted across turns before acking.
+    captured_records: list[dict[str, Any]] = []
+
+    def _start_capturing_acker(journal: SessionReportJournal, sub_gen: str) -> asyncio.Task[None]:
+        async def _loop() -> None:
+            cursor = 0
+            while True:
+                page = await asyncio.to_thread(
+                    journal.get_after, cursor, subscriber_generation=sub_gen
+                )
+                for rec in page.records:
+                    captured_records.append(
+                        {
+                            "sequence": rec.sequence,
+                            "epoch_ordinal": rec.epoch_ordinal,
+                            "native_epoch": rec.native_epoch,
+                            "kind": rec.kind,
+                            "context_generation": rec.data.get("context_generation"),
+                            "root_native_session_id": rec.data.get("root_native_session_id"),
+                        }
+                    )
+                    cursor = rec.sequence
+                if page.highest_sequence > 0:
+                    await asyncio.to_thread(
+                        journal.ack, page.highest_sequence, subscriber_generation=sub_gen
+                    )
+                await asyncio.sleep(0.01)
+
+        return asyncio.create_task(_loop())
+
+    # Runner 1 (context_generation = cg-runner-1): Turn 1 establishes E1, Turn 2 reuses E1.
+    adapter1, created1 = _make_adapter(tmp_path, cmd, conv_id, journal_r1)
+    acker1 = _start_capturing_acker(journal_r1, "sub-1")
+    try:
+        req1 = _make_turn_request("turn 1")
+        await adapter1.run_turn(req1, _make_ctx(conv_id, "resp_1", ctx_gen="cg-runner-1"))
+        bound_r1 = journal_r1.bound_epoch()
+        assert bound_r1 is not None
+        epoch_r1, sid_r1, cg_r1, _ = bound_r1
+        assert sid_r1 == "orig-sid-relaunch"
+        assert cg_r1 == "cg-runner-1"
+
+        # Same runner discards executor -> resume keeps exact same native_epoch & cg.
+        assert adapter1._executor is not None
+        adapter1._abandon_executor(adapter1._executor)
+        await adapter1._prepare_turn_retry()
+        req2 = _make_turn_request("turn 2")
+        await adapter1.run_turn(req2, _make_ctx(conv_id, "resp_2", ctx_gen="cg-runner-1"))
+        assert created1[1]._session_id == "orig-sid-relaunch"
+        assert created1[1]._native_epoch == epoch_r1
+        assert created1[1]._native_context_generation == "cg-runner-1"
+    finally:
+        acker1.cancel()
+        await asyncio.gather(acker1, return_exceptions=True)
+        for ex in created1:
+            await ex.close()
+
+    # Runner 2 (relaunched with new runner_id -> cg-runner-2) opens the SAME surviving journal.
+    journal_r2 = SessionReportJournal(
+        conv_id,
+        server_identity="srv-1",
+        subscriber_generation="sub-2",
+        root=tmp_path / "shared_journal",
+    )
+    journal_r2.acquire_owner()
+    adapter2, created2 = _make_adapter(tmp_path, cmd, conv_id, journal_r2)
+    adapter2._session_report_subscriber_generation = "sub-2"
+    acker2 = _start_capturing_acker(journal_r2, "sub-2")
+    try:
+        before_count = len(captured_records)
+        req3 = _make_turn_request("turn 3 after runner relaunch")
+        await adapter2.run_turn(req3, _make_ctx(conv_id, "resp_3", ctx_gen="cg-runner-2"))
+        # Wait briefly for capturing acker to read Turn 3 records.
+        for _ in range(50):
+            if len(captured_records) > before_count:
+                break
+            await asyncio.sleep(0.01)
+        assert len(created2) == 1
+        assert created2[0]._session_id == "orig-sid-relaunch"
+        assert created2[0]._native_epoch != epoch_r1
+        assert created2[0]._native_context_generation == "cg-runner-2"
+        bound_r2 = journal_r2.bound_epoch()
+        assert bound_r2 is not None
+        assert bound_r2[0] == created2[0]._native_epoch
+        assert bound_r2[1] == "orig-sid-relaunch"
+        assert bound_r2[2] == "cg-runner-2"
+        caps_r2 = await adapter2.session_report_capabilities(conv_id)
+        assert caps_r2 is not None
+        assert caps_r2["native_epoch"] == created2[0]._native_epoch
+        assert caps_r2["epoch_ordinal"] == 2
+    finally:
+        acker2.cancel()
+        await asyncio.gather(acker2, return_exceptions=True)
+        for ex in created2:
+            await ex.close()
+
+    r2_records = [r for r in captured_records if r["epoch_ordinal"] == 2]
+    assert r2_records, "Expected Turn 3 reports under new epoch_ordinal=2"
+    assert all(r["context_generation"] == "cg-runner-2" for r in r2_records)
+    assert all(r["root_native_session_id"] == "orig-sid-relaunch" for r in r2_records)
+
+    frames = _read_wire_log(log_path)
+    assert [
+        f["method"] for f in frames if f.get("method") in ("session/new", "session/resume")
+    ] == ["session/new", "session/resume", "session/resume"]

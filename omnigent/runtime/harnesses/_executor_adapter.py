@@ -240,10 +240,7 @@ class ExecutorAdapter(HarnessApp):
         self._session_report_conversation_id: str | None = None
         self._session_report_source_status: SessionReportStatus | None = None
         self._standard_subagents_negotiated = False
-        self._standard_report_source_supported = False  # acp-ext: continuity
-        self._relay_feature_supported = False
         self._opted_epoch_seen = False  # acp-ext: continuity
-        self._opted_session_id: str | None = None
         if session_report_protocol is None and any(
             value is not None
             for value in (
@@ -439,25 +436,7 @@ class ExecutorAdapter(HarnessApp):
 
     def live_model_switch_capabilities(self) -> dict[str, object]:
         """Report whether the live executor can switch models without respawning."""
-        executor = self._executor
-        ext_policy = getattr(executor, "_ext_policy", None) if executor is not None else None
-        opted_session = bool(self._opted_epoch_seen or (ext_policy and ext_policy.grants))
-        advertises_model_option = bool(
-            executor is not None
-            and getattr(executor, "_model_switch_supported", False)
-            and (
-                getattr(executor, "_model_config_option_id", None) is not None
-                or bool(getattr(executor, "_session_model_ids", ()))
-            )
-        )
-        payload: dict[str, object] = {
-            "advertises_model_option": advertises_model_option,
-            "opted_session": opted_session,
-        }
-        active_model = getattr(executor, "_active_model", None) if executor is not None else None
-        if isinstance(active_model, str) and active_model:
-            payload["active_model"] = active_model
-        return payload
+        return _acp_resume.live_model_switch_capabilities(self)
 
     async def session_report_capabilities(self, conversation_id: str) -> dict[str, object] | None:
         """Return live executor report support before native subagent opt-in."""
@@ -479,19 +458,13 @@ class ExecutorAdapter(HarnessApp):
             subscriber_generation=self._session_report_subscriber_generation,
         )
         source_status = self._session_report_status_payload(self._session_report_status())
-        native_epoch = getattr(executor, "_native_epoch", None) if executor is not None else None
-        if executor is None:
-            bound = await asyncio.to_thread(journal.bound_epoch)
-            if bound is not None:
-                native_epoch = bound[0]
+        native_epoch = getattr(executor, "_native_epoch", None)
         journal_id, epoch_ordinal = await asyncio.to_thread(
             journal.identity_for_epoch, native_epoch
         )
         features = list(SESSION_REPORT_FEATURES)
         # acp-ext: relay-feature
-        if self._relay_feature_supported or getattr(
-            getattr(executor, "_config", None), "acp_extensions", ()
-        ):
+        if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
             from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
 
             features.append(EXTENSION_RELAY_FEATURE)
