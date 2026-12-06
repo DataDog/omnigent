@@ -190,37 +190,6 @@ def _fold_relay_entry(
     return (offset, last_router_ref, last_router_id, raw_count)
 
 
-def _maybe_advance_latest_relay_epoch(
-    adapter: Any,
-    by_epoch: dict[str, _RelayEpochEntry],
-    epoch: str,
-    ordinal: int | None,
-    *,
-    from_live_executor: bool,
-) -> None:
-    latest_epoch = getattr(adapter, "_latest_relay_epoch", None)
-    latest_ordinal = getattr(adapter, "_latest_relay_epoch_ordinal", None)
-    if epoch == latest_epoch:
-        if ordinal is not None and (latest_ordinal is None or ordinal > latest_ordinal):
-            adapter._latest_relay_epoch_ordinal = ordinal
-        return
-    if from_live_executor:
-        adapter._latest_relay_epoch = epoch
-        if ordinal is not None and (latest_ordinal is None or ordinal > latest_ordinal):
-            adapter._latest_relay_epoch_ordinal = ordinal
-        return
-    # Delayed capabilities query for an older epoch must never rewind _latest_relay_epoch.
-    if ordinal is not None and latest_ordinal is not None:
-        if ordinal > latest_ordinal:
-            adapter._latest_relay_epoch = epoch
-            adapter._latest_relay_epoch_ordinal = ordinal
-        return
-    if latest_epoch is None or epoch not in by_epoch:
-        adapter._latest_relay_epoch = epoch
-        if ordinal is not None:
-            adapter._latest_relay_epoch_ordinal = ordinal
-
-
 def session_report_poll_state(
     adapter: Any,
     *,
@@ -229,23 +198,20 @@ def session_report_poll_state(
 ) -> tuple[bool, int]:
     """Return ``(executor_retired, relay_activity_count)`` monotonic per report epoch.
 
-    Tracks relay activity in a bounded per-epoch map so delayed capabilities requests for
-    an older epoch can never overwrite a newer epoch's count or rewind the active epoch,
-    while preserving non-decreasing counts across opted executor abandonment/replacement
-    within the same epoch. Never performs disk I/O.
+    Tracks relay activity in a bounded per-epoch map. ``_latest_relay_epoch`` is updated
+    exclusively from live executor observation (direct polls and abandonment), while
+    capabilities queries (``native_epoch`` passed) read/update only their own epoch entry
+    and never rewind ``_latest_relay_epoch``. Never performs disk I/O.
     """
+    del epoch_ordinal
     executor = getattr(adapter, "_executor", None)
     passed_epoch = native_epoch if isinstance(native_epoch, str) and native_epoch else None
-    passed_ordinal = epoch_ordinal if isinstance(epoch_ordinal, int) else None
     by_epoch = _get_relay_activity_map(adapter)
 
     if executor is None:
         if not is_abandoned_opted_awaiting_resume(adapter):
             return True, 0
         if passed_epoch is not None:
-            _maybe_advance_latest_relay_epoch(
-                adapter, by_epoch, passed_epoch, passed_ordinal, from_live_executor=False
-            )
             entry = by_epoch.get(passed_epoch)
             if entry is None:
                 return False, 0
@@ -270,24 +236,16 @@ def session_report_poll_state(
 
     if passed_epoch is not None:
         if executor_epoch == passed_epoch:
-            _maybe_advance_latest_relay_epoch(
-                adapter, by_epoch, passed_epoch, passed_ordinal, from_live_executor=True
-            )
             updated = _fold_relay_entry(by_epoch.get(passed_epoch), router, raw_count)
             _put_relay_epoch_entry(by_epoch, passed_epoch, updated)
             return False, updated[0] + updated[3]
         # Executor is unbound or already on a different epoch: read strictly passed_epoch
-        # without attributing another epoch's router or rewinding _latest_relay_epoch.
-        _maybe_advance_latest_relay_epoch(
-            adapter, by_epoch, passed_epoch, passed_ordinal, from_live_executor=False
-        )
+        # without attributing another epoch's router or mutating _latest_relay_epoch.
         entry = by_epoch.get(passed_epoch)
         return False, (entry[0] + entry[3]) if entry is not None else 0
 
     if executor_epoch is not None:
-        _maybe_advance_latest_relay_epoch(
-            adapter, by_epoch, executor_epoch, passed_ordinal, from_live_executor=True
-        )
+        adapter._latest_relay_epoch = executor_epoch
         updated = _fold_relay_entry(by_epoch.get(executor_epoch), router, raw_count)
         _put_relay_epoch_entry(by_epoch, executor_epoch, updated)
         return False, updated[0] + updated[3]

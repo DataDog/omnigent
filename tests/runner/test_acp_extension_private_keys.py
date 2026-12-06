@@ -4249,3 +4249,326 @@ async def test_delayed_old_epoch_capabilities_never_clobbers_new_epoch_relay_cou
             assert elapsed < 0.8, f"Expected immediate E2 wakeup at 4, waited {elapsed:.2f}s"
     finally:
         await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_delayed_e2_capabilities_never_rewinds_e3_latest_relay_epoch(
+    tmp_path: Path,
+) -> None:
+    """Delayed E2 capabilities (ordinal 2) must not rewind live/abandoned E3 on direct /reports."""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, initial_relay_count: int, native_epoch: str | None) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-rewind-e3"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-rewind-e3"
+    generation = "gen-rewind-e3"
+    root_native = "native-rewind-e3"
+    exec1 = _OptedExecutorStub(initial_relay_count=1, native_epoch="epoch-r1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-rewind-e3",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-r1")
+    journal.bind_native_session("epoch-r1", root_native)
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.ASGITransport(app=harness_app),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            # 1. Record E1 (ordinal 1) via capabilities and abandon E1.
+            caps_e1 = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_e1.status_code == 200
+            assert caps_e1.json()["epoch_ordinal"] == 1
+            adapter._abandon_executor(cast(Any, exec1))
+
+            # 2. Bind E2 (ordinal 2, count 8) and hold E2's first identity_for_epoch call.
+            journal.begin_native_epoch("epoch-r2")
+            journal.bind_native_session("epoch-r2", root_native)
+            exec2 = _OptedExecutorStub(initial_relay_count=8, native_epoch="epoch-r2")
+            adapter._executor = cast(Any, exec2)
+
+            e2_entered = threading.Event()
+            e2_release = threading.Event()
+            orig_identity = journal.identity_for_epoch
+
+            def _hold_e2_identity(native_epoch: str | None) -> tuple[str, int | None]:
+                if native_epoch == "epoch-r2":
+                    e2_entered.set()
+                    e2_release.wait(timeout=5.0)
+                return orig_identity(native_epoch)
+
+            journal.identity_for_epoch = _hold_e2_identity  # type: ignore[method-assign]
+            try:
+                delayed_e2_task = asyncio.create_task(
+                    client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+                )
+                assert await asyncio.to_thread(e2_entered.wait, 5.0)
+
+                # 3. Abandon E2 (recording count 8), then bind & abandon E3 (count 3)
+                #    without ever issuing a capabilities query for E3.
+                adapter._abandon_executor(cast(Any, exec2))
+                journal.begin_native_epoch("epoch-r3")
+                journal.bind_native_session("epoch-r3", root_native)
+                exec3 = _OptedExecutorStub(initial_relay_count=3, native_epoch="epoch-r3")
+                adapter._executor = cast(Any, exec3)
+                adapter._abandon_executor(cast(Any, exec3))
+
+                # 4. Start a 500ms direct /reports poll at E3's count 3 and release delayed E2
+                #    at 60ms. The poll must NOT wake early with E2's stale count 8.
+                async def _release_e2() -> None:
+                    await asyncio.sleep(0.06)
+                    e2_release.set()
+
+                started = time.monotonic()
+                release_task = asyncio.create_task(_release_e2())
+                reports_resp = await client.get(
+                    f"/v1/sessions/{session_id}/reports",
+                    params={
+                        "after": 0,
+                        "subscriber_generation": generation,
+                        "limit": 100,
+                        "wait_ms": 500,
+                        "after_relay_activity": 3,
+                    },
+                )
+                await release_task
+                delayed_e2_resp = await delayed_e2_task
+                elapsed = time.monotonic() - started
+                assert delayed_e2_resp.status_code == 200
+                assert delayed_e2_resp.json()["native_epoch"] == "epoch-r2"
+                assert delayed_e2_resp.json()["relay_activity_count"] == 8
+                assert reports_resp.status_code == 200
+                assert reports_resp.json()["relay_activity_count"] == 3
+                assert elapsed >= 0.35, (
+                    f"Direct /reports woke prematurely ({elapsed:.2f}s) from delayed E2 caps"
+                )
+            finally:
+                e2_release.set()
+                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_subscriber_discards_stale_same_journal_capabilities_after_epoch_advance(
+    tmp_path: Path,
+) -> None:
+    """Delayed E1 refresh_source_status must not clobber E2's ordinal or raise retired-epoch."""
+    import threading
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(0)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-sub-stale"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-sub-stale"
+    generation = "gen-sub-stale"
+    root_native = "native-sub-stale"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-s1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-sub-stale",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-s1")
+    journal.bind_native_session("epoch-s1", root_native)
+
+    async def _server_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lease(_parent_id: str, _child_key: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lookup_children(_parent_id: str) -> list[dict[str, Any]]:
+        return []
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=_noop_lease,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-sub-stale",
+                runtime_incarnation=1,
+            )
+
+            # 1. Activate E1 via refresh_source_status.
+            assert await subscriber.refresh_source_status() is False
+            assert subscriber.active_native_epoch == "epoch-s1"
+            assert subscriber._epoch_ordinal == 1
+
+            # 2. Hold a second E1 refresh_source_status inside identity_for_epoch.
+            e1_entered = threading.Event()
+            e1_release = threading.Event()
+            orig_identity = journal.identity_for_epoch
+
+            def _hold_e1_identity(native_epoch: str | None) -> tuple[str, int | None]:
+                if native_epoch == "epoch-s1":
+                    e1_entered.set()
+                    e1_release.wait(timeout=5.0)
+                return orig_identity(native_epoch)
+
+            journal.identity_for_epoch = _hold_e1_identity  # type: ignore[method-assign]
+            try:
+                delayed_refresh = asyncio.create_task(subscriber.refresh_source_status())
+                assert await asyncio.to_thread(e1_entered.wait, 5.0)
+
+                # 3. Bind E2 and activate it via _read_available_reports(wait_ms=0).
+                adapter._abandon_executor(cast(Any, exec1))
+                journal.begin_native_epoch("epoch-s2")
+                journal.bind_native_session("epoch-s2", root_native)
+                exec2 = _OptedExecutorStub(native_epoch="epoch-s2")
+                adapter._executor = cast(Any, exec2)
+
+                await subscriber._read_available_reports(wait_ms=0)
+                assert subscriber.active_native_epoch == "epoch-s2"
+                assert subscriber._epoch_ordinal == 2
+
+                # 4. Release delayed E1 refresh: must discard cleanly without raising
+                #    or clobbering E2's active epoch or ordinal.
+                e1_release.set()
+                failed = await delayed_refresh
+                assert failed is False
+                assert subscriber.active_native_epoch == "epoch-s2"
+                assert subscriber._epoch_ordinal == 2
+            finally:
+                e1_release.set()
+                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+    finally:
+        await adapter.on_shutdown()

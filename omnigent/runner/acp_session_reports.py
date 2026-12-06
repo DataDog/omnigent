@@ -321,6 +321,8 @@ class AcpSessionReportSubscriber:
     async def refresh_source_status(self) -> bool:
         """Check whether the current producer failed since the last report page."""
         capabilities = await self._get_capabilities()
+        if capabilities is None:
+            return self._source_failed
         source_status = capabilities.get("source_status")
         if not isinstance(source_status, dict):
             raise RuntimeError("harness returned malformed ACP source status")
@@ -354,6 +356,8 @@ class AcpSessionReportSubscriber:
     async def start(self) -> None:
         """Negotiate v3, replay the advertised prefix, and begin polling."""
         capabilities = await self._get_capabilities()
+        if capabilities is None:
+            raise RuntimeError("harness returned stale ACP report capabilities on startup")
         acknowledged = _nonnegative_int(
             capabilities.get("acknowledged_sequence"), "acknowledgment"
         )
@@ -475,6 +479,8 @@ class AcpSessionReportSubscriber:
         current = asyncio.current_task()
         for _ in range(16):
             capabilities = await self._get_capabilities()
+            if capabilities is None:
+                continue
             high_water = _nonnegative_int(capabilities.get("highest_sequence"), "high-water mark")
             source_status = capabilities.get("source_status")
             if not isinstance(source_status, dict):
@@ -593,7 +599,7 @@ class AcpSessionReportSubscriber:
         if changed:
             await self._activity_callback(self.parent_id, bool(self._active_children))
 
-    async def _get_capabilities(self) -> dict[str, Any]:
+    async def _get_capabilities(self) -> dict[str, Any] | None:
         response = await self._harness_client.get(
             f"/v1/sessions/{quote(self.parent_id, safe='')}/reports/capabilities",
             timeout=10.0,
@@ -633,14 +639,42 @@ class AcpSessionReportSubscriber:
         proven_features = frozenset(feature for feature in features if isinstance(feature, str))
         if not _REQUIRED_FEATURES.issubset(proven_features):
             raise RuntimeError("harness lacks required standard ACP report features")
-        self._journal_id = journal_id
-        self._epoch_ordinal = epoch_ordinal
+
+        def _is_stale_same_journal() -> bool:
+            if self._journal_id != journal_id:
+                return False
+            if self._native_epoch is None or native_epoch == self._native_epoch:
+                return False
+            if native_epoch is not None and native_epoch == self._reactivation_epoch:
+                return False
+            if (
+                epoch_ordinal is not None
+                and self._epoch_ordinal is not None
+                and epoch_ordinal < self._epoch_ordinal
+            ):
+                return True
+            return (
+                native_epoch is not None
+                and native_epoch in self._historical_native_epochs
+                and (
+                    epoch_ordinal is None
+                    or self._epoch_ordinal is None
+                    or epoch_ordinal <= self._epoch_ordinal
+                )
+            )
+
+        if _is_stale_same_journal():
+            return None
         await self._admit_delivery_owner(journal_id)
+        if _is_stale_same_journal():
+            return None
         if native_epoch is None and self._native_epoch is not None:
             # A transient null capability is not authority to clear the epoch
             # that this same admitted owner already activated.
             return value
         await self._set_native_epoch(native_epoch)
+        self._journal_id = journal_id
+        self._epoch_ordinal = epoch_ordinal
         if native_epoch is not None and epoch_ordinal is not None:
             await self._activate_delivery_epoch(journal_id, native_epoch, epoch_ordinal)
             if native_epoch == self._reactivation_epoch:
