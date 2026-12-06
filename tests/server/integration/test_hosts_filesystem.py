@@ -367,7 +367,7 @@ async def test_host_skills_requires_directory(
 
 
 @pytest.mark.parametrize(
-    "host_state,status", [("missing", 404), ("offline", 409), ("other_replica", 400)]
+    "host_state,status", [("missing", 404), ("offline", 409), ("other_replica", 503)]
 )
 async def test_host_skills_requires_connected_host(
     fs_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
