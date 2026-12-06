@@ -652,6 +652,18 @@ def test_build_scripted_acp_command_compat_extension_ack_and_config_options(
             ],
         }
     ]
+    gamma_options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "currentValue": "gamma",
+            "options": [
+                {"value": "alpha", "name": "Alpha"},
+                {"value": "beta", "name": "Beta"},
+                {"value": "gamma", "name": "Gamma"},
+            ],
+        }
+    ]
     cmd, log_path = build_scripted_acp_command(
         tmp_path,
         name="compat-resume",
@@ -659,7 +671,10 @@ def test_build_scripted_acp_command_compat_extension_ack_and_config_options(
         extension_ack={},
         resume_capability={},
         resume_result={"configOptions": seeded_options},
-        prompt_steps=[{"op": "done"}],
+        prompt_steps=[
+            {"op": "config_option_update", "config_options": gamma_options},
+            {"op": "done"},
+        ],
     )
     proc = subprocess.Popen(
         shlex.split(cmd),
@@ -689,12 +704,32 @@ def test_build_scripted_acp_command_compat_extension_ack_and_config_options(
         assert "error" not in set_reply
         assert set_reply["result"]["configOptions"][0]["currentValue"] == "beta"
 
-        # Unknown config ID returns the unchanged table without -32602.
+        # Emitting config_option_update in compat mode must not mutate stored options.
         _write(
             proc,
             {
                 "jsonrpc": "2.0",
                 "id": 4,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "compat-sid-1",
+                    "prompt": [{"type": "text", "text": "emit update"}],
+                },
+            },
+        )
+        update_notif = _read(proc)
+        assert update_notif["method"] == "session/update"
+        assert update_notif["params"]["update"]["configOptions"][0]["currentValue"] == "gamma"
+        prompt_done = _read(proc)
+        assert prompt_done["id"] == 4
+
+        # Unknown config ID returns the unchanged stored table (still beta, not gamma)
+        # without -32602.
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
                 "method": "session/set_config_option",
                 "params": {"sessionId": "compat-sid-1", "configId": "unknown", "value": "x"},
             },
@@ -709,7 +744,7 @@ def test_build_scripted_acp_command_compat_extension_ack_and_config_options(
 
     # Compat command logs incoming frames only, preserving raw JSONL consumers.
     wire = WireLog(log_path)
-    assert [e["dir"] for e in wire.entries()] == ["in", "in", "in", "in"]
+    assert [e["dir"] for e in wire.entries()] == ["in", "in", "in", "in", "in"]
 
     # Contrast: extension_ack=None omits agentCapabilities._meta completely.
     cmd_none, _ = build_scripted_acp_command(
@@ -733,3 +768,60 @@ def test_build_scripted_acp_command_compat_extension_ack_and_config_options(
         if proc_none.stdin is not None and not proc_none.stdin.closed:
             proc_none.stdin.close()
         terminate_process(proc_none)
+
+
+def test_dsl_config_option_update_populates_subsequent_session_new(tmp_path: Path) -> None:
+    """In I12 DSL mode without initial options, config_option_update seeds later session/new."""
+    learned_options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "currentValue": "gamma",
+            "options": [
+                {"value": "alpha", "name": "Alpha"},
+                {"value": "gamma", "name": "Gamma"},
+            ],
+        }
+    ]
+    spec = {
+        "session_id": "dsl-cfg-learn-1",
+        "turns": [
+            [
+                {"op": "config_option_update", "config_options": learned_options},
+                {"op": "done"},
+            ]
+        ],
+    }
+    with _spawn_scripted(tmp_path, "dsl-cfg-learn", spec) as (proc, _files):
+        _, first_new = _init_and_new(proc)
+        assert "configOptions" not in first_new["result"]
+
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "dsl-cfg-learn-1",
+                    "prompt": [{"type": "text", "text": "learn options"}],
+                },
+            },
+        )
+        update_notif = _read(proc)
+        assert update_notif["method"] == "session/update"
+        prompt_done = _read(proc)
+        assert prompt_done["id"] == 3
+
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/new",
+                "params": {"cwd": str(tmp_path), "mcpServers": []},
+            },
+        )
+        second_new = _read(proc)
+        assert second_new["id"] == 4
+        assert second_new["result"]["configOptions"] == learned_options
