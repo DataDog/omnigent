@@ -113,12 +113,25 @@ def note_adapter_report_source(adapter: Any, executor: Any) -> None:
         adapter._relay_feature_supported = True
 
 
+def is_abandoned_opted_awaiting_resume(adapter: Any, journal: Any = None) -> bool:
+    """Return True when an abandoned opted adapter still serves v3 capabilities awaiting resume."""
+    active_journal = (
+        journal if journal is not None else getattr(adapter, "_session_report_journal", None)
+    )
+    return (
+        getattr(adapter, "_executor", None) is None
+        and active_journal is not None
+        and getattr(adapter, "_standard_report_source_supported", False)
+        and (
+            getattr(adapter, "_opted_report_source_supported", False)
+            or getattr(adapter, "_opted_epoch_seen", False)
+        )
+    )
+
+
 async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str, object] | None:
     """Serve v3 report capabilities while an opted executor is abandoned awaiting resume."""
-    if journal is None or not (
-        getattr(adapter, "_opted_report_source_supported", False)
-        or getattr(adapter, "_opted_epoch_seen", False)
-    ):
+    if not is_abandoned_opted_awaiting_resume(adapter, journal):
         return None
     from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
     from omnigent.runtime.harnesses.session_reports import SESSION_REPORT_FEATURES

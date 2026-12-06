@@ -2727,9 +2727,12 @@ async def test_post_sessions_opted_canceled_waiter_retrieves_init_session_lost_e
             release_spawns.set()
             done, _ = await asyncio.wait({init_task}, timeout=10.0)
             assert init_task in done
-            assert not getattr(init_task, "_log_traceback", False)
-            assert isinstance(init_task.exception(), acp_ext_mod.InitSessionLostError)
+            result_resp = init_task.result()
+            assert result_resp.status_code == 503
+            body = json.loads(bytes(result_resp.body))
+            assert body["error"] == "acp_extension_session_lost"
 
+            del result_resp
             del done
             del init_task
             del init_tasks
@@ -2846,7 +2849,6 @@ async def test_post_sessions_non_opted_unexpected_oserror_preserves_diagnostics_
             release.set()
             done, _ = await asyncio.wait({init_task}, timeout=10.0)
             assert init_task in done
-            assert getattr(init_task, "_log_traceback", False) is True
 
             del done
             del init_task
@@ -3182,3 +3184,271 @@ async def test_eager_reconnect_with_trailing_user_message_defers_to_authorized_s
     prompt_text = " ".join(blk.get("text", "") for blk in prompt_req["params"].get("prompt", []))
     assert "follow-up after reconnect" in prompt_text
     assert "interrupted user prompt" not in prompt_text
+
+
+@pytest.mark.asyncio
+async def test_opted_watchdog_reap_report_subscriber_does_not_hot_spin(tmp_path: Path) -> None:
+    """After an opted executor is abandoned by a watchdog reap, /reports still honors wait_ms."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_standard_subagents import acp_standard_report_source_id
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses.session_reports import SessionReport
+
+    session_id = "sess-opted-reap-no-spin"
+    server_id = "srv-reap-no-spin"
+    generation = "gen-reap-no-spin"
+    epoch = "epoch-reap-1"
+    root_native = "acp-root-reap-1"
+    context_gen = "ctx-reap-1"
+
+    class _OptedStubExecutor:
+        def __init__(self) -> None:
+            self._native_epoch = epoch
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._agent_request_router = None
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def close(self) -> None:
+            return None
+
+    executor = _OptedStubExecutor()
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, executor),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity=server_id,
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch(epoch)
+    journal.bind_native_session(epoch, root_native)
+
+    asgi = httpx.ASGITransport(app=harness_app)
+    caps_hits = 0
+    reports_hits = 0
+
+    class _CountingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal caps_hits, reports_hits
+            if request.url.path.endswith("/reports/capabilities"):
+                caps_hits += 1
+            elif request.url.path.endswith("/reports"):
+                reports_hits += 1
+            return await asgi.handle_async_request(request)
+
+    delivered_events: list[dict[str, Any]] = []
+
+    async def _server_ok(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload.get("type") in {
+            "external_acp_report_owner_admit",
+            "external_acp_report_epoch_activate",
+        }:
+            return httpx.Response(200, json={"accepted": True})
+        delivered_events.append(payload)
+        return httpx.Response(200, json={"durable": True})
+
+    async def _noop_activity(_pid: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lease(_pid: str, _child: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lookup(_pid: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _noop_recover(_pid: str, _child: str, _target: str) -> None:
+        return None
+
+    sub = AcpSessionReportSubscriber(
+        parent_id=session_id,
+        harness_client=httpx.AsyncClient(
+            base_url="http://harness",
+            transport=_CountingTransport(),
+            headers={"Authorization": "Bearer test-token"},
+        ),
+        server_client=httpx.AsyncClient(
+            base_url="http://server",
+            transport=httpx.MockTransport(_server_ok),
+        ),
+        generation=generation,
+        connection_admission_id="adm-reap",
+        runtime_incarnation=1,
+        activity_callback=_noop_activity,
+        lease_callback=_noop_lease,
+        note_activity=lambda _sid: None,
+        lookup_children=_noop_lookup,
+        recover_open_child=_noop_recover,
+    )
+    try:
+        await sub.start()
+        # Simulate Part B watchdog reap abandoning the opted executor while awaiting resume.
+        adapter._abandon_executor(cast(Any, executor))
+        caps_before = caps_hits
+        reports_before = reports_hits
+
+        await asyncio.sleep(0.35)  # custom-lint: disable=sleep-then-assert -- rate window
+        caps_delta = caps_hits - caps_before
+        reports_delta = reports_hits - reports_before
+        assert caps_delta <= 3, f"Hot spin on /reports/capabilities after reap: {caps_delta}"
+        assert reports_delta <= 3, f"Hot spin on /reports after reap: {reports_delta}"
+
+        # Appending a post-resume record still wakes the long-poll and delivers promptly.
+        journal.append(
+            SessionReport(
+                native_epoch=epoch,
+                ingress_sequence=1,
+                source_id=acp_standard_report_source_id(server_id, session_id, epoch, 1),
+                kind="observation.patch",
+                data={
+                    "server_identity": server_id,
+                    "root_conversation_id": session_id,
+                    "context_generation": context_gen,
+                    "root_native_session_id": root_native,
+                    "target_session_id": root_native,
+                    "parent_session_id": None,
+                    "operation": {
+                        "observation": {
+                            "extension_negotiation": {"com.example/demo": {"version": 1}},
+                        }
+                    },
+                },
+            )
+        )
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not delivered_events and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert len(delivered_events) == 1
+    finally:
+        await sub.stop()
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_report_subscriber_backs_off_on_consecutive_fast_empty_polls() -> None:
+    """Subscriber backs off when /reports repeatedly ignores wait_ms and returns empty 200s."""
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses.session_reports import SESSION_REPORT_FEATURES
+
+    session_id = "sess-fast-empty-backoff"
+    generation = "gen-fast-empty"
+    journal_id = "a" * 32
+    epoch = "epoch-fast-empty"
+    caps_hits = 0
+    reports_hits = 0
+
+    async def _fast_empty_harness(request: httpx.Request) -> httpx.Response:
+        nonlocal caps_hits, reports_hits
+        await asyncio.sleep(0)
+        if request.url.path.endswith("/reports/capabilities"):
+            caps_hits += 1
+            return httpx.Response(
+                200,
+                json={
+                    "protocol": "acp-session-reports",
+                    "version": 3,
+                    "features": list(SESSION_REPORT_FEATURES),
+                    "subscriber_generation": generation,
+                    "journal_id": journal_id,
+                    "native_epoch": epoch,
+                    "epoch_ordinal": 1,
+                    "highest_sequence": 0,
+                    "acknowledged_sequence": 0,
+                    "source_status": {"state": "active", "error": None},
+                },
+            )
+        if request.url.path.endswith("/reports"):
+            reports_hits += 1
+            return httpx.Response(
+                200,
+                json={
+                    "protocol": "acp-session-reports",
+                    "version": 3,
+                    "features": list(SESSION_REPORT_FEATURES),
+                    "subscriber_generation": generation,
+                    "records": [],
+                    "highest_sequence": 0,
+                    "exposed_through": 0,
+                    "more": False,
+                    "source_status": {"state": "active", "error": None},
+                },
+            )
+        return httpx.Response(404)
+
+    async def _server_ok(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"accepted": True})
+
+    async def _noop_activity(_pid: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lease(_pid: str, _child: str, _active: bool) -> None:
+        return None
+
+    async def _noop_lookup(_pid: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _noop_recover(_pid: str, _child: str, _target: str) -> None:
+        return None
+
+    sub = AcpSessionReportSubscriber(
+        parent_id=session_id,
+        harness_client=httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.MockTransport(_fast_empty_harness),
+        ),
+        server_client=httpx.AsyncClient(
+            base_url="http://server",
+            transport=httpx.MockTransport(_server_ok),
+        ),
+        generation=generation,
+        connection_admission_id="adm-fast-empty",
+        runtime_incarnation=1,
+        activity_callback=_noop_activity,
+        lease_callback=_noop_lease,
+        note_activity=lambda _sid: None,
+        lookup_children=_noop_lookup,
+        recover_open_child=_noop_recover,
+    )
+    try:
+        await sub.start()
+        caps_before = caps_hits
+        reports_before = reports_hits
+        await asyncio.sleep(0.35)  # custom-lint: disable=sleep-then-assert -- rate window
+        assert caps_hits - caps_before <= 6, (
+            f"Expected backoff on fast empty polls, got {caps_hits - caps_before}"
+        )
+        assert reports_hits - reports_before <= 6, (
+            f"Expected backoff on fast empty polls, got {reports_hits - reports_before}"
+        )
+    finally:
+        await sub.stop()

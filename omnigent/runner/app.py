@@ -5285,7 +5285,7 @@ def create_runner_app(
         task = _session_init_tasks.get(key)
         if task is None:
             task = asyncio.create_task(
-                _initialize_session(body),
+                _acp_r.wrap_init_task(_initialize_session(body)),
                 name=f"session-init-{session_id}",
             )
             _session_init_tasks[key] = task
@@ -5293,7 +5293,6 @@ def create_runner_app(
             def _drop_completed_init(done: asyncio.Task[JSONResponse]) -> None:
                 if _session_init_tasks.get(key) is done:
                     _session_init_tasks.pop(key, None)
-                _acp_r.consume_init_exception(done)
 
             task.add_done_callback(_drop_completed_init)
         response = await asyncio.shield(task)

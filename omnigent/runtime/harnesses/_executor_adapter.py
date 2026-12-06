@@ -490,7 +490,7 @@ class ExecutorAdapter(HarnessApp):
 
         executor = self._executor
         if executor is None:
-            return True, 0
+            return not _acp_resume.is_abandoned_opted_awaiting_resume(self), 0
         return False, router_relay_activity_count(getattr(executor, "_agent_request_router", None))
 
     async def read_session_reports(
