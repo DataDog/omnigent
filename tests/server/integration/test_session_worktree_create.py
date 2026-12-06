@@ -711,3 +711,141 @@ async def test_registry_create_persists_overrides_and_worktree_atomically(
     assert initial["labels"] == stored.labels
     assert stored.labels["omnigent.mcp_service.tracker"] == "1"
     assert stored.labels[WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(workspace)
+
+
+async def test_create_session_succeeds_with_failing_post_checkout_hook_on_real_host(
+    app: FastAPI,
+    db_uri: str,
+    client: httpx.AsyncClient,
+    tmp_path: Any,
+) -> None:
+    """POST /v1/sessions with ordinary git options succeeds when post-checkout fails."""
+    import os
+    import stat
+    import subprocess
+    from pathlib import Path
+
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.identity import HostIdentity
+
+    repo = (Path(tmp_path) / "realrepo").resolve()
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["add", "."],
+    ):
+        if args == ["add", "."]:
+            (repo / "README.md").write_text("hello\n")
+        subprocess.run(["git", *args], cwd=repo, env=git_env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "init"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    hooks_dir = (Path(tmp_path) / "hooks").resolve()
+    hooks_dir.mkdir()
+    hook = hooks_dir / "post-checkout"
+    hook.write_text('#!/bin/sh\necho "post-checkout failed" >&2\nexit 1\n')
+    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    subprocess.run(
+        ["git", "config", "core.hooksPath", str(hooks_dir)],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    host_proc = HostProcess(
+        identity=HostIdentity(host_id=_HOST_ID, name="wt-host"),
+        server_url="http://localhost:8000",
+    )
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
+    conn = app.state.host_registry.register(
+        host_id=_HOST_ID,
+        ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
+        hello=HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="wt-host",
+            capabilities=HOST_CAPABILITIES,
+        ),
+        owner=RESERVED_USER_LOCAL,
+    )
+
+    async def _drain() -> None:
+        while True:
+            frame_text = await conn.outbound_queue.get()
+            if frame_text is None:
+                return
+            frame = decode_host_frame(frame_text.data)
+            if isinstance(frame, HostStatFrame):
+                fut = conn.pending_stats.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        {
+                            "status": "ok",
+                            "exists": True,
+                            "type": "directory",
+                            "canonical_path": str(Path(frame.path).resolve()),
+                            "error": None,
+                        }
+                    )
+            elif isinstance(frame, HostCreateWorktreeFrame):
+                res = await host_proc._handle_create_worktree(frame)
+                fut = conn.pending_create_worktrees.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        {
+                            "status": res.status,
+                            "worktree_path": res.worktree_path,
+                            "workspace": res.workspace,
+                            "branch": res.branch,
+                            "error": res.error,
+                        }
+                    )
+
+    drain_task = asyncio.create_task(_drain())
+    try:
+        agent = await create_test_agent(client, name="real-host-hook-fallback-agent")
+        response = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "host_id": _HOST_ID,
+                "workspace": str(repo),
+                "git": {"branch_name": "feature/hook-fallback", "base_branch": "main"},
+            },
+        )
+        assert response.status_code == 201, response.text
+        body = response.json()
+        expected_wt = repo.parent / "realrepo-worktrees" / "feature-hook-fallback"
+        assert body["workspace"] == str(expected_wt)
+        assert expected_wt.is_dir()
+        branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=expected_wt,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert branch == "feature/hook-fallback"
+        detail = await client.get(f"/v1/sessions/{body['id']}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["workspace"] == str(expected_wt)
+        assert detail.json()["git_branch"] == "feature/hook-fallback"
+    finally:
+        conn.outbound_queue.put_nowait(None)
+        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            await asyncio.wait_for(asyncio.shield(drain_task), timeout=1.0)
+        if not drain_task.done():
+            drain_task.cancel()
