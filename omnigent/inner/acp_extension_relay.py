@@ -491,9 +491,18 @@ def reset_router(router: AgentRequestRouter | None) -> None:
 def opted_fatal_error(
     policy: SessionExtensionPolicy | None,
     report_failure: BaseException | None,
+    *,
+    stop_reason: object = None,
 ) -> ExecutorError | None:
-    """Return an opted fatal :class:`ExecutorError` if *report_failure* is latched."""
+    """Return an opted fatal :class:`ExecutorError` if *report_failure* is latched.
+
+    When the agent ends the prompt with ``stopReason == "cancelled"`` and then
+    closes stdout, let the caller surface ``TurnCancelled`` instead of racing
+    into ``acp_extension_delivery_failed``. Genuine journal failures still fail.
+    """
     if report_failure is not None and is_opted(policy):
+        if stop_reason == "cancelled" and isinstance(report_failure, EOFError):
+            return None
         return report_failure_executor_error(
             policy,
             report_failure,

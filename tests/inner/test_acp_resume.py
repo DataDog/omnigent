@@ -2064,3 +2064,319 @@ async def test_same_context_resume_ignores_transient_busy_on_optional_identity_l
         await asyncio.gather(acker, return_exceptions=True)
         for ex in created:
             await ex.close()
+
+
+_SIGTERM_CANCEL_AGENT = r"""
+import json
+import os
+import signal
+import sys
+import time
+
+LOG_PATH = sys.argv[1]
+PID_PATH = sys.argv[2]
+EXIT_DELAY = float(sys.argv[3])
+SESSION_ID = "orig-sid-sigterm"
+
+with open(PID_PATH, "w", encoding="utf-8") as pid_fh:
+    pid_fh.write(str(os.getpid()))
+    pid_fh.flush()
+
+active_prompt_id = None
+resumed = False
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def log_raw(raw):
+    with open(LOG_PATH, "a", encoding="utf-8") as log_fh:
+        log_fh.write(json.dumps({"raw": raw}) + "\n")
+        log_fh.flush()
+
+
+def on_sigterm(_signum, _frame):
+    if active_prompt_id is not None:
+        send({"jsonrpc": "2.0", "id": active_prompt_id, "result": {"stopReason": "cancelled"}})
+    if EXIT_DELAY > 0:
+        time.sleep(EXIT_DELAY)
+    os._exit(0)
+
+
+signal.signal(signal.SIGTERM, on_sigterm)
+
+for raw_line in sys.stdin:
+    raw = raw_line.rstrip("\n")
+    if not raw.strip():
+        continue
+    log_raw(raw)
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "promptCapabilities": {"image": False},
+                        "sessionCapabilities": {"resume": {}},
+                        "_meta": {"com.example/demo": {"version": 1, "features": ["f1"]}},
+                    },
+                },
+            }
+        )
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": SESSION_ID}})
+    elif method == "session/resume":
+        resumed = True
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": msg["params"]["sessionId"]}})
+    elif method == "session/prompt":
+        active_prompt_id = mid
+        sid = msg["params"]["sessionId"]
+        if not resumed:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "_com.example/demo/run_state",
+                    "params": {"sessionId": sid, "seq": 1, "state": {"stage": "working"}},
+                }
+            )
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "in-flight"},
+                        },
+                    },
+                }
+            )
+            # Keep reading stdin so the extension relay reply is logged while
+            # the prompt stays in flight until SIGTERM arrives.
+            for reply_line in sys.stdin:
+                reply_raw = reply_line.rstrip("\n")
+                if reply_raw.strip():
+                    log_raw(reply_raw)
+        else:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "resumed-ok"},
+                        },
+                    },
+                }
+            )
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            active_prompt_id = None
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_delay", [0.0, 0.08], ids=["immediate_eof", "delayed_eof"])
+async def test_unsolicited_cancelled_stop_reason_ends_as_cancelled_and_resumes(
+    tmp_path: Path, exit_delay: float
+) -> None:
+    """SIGTERM-driven unsolicited stopReason=cancelled ends as response.cancelled and resumes."""
+    import shlex
+    import sys
+
+    agent_script = tmp_path / "sigterm_agent.py"
+    agent_script.write_text(_SIGTERM_CANCEL_AGENT, encoding="utf-8")
+    log_path = tmp_path / "wire.jsonl"
+    pid_path = tmp_path / "agent.pid"
+    cmd = shlex.join(
+        [sys.executable, str(agent_script), str(log_path), str(pid_path), str(exit_delay)]
+    )
+
+    conv_id = f"conv-sigterm-cancel-{exit_delay}"
+    journal = _make_journal(tmp_path, conv_id, subdir=f"journal-{exit_delay}")
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req1 = _make_turn_request("turn 1 work")
+        ctx1 = _make_ctx(conv_id, "resp_1", ctx_gen="cg-sigterm")
+        adapter._in_flight[ctx1.response_id] = ctx1
+        task1 = asyncio.create_task(adapter.run_turn(req1, ctx1))
+
+        # Wait until Turn 1 has reached session/prompt and streamed its initial chunk.
+        for _ in range(200):
+            if any(f.get("method") == "session/prompt" for f in _read_wire_log(log_path)):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Turn 1 prompt did not reach subprocess")
+
+        # Wait for the run_state extension report to be persisted before SIGTERM.
+        for _ in range(200):
+            if any(f.get("id") == 901 and "result" in f for f in _read_wire_log(log_path)):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Extension run_state report was not acked before SIGTERM")
+
+        pid1 = int(pid_path.read_text(encoding="utf-8").strip())
+        # Kill subprocess mid-turn with SIGTERM — NO client session/cancel is sent.
+        os.kill(pid1, signal.SIGTERM)
+
+        await asyncio.wait_for(task1, timeout=10.0)
+        terminal1 = await adapter._build_terminal_event(ctx1, "demo", task1, sequence=1)
+        assert ctx1.cancelled.is_set() is True
+        assert terminal1.type == "response.cancelled"
+        assert terminal1.response.status == "cancelled"
+
+        # Wait for subprocess to finish exiting before Turn 2 resumes.
+        for _ in range(100):
+            try:
+                os.kill(pid1, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.02)
+        # Allow stdout EOF to propagate to the executor's reader task.
+        for _ in range(100):
+            if created[0]._report_failure is not None:
+                break
+            await asyncio.sleep(0.02)
+
+        # Turn 2 resumes the original session via session/resume and completes normally.
+        req2 = _make_turn_request("continue")
+        ctx2 = _make_ctx(conv_id, "resp_2", ctx_gen="cg-sigterm")
+        adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(adapter.run_turn(req2, ctx2))
+        await asyncio.wait_for(task2, timeout=10.0)
+        terminal2 = await adapter._build_terminal_event(ctx2, "demo", task2, sequence=2)
+        assert ctx2.cancelled.is_set() is False
+        assert terminal2.type == "response.completed"
+        assert terminal2.response.status == "completed"
+
+        frames = _read_wire_log(log_path)
+        methods = [f.get("method") for f in frames if f.get("method")]
+        assert "session/cancel" not in methods
+        assert methods.count("session/new") == 1
+        assert methods.count("session/resume") == 1
+        resume_frame = next(f for f in frames if f.get("method") == "session/resume")
+        assert resume_frame["params"]["sessionId"] == "orig-sid-sigterm"
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-sigterm"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_user_stop_session_cancel_ends_as_cancelled_and_continues_live(
+    tmp_path: Path,
+) -> None:
+    """User-pressed Stop sends session/cancel, ends as response.cancelled, and reuses session."""
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="user_stop_live",
+        session_id="orig-sid-stop",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [
+                {"op": "chunk", "text": "started"},
+                {"op": "wait_notification", "method": "session/cancel"},
+                {"op": "done", "stop_reason": "cancelled"},
+            ],
+            [
+                {"op": "chunk", "text": "followup-ok"},
+                {"op": "done", "stop_reason": "end_turn"},
+            ],
+        ],
+    )
+    conv_id = "conv-user-stop-live"
+    journal = _make_journal(tmp_path, conv_id)
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req1 = _make_turn_request("turn 1")
+        ctx1 = _make_ctx(conv_id, "resp_1", ctx_gen="cg-stop")
+        adapter._in_flight[ctx1.response_id] = ctx1
+        task1 = asyncio.create_task(adapter.run_turn(req1, ctx1))
+
+        for _ in range(200):
+            if any(f.get("method") == "session/prompt" for f in _read_wire_log(log_path)):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Turn 1 prompt did not reach subprocess")
+
+        reply = await adapter._handle_interrupt_event()
+        assert reply.status_code == 204
+        await asyncio.wait_for(task1, timeout=10.0)
+        terminal1 = await adapter._build_terminal_event(ctx1, "demo", task1, sequence=1)
+        assert ctx1.cancelled.is_set() is True
+        assert terminal1.type == "response.cancelled"
+        assert terminal1.response.status == "cancelled"
+
+        # Turn 2 continues on the SAME live process without respawning or calling session/resume.
+        req2 = _make_turn_request("turn 2 after stop")
+        ctx2 = _make_ctx(conv_id, "resp_2", ctx_gen="cg-stop")
+        adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(adapter.run_turn(req2, ctx2))
+        await asyncio.wait_for(task2, timeout=10.0)
+        terminal2 = await adapter._build_terminal_event(ctx2, "demo", task2, sequence=2)
+        assert ctx2.cancelled.is_set() is False
+        assert terminal2.type == "response.completed"
+        assert terminal2.response.status == "completed"
+
+        frames = _read_wire_log(log_path)
+        methods = [f.get("method") for f in frames if f.get("method")]
+        assert methods.count("session/new") == 1
+        assert methods.count("session/cancel") >= 1
+        assert methods.count("session/resume") == 0
+        assert methods.count("session/prompt") == 2
+        assert len(created) == 1
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+
+def test_opted_fatal_error_keeps_non_eof_journal_failure_on_cancelled_stop_reason() -> None:
+    """Genuine durable journal failures still win over stopReason=cancelled; EOFError does not."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_extension_relay import opted_fatal_error
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+
+    policy = SessionExtensionPolicy(grants=to_grants(_EXT_GRANT))
+    assert (
+        opted_fatal_error(
+            policy,
+            EOFError("ACP subprocess exited while session reporting was active"),
+            stop_reason="cancelled",
+        )
+        is None
+    )
+    journal_err = opted_fatal_error(
+        policy,
+        OSError("disk full"),
+        stop_reason="cancelled",
+    )
+    assert journal_err is not None
+    assert journal_err.code == "acp_extension_delivery_failed"
+    eof_on_end_turn = opted_fatal_error(
+        policy,
+        EOFError("ACP subprocess exited while session reporting was active"),
+        stop_reason="end_turn",
+    )
+    assert eof_on_end_turn is not None
+    assert eof_on_end_turn.code == "acp_extension_delivery_failed"

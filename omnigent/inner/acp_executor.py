@@ -121,6 +121,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     ToolCallStatus,
     ToolSpec,
+    TurnCancelled,
     TurnComplete,
     TurnLiveness,
     describe_exception,
@@ -4347,12 +4348,23 @@ class AcpExecutor(Executor):
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
+                    stop_reason = result.get("stopReason") if isinstance(result, dict) else None
                     err = _acp_relay.opted_fatal_error(  # acp-ext: relay
-                        self._ext_policy, self._report_failure
+                        self._ext_policy, self._report_failure, stop_reason=stop_reason
                     )
                     if err is not None:
                         await _handle_abnormal_exit()
                         yield err
+                        return
+                    if stop_reason == "cancelled":
+                        await _handle_abnormal_exit()
+                        reason = (
+                            "user_cancelled"
+                            if self._cancel_grace_deadline is not None
+                            else "agent_cancelled"
+                        )
+                        self._cancel_grace_deadline = None
+                        yield TurnCancelled(reason=reason)
                         return
                     await _stop_waiters()
                     turn_finished_cleanly = True

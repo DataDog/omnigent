@@ -23,7 +23,7 @@ from omnigent.inner.acp_elicitation_bridge import (
     to_elicitation_params,
 )
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete
+from omnigent.inner.executor import ExecutorError, TextChunk, TurnCancelled, TurnComplete
 from omnigent.runtime.harnesses._scaffold import TurnContext, _format_sse_event
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
 from omnigent.server.schemas import (
@@ -435,7 +435,8 @@ async def test_q2_client_interrupt_cancels_pending_elicitation(tmp_path: Path) -
     assert resp[401]["result"] == {"action": "cancel"}
     names = [m.get("method") or m.get("id") for m in recv]
     assert names.index(401) < names.index("session/cancel")
-    assert isinstance(events[-1], TurnComplete)
+    assert isinstance(events[-1], TurnCancelled)
+    assert events[-1].reason == "user_cancelled"
     assert not [e for e in events if isinstance(e, ExecutorError)]
 
 
