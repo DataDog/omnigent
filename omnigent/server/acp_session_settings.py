@@ -17,21 +17,22 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.acp_extensions import (
     advertised_option_values,
+    allow_report_ctx,
     clear_opted_settlement_token,
     find_config_option,
     host_allows,
     host_report,
+    log_report_ctx_403,
     namespace_of_key,
     parse_acp_extensions,
     read_opted_settlement_token,
     relay_enabled_by_env,
-    report_context,  # noqa: F401
     stamp_opted_settlement_token,
     to_grants,
 )
@@ -1811,3 +1812,47 @@ def _settle_opted_live_status_if_owned(
         )
         return False
     return committed
+
+
+class _ReportContextHelper:
+    """Server-side facade keeping ACP report hooks compact in ``routes_events.py``."""
+
+    @staticmethod
+    def log_403(
+        reason: str,
+        conv: Any,
+        report: Mapping[str, Any],
+        expected: Any,
+    ) -> None:
+        log_report_ctx_403(reason, conv, report, expected)
+
+    @staticmethod
+    async def allow(
+        conversation_store: Any,
+        conv: Any,
+        report: Mapping[str, Any],
+        trusted_context_generations: Collection[str],
+    ) -> bool:
+        return await allow_report_ctx(
+            conversation_store,
+            conv,
+            report,
+            trusted_context_generations,
+        )
+
+    @staticmethod
+    async def publish_config_options(
+        conversation_store: Any,
+        root_id: str,
+        operation: Mapping[str, Any],
+    ) -> None:
+        from omnigent.server.acp_config_option_events import publish_config_option_events
+
+        await publish_config_option_events(
+            conversation_store,
+            root_id,
+            operation.get("observation"),
+        )
+
+
+report_context = _ReportContextHelper()
