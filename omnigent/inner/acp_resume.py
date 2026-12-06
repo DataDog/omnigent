@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import logging
 import secrets
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -129,6 +130,94 @@ def is_abandoned_opted_awaiting_resume(adapter: Any, journal: Any = None) -> boo
     )
 
 
+def _router_weakref(router: Any) -> Callable[[], Any] | None:
+    if router is None:
+        return None
+    try:
+        return weakref.ref(router)
+    except TypeError:
+        return None
+
+
+def session_report_poll_state(adapter: Any) -> tuple[bool, int]:
+    """Return ``(executor_retired, relay_activity_count)`` monotonic within one report epoch.
+
+    Preserves a non-decreasing ``relay_activity_count`` across opted executor abandonment
+    and replacement on the same report epoch, while resetting the carried-over offset when
+    a new report ``native_epoch`` begins.
+    """
+    executor = getattr(adapter, "_executor", None)
+    tracker = getattr(adapter, "_relay_activity_tracker", None)
+    if tracker is None:
+        tracked_epoch: str | None = None
+        offset = 0
+        last_router_ref: Callable[[], Any] | None = None
+        last_router_id: int | None = None
+        last_raw = 0
+    else:
+        tracked_epoch, offset, last_router_ref, last_router_id, last_raw = tracker
+
+    if executor is None:
+        if not is_abandoned_opted_awaiting_resume(adapter):
+            return True, 0
+        if last_raw > 0:
+            offset += last_raw
+            last_raw = 0
+            last_router_ref = None
+            last_router_id = None
+            adapter._relay_activity_tracker = (
+                tracked_epoch,
+                offset,
+                last_router_ref,
+                last_router_id,
+                last_raw,
+            )
+        return False, offset
+
+    current_epoch_raw = getattr(executor, "_native_epoch", None)
+    current_epoch = (
+        current_epoch_raw if isinstance(current_epoch_raw, str) and current_epoch_raw else None
+    )
+    router = getattr(executor, "_agent_request_router", None)
+    raw_count = _acp_relay.router_relay_activity_count(router)
+
+    if current_epoch is not None and tracked_epoch is not None and current_epoch != tracked_epoch:
+        tracked_epoch = current_epoch
+        offset = 0
+        last_router_ref = _router_weakref(router)
+        last_router_id = id(router) if router is not None else None
+        last_raw = raw_count
+    else:
+        if tracked_epoch is None and current_epoch is not None:
+            tracked_epoch = current_epoch
+        if router is None:
+            if last_raw > 0:
+                offset += last_raw
+                last_raw = 0
+            last_router_ref = None
+            last_router_id = None
+        else:
+            same_router = (last_router_ref is not None and last_router_ref() is router) or (
+                last_router_ref is None
+                and last_router_id is not None
+                and last_router_id == id(router)
+            )
+            if not same_router or raw_count < last_raw:
+                offset += last_raw
+                last_router_ref = _router_weakref(router)
+                last_router_id = id(router)
+            last_raw = raw_count
+
+    adapter._relay_activity_tracker = (
+        tracked_epoch,
+        offset,
+        last_router_ref,
+        last_router_id,
+        last_raw,
+    )
+    return False, offset + last_raw
+
+
 async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str, object] | None:
     """Serve v3 report capabilities while an opted executor is abandoned awaiting resume."""
     if not is_abandoned_opted_awaiting_resume(adapter, journal):
@@ -148,7 +237,7 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
     features = list(SESSION_REPORT_FEATURES)
     if getattr(adapter, "_relay_feature_supported", False):
         features.append(EXTENSION_RELAY_FEATURE)
-    return {
+    caps: dict[str, object] = {
         "protocol": "acp-session-reports",
         "version": 3,
         "features": features,
@@ -160,6 +249,10 @@ async def abandoned_report_capabilities(adapter: Any, journal: Any) -> dict[str,
         "acknowledged_sequence": acknowledged,
         "source_status": source_status,
     }
+    _, relay_count = session_report_poll_state(adapter)
+    if relay_count > 0:
+        caps["relay_activity_count"] = relay_count
+    return caps
 
 
 def live_model_switch_capabilities(adapter: Any) -> dict[str, object]:

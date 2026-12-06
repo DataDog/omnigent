@@ -486,12 +486,7 @@ class ExecutorAdapter(HarnessApp):
         return caps
 
     def _session_report_poll_state(self) -> tuple[bool, int]:  # acp-ext: idle-exemption
-        from omnigent.inner.acp_extension_relay import router_relay_activity_count
-
-        executor = self._executor
-        if executor is None:
-            return not _acp_resume.is_abandoned_opted_awaiting_resume(self), 0
-        return False, router_relay_activity_count(getattr(executor, "_agent_request_router", None))
+        return _acp_resume.session_report_poll_state(self)
 
     async def read_session_reports(
         self,
