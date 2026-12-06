@@ -2628,6 +2628,7 @@ async def test_post_sessions_opted_real_process_manager_startup_retry_and_exhaus
 async def test_post_sessions_opted_canceled_waiter_retrieves_init_session_lost_exception(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Canceling the sole POST /v1/sessions waiter retrieves InitSessionLostError cleanly."""
     import gc
@@ -2726,10 +2727,13 @@ async def test_post_sessions_opted_canceled_waiter_retrieves_init_session_lost_e
             release_spawns.set()
             done, _ = await asyncio.wait({init_task}, timeout=10.0)
             assert init_task in done
+            assert not getattr(init_task, "_log_traceback", False)
+            assert isinstance(init_task.exception(), acp_ext_mod.InitSessionLostError)
 
             del done
             del init_task
             del init_tasks
+            caplog.clear()
             gc.collect()
             await asyncio.sleep(0)
             gc.collect()
@@ -2742,6 +2746,136 @@ async def test_post_sessions_opted_canceled_waiter_retrieves_init_session_lost_e
             or isinstance(err.get("exception"), acp_ext_mod.InitSessionLostError)
         ]
         assert unretrieved == [], f"Unexpected unretrieved task exceptions: {unretrieved}"
+    finally:
+        loop.set_exception_handler(prev_handler)
+        await manager.shutdown()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_post_sessions_non_opted_unexpected_oserror_preserves_diagnostics_and_propagates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Non-opted OSError keeps unretrieved diagnostics on cancel and propagates to live waiters."""
+    import gc
+    import shutil
+    import tempfile
+
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    _write_demo_acp_config(tmp_path, monkeypatch)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="oa_", dir="/tmp"))
+    manager = HarnessProcessManager(tmp_parent=sock_dir)
+    await manager.start()
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    gate_first_call = True
+
+    async def _failing_get_client(
+        _sid: str, _harness: str, *, env: Mapping[str, str] | None = None
+    ) -> Any:
+        nonlocal gate_first_call
+        del env
+        if gate_first_call:
+            gate_first_call = False
+            started.set()
+            await release.wait()
+            raise OSError("unexpected non-opted canceled boom")
+        raise OSError("unexpected non-opted live boom")
+
+    monkeypatch.setattr(manager, "get_client", _failing_get_client)
+
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=NullServerClient(),
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+    loop_errors: list[dict[str, Any]] = []
+
+    def _capture_loop_exception(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        loop_errors.append(dict(context))
+
+    loop.set_exception_handler(_capture_loop_exception)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            canceled_sid = "sess_non_opted_canceled_oserror"
+            req_task = asyncio.create_task(
+                client.post(
+                    "/v1/sessions",
+                    json={"session_id": canceled_sid, "agent_id": "agent-1"},
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            init_tasks = [
+                t for t in asyncio.all_tasks() if t.get_name() == f"session-init-{canceled_sid}"
+            ]
+            assert len(init_tasks) == 1
+            init_task = init_tasks[0]
+
+            req_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await req_task
+
+            release.set()
+            done, _ = await asyncio.wait({init_task}, timeout=10.0)
+            assert init_task in done
+            assert getattr(init_task, "_log_traceback", False) is True
+
+            del done
+            del init_task
+            del init_tasks
+            caplog.clear()
+            gc.collect()
+            await asyncio.sleep(0)
+            gc.collect()
+
+            unretrieved_oserrors = [
+                err
+                for err in loop_errors
+                if "never retrieved" in str(err.get("message", "")).lower()
+                and isinstance(err.get("exception"), OSError)
+                and "unexpected non-opted canceled boom" in str(err.get("exception"))
+            ]
+            assert len(unretrieved_oserrors) == 1, loop_errors
+
+            loop_errors.clear()
+            with pytest.raises(OSError, match="unexpected non-opted live boom"):
+                await client.post(
+                    "/v1/sessions",
+                    json={"session_id": "sess_non_opted_live_oserror", "agent_id": "agent-1"},
+                )
+            caplog.clear()
+            gc.collect()
+            await asyncio.sleep(0)
+            gc.collect()
+            assert loop_errors == [], f"Live waiter should retrieve OSError: {loop_errors}"
     finally:
         loop.set_exception_handler(prev_handler)
         await manager.shutdown()

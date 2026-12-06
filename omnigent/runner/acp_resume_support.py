@@ -227,9 +227,16 @@ class RunnerAcpReportSupport:
         add_handler(_acp.InitSessionLostError, _handle_init_session_lost)
 
     def consume_init_exception(self, done: asyncio.Task[Any]) -> None:
-        """Retrieve terminal init exceptions so canceled waiters avoid asyncio warnings."""
-        if not done.cancelled():
-            done.exception()
+        """Retrieve InitSessionLostError on done init tasks while preserving other diagnostics."""
+        if done.cancelled():
+            return
+        if hasattr(done, "_exception"):
+            if isinstance(getattr(done, "_exception", None), _acp.InitSessionLostError):
+                done.exception()
+            return
+        exc = done.exception()
+        if exc is not None and not isinstance(exc, _acp.InitSessionLostError):
+            _logger.error("Shared session init failed: %s", exc, exc_info=exc)
 
     async def init_client(
         self,
