@@ -2406,7 +2406,7 @@ async def test_non_opted_acp_stream_with_action_origin_does_not_retry_get_client
         lambda: 5.0,
     )
     with pytest.raises(OSError, match="transient socket error"):
-        await support.stream(manager1, "sess_non_opted", "acp:demo", {}, body, None)
+        await support.stream(manager1, "sess_non_opted", "acp:demo", {}, body)
     assert manager1.calls == 1
 
     manager2 = _FailingManager()
@@ -2473,10 +2473,8 @@ async def test_non_opted_acp_stream_and_ensure_subscriber_does_not_retry_read_er
         "_omnigent_action_origin_token": "0" * 32,
     }
 
-    stream_client, fatal_event = await support.stream(
-        manager, "sess_non_opted_read", "acp:demo", {}, body, None
-    )
-    assert fatal_event is None
+    stream_client = await support.stream(manager, "sess_non_opted_read", "acp:demo", {}, body)
+    assert not isinstance(stream_client, bytes)
     assert manager.calls == 1
 
     with pytest.raises(httpx.ReadError, match="non-opted capability read failed"):

@@ -4715,8 +4715,6 @@ def create_runner_app(
                 spawn_env if isinstance(spawn_env, Mapping) else {},
                 harness_name,
             )
-        except _acp.InitSessionLostError as exc:
-            return JSONResponse(status_code=503, content=exc.payload)
         except RuntimeError as exc:
             _logger.error(
                 "Runner session initialization failed",
@@ -6160,8 +6158,6 @@ def create_runner_app(
         except RuntimeError:
             pass
 
-    _acp_r, _ensure_acp_report_subscriber = _acp.report_ctl(locals())  # acp-ext: session-settings
-
     async def _cancel_active_turn(
         conv_id: str, expected_task: asyncio.Task[None] | None = None
     ) -> bool:
@@ -6555,6 +6551,7 @@ def create_runner_app(
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
     if process_manager is not None and hasattr(process_manager, "set_process_exit_hook"):
         process_manager.set_process_exit_hook(_recover_acp_harness_exit)
+    _acp_r, _ensure_acp_report_subscriber = _acp.report_ctl(locals())  # acp-ext: session-settings
 
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""
@@ -7761,7 +7758,11 @@ def create_runner_app(
         # origin handle and authenticated actor when narrowing the runner event
         # into the harness request; `_stream_message_to_harness` binds the handle
         # to this harness generation before it sends the prompt.
-        for _field in _acp.HARNESS_FORWARD_KEYS:  # acp-ext: session-settings
+        for _field in (
+            "_omnigent_action_origin_token",
+            "caller_user_id",
+            *_acp.RUNNER_PRIVATE_KEYS,
+        ):  # acp-ext: session-settings
             _value = msg_body.get(_field)
             if _value is not None:
                 harness_body[_field] = _value
@@ -8255,10 +8256,9 @@ def create_runner_app(
                     conv_id,
                     _server_reporting_supported,
                 )
-            _ra = (manager, conv_id, harness_name, spawn_env, body)
-            client, _pe = await _acp_r.prestream(*_ra)
-            if _pe is not None:  # acp-ext: session-settings
-                return JSONResponse(status_code=503, content=_pe)
+            _ra = (manager, conv_id, harness_name, spawn_env, body)  # acp-ext: session-settings
+            if isinstance(client := await _acp_r.prestream(*_ra), JSONResponse):
+                return client
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8508,9 +8508,8 @@ def create_runner_app(
             # MCP credentials. Action polling is independent of durable reports.
             if isinstance(body.get("_omnigent_action_origin_token"), str):
                 await _settle_finished_action_origins(conv_id)
-                stream_client, _fe = await _acp_r.stream(*_ra, turn_input_identity)
-                if _fe is not None:  # acp-ext: session-settings
-                    yield _fe
+                if isinstance(stream_client := await _acp_r.stream(*_ra), bytes):
+                    yield stream_client  # acp-ext: session-settings
                     return
                 stream_client = await _ensure_acp_report_subscriber(
                     conv_id,

@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 import httpx
+from fastapi.responses import JSONResponse
 
 import omnigent.acp_extensions as _acp
 from omnigent.runner.app_support import _client_safe_error_detail
@@ -213,6 +214,18 @@ class RunnerAcpReportSupport:
             expected_generation=expected_generation,
         )
 
+    def install_exception_handlers(self, app: Any) -> None:
+        """Register HTTP error handlers for opted-ACP startup failures on the runner app."""
+        add_handler = getattr(app, "add_exception_handler", None)
+        if not callable(add_handler):
+            return
+
+        async def _handle_init_session_lost(_request: Any, exc: Exception) -> JSONResponse:
+            assert isinstance(exc, _acp.InitSessionLostError)
+            return JSONResponse(status_code=503, content=exc.payload)
+
+        add_handler(_acp.InitSessionLostError, _handle_init_session_lost)
+
     async def init_client(
         self,
         session_id: str,
@@ -226,12 +239,26 @@ class RunnerAcpReportSupport:
             raise RuntimeError("Harness process manager is not configured")
         if not _acp._is_opted_acp_harness(self._acp_cfg, session_id, {}, harness_name):
             return await manager.get_client(session_id, harness_name, env=env)
-        client, err = await self.prestream(manager, session_id, harness_name, env, {})
+        client, err = await self._prestream_raw(manager, session_id, harness_name, env, {})
         if err is not None:
             raise _acp.InitSessionLostError(err)
         return client
 
     async def prestream(
+        self,
+        manager: Any,
+        conv_id: str,
+        harness_name: str,
+        spawn_env: Any,
+        body: Mapping[str, Any],
+    ) -> httpx.AsyncClient | JSONResponse:
+        """Acquire pre-stream client, or return a 503 JSONResponse on opted-ACP failure."""
+        client, err = await self._prestream_raw(manager, conv_id, harness_name, spawn_env, body)
+        if err is not None:
+            return JSONResponse(status_code=503, content=err)
+        return client
+
+    async def _prestream_raw(
         self,
         manager: Any,
         conv_id: str,
@@ -299,11 +326,10 @@ class RunnerAcpReportSupport:
         harness_name: str,
         spawn_env: Any,
         body: Mapping[str, Any],
-        turn_input_identity: Mapping[str, object] | None,
-    ) -> tuple[httpx.AsyncClient, bytes | None]:
+    ) -> httpx.AsyncClient | bytes:
         """Reacquire client + report subscriber inside a live proxy stream."""
         if not _acp._is_opted_acp_harness(self._acp_cfg, conv_id, body, harness_name):
-            return await manager.get_client(conv_id, harness_name, env=spawn_env), None
+            return await manager.get_client(conv_id, harness_name, env=spawn_env)
 
         stream_client, err = await _acp.ensure_stream_report_subscriber(
             manager,
@@ -317,17 +343,20 @@ class RunnerAcpReportSupport:
             readiness_timeout=self._wait_seconds(),
         )
         if err is not None:
-            from omnigent.runner.app import _response_failed_event, _response_failed_payload
+            from omnigent.runner.app import (
+                _input_identity,
+                _response_failed_event,
+                _response_failed_payload,
+            )
 
+            input_identity = _input_identity(body)
             self._publish_event(
-                conv_id, _response_failed_payload(err, input_identity=turn_input_identity)
+                conv_id, _response_failed_payload(err, input_identity=input_identity)
             )
             self._on_proxy_stream_end(conv_id, error=err)
-            return cast(httpx.AsyncClient, None), _response_failed_event(
-                err, input_identity=turn_input_identity
-            )
+            return _response_failed_event(err, input_identity=input_identity)
         self._record_verified_handoff(conv_id, stream_client)
-        return stream_client, None
+        return stream_client
 
     def settle_model(self, conv_id: str, succeeded: bool) -> None:
         """Settle any in-flight live model switch tracking when a turn ends."""

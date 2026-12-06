@@ -368,11 +368,6 @@ RUNNER_PRIVATE_KEYS: tuple[str, ...] = (
     "_omnigent_acp_initial_config_options",
     "_omnigent_acp_resume_session_id",
 )
-HARNESS_FORWARD_KEYS: tuple[str, ...] = (
-    "_omnigent_action_origin_token",
-    "caller_user_id",
-    *RUNNER_PRIVATE_KEYS,
-)
 
 
 def cache_runner_acp_settings(
@@ -1578,6 +1573,7 @@ def report_ctl(
         return float(override) if override is not None else default_wait
 
     support = runner_report_support(scope, _read_wait)
+    support.install_exception_handlers(app)
     return support, support.ensure_subscriber
 
 
