@@ -26,8 +26,8 @@ const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
  */
 export function isRetryableRequestError(error: unknown): boolean {
   if (error instanceof ApiError) {
-    // A 400 `wrong_replica` is routing, not the request: it clears once Dicer
-    // finishes reassigning keys, e.g. while pods roll.
+    // A 503 `wrong_replica` (or legacy 400 during rollout) is routing, not the
+    // request: it clears once Dicer finishes reassigning keys, e.g. while pods roll.
     if (error.code === WRONG_REPLICA_CODE) return true;
     return error.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(error.status);
   }

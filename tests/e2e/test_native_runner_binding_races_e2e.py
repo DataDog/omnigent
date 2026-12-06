@@ -217,7 +217,7 @@ def test_native_send_rechecks_binding_after_runner_miss(
         )
         assert not errors, f"A real live replacement was incorrectly failed: {errors}"
         if owner is sibling:
-            assert response.status_code == 400, response.text
+            assert response.status_code == 503, response.text
             assert response.json()["error"]["code"] == "wrong_replica", response.text
             assert not [item for item in recorded if item.get("type") == "message"], (
                 "a redirect must not persist the undelivered input"

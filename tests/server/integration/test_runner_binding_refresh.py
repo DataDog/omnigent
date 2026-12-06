@@ -61,7 +61,7 @@ async def test_binding_change_does_not_hide_offline_runner(
     response = await client.post(f"/v1/sessions/{session_id}/events", json=body)
     assert changed
     if replacement_runner_id is not None:
-        assert response.status_code == 400, response.text
+        assert response.status_code == 503, response.text
         assert response.json()["error"]["code"] == "wrong_replica", response.text
         items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
         assert not [item for item in items if item["type"] in {"message", "error"}], items

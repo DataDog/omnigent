@@ -184,7 +184,7 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     dispatch. Tell the two apart from the host record the caller already loaded:
 
     - **sharded** deployment and still **live** (online + fresh heartbeat) → up
-      on some replica, just not here → :data:`~ErrorCode.WRONG_REPLICA` (400) so
+      on some replica, just not here → :data:`~ErrorCode.WRONG_REPLICA` (503) so
       the client re-addresses WITHOUT the key.
     - otherwise → genuinely unreachable here → ``CONFLICT`` (409).
 
@@ -192,7 +192,7 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     absent host is unreachable, full stop. Claiming ``WRONG_REPLICA`` there is a
     lie the client can't satisfy — there is no other replica to re-address to,
     so a stale-but-``online`` DB row (a host that went away without a clean
-    ``set_offline`` — version swap, crash) would drive an endless 400 poll loop.
+    ``set_offline`` — version swap, crash) would drive an endless 503 poll loop.
     So ``WRONG_REPLICA`` is emitted only when the deployment is actually sharded.
 
     :param host: The host's persistent record (owner-checked by the caller).
@@ -252,7 +252,7 @@ def resolve_host_launch(
         users' sessions aren't enumerable); 403 if the host is owned by
         a different user.
     :raises OmnigentError: 409 (CONFLICT) if the host is genuinely offline,
-        or 400 (WRONG_REPLICA) if it is live but its tunnel is on another
+        or 503 (WRONG_REPLICA) if it is live but its tunnel is on another
         replica (a wrong-replica landing — the caller re-addresses keyless).
     """
     host = resolve_host_owner(

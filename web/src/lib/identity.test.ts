@@ -502,7 +502,7 @@ describe("authenticatedFetch", () => {
       expect(headers.get("X-Databricks-Omnigent-Slice-Key")).toBe("host_abc");
     });
 
-    it("retries keyless on wrong_replica 400 response", async () => {
+    it.each([503, 400])("retries keyless on wrong_replica %s response", async (status) => {
       vi.doMock("./sessionHost", () => ({
         getSessionHost: vi.fn(() => "host_789"),
         setSessionHost: vi.fn(),
@@ -522,8 +522,8 @@ describe("authenticatedFetch", () => {
 
       const wrongReplicaResponse = {
         ok: false,
-        status: 400,
-        statusText: "Bad Request",
+        status,
+        statusText: status === 503 ? "Service Unavailable" : "Bad Request",
         json: async () => ({ error: { code: "wrong_replica" } }),
         clone: function () {
           return this;
@@ -565,7 +565,7 @@ describe("authenticatedFetch", () => {
         const { authenticatedFetch } = await import("./identity");
         fetchMock
           .mockResolvedValueOnce(
-            new Response(JSON.stringify({ error: { code: "wrong_replica" } }), { status: 400 }),
+            new Response(JSON.stringify({ error: { code: "wrong_replica" } }), { status: 503 }),
           )
           .mockResolvedValueOnce(
             new Response(
@@ -716,11 +716,11 @@ describe("OSS host routing", () => {
     fetchMock.mockImplementation(async (_url, init: RequestInit) =>
       new Headers(init.headers).get("X-Databricks-Omnigent-Slice-Key") === "host_oss"
         ? Response.json({})
-        : Response.json({ error: { code: "wrong_replica" } }, { status: 400 }),
+        : Response.json({ error: { code: "wrong_replica" } }, { status: 503 }),
     );
 
     const url = "/v1/sessions/sess_oss/resources/terminals";
-    expect((await authenticatedFetch(url)).status).toBe(400);
+    expect((await authenticatedFetch(url)).status).toBe(503);
     expect((await authenticatedFetch(url)).status).toBe(200);
     expect(resolve).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -743,13 +743,13 @@ describe("OSS host routing", () => {
     const { setSessionHost, isHostKeyless } = await import("./sessionHost");
     setSessionHost("sess_oss", "host_oss");
     fetchMock.mockResolvedValueOnce(
-      mockJsonResponse({ error: { code: "wrong_replica" } }, { ok: false, status: 400 }),
+      mockJsonResponse({ error: { code: "wrong_replica" } }, { ok: false, status: 503 }),
     );
     const { authenticatedFetch } = await import("./identity");
 
     const response = await authenticatedFetch("/v1/sessions/sess_oss/resources/terminals");
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(503);
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(isHostKeyless("host_oss")).toBe(false);
     const headers = new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers);
