@@ -377,3 +377,31 @@ class RunnerAcpReportSupport:
             session_harness_name(conv_id),
             desynced=conv_id in self._desynced_sessions,
         )
+
+
+def make_child_lease_callback(
+    process_manager: Any,
+) -> Callable[..., Coroutine[Any, Any, bool]]:
+    """Build a child-lease callback supporting atomic can_clear gating."""
+
+    async def _set_child_lease(
+        session_id: str,
+        child_key: str,
+        running: bool,
+        *,
+        can_clear: Callable[[], bool] | None = None,
+    ) -> bool:
+        if process_manager is None:
+            return True
+        if running:
+            registered = await process_manager.register_background_activity(session_id, child_key)
+            if registered is False:
+                raise RuntimeError("parent harness is no longer available for ACP child reporting")
+            return True
+        return bool(
+            await process_manager.clear_background_activity(
+                session_id, child_key, can_clear=can_clear
+            )
+        )
+
+    return _set_child_lease

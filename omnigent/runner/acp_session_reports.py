@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
@@ -50,13 +51,25 @@ _MAX_PENDING_RECORDS = SESSION_REPORT_MAX_RECORDS
 
 
 ActivityCallback = Callable[[str, bool], Awaitable[None]]
-LeaseCallback = Callable[[str, str, bool], Awaitable[None]]
+LeaseCallback = Callable[..., Awaitable[bool | None]]
 RecoveryCallback = Callable[[str, str, str], Awaitable[None]]
 ChildLookupCallback = Callable[[str], Awaitable[dict[str, dict[str, Any]]]]
 AssociationLookupCallback = Callable[[str], Awaitable[list[dict[str, Any]]]]
 ChildTerminalCallback = Callable[[str], Awaitable[None]]
 SourceFailureCallback = Callable[[str, str, str], Awaitable[None]]
 ExtensionActivityCallback = Callable[[str, str], Awaitable[None]]
+
+
+def _accepts_can_clear(func: object) -> bool:
+    if not callable(func):
+        return False
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if "can_clear" in parameters:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values())
 
 
 def acp_session_child_key(parent_id: str, native_epoch: str, native_session_id: str) -> str:
@@ -129,7 +142,17 @@ class AcpSessionReportSubscriber:
         self._child_id_available = asyncio.Event()
         self._association_changed = asyncio.Event()
         self._active_children: set[str] = set()
-        self._child_lease_lock = asyncio.Lock()
+        self._lease_callback_accepts_can_clear = _accepts_can_clear(lease_callback)
+        self._atomic_clear_background_activity: Callable[..., Awaitable[bool]] | None = None
+        if (
+            not self._lease_callback_accepts_can_clear
+            and getattr(lease_callback, "__module__", None) == "omnigent.runner.app"
+            and getattr(lease_callback, "__name__", None) == "_set_acp_child_lease"
+        ):
+            owner = getattr(note_activity, "__self__", None)
+            clear_fn = getattr(owner, "clear_background_activity", None)
+            if _accepts_can_clear(clear_fn):
+                self._atomic_clear_background_activity = clear_fn
         self._pending: dict[int, dict[str, Any]] = {}
         self._processed: set[int] = set()
         self._read_through = 0
@@ -537,11 +560,10 @@ class AcpSessionReportSubscriber:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, TimeoutError):
                 await asyncio.wait_for(task, timeout=3.0)
-        async with self._child_lease_lock:
-            for child_key in tuple(self._active_children):
-                with contextlib.suppress(Exception):
-                    await self._lease_callback(self.parent_id, child_key, False)
-            self._active_children.clear()
+        for child_key in tuple(self._active_children):
+            with contextlib.suppress(Exception):
+                await self._clear_child_lease(child_key)
+        self._active_children.clear()
         self._extension_session_active = False
         self._last_relay_activity_count = 0
         self._relay_activity_epoch = None
@@ -663,28 +685,52 @@ class AcpSessionReportSubscriber:
             child_key = acp_session_child_key(self.parent_id, native_epoch, target_session_id)
             self._child_origin_tokens[child_key] = origin["token"]
 
+    def _can_clear_child_lease(self, child_key: str) -> bool:
+        return (
+            self._stopped.is_set()
+            or self._source_failure_settled
+            or self._child_native_epochs.get(child_key) != self._native_epoch
+        )
+
+    async def _clear_child_lease(
+        self,
+        child_key: str,
+        *,
+        can_clear: Callable[[], bool] | None = None,
+    ) -> bool:
+        if self._lease_callback_accepts_can_clear:
+            result = await self._lease_callback(
+                self.parent_id, child_key, False, can_clear=can_clear
+            )
+            return result is not False
+        if self._atomic_clear_background_activity is not None:
+            return bool(
+                await self._atomic_clear_background_activity(
+                    self.parent_id, child_key, can_clear=can_clear
+                )
+            )
+        if can_clear is not None and not can_clear():
+            return False
+        result = await self._lease_callback(self.parent_id, child_key, False)
+        return result is not False
+
     async def _release_inactive_epoch_children(self) -> None:
-        async with self._child_lease_lock:
-            changed = False
-            for child_key in tuple(self._active_children):
-                if (
-                    not self._stopped.is_set()
-                    and not self._source_failure_settled
-                    and self._child_native_epochs.get(child_key) == self._native_epoch
-                ):
-                    continue
-                await self._lease_callback(self.parent_id, child_key, False)
-                if (
-                    not self._stopped.is_set()
-                    and not self._source_failure_settled
-                    and self._child_native_epochs.get(child_key) == self._native_epoch
-                ):
-                    await self._lease_callback(self.parent_id, child_key, True)
-                    continue
+        changed = False
+        for child_key in tuple(self._active_children):
+
+            def _can_clear(key: str = child_key) -> bool:
+                return self._can_clear_child_lease(key)
+
+            if not _can_clear():
+                continue
+            cleared = await self._clear_child_lease(child_key, can_clear=_can_clear)
+            if not cleared:
+                continue
+            if _can_clear():
                 self._active_children.discard(child_key)
                 changed = True
-            if changed:
-                await self._activity_callback(self.parent_id, bool(self._active_children))
+        if changed:
+            await self._activity_callback(self.parent_id, bool(self._active_children))
 
     async def _get_capabilities(self) -> dict[str, Any] | None:
         response = await self._harness_client.get(
@@ -1177,22 +1223,33 @@ class AcpSessionReportSubscriber:
         if state_name not in {"running", "idle"}:
             return
         active = state_name == "running"
-        async with self._child_lease_lock:
+        if (
+            self._stopped.is_set()
+            or self._source_failure_settled
+            or record.get("native_epoch") != self._native_epoch
+        ):
+            return
+        was_active = child_key in self._active_children
+        if active == was_active:
+            return
+        if active:
+            await self._lease_callback(self.parent_id, child_key, True)
             if (
                 self._stopped.is_set()
                 or self._source_failure_settled
                 or record.get("native_epoch") != self._native_epoch
             ):
-                return
-            was_active = child_key in self._active_children
-            if active == was_active:
-                return
-            await self._lease_callback(self.parent_id, child_key, active)
-            if active:
-                self._active_children.add(child_key)
-            else:
-                self._active_children.discard(child_key)
-            await self._activity_callback(self.parent_id, bool(self._active_children))
+                cleared = await self._clear_child_lease(
+                    child_key,
+                    can_clear=lambda: self._can_clear_child_lease(child_key),
+                )
+                if cleared:
+                    return
+            self._active_children.add(child_key)
+        else:
+            await self._clear_child_lease(child_key)
+            self._active_children.discard(child_key)
+        await self._activity_callback(self.parent_id, bool(self._active_children))
 
     async def _apply_extension_activity(
         self, record: Mapping[str, Any], child_key: str | None
@@ -1286,17 +1343,14 @@ class AcpSessionReportSubscriber:
     async def _settle_source_failure(self, reason: str) -> None:
         if self._source_failure_settled:
             return
-        async with self._child_lease_lock:
-            if self._source_failure_settled:
-                return
-            for child_key in tuple(self._active_children):
-                with contextlib.suppress(Exception):
-                    await self._lease_callback(self.parent_id, child_key, False)
-            self._active_children.clear()
-            self._source_failure_reason = reason
-            self._source_failure_settled = True
+        self._source_failure_reason = reason
+        self._source_failure_settled = True
+        for child_key in tuple(self._active_children):
             with contextlib.suppress(Exception):
-                await self._activity_callback(self.parent_id, False)
+                await self._clear_child_lease(child_key)
+        self._active_children.clear()
+        with contextlib.suppress(Exception):
+            await self._activity_callback(self.parent_id, False)
         self._extension_session_active = False
         self._last_relay_activity_count = 0
         self._relay_activity_epoch = None

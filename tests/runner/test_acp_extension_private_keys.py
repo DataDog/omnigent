@@ -6013,17 +6013,23 @@ async def test_child_lease_cleanup_serialized_with_same_epoch_reactivation(
     async def _noop_activity(_parent_id: str, _active: bool) -> None:
         return None
 
-    async def _real_pm_lease(sid: str, key: str, running: bool) -> None:
+    from omnigent.runner.acp_resume_support import make_child_lease_callback
+
+    base_pm_lease = make_child_lease_callback(process_manager)
+
+    async def _real_pm_lease(
+        sid: str,
+        key: str,
+        running: bool,
+        *,
+        can_clear: Any = None,
+    ) -> bool:
         nonlocal paused_once
         if not running and key == child_key and not paused_once:
             paused_once = True
             clear_entered.set()
             await clear_release.wait()
-        if running:
-            registered = await process_manager.register_background_activity(sid, key)
-            assert registered is True
-        else:
-            await process_manager.clear_background_activity(sid, key)
+        return await base_pm_lease(sid, key, running, can_clear=can_clear)
 
     async def _noop_lookup_children(_parent_id: str) -> list[dict[str, Any]]:
         return []
@@ -6094,4 +6100,386 @@ async def test_child_lease_cleanup_serialized_with_same_epoch_reactivation(
             assert child_key in process_manager._background_activities.get(session_id, set())
     finally:
         clear_release.set()
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_child_lease_cleanup_cancellation_preserves_reactivated_lease(
+    tmp_path: Path,
+) -> None:
+    """Canceling reconnect lease cleanup after reactivation must not drop the lease."""
+    import contextlib
+    import time
+    from collections.abc import Callable
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(0)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-cancel-lease"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-cancel-lease"
+    generation = "gen-cancel-lease"
+    root_native = "native-cancel-lease"
+    child_key = "child-live"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-cancel-1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-cancel-lease",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-cancel-1")
+    journal.bind_native_session("epoch-cancel-1", root_native)
+
+    process_manager = HarnessProcessManager()
+    process_manager._entries[session_id] = cast(
+        Any,
+        SimpleNamespace(
+            process=SimpleNamespace(returncode=None),
+            last_used_at=time.monotonic(),
+        ),
+    )
+
+    clear_entered = asyncio.Event()
+    clear_release = asyncio.Event()
+    restore_attempted = False
+    paused_once = False
+
+    async def _server_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_activity(_parent_id: str, _active: bool) -> None:
+        return None
+
+    async def _atomic_pm_lease(
+        sid: str,
+        key: str,
+        running: bool,
+        *,
+        can_clear: Callable[[], bool] | None = None,
+    ) -> bool:
+        nonlocal paused_once, restore_attempted
+        if running:
+            restore_attempted = True
+            # Canceling a two-step restore window must not be relied on to keep leases intact.
+            raise asyncio.CancelledError
+        if key == child_key and not paused_once:
+            paused_once = True
+            clear_entered.set()
+            await clear_release.wait()
+        return await process_manager.clear_background_activity(sid, key, can_clear=can_clear)
+
+    async def _noop_lookup_children(_parent_id: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=_noop_activity,
+                lease_callback=_atomic_pm_lease,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-cancel-a",
+                runtime_incarnation=1,
+            )
+
+            assert await subscriber.refresh_source_status() is False
+            assert (
+                await process_manager.register_background_activity(session_id, child_key) is True
+            )
+            subscriber._active_children.add(child_key)
+            subscriber._child_native_epochs[child_key] = "epoch-cancel-1"
+
+            # Phase 1: Reconnect B pauses in cleanup, concurrent refresh reactivates E1, then B
+            # resumes into clear_background_activity(..., can_clear=...) -> aborted atomically.
+            owner_b_task = asyncio.create_task(
+                subscriber.refresh_delivery_owner("adm-cancel-b", 2)
+            )
+            await asyncio.wait_for(clear_entered.wait(), timeout=5.0)
+            assert await asyncio.wait_for(subscriber.refresh_source_status(), timeout=0.5) is False
+            assert subscriber._native_epoch == "epoch-cancel-1"
+            clear_release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await owner_b_task
+
+            assert restore_attempted is False
+            assert subscriber.is_busy is True
+            assert child_key in subscriber._active_children
+            assert child_key in process_manager._background_activities.get(session_id, set())
+
+            # Phase 2: Reconnect C pauses in cleanup, concurrent refresh reactivates E1, and C is
+            # explicitly canceled mid-cleanup. Both subscriber and ProcessManager keep the lease.
+            clear_entered.clear()
+            clear_release.clear()
+            paused_once = False
+            owner_c_task = asyncio.create_task(
+                subscriber.refresh_delivery_owner("adm-cancel-c", 3)
+            )
+            await asyncio.wait_for(clear_entered.wait(), timeout=5.0)
+            assert await asyncio.wait_for(subscriber.refresh_source_status(), timeout=0.5) is False
+            assert subscriber._native_epoch == "epoch-cancel-1"
+            owner_c_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await owner_c_task
+
+            assert subscriber.is_busy is True
+            assert child_key in subscriber._active_children
+            assert child_key in process_manager._background_activities.get(session_id, set())
+
+            # Subsequent refresh also preserves both leases.
+            assert await subscriber.refresh_source_status() is False
+            assert subscriber.is_busy is True
+            assert child_key in subscriber._active_children
+            assert child_key in process_manager._background_activities.get(session_id, set())
+    finally:
+        clear_release.set()
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_slow_background_work_ack_does_not_block_refresh_source_status(
+    tmp_path: Path,
+) -> None:
+    """A held BackgroundWorkReporter server POST ACK must not block refresh_source_status()."""
+    import contextlib
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runner.background_work_reports import EVENT_TYPE, BackgroundWorkReporter
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, native_epoch: str) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(0)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-slow-ack"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-slow-ack"
+    generation = "gen-slow-ack"
+    root_native = "native-slow-ack"
+    child_key = "child-idle-ack"
+    exec1 = _OptedExecutorStub(native_epoch="epoch-slow-1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-slow-ack",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-slow-1")
+    journal.bind_native_session("epoch-slow-1", root_native)
+
+    post_entered = asyncio.Event()
+    post_release = asyncio.Event()
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            payload = json.loads(request.content) if request.content else {}
+            if payload.get("type") == EVENT_TYPE:
+                post_entered.set()
+                await post_release.wait()
+        return httpx.Response(200, json={"ok": True})
+
+    async def _noop_lease(
+        _sid: str,
+        _key: str,
+        _running: bool,
+        *,
+        can_clear: Any = None,
+    ) -> bool:
+        return True
+
+    async def _noop_lookup_children(_parent_id: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _noop_recover_open_child(_parent_id: str, _child_id: str, _reason: str) -> None:
+        return None
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://harness",
+                transport=httpx.ASGITransport(app=harness_app),
+                headers={"Authorization": "Bearer test-token"},
+            ) as harness_client,
+            httpx.AsyncClient(
+                base_url="http://server",
+                transport=httpx.MockTransport(_server_handler),
+            ) as server_client,
+        ):
+            reporter = BackgroundWorkReporter(server_client.post)
+            subscriber = AcpSessionReportSubscriber(
+                parent_id=session_id,
+                harness_client=harness_client,
+                server_client=server_client,
+                activity_callback=reporter.report_and_wait,
+                lease_callback=_noop_lease,
+                note_activity=lambda _parent_id: None,
+                lookup_children=_noop_lookup_children,
+                recover_open_child=_noop_recover_open_child,
+                generation=generation,
+                connection_admission_id="adm-slow-a",
+                runtime_incarnation=1,
+            )
+
+            assert await subscriber.refresh_source_status() is False
+            subscriber._active_children.add(child_key)
+            subscriber._child_native_epochs[child_key] = "epoch-slow-1"
+
+            idle_record = {
+                "kind": "observation.patch",
+                "native_epoch": "epoch-slow-1",
+                "data": {
+                    "operation": {
+                        "observation": {
+                            "state": {"present": True, "value": "idle"},
+                        }
+                    }
+                },
+            }
+            observed_task = asyncio.create_task(
+                subscriber._apply_observed_activity(idle_record, child_key)
+            )
+            try:
+                await asyncio.wait_for(post_entered.wait(), timeout=5.0)
+                assert not observed_task.done()
+
+                # While BackgroundWorkReporter.report_and_wait() waits on the slow server ACK,
+                # refresh_source_status() must complete promptly without blocking.
+                assert (
+                    await asyncio.wait_for(subscriber.refresh_source_status(), timeout=0.5)
+                    is False
+                )
+                assert not observed_task.done()
+
+                post_release.set()
+                await asyncio.wait_for(observed_task, timeout=5.0)
+                assert subscriber.is_busy is False
+            finally:
+                post_release.set()
+                if not observed_task.done():
+                    observed_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await observed_task
+                if reporter._tasks:
+                    await asyncio.gather(*reporter._tasks.values(), return_exceptions=True)
+    finally:
+        post_release.set()
         await adapter.on_shutdown()
