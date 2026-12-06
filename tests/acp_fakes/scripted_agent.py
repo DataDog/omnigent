@@ -157,9 +157,21 @@ class _ScriptedAgentRuntime:
         session_new_cfg = (spec.get("session_new") or {}).get("config_options")
         cfg_spec_initial = (spec.get("config_options") or {}).get("initial")
         initial_options = session_new_cfg if session_new_cfg is not None else cfg_spec_initial
-        self._config_options: list[dict[str, Any]] | None = (
-            copy.deepcopy(initial_options) if isinstance(initial_options, list) else None
-        )
+        self._compat_config_options: bool = bool(spec.get("compat_config_options", False))
+        self._config_options_from_session_new: bool = isinstance(initial_options, list)
+        if isinstance(initial_options, list):
+            self._config_options: list[dict[str, Any]] | None = copy.deepcopy(initial_options)
+        elif self._compat_config_options:
+            resume_result = spec.get("resume_result")
+            resume_cfg = (
+                resume_result.get("configOptions")
+                if isinstance(resume_result, dict)
+                and isinstance(resume_result.get("configOptions"), list)
+                else []
+            )
+            self._config_options = copy.deepcopy(resume_cfg)
+        else:
+            self._config_options = None
 
         self._log_outbound: bool = bool(spec.get("log_outbound", True))
 
@@ -241,14 +253,15 @@ class _ScriptedAgentRuntime:
                             if valid:
                                 ack_meta[ns] = {"version": max(valid), "features": []}
             top_ack = self._spec.get("extension_ack")
-            if isinstance(top_ack, dict):
+            has_top_ack = isinstance(top_ack, dict)
+            if has_top_ack:
                 for ns, entry in top_ack.items():
                     ack_meta[ns] = copy.deepcopy(entry)
             explicit_acks = init_spec.get("ack_extensions")
             if isinstance(explicit_acks, dict):
                 for ns, entry in explicit_acks.items():
                     ack_meta[ns] = copy.deepcopy(entry)
-            if ack_meta:
+            if ack_meta or has_top_ack:
                 existing_meta = agent_caps.get("_meta")
                 merged_meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
                 merged_meta.update(ack_meta)
@@ -282,7 +295,7 @@ class _ScriptedAgentRuntime:
         if isinstance(extra, dict):
             result.update(copy.deepcopy(extra))
         with self._state_lock:
-            if self._config_options is not None:
+            if self._config_options_from_session_new and self._config_options is not None:
                 result["configOptions"] = copy.deepcopy(self._config_options)
         self._send({"jsonrpc": "2.0", "id": mid, "result": result})
 
@@ -311,7 +324,9 @@ class _ScriptedAgentRuntime:
             )
             with self._state_lock:
                 self._active_sid = resumed_sid
-                if isinstance(resume_result.get("configOptions"), list):
+                if not self._compat_config_options and isinstance(
+                    resume_result.get("configOptions"), list
+                ):
                     self._config_options = copy.deepcopy(resume_result["configOptions"])
             self._send({"jsonrpc": "2.0", "id": mid, "result": copy.deepcopy(resume_result)})
             return
@@ -327,9 +342,28 @@ class _ScriptedAgentRuntime:
         self._send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": resumed_sid}})
 
     def _handle_set_config_option(self, mid: Any, params: dict[str, Any]) -> None:
-        cfg_spec = self._spec.get("config_options") or {}
         config_id = params.get("configId")
         value = params.get("value")
+        if self._compat_config_options:
+            with self._state_lock:
+                current = self._config_options if self._config_options is not None else []
+                compat_updated: list[dict[str, Any]] = []
+                for opt in current:
+                    entry = copy.deepcopy(opt)
+                    if isinstance(entry, dict) and entry.get("id") == config_id:
+                        entry["currentValue"] = value
+                    compat_updated.append(entry)
+                self._config_options = compat_updated
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {"configOptions": copy.deepcopy(compat_updated)},
+                }
+            )
+            return
+
+        cfg_spec = self._spec.get("config_options") or {}
         error_code = int(cfg_spec.get("error_code", -32602))
         error_message = str(cfg_spec.get("error_message", "config option rejected"))
 
@@ -1056,8 +1090,11 @@ def _build_legacy_spec(
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
     log_outbound: bool = True,
+    compat_config_options: bool = False,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {"session_id": session_id, "log_outbound": log_outbound}
+    if compat_config_options:
+        spec["compat_config_options"] = True
     if turns is not None:
         spec["turns"] = turns
     else:
@@ -1127,6 +1164,7 @@ def build_scripted_acp_command(
         fail_before_resume_count=fail_before_resume_count,
         pid_path=pid_path,
         log_outbound=False,
+        compat_config_options=True,
     )
     files = write_scripted_agent_spec(tmp_path, name=name, spec=spec)
     return files.command, files.log_path
