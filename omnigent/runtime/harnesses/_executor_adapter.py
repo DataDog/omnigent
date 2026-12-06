@@ -240,6 +240,7 @@ class ExecutorAdapter(HarnessApp):
         self._session_report_conversation_id: str | None = None
         self._session_report_source_status: SessionReportStatus | None = None
         self._standard_subagents_negotiated = False
+        self._opted_session_requested = False
         self._opted_epoch_seen = False  # acp-ext: continuity
         if session_report_protocol is None and any(
             value is not None
@@ -442,14 +443,21 @@ class ExecutorAdapter(HarnessApp):
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
         executor = self._executor
-        if executor is None and getattr(self, "_standard_report_source_supported", False):
+        if executor is None and _acp_resume.is_abandoned_opted_awaiting_resume(self, journal):
             return await _acp_resume.abandoned_report_capabilities(
                 self, journal
             )  # acp-ext: continuity
         if (
             journal is None
-            or executor is None
-            or not self._supports_standard_report_source(executor)
+            or (
+                executor is None
+                and (
+                    not self._standard_subagents_negotiated
+                    or self._opted_epoch_seen
+                    or self._opted_session_requested
+                )
+            )
+            or (executor is not None and not self._supports_standard_report_source(executor))
         ):
             return None
         assert self._session_report_subscriber_generation is not None
@@ -539,6 +547,8 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
+        if request._acp_extensions:
+            self._opted_session_requested = True
         # acp-ext: continuity
         executor = await _acp_resume.prepare_adapter_executor(self, request)
         report_features = request._standard_acp_report_features
@@ -558,6 +568,13 @@ class ExecutorAdapter(HarnessApp):
                 )
             if self._session_report_journal is None:
                 raise RuntimeError("enabled standard ACP subagents have no durable report journal")
+            if not already_enabled:
+                enable_standard_subagents = getattr(executor, "enable_standard_subagents", None)
+                if not callable(enable_standard_subagents):
+                    raise RuntimeError(
+                        "executor advertised ACP reporting without an opt-in method"
+                    )
+                enable_standard_subagents(report_features, action_features)
             if getattr(executor, "_session_report_sink", None) is not self._session_report_journal:
                 executor.set_session_report_sink(self._session_report_journal)
             self._standard_subagents_negotiated = True
