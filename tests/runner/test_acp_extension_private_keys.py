@@ -4089,3 +4089,163 @@ async def test_live_capabilities_abandoned_during_identity_await_resets_relay_co
             assert elapsed < 0.8, f"Expected immediate E2 wakeup, waited {elapsed:.2f}s"
     finally:
         await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_delayed_old_epoch_capabilities_never_clobbers_new_epoch_relay_count(
+    tmp_path: Path,
+) -> None:
+    """A delayed E1 capabilities request must not overwrite E2's relay_activity_count."""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.inner.executor import SessionReportStatus
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    class _RelayStub:
+        def __init__(self, count: int) -> None:
+            self.activity_count = count
+
+    class _OptedExecutorStub:
+        def __init__(self, *, initial_relay_count: int, native_epoch: str | None) -> None:
+            self._config = SimpleNamespace(acp_extensions=("com.example/demo@1",))
+            self._ext_policy = SimpleNamespace(grants=("com.example/demo@1",))
+            self._relay = _RelayStub(initial_relay_count)
+            self._agent_request_router = AgentRequestRouter(relay=cast(Any, self._relay))
+            self._native_epoch = native_epoch
+            self._session_id = "native-delayed-e1"
+
+        def supports_session_reports(self) -> bool:
+            return True
+
+        def session_report_status(self) -> SessionReportStatus:
+            return SessionReportStatus(state="active", prompt_started=True)
+
+        def enable_standard_subagents(self) -> None:
+            return None
+
+        def bind_session_action_origin(self, _token: str | None) -> None:
+            return None
+
+        def set_session_report_sink(self, _sink: Any) -> None:
+            return None
+
+        def close_timeout(self) -> float:
+            return 1.0
+
+        async def interrupt_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close_session(self, _key: str | None = None) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    session_id = "conv-delayed-e1"
+    generation = "gen-delayed-e1"
+    root_native = "native-delayed-e1"
+    exec1 = _OptedExecutorStub(initial_relay_count=2, native_epoch="epoch-d1")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cast(Any, exec1),
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity="srv-delayed-e1",
+        session_report_subscriber_generation=generation,
+        session_report_root=tmp_path / "reports",
+    )
+    harness_app = adapter.build()
+    harness_app.state.harness_auth_token = "test-token"
+    harness_app.state.conversation_id = session_id
+    await adapter.on_startup(session_id)
+    adapter._opted_epoch_seen = True
+    adapter._opted_session_id = root_native
+    adapter._relay_feature_supported = True
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch("epoch-d1")
+    journal.bind_native_session("epoch-d1", root_native)
+
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://harness",
+            transport=httpx.ASGITransport(app=harness_app),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            # 1. Start E1 capabilities and hold its identity_for_epoch worker thread.
+            e1_entered = threading.Event()
+            e1_release = threading.Event()
+            orig_identity = journal.identity_for_epoch
+
+            def _hold_e1_identity(native_epoch: str | None) -> tuple[str, int | None]:
+                if native_epoch == "epoch-d1":
+                    e1_entered.set()
+                    e1_release.wait(timeout=5.0)
+                return orig_identity(native_epoch)
+
+            journal.identity_for_epoch = _hold_e1_identity  # type: ignore[method-assign]
+            try:
+                delayed_e1_task = asyncio.create_task(
+                    client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+                )
+                assert await asyncio.to_thread(e1_entered.wait, 5.0)
+
+                # 2. While E1 is paused, move to E2, observe relay count 3, and abandon E2.
+                adapter._abandon_executor(cast(Any, exec1))
+                journal.begin_native_epoch("epoch-d2")
+                journal.bind_native_session("epoch-d2", root_native)
+                exec2 = _OptedExecutorStub(initial_relay_count=3, native_epoch="epoch-d2")
+                adapter._executor = cast(Any, exec2)
+
+                caps_e2_live = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+                assert caps_e2_live.status_code == 200
+                assert caps_e2_live.json()["native_epoch"] == "epoch-d2"
+                assert caps_e2_live.json()["relay_activity_count"] == 3
+
+                adapter._abandon_executor(cast(Any, exec2))
+
+                # 3. Release the delayed E1 capabilities request after E2 is abandoned.
+                e1_release.set()
+                delayed_e1_resp = await delayed_e1_task
+                assert delayed_e1_resp.status_code == 200
+                assert delayed_e1_resp.json()["native_epoch"] == "epoch-d1"
+            finally:
+                e1_release.set()
+                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+
+            # 4. E2 capabilities and direct /reports must still report 3 (not clobbered to 0).
+            caps_e2_after = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
+            assert caps_e2_after.status_code == 200
+            assert caps_e2_after.json()["native_epoch"] == "epoch-d2"
+            assert caps_e2_after.json()["relay_activity_count"] == 3
+
+            # 5. Resume E2 on a fresh router: next relay event reports 4 and wakes /reports.
+            exec2_resumed = _OptedExecutorStub(initial_relay_count=0, native_epoch="epoch-d2")
+            adapter._executor = cast(Any, exec2_resumed)
+
+            async def _bump_relay() -> None:
+                await asyncio.sleep(0.05)
+                exec2_resumed._relay.activity_count += 1
+
+            started = time.monotonic()
+            bump_task = asyncio.create_task(_bump_relay())
+            reports_resp = await client.get(
+                f"/v1/sessions/{session_id}/reports",
+                params={
+                    "after": 0,
+                    "subscriber_generation": generation,
+                    "limit": 100,
+                    "wait_ms": 1500,
+                    "after_relay_activity": 3,
+                },
+            )
+            await bump_task
+            elapsed = time.monotonic() - started
+            assert reports_resp.status_code == 200
+            assert reports_resp.json()["relay_activity_count"] == 4
+            assert elapsed < 0.8, f"Expected immediate E2 wakeup at 4, waited {elapsed:.2f}s"
+    finally:
+        await adapter.on_shutdown()
