@@ -12,7 +12,12 @@ from typing import Any, TextIO, cast
 from tests._helpers.live_server import terminate_process
 from tests._helpers.polling import poll_until
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
-from tests.acp_fakes.scripted_agent import ScriptedAgentSpecFiles, write_scripted_agent_spec
+from tests.acp_fakes.scripted_agent import (
+    ScriptedAgentSpecFiles,
+    WireLog,
+    build_scripted_acp_command,
+    write_scripted_agent_spec,
+)
 
 _NEUTRAL_NS = "com.example/demo"
 _RELAY_META_KEY = "ai.omnigent/extensionRelay"
@@ -630,3 +635,101 @@ def test_stdin_eof_exits_boundedly_with_multiple_blocked_between_turn_writers(
         proc.stdin.close()
         exit_code = proc.wait(timeout=4.0)
         assert exit_code == 0
+
+
+def test_build_scripted_acp_command_compat_extension_ack_and_config_options(
+    tmp_path: Path,
+) -> None:
+    """build_scripted_acp_command preserves empty extension_ack={} and legacy configOptions."""
+    seeded_options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "currentValue": "alpha",
+            "options": [
+                {"value": "alpha", "name": "Alpha"},
+                {"value": "beta", "name": "Beta"},
+            ],
+        }
+    ]
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="compat-resume",
+        session_id="compat-sid-1",
+        extension_ack={},
+        resume_capability={},
+        resume_result={"configOptions": seeded_options},
+        prompt_steps=[{"op": "done"}],
+    )
+    proc = subprocess.Popen(
+        shlex.split(cmd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        init_reply, new_reply = _init_and_new(proc)
+        agent_caps = init_reply["result"]["agentCapabilities"]
+        assert agent_caps["_meta"] == {}
+        assert agent_caps["sessionCapabilities"] == {"resume": {}}
+        assert new_reply["result"] == {"sessionId": "compat-sid-1"}
+
+        # Before session/resume, set_config_option mutates the seeded resume_result table.
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": {"sessionId": "compat-sid-1", "configId": "model", "value": "beta"},
+            },
+        )
+        set_reply = _read(proc)
+        assert "error" not in set_reply
+        assert set_reply["result"]["configOptions"][0]["currentValue"] == "beta"
+
+        # Unknown config ID returns the unchanged table without -32602.
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_config_option",
+                "params": {"sessionId": "compat-sid-1", "configId": "unknown", "value": "x"},
+            },
+        )
+        unknown_reply = _read(proc)
+        assert "error" not in unknown_reply
+        assert unknown_reply["result"]["configOptions"][0]["currentValue"] == "beta"
+    finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        terminate_process(proc)
+
+    # Compat command logs incoming frames only, preserving raw JSONL consumers.
+    wire = WireLog(log_path)
+    assert [e["dir"] for e in wire.entries()] == ["in", "in", "in", "in"]
+
+    # Contrast: extension_ack=None omits agentCapabilities._meta completely.
+    cmd_none, _ = build_scripted_acp_command(
+        tmp_path,
+        name="compat-no-ack",
+        session_id="compat-sid-2",
+        extension_ack=None,
+        prompt_steps=[{"op": "done"}],
+    )
+    proc_none = subprocess.Popen(
+        shlex.split(cmd_none),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        init_none, _ = _init_and_new(proc_none)
+        assert "_meta" not in init_none["result"]["agentCapabilities"]
+    finally:
+        if proc_none.stdin is not None and not proc_none.stdin.closed:
+            proc_none.stdin.close()
+        terminate_process(proc_none)
