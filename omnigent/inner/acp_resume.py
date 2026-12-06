@@ -219,6 +219,7 @@ def is_abandoned_opted_awaiting_resume(adapter: Any, journal: Any = None) -> boo
         and (
             getattr(adapter, "_opted_report_source_supported", False)
             or getattr(adapter, "_opted_epoch_seen", False)
+            or getattr(adapter, "_opted_session_requested", False)
         )
     )
 

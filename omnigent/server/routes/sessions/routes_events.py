@@ -28,7 +28,6 @@ from fastapi.routing import APIRoute
 from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
-from omnigent import acp_extensions as _acp_ext
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
@@ -115,7 +114,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.acp_session_settings import handle_opted_acp_event
+from omnigent.server.acp_session_settings import allow_report_ctx, handle_opted_acp_event
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -3932,9 +3931,6 @@ def register_events_routes(
                     credential_principal=user_id,
                 )
                 if action_origin_record.get("bound_context_generation") != context_generation:
-                    _acp_ext.log_report_ctx_403(
-                        "action_origin", conv, report, action_origin_record
-                    )
                     raise OmnigentError(
                         "ACP report context does not match its bound action origin.",
                         code=ErrorCode.FORBIDDEN,
@@ -3959,9 +3955,7 @@ def register_events_routes(
                 if (
                     trusted_context_generations
                     and context_generation not in trusted_context_generations
-                    and not await _acp_ext.allow_report_ctx(
-                        conversation_store, conv, report, trusted_context_generations
-                    )
+                    and not await allow_report_ctx(conversation_store, conv, report)
                 ):
                     raise OmnigentError(
                         "ACP report context does not match a bound action origin.",

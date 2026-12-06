@@ -63,6 +63,6 @@ Budgets are effort-wide caps for VIT-2220 owned by the I2 branch; other pieces u
 - `omnigent/runner/acp_elicitation_ledger.py`
 - `omnigent/server/acp_extension_metrics.py`
 - `omnigent/runner/acp_extension_idle.py`
+- `omnigent/inner/acp_prompt_blocks.py`
 - `omnigent/inner/acp_resume.py`
 - `omnigent/runner/acp_resume_support.py`
-- `omnigent/inner/acp_prompt_blocks.py`

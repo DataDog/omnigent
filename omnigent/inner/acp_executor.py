@@ -2484,8 +2484,8 @@ class AcpExecutor(Executor):
             from omnigent.inner.acp_resume import supports_session_resume
 
             self._extension_negotiation = check_ack(result, self._ext_policy)
-            self._resume_supported = supports_session_resume(result)
             _acp_mtq.bind_negotiation(self)  # acp-ext: midturn-queue
+            self._resume_supported = supports_session_resume(result)
         self._session_reports_negotiated = (  # acp-ext: sink-decouple
             self._session_reports_enabled and self._resume_target is None
         )

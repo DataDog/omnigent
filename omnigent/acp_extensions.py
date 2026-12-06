@@ -1674,7 +1674,7 @@ async def allow_report_ctx(
     conversation_store: Any,
     conv: Any,
     report: Mapping[str, Any],
-    trusted_context_generations: Collection[str],
+    trusted_context_generations: Collection[str] = (),
 ) -> bool:
     """Allow unacknowledged non-action-origin tail reports from a superseded opted root epoch.
 
@@ -1745,6 +1745,32 @@ async def allow_report_ctx(
                 return True
     log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
     return False
+
+
+def latest_root_acp_session_id(
+    session: Any,
+    assoc_model: Any,
+    workspace_id: int,
+    root_conversation_id: str,
+) -> str | None:
+    """Return the latest persisted root native ACP ``sessionId`` for *root_conversation_id*."""
+    from sqlalchemy import select
+
+    return session.scalar(
+        select(assoc_model.native_session_id)
+        .where(
+            assoc_model.workspace_id == workspace_id,
+            assoc_model.root_conversation_id == root_conversation_id,
+            assoc_model.parent_native_session_id.is_(None),
+        )
+        .order_by(
+            assoc_model.last_reported_at.desc(),
+            assoc_model.state_observed_at.desc(),
+            assoc_model.native_epoch.desc(),
+            assoc_model.native_session_id.desc(),
+        )
+        .limit(1)
+    )
 
 
 def idle(app: Any, process_manager: Any, active_turns: Mapping[str, Any]) -> Any:

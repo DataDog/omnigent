@@ -443,7 +443,7 @@ class ExecutorAdapter(HarnessApp):
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
         executor = self._executor
-        if executor is None and _acp_resume.is_abandoned_opted_awaiting_resume(self, journal):
+        if _acp_resume.is_abandoned_opted_awaiting_resume(self, journal):
             return await _acp_resume.abandoned_report_capabilities(
                 self, journal
             )  # acp-ext: continuity

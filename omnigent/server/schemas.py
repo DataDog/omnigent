@@ -1303,9 +1303,9 @@ class CreateResponseRequest(BaseModel):
     # acp-ext: session-settings
     _acp_extensions: tuple[str, ...] | None = PrivateAttr(default=None)
     _acp_initial_config_options: dict[str, str] | None = PrivateAttr(default=None)
-    _acp_resume_session_id: str | None = PrivateAttr(default=None)
-
     _persisted_item_id: str | None = PrivateAttr(default=None)  # acp-ext: midturn-queue
+
+    _acp_resume_session_id: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _require_model_for_new_conversations(self) -> CreateResponseRequest:
