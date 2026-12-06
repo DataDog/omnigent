@@ -383,6 +383,10 @@ def make_child_lease_callback(
     process_manager: Any,
 ) -> Callable[..., Coroutine[Any, Any, bool]]:
     """Build a child-lease callback supporting atomic can_clear gating."""
+    from omnigent.runner.acp_session_reports import _accepts_can_clear
+
+    clear_fn = getattr(process_manager, "clear_background_activity", None)
+    supports_can_clear = _accepts_can_clear(clear_fn)
 
     async def _set_child_lease(
         session_id: str,
@@ -398,10 +402,17 @@ def make_child_lease_callback(
             if registered is False:
                 raise RuntimeError("parent harness is no longer available for ACP child reporting")
             return True
-        return bool(
-            await process_manager.clear_background_activity(
+        if can_clear is None:
+            result = await process_manager.clear_background_activity(session_id, child_key)
+            return result is not False
+        if supports_can_clear:
+            result = await process_manager.clear_background_activity(
                 session_id, child_key, can_clear=can_clear
             )
-        )
+            return result is not False
+        if not can_clear():
+            return False
+        result = await process_manager.clear_background_activity(session_id, child_key)
+        return result is not False
 
     return _set_child_lease
