@@ -1118,9 +1118,9 @@ async def test_peer_message_readdresses_across_replicas(
     assert result.get("queued") is True, result
     posts = [(key, status) for method, path, key, status in received if method == "POST"]
     assert posts == (
-        [("sender-host", 400), (host_id, 400), (None, 202)]
+        [("sender-host", 503), (host_id, 503), (None, 202)]
         if legacy_host
-        else [("sender-host", 400), (host_id, 202)]
+        else [("sender-host", 503), (host_id, 202)]
     )
     delivered = [body for path, body in captured.get("posts", []) if path.endswith("/events")]
     assert len(delivered) == 1
