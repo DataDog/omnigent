@@ -1,0 +1,418 @@
+"""Runner-side ACP report-subscriber and resume support helpers.
+
+Keeps bounded transport retries, pre-stream/stream opted-session client
+acquisition, cancel grace waits, and ``acp_extension_session_lost`` error
+projection outside ``omnigent/runner/app.py`` so fork hook diffs stay minimal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Coroutine, Mapping
+from typing import Any, cast
+
+import httpx
+from fastapi.responses import JSONResponse
+
+import omnigent.acp_extensions as _acp
+from omnigent.runner.app_support import _client_safe_error_detail
+
+_logger = logging.getLogger(__name__)
+
+
+async def _wait_for_recovery(
+    task: asyncio.Task[Any],
+    *,
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    session_id: str,
+) -> None:
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise RuntimeError("Timed out waiting for ACP report readiness recovery")
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
+    except TimeoutError as exc:
+        raise RuntimeError("Timed out waiting for ACP report readiness recovery") from exc
+    except Exception:
+        _logger.warning(
+            "ACP report recovery task failed before readiness; retrying initialization",
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
+class RunnerAcpReportSupport:
+    """Bounded ACP report-subscriber and opted-session pre-stream/stream coordinator."""
+
+    def __init__(
+        self,
+        core: tuple[Any, type[BaseException], Any],
+        tracking: tuple[
+            dict[str, Any], dict[str, Any], Callable[[str, Mapping[str, object]], None]
+        ],
+        session_state: tuple[
+            dict[str, Any], dict[str, dict[str, Any]], Callable[..., None], set[str]
+        ],
+        wait_seconds: Callable[[], float],
+        *,
+        turn_live_model_switch: dict[str, tuple[str | None, httpx.AsyncClient]] | None = None,
+    ) -> None:
+        self._ensure_once, self._recovery_pending_cls, self._process_manager = core
+        self._recovery_tasks, self._readiness_barriers, self._publish_event = tracking
+        (
+            self._subscribers,
+            self._acp_cfg,
+            self._on_proxy_stream_end,
+            self._desynced_sessions,
+        ) = session_state
+        self._turn_live_model_switch = turn_live_model_switch
+        self._wait_seconds = wait_seconds
+        self._verified_handoffs: dict[tuple[int, str], int] = {}
+
+    def _record_verified_handoff(self, session_id: str, client: Any) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._verified_handoffs[(id(task), session_id)] = id(client)
+
+    def _pop_verified_handoff(self, session_id: str, client: Any) -> bool:
+        task = asyncio.current_task()
+        if task is None:
+            return False
+        key = (id(task), session_id)
+        if self._verified_handoffs.get(key) == id(client):
+            self._verified_handoffs.pop(key, None)
+            return True
+        return False
+
+    async def _ensure_subscriber_impl(
+        self,
+        session_id: str,
+        harness_client: httpx.AsyncClient,
+        spawn_env: Mapping[str, str],
+        harness_name: str,
+        *,
+        expected_generation: str | None = None,
+        deadline: float | None = None,
+    ) -> httpx.AsyncClient:
+        process_manager = self._process_manager
+        if process_manager is None:
+            return harness_client
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + self._wait_seconds()
+        opted = _acp._is_opted_acp_harness(self._acp_cfg, session_id, {}, harness_name)
+        retry = (
+            _acp.SubscriberRetry(process_manager, session_id, harness_name, spawn_env, deadline)
+            if opted
+            else None
+        )
+
+        async def _reacquire() -> httpx.AsyncClient:
+            if retry is not None:
+                return await retry.get_client()
+            return await process_manager.get_client(session_id, harness_name, env=dict(spawn_env))
+
+        while True:
+            if loop.time() >= deadline:
+                raise RuntimeError("Timed out waiting for ACP report subscriber readiness")
+            generation_before = process_manager.get_session_report_subscriber_generation(
+                session_id
+            )
+            if expected_generation is not None and generation_before != expected_generation:
+                raise RuntimeError(
+                    "ACP report recovery lost ownership of the replacement generation"
+                )
+
+            recovery = self._recovery_tasks.get(session_id)
+            current_task = asyncio.current_task()
+            barrier = self._readiness_barriers.get(session_id)
+            if barrier is not None and barrier is not current_task and not barrier.done():
+                await _wait_for_recovery(
+                    barrier, deadline=deadline, loop=loop, session_id=session_id
+                )
+                continue
+            if recovery is not None and recovery[1] is not current_task and not recovery[1].done():
+                await _wait_for_recovery(
+                    recovery[1], deadline=deadline, loop=loop, session_id=session_id
+                )
+                continue
+
+            try:
+                coro = self._ensure_once(
+                    session_id,
+                    harness_client,
+                    spawn_env,
+                    harness_name,
+                    expected_generation=expected_generation,
+                )
+                result = await retry.run(coro) if retry is not None else await coro
+            except self._recovery_pending_cls as pending:
+                pending_any: Any = pending
+                await _wait_for_recovery(
+                    pending_any.task, deadline=deadline, loop=loop, session_id=session_id
+                )
+                continue
+            except _acp.transient_client_errors() as exc:
+                if retry is None:
+                    raise
+                harness_client = await retry.retry(
+                    exc, generation_before, expected_generation, harness_client
+                )
+                continue
+            except RuntimeError:
+                generation_after = process_manager.get_session_report_subscriber_generation(
+                    session_id
+                )
+                if expected_generation is not None:
+                    raise
+                if generation_after != generation_before:
+                    harness_client = await _reacquire()
+                    continue
+                raise
+
+            generation_after = process_manager.get_session_report_subscriber_generation(session_id)
+            if expected_generation is not None and generation_after != expected_generation:
+                raise RuntimeError(
+                    "ACP report recovery lost ownership of the replacement generation"
+                )
+            if generation_after is None:
+                return result
+            reporter = self._subscribers.get(session_id)
+            if (
+                reporter is not None
+                and reporter.generation == generation_after
+                and reporter.is_ready
+            ):
+                return result
+            if expected_generation is None and generation_after != generation_before:
+                harness_client = await _reacquire()
+                continue
+            raise RuntimeError("ACP report subscriber did not become capability-ready")
+
+    async def ensure_subscriber(
+        self,
+        session_id: str,
+        harness_client: httpx.AsyncClient,
+        spawn_env: Mapping[str, str],
+        harness_name: str,
+        *,
+        expected_generation: str | None = None,
+    ) -> httpx.AsyncClient:
+        if expected_generation is None and self._pop_verified_handoff(session_id, harness_client):
+            return harness_client
+        return await self._ensure_subscriber_impl(
+            session_id,
+            harness_client,
+            spawn_env,
+            harness_name,
+            expected_generation=expected_generation,
+        )
+
+    async def wrap_init_task(self, coro: Coroutine[Any, Any, JSONResponse]) -> JSONResponse:
+        """Convert opted-ACP InitSessionLostError inside shared init tasks into HTTP 503."""
+        try:
+            return await coro
+        except _acp.InitSessionLostError as exc:
+            return JSONResponse(status_code=503, content=exc.payload)
+
+    async def init_client(
+        self,
+        session_id: str,
+        harness_name: str,
+        *,
+        env: Any = None,
+    ) -> httpx.AsyncClient:
+        """Acquire session-init harness client with bounded opted ACP startup retry."""
+        manager = self._process_manager
+        if manager is None:
+            raise RuntimeError("Harness process manager is not configured")
+        if not _acp._is_opted_acp_harness(self._acp_cfg, session_id, {}, harness_name):
+            return await manager.get_client(session_id, harness_name, env=env)
+        client, err = await self._prestream_raw(manager, session_id, harness_name, env, {})
+        if err is not None:
+            raise _acp.InitSessionLostError(err)
+        return client
+
+    async def prestream(
+        self,
+        manager: Any,
+        conv_id: str,
+        harness_name: str,
+        spawn_env: Any,
+        body: Mapping[str, Any],
+    ) -> httpx.AsyncClient | JSONResponse:
+        """Acquire pre-stream client, or return a 503 JSONResponse on opted-ACP failure."""
+        client, err = await self._prestream_raw(manager, conv_id, harness_name, spawn_env, body)
+        if err is not None:
+            return JSONResponse(status_code=503, content=err)
+        return client
+
+    async def _prestream_raw(
+        self,
+        manager: Any,
+        conv_id: str,
+        harness_name: str,
+        spawn_env: Any,
+        body: Mapping[str, Any],
+    ) -> tuple[httpx.AsyncClient, dict[str, str] | None]:
+        """Acquire pre-stream client and (for opted ACP) verify report-subscriber readiness."""
+        if harness_name == "acp" or harness_name.startswith("acp:"):
+            set_acp_opted = getattr(manager, "set_acp_opted_session", None)
+            if set_acp_opted is not None:
+                await set_acp_opted(
+                    conv_id,
+                    bool(
+                        body.get("_omnigent_acp_extensions")
+                        or self._acp_cfg.get(conv_id, {}).get("_omnigent_acp_extensions")
+                    ),
+                )
+        if not _acp._is_opted_acp_harness(self._acp_cfg, conv_id, body, harness_name):
+            return await manager.get_client(conv_id, harness_name, env=spawn_env), None
+
+        deadline, client, err = await _acp.acquire_prestream_client(
+            manager,
+            conv_id,
+            harness_name,
+            spawn_env,
+            self._acp_cfg,
+            body,
+            _client_safe_error_detail,
+            self._wait_seconds(),
+        )
+        if err is not None:
+            return cast(httpx.AsyncClient, None), err
+        env_map: Mapping[str, str] = spawn_env if isinstance(spawn_env, Mapping) else {}
+        try:
+            ready_client = await _acp.bound_subscriber(
+                deadline,
+                self._ensure_subscriber_impl(
+                    conv_id, client, env_map, harness_name, deadline=deadline
+                ),
+            )
+        except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
+            _logger.error(
+                "ACP session-report channel is unavailable for %s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+            return (
+                cast(httpx.AsyncClient, None),
+                _acp.runner_report_unavailable_payload(
+                    self._acp_cfg,
+                    conv_id,
+                    body,
+                    _client_safe_error_detail(exc, context="ACP session reporting"),
+                ),
+            )
+        self._record_verified_handoff(conv_id, ready_client)
+        return ready_client, None
+
+    async def stream(
+        self,
+        manager: Any,
+        conv_id: str,
+        harness_name: str,
+        spawn_env: Any,
+        body: Mapping[str, Any],
+    ) -> httpx.AsyncClient | bytes:
+        """Reacquire client + report subscriber inside a live proxy stream."""
+        if not _acp._is_opted_acp_harness(self._acp_cfg, conv_id, body, harness_name):
+            return await manager.get_client(conv_id, harness_name, env=spawn_env)
+
+        stream_client, err = await _acp.ensure_stream_report_subscriber(
+            manager,
+            self._ensure_subscriber_impl,
+            conv_id,
+            harness_name,
+            spawn_env,
+            self._acp_cfg,
+            body,
+            _client_safe_error_detail,
+            readiness_timeout=self._wait_seconds(),
+        )
+        if err is not None:
+            from omnigent.runner.app import (
+                _input_identity,
+                _response_failed_event,
+                _response_failed_payload,
+            )
+
+            input_identity = _input_identity(body)
+            self._publish_event(
+                conv_id, _response_failed_payload(err, input_identity=input_identity)
+            )
+            self._on_proxy_stream_end(conv_id, error=err)
+            return _response_failed_event(err, input_identity=input_identity)
+        self._record_verified_handoff(conv_id, stream_client)
+        return stream_client
+
+    def settle_model(self, conv_id: str, succeeded: bool) -> None:
+        """Settle any in-flight live model switch tracking when a turn ends."""
+        if self._turn_live_model_switch is None:
+            return
+        live_switch = self._turn_live_model_switch.pop(conv_id, None)
+        settle = getattr(self._process_manager, "settle_live_model_switch", None)
+        if settle is not None and live_switch is not None:
+            target_model, turn_client = live_switch
+            settle(conv_id, succeeded=succeeded, target_model=target_model, client=turn_client)
+
+    async def grace(
+        self,
+        target: asyncio.Task[Any],
+        conv_id: str,
+        session_harness_name: Callable[[str], str | None],
+    ) -> None:
+        """Wait briefly for an opted ACP turn task to unwind after session/cancel."""
+        await _acp.await_cancel_grace(
+            target,
+            self._acp_cfg,
+            conv_id,
+            session_harness_name(conv_id),
+            desynced=conv_id in self._desynced_sessions,
+        )
+
+
+def make_child_lease_callback(
+    process_manager: Any,
+) -> Callable[..., Coroutine[Any, Any, bool]]:
+    """Build a child-lease callback supporting atomic can_clear gating."""
+    from omnigent.runner.acp_session_reports import _accepts_can_clear
+
+    clear_fn = getattr(process_manager, "clear_background_activity", None)
+    supports_can_clear = _accepts_can_clear(clear_fn)
+
+    async def _set_child_lease(
+        session_id: str,
+        child_key: str,
+        running: bool,
+        *,
+        can_clear: Callable[[], bool] | None = None,
+    ) -> bool:
+        if process_manager is None:
+            return True
+        if running:
+            registered = await process_manager.register_background_activity(session_id, child_key)
+            if registered is False:
+                raise RuntimeError("parent harness is no longer available for ACP child reporting")
+            return True
+        if can_clear is None:
+            result = await process_manager.clear_background_activity(session_id, child_key)
+            return result is not False
+        if supports_can_clear:
+            result = await process_manager.clear_background_activity(
+                session_id, child_key, can_clear=can_clear
+            )
+            return result is not False
+        if not can_clear():
+            return False
+        result = await process_manager.clear_background_activity(session_id, child_key)
+        return result is not False
+
+    return _set_child_lease

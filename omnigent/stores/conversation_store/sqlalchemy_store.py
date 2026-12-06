@@ -4914,6 +4914,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError("ACP canonical tool entity operation kind is invalid")
         return binding, item_type
 
+    def get_latest_root_acp_session_id(  # acp-ext: session-settings
+        self, root_conversation_id: str
+    ) -> str | None:
+        with self._conv_session("get_latest_root_acp_session_id") as session:
+            return _acp_ext.latest_root_acp_session_id(
+                session, SqlAcpSessionAssociation, current_workspace_id(), root_conversation_id
+            )
+
     def get_acp_session_association(
         self, root_conversation_id: str, native_epoch: str, native_session_id: str
     ) -> dict[str, Any] | None:
@@ -8709,18 +8717,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: Session/conversation identifier.
         :param status: One of ``enum_codecs.SESSION_LIVE_STATUS``.
         """
-        from sqlalchemy import update
-
         encoded_status = encode_session_live_status(status)
 
         def write(session: Session) -> None:
-            session.execute(
-                update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id == conversation_id,
-                )
-                .values(live_status=encoded_status)
+            _acp_ext.write_live_status(  # acp-ext: session-settings
+                session,
+                SqlConversationMetadata,
+                current_workspace_id(),
+                conversation_id,
+                encoded_status,
+                use_for_update=self._meta_supports_for_update,
             )
 
         run_write_transaction(self._session_immediate, "set_session_live_status", write)

@@ -975,6 +975,12 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_latest_root_acp_session_id(  # acp-ext: session-settings
+        self, root_conversation_id: str
+    ) -> str | None:
+        """Return the latest persisted root native ACP ``sessionId``, or ``None`` if absent."""
+        raise NotImplementedError
+
     def get_acp_session_association(
         self, root_conversation_id: str, native_epoch: str, native_session_id: str
     ) -> dict[str, Any] | None:

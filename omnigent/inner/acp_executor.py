@@ -614,6 +614,9 @@ class AcpExecutor(Executor):
             None  # acp-ext: negotiation
         )
         self._text_identity = TextIdentityTracker()  # acp-ext: message-identity
+        self._resume_supported: bool = False  # acp-ext: continuity
+        self._resume_target: Any = None
+        self._expected_resume_session_id: str | None = None
         self._session_reports_negotiated = False
         self._report_prompt_started = False
         self._standard_associations: dict[str, _StandardSessionAssociation] = {}
@@ -864,6 +867,7 @@ class AcpExecutor(Executor):
         self._report_prompt_started = False
         self._prompt_capabilities = _acp_prompt.AcpPromptCapabilities()  # acp-ext: prompt-blocks
         self._image_supported = False
+        self._resume_supported = False  # acp-ext: continuity
         self._authenticated = False
         self._auth_advertisement = {}
         env = self._build_spawn_env()
@@ -2477,10 +2481,14 @@ class AcpExecutor(Executor):
         self._auth_advertisement = result if isinstance(result, dict) else {}
         if self._ext_policy is not None:  # acp-ext: negotiation
             from omnigent.inner.acp_negotiation import check_ack
+            from omnigent.inner.acp_resume import supports_session_resume
 
             self._extension_negotiation = check_ack(result, self._ext_policy)
             _acp_mtq.bind_negotiation(self)  # acp-ext: midturn-queue
-        self._session_reports_negotiated = self._session_reports_enabled  # acp-ext: sink-decouple
+            self._resume_supported = supports_session_resume(result)
+        self._session_reports_negotiated = (  # acp-ext: sink-decouple
+            self._session_reports_enabled and self._resume_target is None
+        )
         self._initialized = True
 
     async def _authenticate(self, method_id: str) -> None:
@@ -2537,7 +2545,12 @@ class AcpExecutor(Executor):
         if self._ext_policy is not None:  # acp-ext: continuity
             from omnigent.inner.acp_negotiation import require_session_continuity
 
-            await asyncio.to_thread(require_session_continuity, sink, self._ext_policy)
+            await asyncio.to_thread(
+                require_session_continuity,
+                sink,
+                self._ext_policy,
+                resume_session_id=self._expected_resume_session_id,
+            )
         native_epoch = secrets.token_urlsafe(24) if sink is not None else None
         if sink is not None and native_epoch is not None:
             await self._call_report_sink(sink.begin_native_epoch, native_epoch)
@@ -2922,16 +2935,29 @@ class AcpExecutor(Executor):
             if proc.stdin is not None:
                 with contextlib.suppress(Exception):
                     proc.stdin.close()
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    _proc.terminate_tree(proc)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
-                except Exception:  # noqa: BLE001
+            if bool(self._ext_policy and self._ext_policy.grants):  # acp-ext: continuity
+                from omnigent.inner.acp_resume import confirm_process_exit
+
+                if (
+                    await confirm_process_exit(
+                        proc, terminate_timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
+                    )
+                    and self._proc is proc
+                ):
+                    self._proc = None
+            else:
+                if proc.returncode is None:
                     with contextlib.suppress(Exception):
-                        _proc.kill_tree(proc)
-            if self._proc is proc:
-                self._proc = None
+                        _proc.terminate_tree(proc)
+                    try:
+                        await asyncio.wait_for(
+                            proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
+                        )
+                    except Exception:  # noqa: BLE001
+                        with contextlib.suppress(Exception):
+                            _proc.kill_tree(proc)
+                if self._proc is proc:
+                    self._proc = None
         pending_futs = list(self._pending.values())
         self._pending.clear()
         for fut in pending_futs:
@@ -3974,10 +4000,19 @@ class AcpExecutor(Executor):
 
         try:
             await self._await_abnormal_exit_tasks()
-            if self._proc is None or self._proc.returncode is not None:
-                await self._start_process()
-            await self._ensure_initialized()
-            session_id = await self._ensure_session()
+            from omnigent.inner.acp_resume import (  # acp-ext: continuity
+                resolve_executor_resume_target,
+                start_and_resume_session,
+            )
+
+            resume_target = await resolve_executor_resume_target(self)
+            if resume_target is not None:
+                session_id = await start_and_resume_session(self, resume_target)
+            else:
+                if self._proc is None or self._proc.returncode is not None:
+                    await self._start_process()
+                await self._ensure_initialized()
+                session_id = await self._ensure_session()
         except AcpExtensionError as exc:  # acp-ext: negotiation
             yield ExecutorError(
                 message=str(exc), code=exc.code, remediation=exc.remediation, retryable=False
@@ -4561,15 +4596,25 @@ class AcpExecutor(Executor):
                 self._os_environment.close()
             self._os_environment = None
         if self._proc:
+            proc = self._proc
             with contextlib.suppress(Exception):
-                self._proc.stdin.close()  # type: ignore[union-attr]
-            try:
-                # Tree-aware: the handle is the sandbox launcher, not the
-                # agent it forked. A bare terminate() orphans the agent.
-                _proc.terminate_tree(self._proc)
-                await asyncio.wait_for(self._proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
-            except Exception:  # noqa: BLE001
-                with contextlib.suppress(Exception):
-                    _proc.kill_tree(self._proc)
-            finally:
+                proc.stdin.close()  # type: ignore[union-attr]
+            if bool(self._ext_policy and self._ext_policy.grants):  # acp-ext: continuity
+                from omnigent.inner.acp_resume import confirm_process_exit
+
+                if not await confirm_process_exit(
+                    proc, terminate_timeout=_ACP_TERMINATION_TIMEOUT_SECONDS
+                ):
+                    raise RuntimeError("ACP subprocess exit could not be confirmed during close")
                 self._proc = None
+            else:
+                try:
+                    # Tree-aware: the handle is the sandbox launcher, not the
+                    # agent it forked. A bare terminate() orphans the agent.
+                    _proc.terminate_tree(proc)
+                    await asyncio.wait_for(proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001
+                    with contextlib.suppress(Exception):
+                        _proc.kill_tree(proc)
+                finally:
+                    self._proc = None

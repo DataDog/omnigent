@@ -145,16 +145,21 @@ def check_ack(
     return negotiation
 
 
-def require_session_continuity(sink: object, policy: SessionExtensionPolicy | None) -> None:
+def require_session_continuity(
+    sink: object,
+    policy: SessionExtensionPolicy | None,
+    *,
+    resume_session_id: str | None = None,
+) -> None:
     """Refuse starting a second native epoch for an opted session once an epoch was bound."""
-    if policy is None or not policy.grants or sink is None:
+    if policy is None or not policy.grants:
         return
-    has_bound_epoch = getattr(sink, "has_bound_epoch", None)
-    if callable(has_bound_epoch) and has_bound_epoch():
+    has_bound_epoch = getattr(sink, "has_bound_epoch", None) if sink is not None else None
+    if resume_session_id or (callable(has_bound_epoch) and has_bound_epoch()):
         raise AcpExtensionError(
             "acp_extension_session_lost",
             "ACP extension session ended and cannot start a fresh native epoch.",
-            remediation="Start a new session.",
+            remediation=None,
         )
 
 

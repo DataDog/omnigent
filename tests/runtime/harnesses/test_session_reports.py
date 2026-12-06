@@ -713,7 +713,7 @@ async def test_non_opted_acp_interrupt_re_enables_standard_subagents_on_followup
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("standard_subagents", [False, True])
-async def test_opted_acp_interrupt_keeps_detached_capabilities_none(
+async def test_opted_acp_interrupt_serves_detached_capabilities_for_resume(
     tmp_path: Path,
     standard_subagents: bool,
 ) -> None:
@@ -765,12 +765,18 @@ async def test_opted_acp_interrupt_keeps_detached_capabilities_none(
 
     assert adapter._executor is None
     assert adapter._opted_epoch_seen is True
-    assert await adapter.session_report_capabilities(_PARENT_SESSION_ID) is None
+    caps = await adapter.session_report_capabilities(_PARENT_SESSION_ID)
+    assert caps is not None
+    assert caps["protocol"] == REPORT_PROTOCOL
+    assert caps["version"] == REPORT_PROTOCOL_VERSION
+    assert caps["native_epoch"] == "native-epoch-1"
+    assert caps["epoch_ordinal"] == 1
+    assert EXTENSION_RELAY_FEATURE in caps["features"]
     await adapter.on_shutdown()
 
 
 @pytest.mark.asyncio
-async def test_opted_acp_in_flight_orphan_resync_keeps_detached_capabilities_none(
+async def test_opted_acp_in_flight_orphan_resync_serves_detached_capabilities_for_resume(
     tmp_path: Path,
 ) -> None:
     from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
@@ -815,12 +821,18 @@ async def test_opted_acp_in_flight_orphan_resync_keeps_detached_capabilities_non
     await asyncio.wait_for(executors[0].started.wait(), timeout=2.0)
 
     # Detach while the first opted standard_subagents=True turn is still in flight
-    # (before run_turn cleanup sets _opted_epoch_seen).
+    # (before run_turn cleanup sets _opted_epoch_seen); opted resume keeps v3 capabilities open.
     await adapter._maybe_resync_on_orphan(force=True)
     assert adapter._executor is None
     assert adapter._standard_subagents_negotiated is True
     assert adapter._opted_epoch_seen is False
-    assert await adapter.session_report_capabilities(_PARENT_SESSION_ID) is None
+    caps = await adapter.session_report_capabilities(_PARENT_SESSION_ID)
+    assert caps is not None
+    assert caps["protocol"] == REPORT_PROTOCOL
+    assert caps["version"] == REPORT_PROTOCOL_VERSION
+    assert caps["native_epoch"] == "native-epoch-1"
+    assert caps["epoch_ordinal"] == 1
+    assert EXTENSION_RELAY_FEATURE in caps["features"]
 
     turn1_ctx.cancelled.set()
     turn1_task.cancel()

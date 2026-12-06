@@ -28,6 +28,7 @@ from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner import acp_midturn_queue as _acp_mtq  # acp-ext: midturn-queue
+from omnigent.inner import acp_resume as _acp_resume
 from omnigent.inner.acp_standard_subagents import (
     ACP_TOOL_CALL_SCOPE_METADATA_KEY,
     ACP_TOOL_OUTPUT_METADATA_KEY,
@@ -321,6 +322,7 @@ class ExecutorAdapter(HarnessApp):
             # capability endpoint will report unsupported, allowing parent-only ACP
             # behavior before the native initialize handshake.
             return
+        _acp_resume.note_adapter_report_source(self, executor)
         journal = SessionReportJournal(
             conversation_id,
             server_identity=self._session_report_server_identity,
@@ -435,30 +437,16 @@ class ExecutorAdapter(HarnessApp):
 
     def live_model_switch_capabilities(self) -> dict[str, object]:
         """Report whether the live executor can switch models without respawning."""
-        executor = self._executor
-        ext_policy = getattr(executor, "_ext_policy", None) if executor is not None else None
-        opted_session = bool(self._opted_epoch_seen or (ext_policy and ext_policy.grants))
-        advertises_model_option = bool(
-            executor is not None
-            and getattr(executor, "_model_switch_supported", False)
-            and (
-                getattr(executor, "_model_config_option_id", None) is not None
-                or bool(getattr(executor, "_session_model_ids", ()))
-            )
-        )
-        payload: dict[str, object] = {
-            "advertises_model_option": advertises_model_option,
-            "opted_session": opted_session,
-        }
-        active_model = getattr(executor, "_active_model", None) if executor is not None else None
-        if isinstance(active_model, str) and active_model:
-            payload["active_model"] = active_model
-        return payload
+        return _acp_resume.live_model_switch_capabilities(self)
 
     async def session_report_capabilities(self, conversation_id: str) -> dict[str, object] | None:
         """Return live executor report support before native subagent opt-in."""
         journal = self._report_journal_for(conversation_id)
         executor = self._executor
+        if _acp_resume.is_abandoned_opted_awaiting_resume(self, journal):
+            return await _acp_resume.abandoned_report_capabilities(
+                self, journal
+            )  # acp-ext: continuity
         if (
             journal is None
             or (
@@ -500,18 +488,15 @@ class ExecutorAdapter(HarnessApp):
             "acknowledged_sequence": acknowledged,
             "source_status": source_status,
         }
-        _, relay_count = self._session_report_poll_state()  # acp-ext: idle-exemption
+        _, relay_count = _acp_resume.session_report_poll_state(
+            self, native_epoch=native_epoch, epoch_ordinal=epoch_ordinal
+        )  # acp-ext: idle-exemption
         if relay_count > 0:
             caps["relay_activity_count"] = relay_count
         return caps
 
     def _session_report_poll_state(self) -> tuple[bool, int]:  # acp-ext: idle-exemption
-        from omnigent.inner.acp_extension_relay import router_relay_activity_count
-
-        executor = self._executor
-        if executor is None:
-            return True, 0
-        return False, router_relay_activity_count(getattr(executor, "_agent_request_router", None))
+        return _acp_resume.session_report_poll_state(self)
 
     async def read_session_reports(
         self,
@@ -565,19 +550,7 @@ class ExecutorAdapter(HarnessApp):
         if request._acp_extensions:
             self._opted_session_requested = True
         # acp-ext: continuity
-        if request._acp_extensions and (
-            self._executor is None or getattr(self._executor, "_session_id", None) is None
-        ):
-            journal = self._session_report_journal
-            if self._opted_epoch_seen or (
-                journal is not None and await asyncio.to_thread(journal.has_bound_epoch)
-            ):
-                raise InnerExecutorError(
-                    "ACP extension session ended and cannot start a fresh native epoch.",
-                    code="acp_extension_session_lost",
-                    remediation="Start a new session.",
-                )
-        executor = self._ensure_executor()
+        executor = await _acp_resume.prepare_adapter_executor(self, request)
         report_features = request._standard_acp_report_features
         action_features = request._standard_acp_action_features
         report_features_proven = (
@@ -1075,6 +1048,7 @@ class ExecutorAdapter(HarnessApp):
             # acp-ext: continuity
             if request._acp_extensions and getattr(executor, "_session_id", None) is not None:
                 self._opted_epoch_seen = True
+                self._opted_session_id = getattr(executor, "_session_id", None)
             # Detach before background cleanup so a continuation cannot reuse this executor.
             if not clean_exit:
                 self._abandon_executor(executor)
@@ -1086,6 +1060,7 @@ class ExecutorAdapter(HarnessApp):
         """
         if self._executor is not executor:
             return
+        _acp_resume.note_adapter_report_source(self, executor)
         status = executor.session_report_status()
         if status is not None:
             self._session_report_source_status = status
