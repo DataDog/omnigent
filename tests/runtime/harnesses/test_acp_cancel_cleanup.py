@@ -1,4 +1,4 @@
-"""ACP response grace through the adapter's interrupt and abandoned-turn reap."""
+"""ACP response grace and single-cancel guarantees through interrupt and reap."""
 
 from __future__ import annotations
 
@@ -39,146 +39,323 @@ class _CancelScenario:
     prompt_id: int
 
 
+@dataclass
+class _AcpStdioHarness:
+    adapter: ExecutorAdapter
+    executor: acp.AcpExecutor
+    process: Any
+    events: list[tuple[str, float]]
+    logs_at_stdin: list[str]
+    init_messages: list[dict[str, Any]]
+    prompt_messages: list[dict[str, Any]]
+    cancel_messages: list[dict[str, Any]]
+    prompt_ready: asyncio.Event
+    session_new_received: asyncio.Event
+    release_session_new: asyncio.Event
+    cancel_drain_entered: asyncio.Event
+    release_cancel_drain: asyncio.Event
+    reset_prompt_ready: Callable[[], None]
+    get_prompt_id: Callable[[], int | None]
+    get_active_prompt_id: Callable[[], int | None]
+    get_cancel_at: Callable[[], float | None]
+    cleanup_timers: Callable[[], None]
+
+
+def _make_turn_ctx(*, opted: bool) -> TurnContext:
+    ctx = TurnContext(
+        response_id=generate_task_id(),
+        session_id="conv_opted_cancel" if opted else None,
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    if opted:
+        ctx._session_action_origin_token = "tok-1"
+        ctx._session_action_origin_generation = "gen-1"
+        ctx._session_action_context_generation = "ctx-1"
+    return ctx
+
+
+def _build_turn_request(text: str, *, opted: bool) -> CreateResponseRequest:
+    if not opted:
+        return CreateResponseRequest(model="agent", input=text)
+    return MessageEvent.model_validate(
+        {
+            "type": "message",
+            "role": "user",
+            "content": text,
+            "model": "agent",
+            "_omnigent_acp_extensions": list(_OPTED_EXTENSIONS),
+            "_omnigent_acp_report_features": list(_OPTED_REPORT_FEATURES),
+        }
+    ).to_create_request()
+
+
+def _make_acp_stdio_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    caplog: pytest.LogCaptureFixture | None = None,
+    opted: bool = False,
+    answer: _AnswerMode = "immediate",
+    exit_on_term: bool = True,
+    hold_session_new: bool = False,
+    pause_cancel_drain: bool = False,
+    fail_first_cancel_before_write: bool = False,
+) -> _AcpStdioHarness:
+    """Create a real ExecutorAdapter + AcpExecutor over one controlled stdio subprocess."""
+    loop = asyncio.get_running_loop()
+    grace = acp.ACP_CANCEL_GRACE_SECONDS
+    events: list[tuple[str, float]] = []
+    logs_at_stdin: list[str] = []
+    init_messages: list[dict[str, Any]] = []
+    prompt_messages: list[dict[str, Any]] = []
+    cancel_messages: list[dict[str, Any]] = []
+    prompt_ready = asyncio.Event()
+    session_new_received = asyncio.Event()
+    release_session_new = asyncio.Event()
+    cancel_drain_entered = asyncio.Event()
+    release_cancel_drain = asyncio.Event()
+    exited = asyncio.Event()
+    stdout = asyncio.StreamReader()
+    process = Mock(spec=asyncio.subprocess.Process, returncode=None, stdout=stdout)
+    process.stderr = asyncio.StreamReader()
+    process.stdin = Mock()
+    process.wait = exited.wait
+
+    prompt_id: int | None = None
+    active_prompt_id: int | None = None
+    cancel_at: float | None = None
+    response_timer: asyncio.TimerHandle | None = None
+    pending_session_new_task: asyncio.Task[None] | None = None
+    pause_next_drain = False
+    failed_once = False
+
+    def record(name: str) -> None:
+        events.append((name, loop.time()))
+
+    def respond(request_id: int, result: dict[str, Any]) -> None:
+        stdout.feed_data(json.dumps({"id": request_id, "result": result}).encode() + b"\n")
+
+    def answer_cancel() -> None:
+        nonlocal active_prompt_id
+        assert prompt_id is not None
+        record("response_written")
+        active_prompt_id = None
+        if answer == "error":
+            stdout.feed_data(
+                json.dumps(
+                    {"id": prompt_id, "error": {"code": -32603, "message": "cancel failed"}}
+                ).encode()
+                + b"\n"
+            )
+        else:
+            respond(prompt_id, {"stopReason": "cancelled"})
+
+    def write(data: bytes) -> None:
+        nonlocal prompt_id, active_prompt_id, cancel_at, response_timer
+        nonlocal pending_session_new_task, pause_next_drain, failed_once
+        message = json.loads(data)
+        method = message["method"]
+        if method == "initialize":
+            init_messages.append(message)
+            agent_caps: dict[str, Any] = (
+                {"_meta": {"com.example/demo": {"version": 1, "features": []}}} if opted else {}
+            )
+            respond(message["id"], {"protocolVersion": 1, "agentCapabilities": agent_caps})
+        elif method == "session/new":
+            session_new_received.set()
+            if hold_session_new:
+                req_id = message["id"]
+
+                async def _delayed_session_new() -> None:
+                    await release_session_new.wait()
+                    respond(req_id, {"sessionId": "stub"})
+
+                pending_session_new_task = asyncio.create_task(_delayed_session_new())
+            else:
+                respond(message["id"], {"sessionId": "stub"})
+        elif method == "session/prompt":
+            prompt_messages.append(message)
+            prompt_id = message["id"]
+            active_prompt_id = prompt_id
+            prompt_ready.set()
+        elif method == "session/cancel":
+            if fail_first_cancel_before_write and not failed_once:
+                failed_once = True
+                raise OSError("temporary write failure")
+            cancel_messages.append(message)
+            record("cancel")
+            if pause_cancel_drain and not cancel_drain_entered.is_set():
+                pause_next_drain = True
+            if cancel_at is None:
+                cancel_at = loop.time()
+            if active_prompt_id is not None:
+                if answer in {"immediate", "error"}:
+                    answer_cancel()
+                elif answer == "delayed":
+                    response_timer = loop.call_later(grace / 2, answer_cancel)
+
+    async def drain() -> None:
+        nonlocal pause_next_drain
+        if pause_next_drain:
+            pause_next_drain = False
+            cancel_drain_entered.set()
+            await release_cancel_drain.wait()
+
+    def close_stdin() -> None:
+        record("stdin_eof")
+        if caplog is not None:
+            logs_at_stdin.append(caplog.text)
+
+    def terminate(target: object) -> None:
+        assert target is process
+        record("terminate")
+        if exit_on_term:
+            process.returncode = -15
+            exited.set()
+
+    def kill(target: object) -> None:
+        assert target is process
+        record("kill")
+        process.returncode = -9
+        exited.set()
+
+    def cleanup_timers() -> None:
+        if response_timer is not None:
+            response_timer.cancel()
+        if pending_session_new_task is not None and not pending_session_new_task.done():
+            pending_session_new_task.cancel()
+
+    process.stdin.write.side_effect = write
+    process.stdin.drain = AsyncMock(side_effect=drain)
+    process.stdin.close.side_effect = close_stdin
+    # The existing ACP primitive always completes prompts; cancellation requires
+    # a caller-controlled response and signal/EOF observations at this boundary.
+    monkeypatch.setattr(
+        acp,
+        "asyncio",
+        SimpleNamespace(
+            **(vars(asyncio) | {"create_subprocess_exec": AsyncMock(return_value=process)})
+        ),
+    )
+    monkeypatch.setattr(acp._proc, "terminate_tree", terminate)
+    monkeypatch.setattr(acp._proc, "kill_tree", kill)
+
+    config = acp.AcpAgentConfig(
+        command="stub-agent",
+        name="stub",
+        omnigent_mcp=False,
+        acp_extensions=_OPTED_EXTENSIONS if opted else (),
+        standard_subagents=not opted,
+    )
+    executor = acp.AcpExecutor(config, cwd=str(tmp_path))
+    if opted:
+        conv_id = "conv_opted_cancel"
+        journal = SessionReportJournal(
+            conv_id,
+            server_identity="srv-1",
+            subscriber_generation="sub-1",
+            root=tmp_path / "reports",
+        )
+        journal.acquire_owner()
+        adapter = ExecutorAdapter(
+            lambda: executor,
+            session_key="stub",
+            harness_label="ACP",
+            session_report_protocol="acp-session-reports/3",
+            session_report_server_identity="srv-1",
+            session_report_subscriber_generation="sub-1",
+            session_report_root=tmp_path / "reports",
+        )
+        adapter._session_report_journal = journal
+        adapter._session_report_conversation_id = conv_id
+    else:
+        adapter = ExecutorAdapter(lambda: executor, session_key="stub")
+
+    return _AcpStdioHarness(
+        adapter=adapter,
+        executor=executor,
+        process=process,
+        events=events,
+        logs_at_stdin=logs_at_stdin,
+        init_messages=init_messages,
+        prompt_messages=prompt_messages,
+        cancel_messages=cancel_messages,
+        prompt_ready=prompt_ready,
+        session_new_received=session_new_received,
+        release_session_new=release_session_new,
+        cancel_drain_entered=cancel_drain_entered,
+        release_cancel_drain=release_cancel_drain,
+        reset_prompt_ready=prompt_ready.clear,
+        get_prompt_id=lambda: prompt_id,
+        get_active_prompt_id=lambda: active_prompt_id,
+        get_cancel_at=lambda: cancel_at,
+        cleanup_timers=cleanup_timers,
+    )
+
+
 @pytest.fixture
 def cancel_scenario(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
 ) -> Callable[[_AnswerMode, bool], Awaitable[_CancelScenario]]:
     """Drive the real adapter and ACP reader with a controlled subprocess boundary."""
 
     async def run(answer: _AnswerMode, exit_on_term: bool) -> _CancelScenario:
         loop = asyncio.get_running_loop()
         grace = acp.ACP_CANCEL_GRACE_SECONDS
-        events: list[tuple[str, float]] = []
-        logs_at_stdin: list[str] = []
-        prompt_ready = asyncio.Event()
-        exited = asyncio.Event()
-        stdout = asyncio.StreamReader()
-        process = Mock(spec=asyncio.subprocess.Process, returncode=None, stdout=stdout)
-        process.stderr = asyncio.StreamReader()
-        process.stdin = Mock()
-        process.stdin.drain = AsyncMock()
-        process.wait = exited.wait
-        prompt_id: int | None = None
-        cancel_at: float | None = None
-        response_timer: asyncio.TimerHandle | None = None
-
-        def record(name: str) -> None:
-            events.append((name, loop.time()))
-
-        def respond(request_id: int, result: dict) -> None:
-            stdout.feed_data(json.dumps({"id": request_id, "result": result}).encode() + b"\n")
-
-        def answer_cancel() -> None:
-            assert prompt_id is not None
-            record("response_written")
-            if answer == "error":
-                stdout.feed_data(
-                    json.dumps(
-                        {"id": prompt_id, "error": {"code": -32603, "message": "cancel failed"}}
-                    ).encode()
-                    + b"\n"
-                )
-            else:
-                respond(prompt_id, {"stopReason": "cancelled"})
-
-        def write(data: bytes) -> None:
-            nonlocal prompt_id, cancel_at, response_timer
-            message = json.loads(data)
-            method = message["method"]
-            if method == "initialize":
-                respond(message["id"], {"protocolVersion": 1, "agentCapabilities": {}})
-            elif method == "session/new":
-                respond(message["id"], {"sessionId": "stub"})
-            elif method == "session/prompt":
-                prompt_id = message["id"]
-                prompt_ready.set()
-            elif method == "session/cancel":
-                record("cancel")
-                if cancel_at is None:
-                    cancel_at = loop.time()
-                    if answer in {"immediate", "error"}:
-                        answer_cancel()
-                    elif answer == "delayed":
-                        response_timer = loop.call_later(grace / 2, answer_cancel)
-
-        def close_stdin() -> None:
-            record("stdin_eof")
-            logs_at_stdin.append(caplog.text)
-
-        def terminate(target: object) -> None:
-            assert target is process
-            record("terminate")
-            if exit_on_term:
-                exited.set()
-
-        def kill(target: object) -> None:
-            assert target is process
-            record("kill")
-            exited.set()
-
-        process.stdin.write.side_effect = write
-        process.stdin.close.side_effect = close_stdin
-        # The existing ACP primitive always completes prompts; cancellation requires
-        # a caller-controlled response and signal/EOF observations at this boundary.
-        monkeypatch.setattr(
-            acp,
-            "asyncio",
-            SimpleNamespace(
-                **(vars(asyncio) | {"create_subprocess_exec": AsyncMock(return_value=process)})
-            ),
+        harness = _make_acp_stdio_harness(
+            monkeypatch,
+            tmp_path,
+            caplog=caplog,
+            answer=answer,
+            exit_on_term=exit_on_term,
         )
-        monkeypatch.setattr(acp._proc, "terminate_tree", terminate)
-        monkeypatch.setattr(acp._proc, "kill_tree", kill)
-        executor = acp.AcpExecutor(
-            acp.AcpAgentConfig(command="stub-agent", name="stub", omnigent_mcp=False)
-        )
-        adapter = ExecutorAdapter(lambda: executor, session_key="stub")
-        ctx = TurnContext(
-            response_id=generate_task_id(), event_queue=asyncio.Queue(), cancelled=asyncio.Event()
-        )
-        adapter._in_flight[ctx.response_id] = ctx
+        ctx = _make_turn_ctx(opted=False)
+        harness.adapter._in_flight[ctx.response_id] = ctx
         task = asyncio.create_task(
-            adapter.run_turn(CreateResponseRequest(model="agent", input="hi"), ctx)
+            harness.adapter.run_turn(_build_turn_request("hi", opted=False), ctx)
         )
 
         with caplog.at_level(logging.DEBUG, logger=acp.__name__):
             try:
-                await asyncio.wait_for(prompt_ready.wait(), timeout=2)
+                await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
                 # The HTTP interrupt path returns while the delayed response is outstanding.
                 reply = await asyncio.wait_for(
-                    adapter._handle_interrupt_event(), timeout=grace / 4
+                    harness.adapter._handle_interrupt_event(), timeout=grace / 4
                 )
                 assert reply.status_code == 204
-                assert not any(name == "terminate" for name, _ in events)
+                assert not any(name == "terminate" for name, _ in harness.events)
                 if answer == "delayed":
-                    assert not any(name == "response_written" for name, _ in events)
+                    assert not any(name == "response_written" for name, _ in harness.events)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
                 await asyncio.wait_for(
-                    adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
+                    harness.adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
                 )
             finally:
-                if response_timer is not None:
-                    response_timer.cancel()
+                harness.cleanup_timers()
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-                await adapter.on_shutdown()
+                await harness.adapter.on_shutdown()
 
+        cancel_at = harness.get_cancel_at()
+        prompt_id = harness.get_prompt_id()
         assert cancel_at is not None
         assert prompt_id is not None
-        names = [name for name, _ in events]
+        names = [name for name, _ in harness.events]
         assert names.count("cancel") == 1
         assert ("kill" in names) == (not exit_on_term)
         assert loop.time() - cancel_at < (
             grace + acp._ACP_TERMINATION_TIMEOUT_SECONDS + _TIMING_SLACK_SECONDS
         )
         assert not any("teardown failed" in record.message for record in caplog.records)
-        assert executor._reader_task is None
-        assert executor._proc is None
-        return _CancelScenario(events, cancel_at, logs_at_stdin[0], prompt_id)
+        assert harness.executor._reader_task is None
+        assert harness.executor._proc is None
+        return _CancelScenario(harness.events, cancel_at, harness.logs_at_stdin[0], prompt_id)
 
     return run
 
@@ -236,140 +413,6 @@ def test_reap_budget_is_executor_owned() -> None:
     assert MockExecutor().close_timeout() == 3.0
 
 
-def _make_turn_ctx(*, opted: bool) -> TurnContext:
-    ctx = TurnContext(
-        response_id=generate_task_id(),
-        session_id="conv_opted_cancel" if opted else None,
-        event_queue=asyncio.Queue(),
-        cancelled=asyncio.Event(),
-    )
-    if opted:
-        ctx._session_action_origin_token = "tok-1"
-        ctx._session_action_origin_generation = "gen-1"
-        ctx._session_action_context_generation = "ctx-1"
-    return ctx
-
-
-def _build_turn_request(text: str, *, opted: bool) -> CreateResponseRequest:
-    if not opted:
-        return CreateResponseRequest(model="agent", input=text)
-    return MessageEvent.model_validate(
-        {
-            "type": "message",
-            "role": "user",
-            "content": text,
-            "model": "agent",
-            "_omnigent_acp_extensions": list(_OPTED_EXTENSIONS),
-            "_omnigent_acp_report_features": list(_OPTED_REPORT_FEATURES),
-        }
-    ).to_create_request()
-
-
-def _make_stub_acp_adapter(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    *,
-    opted: bool,
-) -> tuple[
-    ExecutorAdapter,
-    acp.AcpExecutor,
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    asyncio.Event,
-    Callable[[], None],
-]:
-    """Create a real ExecutorAdapter + AcpExecutor over a controlled stdio subprocess."""
-    prompt_ready = asyncio.Event()
-    exited = asyncio.Event()
-    stdout = asyncio.StreamReader()
-    process = Mock(spec=asyncio.subprocess.Process, returncode=None, stdout=stdout)
-    process.stderr = asyncio.StreamReader()
-    process.stdin = Mock()
-    process.stdin.drain = AsyncMock()
-    process.wait = exited.wait
-
-    init_messages: list[dict[str, Any]] = []
-    cancel_messages: list[dict[str, Any]] = []
-    prompt_id: int | None = None
-
-    def respond(request_id: int, result: dict[str, Any]) -> None:
-        stdout.feed_data(json.dumps({"id": request_id, "result": result}).encode() + b"\n")
-
-    def reset_prompt_ready() -> None:
-        prompt_ready.clear()
-
-    def write(data: bytes) -> None:
-        nonlocal prompt_id
-        message = json.loads(data)
-        method = message["method"]
-        if method == "initialize":
-            init_messages.append(message)
-            agent_caps: dict[str, Any] = (
-                {"_meta": {"com.example/demo": {"version": 1, "features": []}}} if opted else {}
-            )
-            respond(message["id"], {"protocolVersion": 1, "agentCapabilities": agent_caps})
-        elif method == "session/new":
-            respond(message["id"], {"sessionId": "stub"})
-        elif method == "session/prompt":
-            prompt_id = message["id"]
-            prompt_ready.set()
-        elif method == "session/cancel":
-            cancel_messages.append(message)
-            if prompt_id is not None:
-                active_prompt_id = prompt_id
-                prompt_id = None
-                respond(active_prompt_id, {"stopReason": "cancelled"})
-
-    def terminate(target: object) -> None:
-        assert target is process
-        process.returncode = -15
-        exited.set()
-
-    process.stdin.write.side_effect = write
-    monkeypatch.setattr(
-        acp,
-        "asyncio",
-        SimpleNamespace(
-            **(vars(asyncio) | {"create_subprocess_exec": AsyncMock(return_value=process)})
-        ),
-    )
-    monkeypatch.setattr(acp._proc, "terminate_tree", terminate)
-    monkeypatch.setattr(acp._proc, "kill_tree", terminate)
-
-    config = acp.AcpAgentConfig(
-        command="stub-agent",
-        name="stub",
-        omnigent_mcp=False,
-        acp_extensions=_OPTED_EXTENSIONS if opted else (),
-        standard_subagents=not opted,
-    )
-    executor = acp.AcpExecutor(config, cwd=str(tmp_path))
-    if opted:
-        conv_id = "conv_opted_cancel"
-        journal = SessionReportJournal(
-            conv_id,
-            server_identity="srv-1",
-            subscriber_generation="sub-1",
-            root=tmp_path / "reports",
-        )
-        journal.acquire_owner()
-        adapter = ExecutorAdapter(
-            lambda: executor,
-            session_key="stub",
-            harness_label="ACP",
-            session_report_protocol="acp-session-reports/3",
-            session_report_server_identity="srv-1",
-            session_report_subscriber_generation="sub-1",
-            session_report_root=tmp_path / "reports",
-        )
-        adapter._session_report_journal = journal
-        adapter._session_report_conversation_id = conv_id
-    else:
-        adapter = ExecutorAdapter(lambda: executor, session_key="stub")
-
-    return adapter, executor, init_messages, cancel_messages, prompt_ready, reset_prompt_ready
-
-
 @pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
 @pytest.mark.parametrize("unwind", ["clean", "abandoned"])
 async def test_interrupt_sends_single_session_cancel(
@@ -379,19 +422,19 @@ async def test_interrupt_sends_single_session_cancel(
     unwind: Literal["clean", "abandoned"],
 ) -> None:
     """One interrupt sends exactly one session/cancel for both opted and non-opted chats."""
-    adapter, executor, init_messages, cancel_messages, prompt_ready, reset_prompt = (
-        _make_stub_acp_adapter(monkeypatch, tmp_path, opted=opted)
-    )
+    harness = _make_acp_stdio_harness(monkeypatch, tmp_path, opted=opted)
     ctx = _make_turn_ctx(opted=opted)
-    adapter._in_flight[ctx.response_id] = ctx
-    task = asyncio.create_task(adapter.run_turn(_build_turn_request("hi", opted=opted), ctx))
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
     try:
-        await asyncio.wait_for(prompt_ready.wait(), timeout=2)
-        assert len(init_messages) == 1
-        client_meta = init_messages[0]["params"]["clientCapabilities"].get("_meta") or {}
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        assert len(harness.init_messages) == 1
+        client_meta = harness.init_messages[0]["params"]["clientCapabilities"].get("_meta") or {}
         assert ("ai.omnigent/extensionRelay" in client_meta) is opted
 
-        reply = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=2)
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
         assert reply.status_code == 204
         assert ctx.cancelled.is_set()
 
@@ -401,37 +444,208 @@ async def test_interrupt_sends_single_session_cancel(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            await asyncio.wait_for(adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1)
+            await asyncio.wait_for(
+                harness.adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
+            )
 
-        assert len(cancel_messages) == 1
+        assert len(harness.cancel_messages) == 1
 
         # On opted clean unwind, the executor survives; a later interrupt on turn 2
-        # must still send one fresh session/cancel (per-turn deduplication).
+        # must still send one fresh session/cancel (per-prompt deduplication).
         if opted and unwind == "clean":
-            assert adapter._executor is executor
-            adapter._in_flight.pop(ctx.response_id, None)
-            reset_prompt()
+            assert harness.adapter._executor is harness.executor
+            harness.adapter._in_flight.pop(ctx.response_id, None)
+            harness.reset_prompt_ready()
             ctx2 = _make_turn_ctx(opted=True)
-            adapter._in_flight[ctx2.response_id] = ctx2
+            harness.adapter._in_flight[ctx2.response_id] = ctx2
             task2 = asyncio.create_task(
-                adapter.run_turn(_build_turn_request("second turn", opted=True), ctx2)
+                harness.adapter.run_turn(_build_turn_request("second turn", opted=True), ctx2)
             )
             try:
-                await asyncio.wait_for(prompt_ready.wait(), timeout=2)
-                reply2 = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=2)
+                await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+                reply2 = await asyncio.wait_for(
+                    harness.adapter._handle_interrupt_event(), timeout=2
+                )
                 assert reply2.status_code == 204
                 await asyncio.wait_for(task2, timeout=2)
                 assert ctx2.cancelled.is_set()
-                assert len(cancel_messages) == 2
+                assert len(harness.cancel_messages) == 2
             finally:
                 task2.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task2
     finally:
+        harness.cleanup_timers()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        await adapter.on_shutdown()
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_overlapping_stop_and_reap_sends_single_session_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """Overlapping Stop (paused in stdin.drain) + abandoned reap sends exactly one cancel."""
+    harness = _make_acp_stdio_harness(
+        monkeypatch,
+        tmp_path,
+        opted=opted,
+        answer="delayed",
+        pause_cancel_drain=True,
+    )
+    interrupt_calls = 0
+    second_interrupt_entered = asyncio.Event()
+    real_interrupt = harness.executor.interrupt_session
+
+    async def tracked_interrupt(session_key: str) -> bool:
+        nonlocal interrupt_calls
+        interrupt_calls += 1
+        if interrupt_calls >= 2:
+            second_interrupt_entered.set()
+        return await real_interrupt(session_key)
+
+    monkeypatch.setattr(harness.executor, "interrupt_session", tracked_interrupt)
+
+    ctx = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    turn_task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
+    stop_task: asyncio.Task[Any] | None = None
+    try:
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        stop_task = asyncio.create_task(harness.adapter._handle_interrupt_event())
+        await asyncio.wait_for(harness.cancel_drain_entered.wait(), timeout=2)
+
+        # Cancel the turn while Stop is still suspended inside stdin.drain().
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+        await asyncio.wait_for(second_interrupt_entered.wait(), timeout=2)
+
+        harness.release_cancel_drain.set()
+        reply = await asyncio.wait_for(stop_task, timeout=2)
+        assert reply.status_code == 204
+        await asyncio.wait_for(
+            harness.adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
+        )
+        assert len(harness.cancel_messages) == 1
+    finally:
+        harness.release_cancel_drain.set()
+        harness.cleanup_timers()
+        if stop_task is not None and not stop_task.done():
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+        turn_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await turn_task
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+@pytest.mark.parametrize("phase", ["session_new", "after_session"])
+async def test_pre_prompt_stop_does_not_leave_prompt_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+    phase: Literal["session_new", "after_session"],
+) -> None:
+    """Stopping before session/prompt is sent cancels cleanly without starting a prompt."""
+    harness = _make_acp_stdio_harness(
+        monkeypatch,
+        tmp_path,
+        opted=opted,
+        hold_session_new=(phase == "session_new"),
+    )
+    pre_prompt_paused = asyncio.Event()
+    release_pre_prompt = asyncio.Event()
+    if phase == "after_session":
+        real_drain_stale = harness.executor._drain_stale_queue
+
+        async def paused_drain_stale() -> None:
+            await real_drain_stale()
+            if not pre_prompt_paused.is_set():
+                pre_prompt_paused.set()
+                await release_pre_prompt.wait()
+
+        monkeypatch.setattr(harness.executor, "_drain_stale_queue", paused_drain_stale)
+
+    ctx = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
+    try:
+        if phase == "session_new":
+            await asyncio.wait_for(harness.session_new_received.wait(), timeout=2)
+        else:
+            await asyncio.wait_for(pre_prompt_paused.wait(), timeout=2)
+            assert harness.executor._session_id == "stub"
+
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        assert ctx.cancelled.is_set()
+
+        if phase == "session_new":
+            harness.release_session_new.set()
+        else:
+            release_pre_prompt.set()
+
+        await asyncio.wait_for(task, timeout=2)
+        assert harness.prompt_messages == []
+        assert harness.cancel_messages == []
+        assert harness.get_active_prompt_id() is None
+    finally:
+        harness.release_session_new.set()
+        release_pre_prompt.set()
+        harness.cleanup_timers()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_pre_write_cancel_failure_allows_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """If an interrupt fails before writing session/cancel, teardown retries once."""
+    harness = _make_acp_stdio_harness(
+        monkeypatch,
+        tmp_path,
+        opted=opted,
+        fail_first_cancel_before_write=True,
+    )
+    ctx = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
+    try:
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        assert harness.cancel_messages == []
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(
+            harness.adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
+        )
+        assert len(harness.cancel_messages) == 1
+    finally:
+        harness.cleanup_timers()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await harness.adapter.on_shutdown()
 
 
 @pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
@@ -441,21 +655,24 @@ async def test_watchdog_abnormal_exit_still_sends_session_cancel(
     opted: bool,
 ) -> None:
     """Watchdog/abnormal cancellation without prior interrupt still sends session/cancel."""
-    adapter, _executor, _init_messages, cancel_messages, prompt_ready, _reset_prompt = (
-        _make_stub_acp_adapter(monkeypatch, tmp_path, opted=opted)
-    )
+    harness = _make_acp_stdio_harness(monkeypatch, tmp_path, opted=opted)
     ctx = _make_turn_ctx(opted=opted)
-    adapter._in_flight[ctx.response_id] = ctx
-    task = asyncio.create_task(adapter.run_turn(_build_turn_request("hi", opted=opted), ctx))
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
     try:
-        await asyncio.wait_for(prompt_ready.wait(), timeout=2)
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.wait_for(adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1)
-        assert len(cancel_messages) == 1
+        await asyncio.wait_for(
+            harness.adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
+        )
+        assert len(harness.cancel_messages) == 1
     finally:
+        harness.cleanup_timers()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        await adapter.on_shutdown()
+        await harness.adapter.on_shutdown()

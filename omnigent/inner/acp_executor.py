@@ -600,6 +600,12 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id: int | None = None
         self._active_prompt_response_received = False
         self._cancel_grace_deadline: float | None = None
+        self._turn_pre_prompt = False
+        self._pre_prompt_cancelled = False
+        self._prompt_turn_seen = False
+        self._cancel_sent_prompt_id: int | None = None
+        self._cancel_inflight_prompt_id: int | None = None
+        self._cancel_inflight_task: asyncio.Task[bool] | None = None
         self._turn_activity_event: asyncio.Event | None = None
 
         self._session_id: str | None = None
@@ -3527,6 +3533,8 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
+        self._cancel_sent_prompt_id = None
+        self._pre_prompt_cancelled = False
         self._native_epoch = None
         self._native_context_generation = None
         self._next_ingress_sequence = 1
@@ -3968,6 +3976,22 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        self._turn_pre_prompt = True
+        self._pre_prompt_cancelled = False
+        try:
+            async for event in self._run_turn_impl(messages, tools, system_prompt, config):
+                self._turn_pre_prompt = False
+                yield event
+        finally:
+            self._turn_pre_prompt = False
+
+    async def _run_turn_impl(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncIterator[ExecutorEvent]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -4135,6 +4159,13 @@ class AcpExecutor(Executor):
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()
 
+        if self._pre_prompt_cancelled:
+            self._turn_pre_prompt = False
+            yield TurnCancelled(reason="user_cancelled")
+            return
+
+        self._turn_pre_prompt = False
+        self._prompt_turn_seen = True
         self._rpc_id += 1
         req_id = self._rpc_id
         loop = asyncio.get_event_loop()
@@ -4143,6 +4174,7 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id = req_id
         self._active_prompt_response_received = False
         self._cancel_grace_deadline = None
+        self._cancel_sent_prompt_id = None
 
         activity_event: asyncio.Event | None = None
         getter: asyncio.Future[_AcpJsonObject] | None = None
@@ -4521,13 +4553,8 @@ class AcpExecutor(Executor):
             else:
                 await _handle_abnormal_exit()
 
-    async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
-        """Abort the running turn via the ACP ``session/cancel`` notification.
-
-        The agent responds by ending the in-flight ``session/prompt`` with a
-        ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
-        Best-effort: a no-op (returns ``False``) if there's no live session.
-        """
+    async def _send_session_cancel(self, *, prompt_id: int | None) -> bool:
+        """Write one ``session/cancel`` notification and record its grace deadline."""
         if (
             self._proc is None
             or self._proc.returncode is not None
@@ -4535,24 +4562,104 @@ class AcpExecutor(Executor):
             or self._unsolicited_cancelled
         ):
             return False
-        try:
-            await _acp_relay.cancel_router_elicitations(self._agent_request_router)
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": _CLIENT_NOTIFICATION_SESSION_CANCEL,
-                    "params": {"sessionId": self._session_id},
-                }
-            )
+        if prompt_id is not None and (
+            self._active_prompt_request_id != prompt_id
+            or self._active_prompt_response_received
+            or self._cancel_sent_prompt_id == prompt_id
+        ):
+            return self._cancel_sent_prompt_id == prompt_id
+
+        def _mark_cancel_written() -> None:
+            if prompt_id is not None:
+                self._cancel_sent_prompt_id = prompt_id
             # Duplicate interrupts share the original deadline, even during reap.
             if self._cancel_grace_deadline is None:
                 self._cancel_grace_deadline = (
                     asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
                 )
+
+        try:
+            await _acp_relay.cancel_router_elicitations(self._agent_request_router)
+            if (
+                self._proc is None
+                or self._proc.returncode is not None
+                or self._session_id is None
+                or self._unsolicited_cancelled
+            ):
+                return False
+            if prompt_id is not None and (
+                self._active_prompt_request_id != prompt_id
+                or self._active_prompt_response_received
+                or self._cancel_sent_prompt_id == prompt_id
+            ):
+                return self._cancel_sent_prompt_id == prompt_id
+            await self._send_with_write_callback(
+                {
+                    "jsonrpc": "2.0",
+                    "method": _CLIENT_NOTIFICATION_SESSION_CANCEL,
+                    "params": {"sessionId": self._session_id},
+                },
+                on_written=_mark_cancel_written,
+            )
             return True
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
             return False
+
+    async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
+        """Abort the running turn via at most one ACP ``session/cancel`` per prompt.
+
+        Overlapping callers share the single in-flight cancel for the active prompt
+        so Stop + turn teardown never emit duplicate ``session/cancel`` notifications.
+        A pre-prompt Stop cancels before ``session/prompt`` is sent.
+        """
+        if self._turn_pre_prompt:
+            self._pre_prompt_cancelled = True
+            try:
+                await _acp_relay.cancel_router_elicitations(self._agent_request_router)
+            except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
+                logger.debug(
+                    "acp[%s] pre-prompt elicitation cancel failed: %s",
+                    self._config.name,
+                    exc,
+                )
+            return True
+        if (
+            self._proc is None
+            or self._proc.returncode is not None
+            or self._session_id is None
+            or self._unsolicited_cancelled
+        ):
+            return False
+        prompt_id = self._active_prompt_request_id
+        if prompt_id is None:
+            if self._prompt_turn_seen or self._pre_prompt_cancelled:
+                return False
+            return await self._send_session_cancel(prompt_id=None)
+        if self._active_prompt_response_received:
+            return False
+        inflight = self._cancel_inflight_task
+        if (
+            inflight is not None
+            and not inflight.done()
+            and self._cancel_inflight_prompt_id == prompt_id
+        ):
+            return await asyncio.shield(inflight)
+        if self._cancel_sent_prompt_id == prompt_id:
+            return True
+        task = asyncio.create_task(self._send_session_cancel(prompt_id=prompt_id))
+        self._cancel_inflight_prompt_id = prompt_id
+        self._cancel_inflight_task = task
+
+        def _clear_inflight(done: asyncio.Task[bool]) -> None:
+            if self._cancel_inflight_task is done:
+                self._cancel_inflight_task = None
+                self._cancel_inflight_prompt_id = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_clear_inflight)
+        return await asyncio.shield(task)
 
     def supports_live_message_queue(self) -> bool:  # acp-ext: midturn-queue
         return _acp_mtq.is_supported(self)
@@ -4586,6 +4693,12 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
+        if self._cancel_inflight_task is not None and not self._cancel_inflight_task.done():
+            self._cancel_inflight_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._cancel_inflight_task
+        self._cancel_inflight_task = None
+        self._cancel_inflight_prompt_id = None
         await self._await_abnormal_exit_tasks()
         _acp_relay.abandon_router_elicitations(self._agent_request_router)
         self._cancel_detached_request_tasks()
