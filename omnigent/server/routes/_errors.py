@@ -63,3 +63,16 @@ STALE_CURSOR_RESPONSE: dict[int | str, dict[str, Any]] = {
 Shared by every route that resolves a caller-supplied cursor, so the
 contract clients code against is described once.
 """
+
+WRONG_REPLICA_RESPONSE: dict[int | str, dict[str, Any]] = {
+    503: {
+        "model": ErrorResponse,
+        "description": (
+            "The session's bound runner or host tunnel is live on another "
+            "replica or re-registering. The `error.code` is `wrong_replica`. "
+            "Transient and retryable; key-aware clients may re-address without "
+            "the routing key."
+        ),
+    }
+}
+"""Documented ``wrong_replica`` 503 for host/runner-routed endpoints."""

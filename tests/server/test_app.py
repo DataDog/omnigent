@@ -1175,7 +1175,7 @@ async def test_health_unbound_imported_session_reads_offline(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("host_sharded", "status", "code"),
-    [(True, 400, "wrong_replica"), (None, 409, "conflict")],
+    [(True, 503, "wrong_replica"), (None, 409, "conflict")],
 )
 async def test_host_route_for_live_host_on_another_replica(
     db_uri: str,
@@ -1188,7 +1188,7 @@ async def test_host_route_for_live_host_on_another_replica(
     A live host absent from this replica is re-addressable only when sharded.
 
     The web client retries a host-keyed request without its routing key only
-    on 400 ``wrong_replica``. A 409 on a sharded deployment leaves the new-chat
+    on 503 ``wrong_replica`` (or legacy 400). A 409 on a sharded deployment leaves the new-chat
     model picker loading for a host that is online on another replica.
     ``None`` omits ``host_sharded`` to cover the constructor default.
     """
@@ -2425,6 +2425,47 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
     assert "Internal error" not in unavailable.getMessage()
     assert internal.levelno == logging.ERROR
     assert internal.exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_wrong_replica_returns_503_and_logs_warning_without_traceback(
+    app: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``WRONG_REPLICA`` returns HTTP 503 with error.code and logs WARN (not ERROR)."""
+    import json
+
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    handler = app.exception_handlers[OmnigentError]
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/stream",
+            "raw_path": b"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/stream",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
+        response = await handler(
+            request,
+            OmnigentError("runner is on another replica", code=ErrorCode.WRONG_REPLICA),
+        )
+
+    assert response.status_code == 503
+    assert json.loads(response.body)["error"]["code"] == ErrorCode.WRONG_REPLICA
+    records = [r for r in caplog.records if r.name == "omnigent.server.app"]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is None
+    attrs = getattr(records[0], "attributes", {})
+    assert attrs.get("phase") == "routing"
+    assert attrs.get("http_status") == "503"
+    assert attrs.get("code") == ErrorCode.WRONG_REPLICA
+    assert "Internal error" not in records[0].getMessage()
 
 
 @pytest.mark.asyncio

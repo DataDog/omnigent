@@ -1005,7 +1005,7 @@ async def test_claude_sdk_clear_tells_an_offline_runner_from_one_on_another_repl
     )
 
     if host_live:
-        assert resp.status_code == 400, resp.text
+        assert resp.status_code == 503, resp.text
         assert "wrong_replica" in resp.text
         assert len((await client.get("/v1/sessions")).json()["data"]) == before
         assert clear_requests(live_runner) == []
@@ -1093,7 +1093,7 @@ async def test_claude_sdk_clear_survives_the_runner_leaving_before_it_is_bound(
     )
 
     if left == "to_another_replica":
-        assert resp.status_code == 400, resp.text
+        assert resp.status_code == 503, resp.text
         assert "wrong_replica" in resp.text
     elif host:
         assert resp.status_code == 202, resp.text

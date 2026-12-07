@@ -1208,7 +1208,7 @@ async def test_import_local_live_host_off_replica_is_wrong_replica(
     """A live host absent from this replica is WRONG_REPLICA, not "not connected".
 
     Regression: the route used to flatten every registry miss into a 409
-    CONFLICT, so a host live on another replica never got the 400 wrong_replica
+    CONFLICT, so a host live on another replica never got the 503 wrong_replica
     signal the client re-addresses on — the import failed permanently.
 
     Only a sharded (multi-replica) deployment has an "other replica" to
@@ -1225,7 +1225,7 @@ async def test_import_local_live_host_off_replica_is_wrong_replica(
             "/v1/imports/local",
             json={"host_id": host_id, "source": "all", "limit": 5},
         )
-    assert res.status_code == 400
+    assert res.status_code == 503
     assert res.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
 
 

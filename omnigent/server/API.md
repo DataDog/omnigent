@@ -1451,6 +1451,10 @@ data: {"type":"session.status","data":{"status":"idle"}}
 data: [DONE]
 
 404 Not Found — no session with that id
+503 Service Unavailable — `{"error": {"code": "wrong_replica", ...}}` when the
+    session's bound runner tunnel is live on another replica or re-registering.
+    Transient and retryable; other host/runner-routed endpoints return the same
+    503 `wrong_replica` response on a replica routing miss.
 ```
 
 **Live tail only.** No `starting_after` parameter, no replay of past
