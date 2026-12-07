@@ -3558,9 +3558,6 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
         self._cancel_sent_prompt_id = None
-        if self._pre_prompt_cancel is not None:
-            self._pre_prompt_cancel.set()
-            self._pre_prompt_cancel = None
         self._native_epoch = None
         self._native_context_generation = None
         self._next_ingress_sequence = 1
@@ -4036,7 +4033,6 @@ class AcpExecutor(Executor):
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
         pre_prompt_cancel = asyncio.Event()
         self._turn_seen = True
-        self._pre_prompt_cancel = pre_prompt_cancel
 
         def _clear_pre_prompt() -> None:
             if self._pre_prompt_cancel is pre_prompt_cancel:
@@ -4044,6 +4040,7 @@ class AcpExecutor(Executor):
 
         from omnigent.inner.acp_negotiation import AcpExtensionError  # acp-ext: negotiation
 
+        self._pre_prompt_cancel = pre_prompt_cancel
         try:
             await self._await_abnormal_exit_tasks()
             from omnigent.inner.acp_resume import (  # acp-ext: continuity
@@ -4069,19 +4066,26 @@ class AcpExecutor(Executor):
             _clear_pre_prompt()
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
-        except BaseException:
+        finally:
             _clear_pre_prompt()
-            raise
+
+        if pre_prompt_cancel.is_set():
+            yield TurnCancelled(reason="user_cancelled")
+            return
 
         # Apply a ``/model`` pick to the live session before prompting, so the
         # switch takes effect on this turn with the transcript intact. Drain first:
         # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
+        self._pre_prompt_cancel = pre_prompt_cancel
         try:
             await self._drain_stale_queue()
-        except BaseException:
+        finally:
             _clear_pre_prompt()
-            raise
+        if pre_prompt_cancel.is_set():
+            yield TurnCancelled(reason="user_cancelled")
+            return
+        self._pre_prompt_cancel = pre_prompt_cancel
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -4109,9 +4113,12 @@ class AcpExecutor(Executor):
                 return
             self._model_switch_supported = False
             logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
-        except BaseException:
+        finally:
             _clear_pre_prompt()
-            raise
+
+        if pre_prompt_cancel.is_set():
+            yield TurnCancelled(reason="user_cancelled")
+            return
 
         # A fresh ACP session holds no prior context. Captured before the latch
         # flips so we know whether to replay history into this turn.
@@ -4130,7 +4137,6 @@ class AcpExecutor(Executor):
                     history_prefix_fn=self._history_prefix,
                 )
             except _acp_prompt.AcpPromptBlockError as exc:
-                _clear_pre_prompt()
                 yield ExecutorError(
                     message=str(exc),
                     code=exc.code,
@@ -4185,14 +4191,13 @@ class AcpExecutor(Executor):
             prompt_blocks.extend(image_blocks)
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
+        self._pre_prompt_cancel = pre_prompt_cancel
         try:
             await self._drain_stale_queue()
-        except BaseException:
+        finally:
             _clear_pre_prompt()
-            raise
 
         if pre_prompt_cancel.is_set():
-            _clear_pre_prompt()
             yield TurnCancelled(reason="user_cancelled")
             return
 
@@ -4365,6 +4370,7 @@ class AcpExecutor(Executor):
                 ),
             )
 
+        self._pre_prompt_cancel = pre_prompt_cancel
         try:
             prompt_meta: dict[str, Any] = {_META_INPUT_ITEM_ID: input_item_id}
             if self._ext_policy is not None and self._ext_policy.grants:  # acp-ext: prompt-meta
@@ -4775,6 +4781,9 @@ class AcpExecutor(Executor):
                     task.cancel()
             self._detached_request_tasks.clear()
         self._reset_session_state()
+        if self._pre_prompt_cancel is not None:
+            self._pre_prompt_cancel.set()
+            self._pre_prompt_cancel = None
         # Tear down the Omnigent MCP relay HTTP server + its bridge dir first.
         with contextlib.suppress(Exception):
             self._mcp.close()

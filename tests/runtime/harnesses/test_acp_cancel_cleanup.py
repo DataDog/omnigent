@@ -6,12 +6,12 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -19,6 +19,7 @@ from omnigent.acp_extensions import EXTENSION_RELAY_FEATURE
 from omnigent.db.utils import generate_task_id
 from omnigent.inner import acp_executor as acp
 from omnigent.inner.acp_standard_subagents import REPORT_FEATURES
+from omnigent.inner.executor import TextChunk, TurnCancelled, TurnComplete
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import MessageEvent, TurnContext
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
@@ -1160,3 +1161,141 @@ async def test_pre_entry_stop_with_followup_running_sends_no_stray_cancel(
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending_task
         await harness.adapter.on_shutdown()
+
+
+async def test_old_transport_drain_timeout_does_not_cancel_waiting_followup_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Retiring a timed-out transport must not cancel a waiting follow-up turn."""
+    from tests.acp_fakes.scripted_agent import make_scripted_acp_agent
+
+    monkeypatch.setattr(acp, "_ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS", 0.25)
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="drain_timeout_followup",
+        prompt_steps=[
+            {"op": "chunk", "text": "old-turn"},
+            {"op": "request", "id": 995, "method": "custom/stuck_old_proc", "params": {}},
+            {"op": "wait_replies", "ids": [995]},
+            {"op": "done", "stop_reason": "cancelled"},
+        ],
+    )
+    ex = agent.executor
+    seen_old_request = asyncio.Event()
+    orig_put = ex._queue.put
+
+    async def track_put(item: dict[str, Any]) -> None:
+        await orig_put(item)
+        if item.get("id") == 995:
+            seen_old_request.set()
+
+    monkeypatch.setattr(ex._queue, "put", track_put)
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def hold_write_lock() -> None:
+        async with ex._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    gen1 = ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")
+    assert isinstance(gen1, AsyncGenerator)
+    holder: asyncio.Task[None] | None = None
+    followup_task: asyncio.Task[list[Any]] | None = None
+    try:
+        first = await asyncio.wait_for(gen1.__anext__(), timeout=2.0)
+        assert isinstance(first, TextChunk)
+        assert first.text == "old-turn"
+        await asyncio.wait_for(seen_old_request.wait(), timeout=2.0)
+
+        holder = asyncio.create_task(hold_write_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=2.0)
+
+        aclose_task = asyncio.create_task(gen1.aclose())
+        while not ex._abnormal_exit_tasks:
+            await asyncio.sleep(0)
+        aclose_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await aclose_task
+
+        # Rewrite the scripted agent spec for the replacement subprocess before
+        # the follow-up turn starts waiting on the old drain.
+        script_path = tmp_path / "scripted_spec_drain_timeout_followup.json"
+        script_path.write_text(
+            json.dumps(
+                {
+                    "session_id": "scripted-session-2",
+                    "prompt_steps": [
+                        {"op": "chunk", "text": "fresh-followup"},
+                        {"op": "done", "stop_reason": "end_turn"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        async def _collect_followup() -> list[Any]:
+            return [
+                ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")
+            ]
+
+        followup_task = asyncio.create_task(_collect_followup())
+        while ex._pre_prompt_cancel is None:
+            await asyncio.sleep(0)
+
+        # Let the old drain time out and retire the stuck transport, then release the lock.
+        await asyncio.wait_for(ex._await_abnormal_exit_tasks(), timeout=2.0)
+        release_lock.set()
+        await asyncio.wait_for(holder, timeout=2.0)
+
+        followup_events = await asyncio.wait_for(followup_task, timeout=5.0)
+        assert not any(isinstance(ev, TurnCancelled) for ev in followup_events), followup_events
+        assert any(
+            isinstance(ev, TextChunk) and ev.text == "fresh-followup" for ev in followup_events
+        ), followup_events
+        assert any(isinstance(ev, TurnComplete) for ev in followup_events), followup_events
+    finally:
+        release_lock.set()
+        for pending_task in (holder, followup_task):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
+        await ex.close()
+
+
+async def test_pre_prompt_setup_exception_does_not_leak_cancel_event(
+    tmp_path: Path,
+) -> None:
+    """An exception during pre-prompt setup must not leave a stale _pre_prompt_cancel."""
+    from tests.acp_fakes.scripted_agent import make_scripted_acp_agent
+
+    agent = make_scripted_acp_agent(
+        tmp_path,
+        name="pre_prompt_setup_error",
+        prompt_steps=[
+            {"op": "chunk", "text": "unused"},
+            {"op": "done", "stop_reason": "end_turn"},
+        ],
+    )
+    ex = agent.executor
+    turn = ex.run_turn(
+        [
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"},
+            {"role": "user", "content": "latest question"},
+        ],
+        [],
+        "",
+    )
+    assert isinstance(turn, AsyncGenerator)
+    try:
+        with patch.object(ex, "_history_prefix", side_effect=RuntimeError("prompt build failed")):
+            with pytest.raises(RuntimeError, match="prompt build failed"):
+                await asyncio.wait_for(anext(turn), timeout=5.0)
+        await turn.aclose()
+        assert ex._pre_prompt_cancel is None
+        assert await ex.interrupt_session("session-key") is False
+    finally:
+        await ex.close()
