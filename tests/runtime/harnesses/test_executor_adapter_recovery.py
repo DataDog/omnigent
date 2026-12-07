@@ -299,6 +299,7 @@ async def test_clean_exit_schedules_no_interrupt(caplog: pytest.LogCaptureFixtur
             "reported_undelivered",
             False,
         ),
+        (TurnCancelled(), "cancelled", True),
         (TurnComplete(response="private response"), "cancelled", True),
     ],
 )
