@@ -764,6 +764,22 @@ def _actions_match(frame_action: Any, expected_action: str | None) -> bool:
     return frame_action is None or frame_action == expected_action
 
 
+def _settle_active_attempts(key: tuple[str, str]) -> None:
+    attempts = _acp_forwarding_attempts.get(key)
+    if not attempts:
+        return
+    remaining = []
+    for attempt in attempts:
+        if not attempt.superseded:
+            attempt.settled = True
+        else:
+            remaining.append(attempt)
+    if remaining:
+        _acp_forwarding_attempts[key] = remaining
+    else:
+        _acp_forwarding_attempts.pop(key, None)
+
+
 def _consume_matching_fallback_twin(key: tuple[str, str], action: Any, reason: Any) -> bool:
     if reason is not None:
         return False
@@ -953,17 +969,7 @@ def should_suppress_relayed_acp_elicitation_resolved(
                 _acp_deferred_resolutions.pop(key, None)
             for attempt in matching_attempts:
                 attempt.relayed = True
-            if attempts:
-                remaining = []
-                for attempt in attempts:
-                    if not attempt.superseded:
-                        attempt.settled = True
-                    else:
-                        remaining.append(attempt)
-                if remaining:
-                    _acp_forwarding_attempts[key] = remaining
-                else:
-                    _acp_forwarding_attempts.pop(key, None)
+            _settle_active_attempts(key)
             if reason is None and isinstance(action, str):
                 _clear_fallback_twins(key, action=action)
             return False
@@ -971,17 +977,7 @@ def should_suppress_relayed_acp_elicitation_resolved(
             return True
         # Relayed resolution will publish and settle the current prompt; mark every
         # overlapping non-superseded in-flight attempt settled regardless of action.
-        if attempts:
-            remaining = []
-            for attempt in attempts:
-                if not attempt.superseded:
-                    attempt.settled = True
-                else:
-                    remaining.append(attempt)
-            if remaining:
-                _acp_forwarding_attempts[key] = remaining
-            else:
-                _acp_forwarding_attempts.pop(key, None)
+        _settle_active_attempts(key)
         return False
 
 
@@ -1018,6 +1014,7 @@ async def on_relay_stream_disconnected(
         # during mirror #1 cannot strand subsequent deferred items on the dead token.
         with _acp_handoff_lock:
             _record_fallback_twin((session_id, eid), action)
+            _settle_active_attempts((session_id, eid))
         to_mirror.append((eid, action))
     if conversation_store is not None and to_mirror:
 

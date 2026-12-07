@@ -2848,6 +2848,56 @@ async def test_acp_concurrent_winner_settled_skips_loser_bare_204_and_502_fallba
             # Winner is already gone; loser returns bare-204 or 502 and must skip fallback.
             loser_release.set()
             assert await asyncio.wait_for(loser_task, timeout=5.0) is True
+
+            # Disconnect-fallback winner ordering: winner defers, relay disconnects and
+            # publishes fallback, then concurrent loser returns bare-204 or 502 -> skip.
+            token_dc = _acp_set.next_relay_stream_token()
+            _acp_set.mark_relay_stream_connected(session_id, token_dc)
+            dc_eid = f"elicit_acp_dc_settled_{loser_outcome}"
+            _acp_set.on_acp_elicitation_request(session_id, dc_eid)
+            dc_loser_entered = asyncio.Event()
+            dc_loser_release = asyncio.Event()
+
+            async def _dc_loser_fwd(
+                ev_in: asyncio.Event = dc_loser_entered,
+                ev_out: asyncio.Event = dc_loser_release,
+                out: _acp_set.AcpForwardOutcome = loser_outcome,
+            ) -> _acp_set.AcpForwardOutcome:
+                ev_in.set()
+                await ev_out.wait()
+                return out
+
+            dc_loser_task = asyncio.create_task(
+                _acp_set.forward_acp_elicitation_resolve(
+                    session_id,
+                    dc_eid,
+                    action="decline",
+                    forward=_dc_loser_fwd,
+                    get_relay_handle=lambda: _FakeRelay(),
+                )
+            )
+            await asyncio.wait_for(dc_loser_entered.wait(), timeout=5.0)
+            assert (
+                await _acp_set.forward_acp_elicitation_resolve(
+                    session_id,
+                    dc_eid,
+                    action="accept",
+                    forward=lambda: asyncio.sleep(0, result="relayed"),
+                    get_relay_handle=lambda: _FakeRelay(),
+                )
+                is True
+            )
+            dc_published: list[tuple[str, str | None]] = []
+            await _acp_set.on_relay_stream_disconnected(
+                session_id,
+                token_dc,
+                lambda _sid, eid_out, action=None, out=dc_published: out.append((eid_out, action)),
+                lambda *_a: None,
+                None,
+            )
+            assert dc_published == [(dc_eid, "accept")]
+            dc_loser_release.set()
+            assert await asyncio.wait_for(dc_loser_task, timeout=5.0) is True
     finally:
         hold.set()
         await asyncio.gather(relay_task, return_exceptions=True)
