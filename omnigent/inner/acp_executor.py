@@ -603,9 +603,8 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id: int | None = None
         self._active_prompt_response_received = False
         self._cancel_grace_deadline: float | None = None
-        self._turn_pre_prompt = False
-        self._pre_prompt_cancelled = False
-        self._prompt_turn_seen = False
+        self._pre_prompt_cancel: asyncio.Event | None = None
+        self._turn_seen = False
         self._cancel_sent_prompt_id: int | None = None
         self._cancel_inflight_prompt_id: int | None = None
         self._cancel_inflight_task: asyncio.Task[bool] | None = None
@@ -3559,7 +3558,9 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id = None
         self._active_prompt_response_received = False
         self._cancel_sent_prompt_id = None
-        self._pre_prompt_cancelled = False
+        if self._pre_prompt_cancel is not None:
+            self._pre_prompt_cancel.set()
+            self._pre_prompt_cancel = None
         self._native_epoch = None
         self._native_context_generation = None
         self._next_ingress_sequence = 1
@@ -4001,14 +4002,23 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        self._turn_pre_prompt = True
-        self._pre_prompt_cancelled = False
+        pre_prompt_cancel = asyncio.Event()
+        self._turn_seen = True
+        self._pre_prompt_cancel = pre_prompt_cancel
         try:
-            async for event in self._run_turn_impl(messages, tools, system_prompt, config):
-                self._turn_pre_prompt = False
+            async for event in self._run_turn_impl(
+                messages,
+                tools,
+                system_prompt,
+                config,
+                pre_prompt_cancel=pre_prompt_cancel,
+            ):
+                if self._pre_prompt_cancel is pre_prompt_cancel:
+                    self._pre_prompt_cancel = None
                 yield event
         finally:
-            self._turn_pre_prompt = False
+            if self._pre_prompt_cancel is pre_prompt_cancel:
+                self._pre_prompt_cancel = None
 
     async def _run_turn_impl(
         self,
@@ -4016,6 +4026,8 @@ class AcpExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
+        *,
+        pre_prompt_cancel: asyncio.Event,
     ) -> AsyncIterator[ExecutorEvent]:
         """Run one turn of the agent loop via ACP.
 
@@ -4180,8 +4192,9 @@ class AcpExecutor(Executor):
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()
 
-        if self._pre_prompt_cancelled:
-            self._turn_pre_prompt = False
+        if pre_prompt_cancel.is_set():
+            if self._pre_prompt_cancel is pre_prompt_cancel:
+                self._pre_prompt_cancel = None
             yield TurnCancelled(reason="user_cancelled")
             return
 
@@ -4363,11 +4376,11 @@ class AcpExecutor(Executor):
             prompt_meta = _acp_mtq.meta(self, input_item_id, prompt_meta)  # acp-ext: midturn-queue
 
             def _allow_prompt_write() -> bool:
-                return not self._pre_prompt_cancelled
+                return not pre_prompt_cancel.is_set()
 
             def _mark_prompt_written() -> None:
-                self._turn_pre_prompt = False
-                self._prompt_turn_seen = True
+                if self._pre_prompt_cancel is pre_prompt_cancel:
+                    self._pre_prompt_cancel = None
                 self._active_prompt_request_id = req_id
                 self._active_prompt_response_received = False
                 self._cancel_grace_deadline = None
@@ -4390,7 +4403,8 @@ class AcpExecutor(Executor):
                 on_written=_mark_prompt_written,
             )
             if not sent_prompt:
-                self._turn_pre_prompt = False
+                if self._pre_prompt_cancel is pre_prompt_cancel:
+                    self._pre_prompt_cancel = None
                 self._pending.pop(req_id, None)
                 turn_finished_cleanly = True
                 yield TurnCancelled(reason="user_cancelled")
@@ -4650,8 +4664,9 @@ class AcpExecutor(Executor):
         so Stop + turn teardown never emit duplicate ``session/cancel`` notifications.
         A pre-prompt Stop cancels before ``session/prompt`` is sent.
         """
-        if self._turn_pre_prompt:
-            self._pre_prompt_cancelled = True
+        pre_prompt_cancel = self._pre_prompt_cancel
+        if pre_prompt_cancel is not None:
+            pre_prompt_cancel.set()
             try:
                 await _acp_relay.cancel_router_elicitations(self._agent_request_router)
             except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
@@ -4670,7 +4685,7 @@ class AcpExecutor(Executor):
             return False
         prompt_id = self._active_prompt_request_id
         if prompt_id is None:
-            if self._prompt_turn_seen or self._pre_prompt_cancelled:
+            if self._turn_seen:
                 return False
             return await self._send_session_cancel(prompt_id=None)
         while True:

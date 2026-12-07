@@ -971,3 +971,105 @@ async def test_pre_prompt_abort_preserves_system_prompt_on_next_turn(
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending_task
         await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_followup_while_stopped_prompt_waits_on_write_lock_sends_only_followup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """Follow-up admitted while a stopped prompt waits on _write_lock sends only the follow-up."""
+    harness = _make_acp_stdio_harness(monkeypatch, tmp_path, opted=opted)
+    ctx1 = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx1.response_id] = ctx1
+    task1 = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("warmup", opted=opted), ctx1)
+    )
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+    stopped_prompt_queued = asyncio.Event()
+    followup_prompt_queued = asyncio.Event()
+    lock_holder: asyncio.Task[None] | None = None
+    task2: asyncio.Task[None] | None = None
+    task3: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        await _complete_and_await_turn(harness, task1)
+        harness.adapter._in_flight.pop(ctx1.response_id, None)
+        assert len(harness.prompt_messages) == 1
+        assert harness.executor._session_id == "stub"
+
+        async def _hold_write_lock() -> None:
+            async with harness.executor._write_lock:
+                lock_acquired.set()
+                await release_lock.wait()
+
+        real_send = harness.executor._send
+
+        async def tracked_send(msg: dict[str, Any]) -> None:
+            if msg.get("method") == "session/prompt":
+                prompt_text = "\n".join(
+                    block.get("text", "")
+                    for block in msg["params"]["prompt"]
+                    if isinstance(block, dict)
+                )
+                if "stopped prompt" in prompt_text:
+                    stopped_prompt_queued.set()
+                elif "followup prompt" in prompt_text:
+                    followup_prompt_queued.set()
+            await real_send(msg)
+
+        monkeypatch.setattr(harness.executor, "_send", tracked_send)
+        lock_holder = asyncio.create_task(_hold_write_lock())
+        await asyncio.wait_for(lock_acquired.wait(), timeout=2)
+
+        harness.reset_prompt_ready()
+        ctx2 = _make_turn_ctx(opted=opted)
+        harness.adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(
+            harness.adapter.run_turn(_build_turn_request("stopped prompt", opted=opted), ctx2)
+        )
+        await asyncio.wait_for(stopped_prompt_queued.wait(), timeout=2)
+        await asyncio.sleep(0)
+
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        assert ctx2.cancelled.is_set()
+        harness.adapter._in_flight.pop(ctx2.response_id, None)
+
+        ctx3 = _make_turn_ctx(opted=opted)
+        harness.adapter._in_flight[ctx3.response_id] = ctx3
+        task3 = asyncio.create_task(
+            harness.adapter.run_turn(_build_turn_request("followup prompt", opted=opted), ctx3)
+        )
+        await asyncio.wait_for(followup_prompt_queued.wait(), timeout=2)
+        await asyncio.sleep(0)
+
+        release_lock.set()
+        await asyncio.wait_for(lock_holder, timeout=2)
+        await asyncio.wait_for(task2, timeout=2)
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        await _complete_and_await_turn(harness, task3)
+
+        post_warmup_texts = [
+            "\n".join(
+                block.get("text", "")
+                for block in msg["params"]["prompt"]
+                if isinstance(block, dict)
+            )
+            for msg in harness.prompt_messages[1:]
+        ]
+        assert len(post_warmup_texts) == 1
+        assert "followup prompt" in post_warmup_texts[0]
+        assert "stopped prompt" not in post_warmup_texts[0]
+        assert harness.cancel_messages == []
+    finally:
+        release_lock.set()
+        harness.cleanup_timers()
+        for pending_task in (lock_holder, task1, task2, task3):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
+        await harness.adapter.on_shutdown()
