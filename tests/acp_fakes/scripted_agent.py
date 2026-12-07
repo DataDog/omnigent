@@ -98,10 +98,13 @@ Supported Step Ops
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
+import io
 import json
 import os
 import queue
+import select
 import shlex
 import signal
 import sys
@@ -773,6 +776,39 @@ class _ScriptedAgentRuntime:
         ):
             delay = self._sigterm_cancel_exit_delay
 
+            def _write_stdout_nonblocking(raw: str) -> bool:
+                try:
+                    stdout_fd = sys.stdout.fileno()
+                except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+                    sys.stdout.write(raw + "\n")
+                    sys.stdout.flush()
+                    return True
+                payload = (raw + "\n").encode("utf-8")
+                try:
+                    _, writable, _ = select.select([], [stdout_fd], [], 0.05)
+                except (OSError, ValueError):
+                    return False
+                if not writable:
+                    return False
+                prev_blocking: bool | None = None
+                try:
+                    prev_blocking = os.get_blocking(stdout_fd)
+                    if prev_blocking:
+                        os.set_blocking(stdout_fd, False)
+                    written = 0
+                    while written < len(payload):
+                        count = os.write(stdout_fd, payload[written:])
+                        if count <= 0:
+                            return False
+                        written += count
+                    return True
+                except (BlockingIOError, BrokenPipeError, OSError):
+                    return False
+                finally:
+                    if prev_blocking:
+                        with contextlib.suppress(OSError):
+                            os.set_blocking(stdout_fd, True)
+
             def _on_sigterm(_signum: int, _frame: Any) -> None:
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 self._sigterm_received = True
@@ -792,10 +828,9 @@ class _ScriptedAgentRuntime:
                                     },
                                     separators=(",", ":"),
                                 )
-                                if self._log_outbound:
+                                wrote = _write_stdout_nonblocking(raw)
+                                if wrote and self._log_outbound:
                                     self._log_frames_locked("out", [raw])
-                                sys.stdout.write(raw + "\n")
-                                sys.stdout.flush()
                         finally:
                             self._io_lock.release()
                 if delay > 0:

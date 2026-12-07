@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import signal
 import subprocess
@@ -836,13 +837,15 @@ def test_dsl_config_option_update_populates_subsequent_session_new(tmp_path: Pat
 def test_sigterm_during_active_prompt_emits_only_cancelled(tmp_path: Path) -> None:
     """SIGTERM during a prompt emits cancelled once without a duplicate end_turn."""
     ready_file = tmp_path / "sigterm_ready.txt"
+    release_file = tmp_path / "sigterm_release.txt"
     spec = {
         "session_id": "sigterm-single-reply-1",
         "sigterm_cancel_exit_delay": 0.25,
         "turns": [
             [
+                {"op": "chunk", "text": "started"},
                 {"op": "touch_file", "path": str(ready_file), "content": "ready"},
-                {"op": "sleep", "seconds": 0.08},
+                {"op": "wait_file", "path": str(release_file)},
                 {"op": "done", "stop_reason": "end_turn"},
             ]
         ],
@@ -862,17 +865,26 @@ def test_sigterm_during_active_prompt_emits_only_cancelled(tmp_path: Path) -> No
                 },
             },
         )
+        chunk_notif = _read(proc)
+        assert chunk_notif["method"] == "session/update"
         poll_until(ready_file.exists, timeout_s=5.0, interval_s=0.01)
 
         proc.send_signal(signal.SIGTERM)
+        cancelled_reply = _read(proc)
+        assert cancelled_reply == {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"stopReason": "cancelled"},
+        }
+        # Unblock the worker while the agent is still in sigterm_cancel_exit_delay;
+        # the worker must not emit a duplicate end_turn reply for id 3.
+        release_file.write_text("go", encoding="utf-8")
+
         exit_code = proc.wait(timeout=3.0)
         assert exit_code == 0
 
         remaining = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
-        prompt_replies = [msg for msg in remaining if msg.get("id") == 3]
-        assert prompt_replies == [
-            {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}}
-        ]
+        assert [msg for msg in remaining if msg.get("id") == 3] == []
 
         logged_replies = [msg for msg in files.wire_log.sent() if msg.get("id") == 3]
         assert len(logged_replies) == 1
@@ -880,14 +892,14 @@ def test_sigterm_during_active_prompt_emits_only_cancelled(tmp_path: Path) -> No
 
 
 def test_sigterm_with_full_unread_stdout_pipe_exits_boundedly(tmp_path: Path) -> None:
-    """SIGTERM still exits boundedly when the worker holds _io_lock on a full stdout pipe."""
+    """SIGTERM exits boundedly when the worker holds _io_lock on a full stdout pipe."""
     payload = "x" * 16_384
     spec = {
         "session_id": "sigterm-full-pipe-1",
         "sigterm_cancel_exit_delay": 0.05,
         "prompt_steps": [
             *[{"op": "chunk", "text": payload} for _ in range(80)],
-            {"op": "done", "stop_reason": "end_turn"},
+            {"op": "wait_notification", "method": "never/sent"},
         ],
     }
     with _spawn_scripted(tmp_path, "sigterm-full-pipe", spec) as (proc, files):
@@ -917,6 +929,90 @@ def test_sigterm_with_full_unread_stdout_pipe_exits_boundedly(tmp_path: Path) ->
         elapsed = time.monotonic() - started
         assert exit_code == 0
         assert elapsed < 2.0
+
+
+def test_sigterm_with_full_unread_stdout_pipe_and_free_lock_exits_boundedly(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM exits boundedly when _io_lock is free but the stdout pipe is already full."""
+    ready_file = tmp_path / "sigterm_free_lock_ready.txt"
+    spec = {
+        "session_id": "sigterm-free-lock-full-pipe-1",
+        "sigterm_cancel_exit_delay": 0.05,
+        "prompt_steps": [
+            {"op": "touch_file", "path": str(ready_file), "content": "ready"},
+            {"op": "wait_notification", "method": "never/sent"},
+        ],
+    }
+    files = write_scripted_agent_spec(tmp_path, name="sigterm-free-lock-full-pipe", spec=spec)
+    read_fd, write_fd = os.pipe()
+    stdout_reader = os.fdopen(read_fd, "r", encoding="utf-8")
+    proc = subprocess.Popen(
+        shlex.split(files.command),
+        stdin=subprocess.PIPE,
+        stdout=write_fd,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}},
+            },
+        )
+        assert read_json_line(stdout_reader, timeout_s=5.0)["id"] == 1
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": str(tmp_path), "mcpServers": []},
+            },
+        )
+        assert read_json_line(stdout_reader, timeout_s=5.0)["id"] == 2
+
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sigterm-free-lock-full-pipe-1",
+                    "prompt": [{"type": "text", "text": "parked"}],
+                },
+            },
+        )
+        poll_until(ready_file.exists, timeout_s=5.0, interval_s=0.01)
+
+        # Fill the shared stdout pipe while the worker is parked and _io_lock is free,
+        # then restore blocking mode so _on_sigterm itself must avoid blocking writes.
+        os.set_blocking(write_fd, False)
+        try:
+            while True:
+                os.write(write_fd, b" " * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(write_fd, True)
+
+        started = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        exit_code = proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert exit_code == 0
+        assert elapsed < 2.0
+    finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        terminate_process(proc)
+        os.close(write_fd)
+        stdout_reader.close()
 
 
 def test_run_scripted_agent_cli_restores_sigterm_on_fail_start_count(tmp_path: Path) -> None:
