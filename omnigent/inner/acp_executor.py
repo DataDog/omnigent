@@ -121,6 +121,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     ToolCallStatus,
     ToolSpec,
+    TurnCancelled,
     TurnComplete,
     TurnLiveness,
     describe_exception,
@@ -633,6 +634,7 @@ class AcpExecutor(Executor):
         self._active_session_action_origin: tuple[str, str | None, str, str] | None = None
         self._active_session_action_response_id: str | None = None
         self._report_failure: BaseException | None = None
+        self._unsolicited_cancelled: bool = False
         self._report_failure_shutdown_task: asyncio.Task[None] | None = None
         self._session_action_failure_task: asyncio.Task[None] | None = None
         self._detached_request_tasks: set[asyncio.Task[None]] = set()
@@ -1000,7 +1002,9 @@ class AcpExecutor(Executor):
                     if self._session_reports_negotiated:
                         await self._record_transport_diagnostic("disconnected", "stdout_eof")
                         self._fail_report_delivery(
-                            EOFError("ACP subprocess exited while session reporting was active")
+                            _acp_relay.AcpTransportEofError(
+                                "ACP subprocess exited while session reporting was active"
+                            )
                         )
                     pending_futs = list(self._pending.values())
                     self._pending.clear()
@@ -4347,12 +4351,25 @@ class AcpExecutor(Executor):
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
+                    stop_reason = result.get("stopReason") if isinstance(result, dict) else None
                     err = _acp_relay.opted_fatal_error(  # acp-ext: relay
-                        self._ext_policy, self._report_failure
+                        self._ext_policy, self._report_failure, stop_reason=stop_reason
                     )
                     if err is not None:
                         await _handle_abnormal_exit()
                         yield err
+                        return
+                    cancel_reason = _acp_relay.opted_cancelled_reason(
+                        self._ext_policy,
+                        stop_reason=stop_reason,
+                        client_cancel_active=self._cancel_grace_deadline is not None,
+                    )
+                    if cancel_reason is not None:
+                        await _handle_abnormal_exit()
+                        if cancel_reason == "agent_cancelled":
+                            self._unsolicited_cancelled = True
+                        self._cancel_grace_deadline = None
+                        yield TurnCancelled(reason=cancel_reason)
                         return
                     await _stop_waiters()
                     turn_finished_cleanly = True
@@ -4511,7 +4528,12 @@ class AcpExecutor(Executor):
         ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
         Best-effort: a no-op (returns ``False``) if there's no live session.
         """
-        if self._proc is None or self._proc.returncode is not None or self._session_id is None:
+        if (
+            self._proc is None
+            or self._proc.returncode is not None
+            or self._session_id is None
+            or self._unsolicited_cancelled
+        ):
             return False
         try:
             await _acp_relay.cancel_router_elicitations(self._agent_request_router)

@@ -2064,3 +2064,337 @@ async def test_same_context_resume_ignores_transient_busy_on_optional_identity_l
         await asyncio.gather(acker, return_exceptions=True)
         for ex in created:
             await ex.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_delay", [0.0, 0.5], ids=["immediate_eof", "delayed_eof_500ms"])
+async def test_unsolicited_cancelled_stop_reason_ends_as_cancelled_and_resumes(
+    tmp_path: Path, exit_delay: float
+) -> None:
+    """SIGTERM-driven stopReason=cancelled emits response.cancelled; immediate Continue resumes."""
+    pid_path = tmp_path / f"agent-{exit_delay}.pid"
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name=f"sigterm_cancel_{str(exit_delay).replace('.', '_')}",
+        session_id="orig-sid-sigterm",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        pid_path=pid_path,
+        sigterm_cancel_exit_delay=exit_delay,
+        turns=[
+            [
+                {
+                    "op": "request",
+                    "id": 901,
+                    "method": "_com.example/demo/run_state",
+                    "params": {
+                        "sessionId": "orig-sid-sigterm",
+                        "seq": 1,
+                        "state": {"stage": "working"},
+                    },
+                },
+                {"op": "chunk", "text": "in-flight"},
+                {"op": "wait_notification", "method": "never/sent"},
+            ]
+        ],
+        resume_turns=[
+            [
+                {"op": "chunk", "text": "resumed-ok"},
+                {"op": "done", "stop_reason": "end_turn"},
+            ]
+        ],
+    )
+
+    conv_id = f"conv-sigterm-cancel-{exit_delay}"
+    journal = _make_journal(tmp_path, conv_id, subdir=f"journal-{exit_delay}")
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req1 = _make_turn_request("turn 1 work")
+        ctx1 = _make_ctx(conv_id, "resp_1", ctx_gen="cg-sigterm")
+        adapter._in_flight[ctx1.response_id] = ctx1
+        task1 = asyncio.create_task(adapter.run_turn(req1, ctx1))
+
+        for _ in range(200):
+            if any(f.get("id") == 901 and "result" in f for f in _read_wire_log(log_path)):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Extension run_state report was not acked before SIGTERM")
+
+        pid1 = int(pid_path.read_text(encoding="utf-8").strip())
+        # Kill subprocess mid-turn with SIGTERM — NO client session/cancel is sent.
+        os.kill(pid1, signal.SIGTERM)
+
+        await asyncio.wait_for(task1, timeout=10.0)
+        terminal1 = await adapter._build_terminal_event(ctx1, "demo", task1, sequence=1)
+        assert ctx1.cancelled.is_set() is True
+        assert terminal1.type == "response.cancelled"
+        assert terminal1.response.status == "cancelled"
+
+        # Send Continue IMMEDIATELY after terminal1 with no polling for EOF or exit.
+        req2 = _make_turn_request("continue")
+        ctx2 = _make_ctx(conv_id, "resp_2", ctx_gen="cg-sigterm")
+        adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(adapter.run_turn(req2, ctx2))
+        await asyncio.wait_for(task2, timeout=10.0)
+        terminal2 = await adapter._build_terminal_event(ctx2, "demo", task2, sequence=2)
+        assert ctx2.cancelled.is_set() is False
+        assert terminal2.type == "response.completed"
+        assert terminal2.response.status == "completed"
+
+        frames = _read_wire_log(log_path)
+        methods = [f.get("method") for f in frames if f.get("method")]
+        assert "session/cancel" not in methods
+        assert methods.count("session/new") == 1
+        assert methods.count("session/resume") == 1
+        resume_frame = next(f for f in frames if f.get("method") == "session/resume")
+        assert resume_frame["params"]["sessionId"] == "orig-sid-sigterm"
+        assert len(created) == 2
+        assert created[1]._session_id == "orig-sid-sigterm"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_user_stop_session_cancel_ends_as_cancelled_and_continues_live(
+    tmp_path: Path,
+) -> None:
+    """User-pressed Stop sends session/cancel, ends as response.cancelled, and reuses session."""
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="user_stop_live",
+        session_id="orig-sid-stop",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        turns=[
+            [
+                {"op": "chunk", "text": "started"},
+                {"op": "wait_notification", "method": "session/cancel"},
+                {"op": "done", "stop_reason": "cancelled"},
+            ],
+            [
+                {"op": "chunk", "text": "followup-ok"},
+                {"op": "done", "stop_reason": "end_turn"},
+            ],
+        ],
+    )
+    conv_id = "conv-user-stop-live"
+    journal = _make_journal(tmp_path, conv_id)
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req1 = _make_turn_request("turn 1")
+        ctx1 = _make_ctx(conv_id, "resp_1", ctx_gen="cg-stop")
+        adapter._in_flight[ctx1.response_id] = ctx1
+        task1 = asyncio.create_task(adapter.run_turn(req1, ctx1))
+
+        for _ in range(200):
+            if any(f.get("method") == "session/prompt" for f in _read_wire_log(log_path)):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Turn 1 prompt did not reach subprocess")
+
+        reply = await adapter._handle_interrupt_event()
+        assert reply.status_code == 204
+        await asyncio.wait_for(task1, timeout=10.0)
+        terminal1 = await adapter._build_terminal_event(ctx1, "demo", task1, sequence=1)
+        assert ctx1.cancelled.is_set() is True
+        assert terminal1.type == "response.cancelled"
+        assert terminal1.response.status == "cancelled"
+
+        # Turn 2 continues on the SAME live process without respawning or calling session/resume.
+        req2 = _make_turn_request("turn 2 after stop")
+        ctx2 = _make_ctx(conv_id, "resp_2", ctx_gen="cg-stop")
+        adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(adapter.run_turn(req2, ctx2))
+        await asyncio.wait_for(task2, timeout=10.0)
+        terminal2 = await adapter._build_terminal_event(ctx2, "demo", task2, sequence=2)
+        assert ctx2.cancelled.is_set() is False
+        assert terminal2.type == "response.completed"
+        assert terminal2.response.status == "completed"
+
+        frames = _read_wire_log(log_path)
+        methods = [f.get("method") for f in frames if f.get("method")]
+        assert methods.count("session/new") == 1
+        assert methods.count("session/cancel") >= 1
+        assert methods.count("session/resume") == 0
+        assert methods.count("session/prompt") == 2
+        assert len(created) == 1
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_non_opted_unsolicited_cancelled_stop_reason_preserves_base_behavior(
+    tmp_path: Path,
+) -> None:
+    """Non-opted ACP sessions preserve base completion behavior on unsolicited cancelled."""
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="non_opted_cancel",
+        session_id="non-opted-sid-1",
+        turns=[
+            [
+                {"op": "chunk", "text": "partial"},
+                {"op": "done", "stop_reason": "cancelled"},
+            ],
+            [
+                {"op": "chunk", "text": "stopped"},
+                {"op": "wait_notification", "method": "session/cancel"},
+                {"op": "done", "stop_reason": "cancelled"},
+            ],
+        ],
+    )
+    conv_id = "conv-non-opted-cancel"
+    created: list[AcpExecutor] = []
+
+    def _factory() -> AcpExecutor:
+        ex = AcpExecutor(
+            AcpAgentConfig(
+                command=cmd,
+                name="non-opted-demo",
+                omnigent_mcp=False,
+                acp_extensions=(),
+                standard_subagents=True,
+            ),
+            cwd=str(tmp_path),
+        )
+        created.append(ex)
+        return ex
+
+    adapter = ExecutorAdapter(_factory, harness_label="ACP")
+    try:
+        req1 = _make_turn_request("turn 1", opted=False)
+        ctx1 = _make_ctx(conv_id, "resp_1", ctx_gen="cg-non-opted")
+        adapter._in_flight[ctx1.response_id] = ctx1
+        task1 = asyncio.create_task(adapter.run_turn(req1, ctx1))
+        await asyncio.wait_for(task1, timeout=10.0)
+        terminal1 = await adapter._build_terminal_event(ctx1, "demo", task1, sequence=1)
+        assert ctx1.cancelled.is_set() is False
+        assert terminal1.type == "response.completed"
+        assert terminal1.response.status == "completed"
+
+        # User-pressed Stop on a non-opted session still ends as response.cancelled.
+        req2 = _make_turn_request("turn 2", opted=False)
+        ctx2 = _make_ctx(conv_id, "resp_2", ctx_gen="cg-non-opted")
+        adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(adapter.run_turn(req2, ctx2))
+        for _ in range(200):
+            prompts = [f for f in _read_wire_log(log_path) if f.get("method") == "session/prompt"]
+            if len(prompts) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Turn 2 prompt did not reach subprocess")
+        reply = await adapter._handle_interrupt_event()
+        assert reply.status_code == 204
+        await asyncio.wait_for(task2, timeout=10.0)
+        terminal2 = await adapter._build_terminal_event(ctx2, "demo", task2, sequence=2)
+        assert ctx2.cancelled.is_set() is True
+        assert terminal2.type == "response.cancelled"
+        assert terminal2.response.status == "cancelled"
+    finally:
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_sink_eof_error_fails_with_delivery_failed_while_transport_eof_cancels(
+    tmp_path: Path,
+) -> None:
+    """Sink EOFError from journal.append fails as delivery_failed; transport EOF cancels."""
+    from omnigent.acp_extensions import to_grants
+    from omnigent.inner.acp_extension_relay import AcpTransportEofError, opted_fatal_error
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.acp_resume import should_abandon_dead_opted_executor
+
+    policy = SessionExtensionPolicy(grants=to_grants(_EXT_GRANT))
+    transport_eof = AcpTransportEofError(
+        "ACP subprocess exited while session reporting was active"
+    )
+    sink_eof = EOFError("truncated journal file")
+
+    assert opted_fatal_error(policy, transport_eof, stop_reason="cancelled") is None
+    sink_err = opted_fatal_error(policy, sink_eof, stop_reason="cancelled")
+    assert sink_err is not None
+    assert sink_err.code == "acp_extension_delivery_failed"
+    eof_on_end_turn = opted_fatal_error(policy, transport_eof, stop_reason="end_turn")
+    assert eof_on_end_turn is not None
+    assert eof_on_end_turn.code == "acp_extension_delivery_failed"
+
+    class _FakeExec:
+        def __init__(self, failure: BaseException) -> None:
+            self._report_failure = failure
+            self._proc = None
+
+    assert should_abandon_dead_opted_executor(_FakeExec(transport_eof)) is True
+    assert should_abandon_dead_opted_executor(_FakeExec(sink_eof)) is False
+
+    # End-to-end: fail ONLY the in-turn extension observation append so setup completes,
+    # session/prompt runs, and SIGTERM causes the agent to reply stopReason=cancelled.
+    cmd, log_path = build_scripted_acp_command(
+        tmp_path,
+        name="sink_eof_cancel",
+        session_id="orig-sid-sink-eof",
+        extension_ack=_EXT_ACK,
+        resume_capability={},
+        sigterm_cancel_exit_delay=0.0,
+        turns=[
+            [
+                {
+                    "op": "request",
+                    "id": 911,
+                    "method": "_com.example/demo/run_state",
+                    "params": {
+                        "sessionId": "orig-sid-sink-eof",
+                        "seq": 1,
+                        "state": {"stage": "working"},
+                    },
+                },
+                {"op": "wait_notification", "method": "never/sent"},
+            ]
+        ],
+    )
+    conv_id = "conv-sink-eof-cancel"
+    journal = _make_journal(tmp_path, conv_id)
+    orig_append = journal.append
+    injected_sink_eof = 0
+
+    def _failing_in_turn_append(report: Any) -> Any:
+        nonlocal injected_sink_eof
+        obs = report.data.get("operation", {}).get("observation", {})
+        if report.kind == "observation.patch" and isinstance(obs, dict) and "extensions" in obs:
+            injected_sink_eof += 1
+            raise EOFError("simulated journal EOF")
+        return orig_append(report)
+
+    journal.append = _failing_in_turn_append  # type: ignore[method-assign]
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    acker = _start_journal_acker(journal)
+    try:
+        req = _make_turn_request("turn 1")
+        ctx = _make_ctx(conv_id, "resp_1", ctx_gen="cg-sink-eof")
+        adapter._in_flight[ctx.response_id] = ctx
+        task = asyncio.create_task(adapter.run_turn(req, ctx))
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10.0)
+        terminal = await adapter._build_terminal_event(ctx, "demo", task, sequence=1)
+        assert injected_sink_eof == 1
+        assert any(f.get("method") == "session/prompt" for f in _read_wire_log(log_path))
+        assert ctx.cancelled.is_set() is False
+        assert terminal.type == "response.failed"
+        assert terminal.response.error is not None
+        assert terminal.response.error.code == "acp_extension_delivery_failed"
+    finally:
+        acker.cancel()
+        await asyncio.gather(acker, return_exceptions=True)
+        journal.append = orig_append  # type: ignore[method-assign]
+        for ex in created:
+            await ex.close()
