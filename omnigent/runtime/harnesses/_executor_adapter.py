@@ -802,6 +802,31 @@ class ExecutorAdapter(HarnessApp):
                         model=request.model_override or request.model,
                     )
 
+                async def _finish_cancelled() -> None:
+                    nonlocal input_outcome_logged, agent_span, _turn_outcome, clean_exit
+                    log_input_event(
+                        _logger,
+                        "native_input_execution_finished",
+                        session_id=turn_session_id,
+                        outcome="cancelled",
+                    )
+                    input_outcome_logged = True
+                    if tctx is not None and agent_span is not None:
+                        from omnigent.runtime.telemetry import record_cancellation
+
+                        record_cancellation(agent_span)
+                        tctx.end_agent_span(agent_span, response=None)
+                        agent_span = None
+                    # Mark clean_exit AFTER the interrupt completes: if it raises,
+                    # the finally's _safe_interrupt fallback still fires.
+                    await executor.interrupt_session(self._session_key)
+                    _turn_outcome = "cancelled"
+                    clean_exit = True
+
+                if ctx.cancelled.is_set():
+                    await _finish_cancelled()
+                    return
+
                 response_text: str | None = None
                 async for event in executor.run_turn(
                     messages=messages,
@@ -810,24 +835,7 @@ class ExecutorAdapter(HarnessApp):
                     config=config,
                 ):
                     if ctx.cancelled.is_set():
-                        log_input_event(
-                            _logger,
-                            "native_input_execution_finished",
-                            session_id=turn_session_id,
-                            outcome="cancelled",
-                        )
-                        input_outcome_logged = True
-                        if tctx is not None and agent_span is not None:
-                            from omnigent.runtime.telemetry import record_cancellation
-
-                            record_cancellation(agent_span)
-                            tctx.end_agent_span(agent_span, response=None)
-                            agent_span = None
-                        # Mark clean_exit AFTER the interrupt completes: if it raises,
-                        # the finally's _safe_interrupt fallback still fires.
-                        await executor.interrupt_session(self._session_key)
-                        _turn_outcome = "cancelled"
-                        clean_exit = True
+                        await _finish_cancelled()
                         return
                     # --- Tracing: emit spans per event ---
                     if tctx is not None:

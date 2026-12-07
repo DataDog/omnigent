@@ -58,6 +58,7 @@ class _AcpStdioHarness:
     get_prompt_id: Callable[[], int | None]
     get_active_prompt_id: Callable[[], int | None]
     get_cancel_at: Callable[[], float | None]
+    complete_active_prompt: Callable[[], None]
     cleanup_timers: Callable[[], None]
 
 
@@ -75,19 +76,39 @@ def _make_turn_ctx(*, opted: bool) -> TurnContext:
     return ctx
 
 
-def _build_turn_request(text: str, *, opted: bool) -> CreateResponseRequest:
+async def _complete_and_await_turn(harness: _AcpStdioHarness, task: asyncio.Task[None]) -> None:
+    harness.complete_active_prompt()
+    journal = harness.adapter._session_report_journal
+    if journal is None:
+        await asyncio.wait_for(task, timeout=2)
+        return
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while not task.done():
+        page = journal.get_after(0, subscriber_generation="sub-1")
+        if page.exposed_through > 0:
+            journal.ack(page.exposed_through, subscriber_generation="sub-1")
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("timed out waiting for opted turn completion")
+        await asyncio.sleep(0.01)
+    await task
+
+
+def _build_turn_request(
+    text: str, *, opted: bool, instructions: str | None = None
+) -> CreateResponseRequest:
     if not opted:
-        return CreateResponseRequest(model="agent", input=text)
-    return MessageEvent.model_validate(
-        {
-            "type": "message",
-            "role": "user",
-            "content": text,
-            "model": "agent",
-            "_omnigent_acp_extensions": list(_OPTED_EXTENSIONS),
-            "_omnigent_acp_report_features": list(_OPTED_REPORT_FEATURES),
-        }
-    ).to_create_request()
+        return CreateResponseRequest(model="agent", input=text, instructions=instructions)
+    payload: dict[str, Any] = {
+        "type": "message",
+        "role": "user",
+        "content": text,
+        "model": "agent",
+        "_omnigent_acp_extensions": list(_OPTED_EXTENSIONS),
+        "_omnigent_acp_report_features": list(_OPTED_REPORT_FEATURES),
+    }
+    if instructions is not None:
+        payload["instructions"] = instructions
+    return MessageEvent.model_validate(payload).to_create_request()
 
 
 def _make_acp_stdio_harness(
@@ -220,6 +241,13 @@ def _make_acp_stdio_harness(
         process.returncode = -9
         exited.set()
 
+    def complete_active_prompt() -> None:
+        nonlocal active_prompt_id
+        assert active_prompt_id is not None
+        pid = active_prompt_id
+        active_prompt_id = None
+        respond(pid, {"stopReason": "end_turn"})
+
     def cleanup_timers() -> None:
         if response_timer is not None:
             response_timer.cancel()
@@ -290,6 +318,7 @@ def _make_acp_stdio_harness(
         get_prompt_id=lambda: prompt_id,
         get_active_prompt_id=lambda: active_prompt_id,
         get_cancel_at=lambda: cancel_at,
+        complete_active_prompt=complete_active_prompt,
         cleanup_timers=cleanup_timers,
     )
 
@@ -675,4 +704,270 @@ async def test_watchdog_abnormal_exit_still_sends_session_cancel(
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_pre_prompt_stop_before_executor_entry_sends_no_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """Stop after warm-session admission before executor.run_turn sends no prompt."""
+    from omnigent.inner import acp_resume as _acp_resume
+
+    harness = _make_acp_stdio_harness(monkeypatch, tmp_path, opted=opted)
+    ctx1 = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx1.response_id] = ctx1
+    task1 = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("turn 1", opted=opted), ctx1)
+    )
+    prepare_paused = asyncio.Event()
+    release_prepare = asyncio.Event()
+    task2: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        await _complete_and_await_turn(harness, task1)
+        harness.adapter._in_flight.pop(ctx1.response_id, None)
+        assert len(harness.prompt_messages) == 1
+        assert harness.executor._session_id == "stub"
+
+        real_prepare = _acp_resume.prepare_adapter_executor
+
+        async def paused_prepare(adapter: Any, request: Any) -> Any:
+            executor = await real_prepare(adapter, request)
+            if not prepare_paused.is_set():
+                prepare_paused.set()
+                await release_prepare.wait()
+            return executor
+
+        monkeypatch.setattr(_acp_resume, "prepare_adapter_executor", paused_prepare)
+        harness.reset_prompt_ready()
+        ctx2 = _make_turn_ctx(opted=opted)
+        harness.adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(
+            harness.adapter.run_turn(_build_turn_request("turn 2", opted=opted), ctx2)
+        )
+        await asyncio.wait_for(prepare_paused.wait(), timeout=2)
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        assert ctx2.cancelled.is_set()
+        release_prepare.set()
+        await asyncio.wait_for(task2, timeout=2)
+        assert len(harness.prompt_messages) == 1
+        assert harness.cancel_messages == []
+        assert harness.get_active_prompt_id() is None
+    finally:
+        release_prepare.set()
+        harness.cleanup_timers()
+        for pending_task in (task1, task2):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_pre_prompt_stop_while_waiting_on_write_lock_sends_no_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """Stop while session/prompt is queued on _write_lock aborts before writing the prompt."""
+    harness = _make_acp_stdio_harness(monkeypatch, tmp_path, opted=opted)
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+    prompt_waiting_on_lock = asyncio.Event()
+    lock_holder: asyncio.Task[None] | None = None
+
+    async def _hold_write_lock() -> None:
+        async with harness.executor._write_lock:
+            lock_acquired.set()
+            await release_lock.wait()
+
+    real_drain_stale = harness.executor._drain_stale_queue
+    real_send = harness.executor._send
+    drain_count = 0
+
+    async def hold_lock_before_prompt() -> None:
+        nonlocal lock_holder, drain_count
+        await real_drain_stale()
+        drain_count += 1
+        # Hold _write_lock right after the second _drain_stale_queue (immediately before prompt).
+        if drain_count == 2 and lock_holder is None:
+            lock_holder = asyncio.create_task(_hold_write_lock())
+            await lock_acquired.wait()
+
+    async def tracked_send(msg: dict[str, Any]) -> None:
+        if msg.get("method") == "session/prompt":
+            prompt_waiting_on_lock.set()
+        await real_send(msg)
+
+    monkeypatch.setattr(harness.executor, "_drain_stale_queue", hold_lock_before_prompt)
+    monkeypatch.setattr(harness.executor, "_send", tracked_send)
+
+    ctx = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
+    try:
+        await asyncio.wait_for(prompt_waiting_on_lock.wait(), timeout=2)
+        # Yield once so tracked_send enters real_send and queues on _write_lock.
+        await asyncio.sleep(0)
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        assert ctx.cancelled.is_set()
+        release_lock.set()
+        if lock_holder is not None:
+            await asyncio.wait_for(lock_holder, timeout=2)
+        await asyncio.wait_for(task, timeout=2)
+        assert harness.prompt_messages == []
+        assert harness.cancel_messages == []
+        assert harness.get_active_prompt_id() is None
+    finally:
+        release_lock.set()
+        harness.cleanup_timers()
+        if lock_holder is not None and not lock_holder.done():
+            lock_holder.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await lock_holder
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_overlapping_stop_and_reap_retries_after_pre_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """When a shared in-flight cancel fails before writing bytes, the waiting reap retries once."""
+    harness = _make_acp_stdio_harness(
+        monkeypatch,
+        tmp_path,
+        opted=opted,
+        fail_first_cancel_before_write=True,
+    )
+    pre_write_entered = asyncio.Event()
+    release_pre_write = asyncio.Event()
+    second_interrupt_entered = asyncio.Event()
+    interrupt_calls = 0
+    real_interrupt = harness.executor.interrupt_session
+    real_cancel_elicitations = acp._acp_relay.cancel_router_elicitations
+
+    async def paused_cancel_elicitations(router: Any) -> None:
+        if not pre_write_entered.is_set():
+            pre_write_entered.set()
+            await release_pre_write.wait()
+        await real_cancel_elicitations(router)
+
+    async def tracked_interrupt(session_key: str) -> bool:
+        nonlocal interrupt_calls
+        interrupt_calls += 1
+        if interrupt_calls >= 2:
+            second_interrupt_entered.set()
+        return await real_interrupt(session_key)
+
+    monkeypatch.setattr(acp._acp_relay, "cancel_router_elicitations", paused_cancel_elicitations)
+    monkeypatch.setattr(harness.executor, "interrupt_session", tracked_interrupt)
+
+    ctx = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx.response_id] = ctx
+    turn_task = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("hi", opted=opted), ctx)
+    )
+    stop_task: asyncio.Task[Any] | None = None
+    try:
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        stop_task = asyncio.create_task(harness.adapter._handle_interrupt_event())
+        await asyncio.wait_for(pre_write_entered.wait(), timeout=2)
+
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+        await asyncio.wait_for(second_interrupt_entered.wait(), timeout=2)
+        # Yield once so _safe_interrupt joins the shared in-flight cancel task.
+        await asyncio.sleep(0)
+
+        release_pre_write.set()
+        reply = await asyncio.wait_for(stop_task, timeout=2)
+        assert reply.status_code == 204
+        await asyncio.wait_for(
+            harness.adapter.on_shutdown(), timeout=acp.ACP_REAP_TIMEOUT_SECONDS + 1
+        )
+        assert len(harness.cancel_messages) == 1
+    finally:
+        release_pre_write.set()
+        harness.cleanup_timers()
+        if stop_task is not None and not stop_task.done():
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+        turn_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await turn_task
+        await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_pre_prompt_abort_preserves_system_prompt_on_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """Pre-prompt abort during session/new keeps system instructions for turn 2."""
+    instructions = "You are a concise test assistant."
+    harness = _make_acp_stdio_harness(
+        monkeypatch,
+        tmp_path,
+        opted=opted,
+        hold_session_new=True,
+    )
+    ctx1 = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx1.response_id] = ctx1
+    task1 = asyncio.create_task(
+        harness.adapter.run_turn(
+            _build_turn_request("first", opted=opted, instructions=instructions), ctx1
+        )
+    )
+    task2: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(harness.session_new_received.wait(), timeout=2)
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        harness.release_session_new.set()
+        await asyncio.wait_for(task1, timeout=2)
+        harness.adapter._in_flight.pop(ctx1.response_id, None)
+        assert harness.prompt_messages == []
+        assert harness.executor._system_prompt_sent is False
+
+        harness.reset_prompt_ready()
+        ctx2 = _make_turn_ctx(opted=opted)
+        harness.adapter._in_flight[ctx2.response_id] = ctx2
+        task2 = asyncio.create_task(
+            harness.adapter.run_turn(
+                _build_turn_request("second", opted=opted, instructions=instructions), ctx2
+            )
+        )
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        await _complete_and_await_turn(harness, task2)
+        assert len(harness.prompt_messages) == 1
+        prompt_blocks = harness.prompt_messages[0]["params"]["prompt"]
+        prompt_text = "\n".join(
+            block.get("text", "") for block in prompt_blocks if isinstance(block, dict)
+        )
+        assert instructions in prompt_text
+        assert "second" in prompt_text
+    finally:
+        harness.release_session_new.set()
+        harness.cleanup_timers()
+        for pending_task in (task1, task2):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
         await harness.adapter.on_shutdown()

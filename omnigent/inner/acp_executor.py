@@ -170,6 +170,9 @@ class _TurnAbnormalExitBridge(Protocol):
 _ACP_RESOURCE_NOT_FOUND_CODE = -32002
 _ACP_REQUEST_CANCELLED_CODE = -32800
 _ABNORMAL_EXIT_DRAIN_TIMEOUT_SECONDS = 2.0
+_SEND_BEFORE_WRITE: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "_acp_send_before_write", default=None
+)
 _SEND_ON_WRITTEN: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
     "_acp_send_on_written", default=None
 )
@@ -2259,8 +2262,11 @@ class AcpExecutor(Executor):
         """Write one newline-terminated JSON message to the agent's stdin."""
         assert self._proc and self._proc.stdin
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
+        before_write = _SEND_BEFORE_WRITE.get()
         on_written = _SEND_ON_WRITTEN.get()
         async with self._write_lock:
+            if before_write is not None and not before_write():
+                return
             self._proc.stdin.write(encoded)
             if on_written is not None:
                 on_written()
@@ -2270,26 +2276,45 @@ class AcpExecutor(Executor):
         self,
         msg: _AcpJsonObject,
         *,
+        before_write: Callable[[], bool] | None = None,
         on_written: Callable[[], None] | None = None,
-    ) -> None:
-        """Send *msg* and invoke *on_written* once bytes reach stdin.write()."""
-        if on_written is None:
+    ) -> bool:
+        """Send *msg*, aborting under ``_write_lock`` if *before_write* returns False."""
+        if before_write is None and on_written is None:
             await self._send(msg)
-            return
+            return True
         wrote_via_send = False
+        aborted = False
+
+        def _check_before_write() -> bool:
+            nonlocal aborted
+            if before_write is not None and not before_write():
+                aborted = True
+                return False
+            return True
 
         def _mark_written() -> None:
             nonlocal wrote_via_send
             wrote_via_send = True
-            on_written()
+            if on_written is not None:
+                on_written()
 
-        token = _SEND_ON_WRITTEN.set(_mark_written)
+        before_token = _SEND_BEFORE_WRITE.set(
+            _check_before_write if before_write is not None else None
+        )
+        written_token = _SEND_ON_WRITTEN.set(_mark_written if on_written is not None else None)
         try:
+            if before_write is not None and not before_write():
+                return False
             await self._send(msg)
         finally:
-            _SEND_ON_WRITTEN.reset(token)
-        if not wrote_via_send:
+            _SEND_BEFORE_WRITE.reset(before_token)
+            _SEND_ON_WRITTEN.reset(written_token)
+        if aborted:
+            return False
+        if not wrote_via_send and on_written is not None:
             on_written()
+        return True
 
     # acp-ext: port
     @property
@@ -4108,8 +4133,6 @@ class AcpExecutor(Executor):
                     undelivered=True,
                 )
                 return
-            if fresh_session:
-                self._system_prompt_sent = True
         else:
             user_text = ""
             image_blocks: list[_AcpJsonObject] = []
@@ -4146,10 +4169,8 @@ class AcpExecutor(Executor):
             # Pi forks like omp that fully own their own system prompt), skip the
             # injection to avoid prepending text that confuses the agent's internal
             # Claude model into emitting XML tool-call fragments (#4917).
-            if fresh_session:
-                if system_prompt and self._config.inject_system_prompt:
-                    user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
-                self._system_prompt_sent = True
+            if fresh_session and system_prompt and self._config.inject_system_prompt:
+                user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
 
             prompt_blocks = []
             if user_text or not image_blocks:
@@ -4164,17 +4185,11 @@ class AcpExecutor(Executor):
             yield TurnCancelled(reason="user_cancelled")
             return
 
-        self._turn_pre_prompt = False
-        self._prompt_turn_seen = True
         self._rpc_id += 1
         req_id = self._rpc_id
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
-        self._active_prompt_request_id = req_id
-        self._active_prompt_response_received = False
-        self._cancel_grace_deadline = None
-        self._cancel_sent_prompt_id = None
 
         activity_event: asyncio.Event | None = None
         getter: asyncio.Future[_AcpJsonObject] | None = None
@@ -4346,7 +4361,21 @@ class AcpExecutor(Executor):
 
                 prompt_meta = build_prompt_meta(prompt_meta, messages, self._ext_policy.grants)
             prompt_meta = _acp_mtq.meta(self, input_item_id, prompt_meta)  # acp-ext: midturn-queue
-            await self._send(
+
+            def _allow_prompt_write() -> bool:
+                return not self._pre_prompt_cancelled
+
+            def _mark_prompt_written() -> None:
+                self._turn_pre_prompt = False
+                self._prompt_turn_seen = True
+                self._active_prompt_request_id = req_id
+                self._active_prompt_response_received = False
+                self._cancel_grace_deadline = None
+                self._cancel_sent_prompt_id = None
+                if fresh_session:
+                    self._system_prompt_sent = True
+
+            sent_prompt = await self._send_with_write_callback(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -4356,8 +4385,16 @@ class AcpExecutor(Executor):
                         "prompt": prompt_blocks,
                         "_meta": prompt_meta,
                     },
-                }
+                },
+                before_write=_allow_prompt_write,
+                on_written=_mark_prompt_written,
             )
+            if not sent_prompt:
+                self._turn_pre_prompt = False
+                self._pending.pop(req_id, None)
+                turn_finished_cleanly = True
+                yield TurnCancelled(reason="user_cancelled")
+                return
             self._report_prompt_started = True
 
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
@@ -4636,30 +4673,43 @@ class AcpExecutor(Executor):
             if self._prompt_turn_seen or self._pre_prompt_cancelled:
                 return False
             return await self._send_session_cancel(prompt_id=None)
-        if self._active_prompt_response_received:
-            return False
-        inflight = self._cancel_inflight_task
-        if (
-            inflight is not None
-            and not inflight.done()
-            and self._cancel_inflight_prompt_id == prompt_id
-        ):
-            return await asyncio.shield(inflight)
-        if self._cancel_sent_prompt_id == prompt_id:
-            return True
-        task = asyncio.create_task(self._send_session_cancel(prompt_id=prompt_id))
-        self._cancel_inflight_prompt_id = prompt_id
-        self._cancel_inflight_task = task
+        while True:
+            if (
+                self._proc is None
+                or self._proc.returncode is not None
+                or self._session_id is None
+                or self._unsolicited_cancelled
+                or self._active_prompt_request_id != prompt_id
+                or self._active_prompt_response_received
+            ):
+                return False
+            inflight = self._cancel_inflight_task
+            if (
+                inflight is not None
+                and not inflight.done()
+                and self._cancel_inflight_prompt_id == prompt_id
+            ):
+                result = await asyncio.shield(inflight)
+                if result or self._cancel_sent_prompt_id == prompt_id:
+                    return result
+                # The shared attempt failed before writing bytes; let this
+                # waiting caller retry while the prompt is still active.
+                continue
+            if self._cancel_sent_prompt_id == prompt_id:
+                return True
+            task = asyncio.create_task(self._send_session_cancel(prompt_id=prompt_id))
+            self._cancel_inflight_prompt_id = prompt_id
+            self._cancel_inflight_task = task
 
-        def _clear_inflight(done: asyncio.Task[bool]) -> None:
-            if self._cancel_inflight_task is done:
-                self._cancel_inflight_task = None
-                self._cancel_inflight_prompt_id = None
-            if not done.cancelled():
-                done.exception()
+            def _clear_inflight(done: asyncio.Task[bool]) -> None:
+                if self._cancel_inflight_task is done:
+                    self._cancel_inflight_task = None
+                    self._cancel_inflight_prompt_id = None
+                if not done.cancelled():
+                    done.exception()
 
-        task.add_done_callback(_clear_inflight)
-        return await asyncio.shield(task)
+            task.add_done_callback(_clear_inflight)
+            return await asyncio.shield(task)
 
     def supports_live_message_queue(self) -> bool:  # acp-ext: midturn-queue
         return _acp_mtq.is_supported(self)
