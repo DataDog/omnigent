@@ -692,14 +692,14 @@ async def _resolve_unavailable_error_code(
         return ErrorCode.RUNNER_UNAVAILABLE
     from omnigent.runner.routing import routing_host_id
 
-    def _lookup_host_id() -> str | None:
+    def _is_on_another_replica() -> bool:
         conv: Any = get_conv(session_id)
         if conv is None:
-            return None
-        return routing_host_id(conv, conversation_store)
+            return False
+        host_id = routing_host_id(conv, conversation_store)
+        return bool(host_id and host_check(host_id))
 
-    host_id = await asyncio.to_thread(_lookup_host_id)
-    if host_id and host_check(host_id):
+    if await asyncio.to_thread(_is_on_another_replica):
         return ErrorCode.WRONG_REPLICA
     return ErrorCode.RUNNER_UNAVAILABLE
 
@@ -749,7 +749,7 @@ async def forward_acp_approval_to_runner(
         ) from exc
 
     raise_if_elicitation_already_resolved(resp)
-    if resp.status_code >= 400:
+    if not (200 <= resp.status_code < 300):
         _logger.warning(
             "Approval forward failed for %r: runner returned HTTP %d (elicitation_id=%r)",
             session_id,

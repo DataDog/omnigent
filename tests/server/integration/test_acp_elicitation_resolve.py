@@ -3009,9 +3009,35 @@ async def _post_answer(
     )
 
 
+class _SessionEventCollector:
+    """Live session_stream subscriber with a deterministic FIFO drain fence."""
+
+    def __init__(self, session_id: str) -> None:
+        self._session_id = session_id
+        self.events: list[dict[str, Any]] = []
+        self._drain_seq = 0
+        self._drain_waiters: dict[int, asyncio.Event] = {}
+
+    def handle(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "_test_drain":
+            token = ev.get("token")
+            if isinstance(token, int) and token in self._drain_waiters:
+                self._drain_waiters.pop(token).set()
+            return
+        self.events.append(ev)
+
+    async def drain(self) -> None:
+        self._drain_seq += 1
+        token = self._drain_seq
+        seen = asyncio.Event()
+        self._drain_waiters[token] = seen
+        session_stream.publish(self._session_id, {"type": "_test_drain", "token": token})
+        await asyncio.wait_for(seen.wait(), timeout=2.0)
+
+
 @contextlib.asynccontextmanager
-async def _collect_session_events(session_id: str) -> AsyncIterator[list[dict[str, Any]]]:
-    events: list[dict[str, Any]] = []
+async def _collect_session_events(session_id: str) -> AsyncIterator[_SessionEventCollector]:
+    collector = _SessionEventCollector(session_id)
     ready = asyncio.Event()
 
     async def _reader() -> None:
@@ -3019,12 +3045,12 @@ async def _collect_session_events(session_id: str) -> AsyncIterator[list[dict[st
             if ev.get("type") == "_test_ready":
                 ready.set()
                 continue
-            events.append(ev)
+            collector.handle(ev)
 
     task = asyncio.create_task(_reader())
     await asyncio.wait_for(ready.wait(), timeout=2.0)
     try:
-        yield events
+        yield collector
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -3054,156 +3080,58 @@ class _StaticResponseRunnerClient:
 
 @pytest.mark.parametrize("endpoint", ["resolve_url", "events"])
 @pytest.mark.parametrize(
-    "exc_factory",
+    ("outage", "had_pending_in_memory", "expected_log_detail"),
     [
-        pytest.param(lambda: ConnectionError("tunnel closed"), id="connection_error"),
-        pytest.param(lambda: httpx.ConnectError("connect failed"), id="httpx_connect_error"),
+        pytest.param(
+            lambda: _FailingRunnerClient(lambda: ConnectionError("tunnel closed")),
+            True,
+            None,
+            id="disconnect_connection_error",
+        ),
+        pytest.param(
+            lambda: _FailingRunnerClient(lambda: httpx.ConnectError("connect failed")),
+            True,
+            None,
+            id="disconnect_httpx_connect_error",
+        ),
+        pytest.param(lambda: None, True, "no runner", id="no_runner_pending_in_memory"),
+        pytest.param(lambda: None, False, "no runner", id="no_runner_empty_pending"),
     ],
 )
-async def test_mid_forward_disconnect_keeps_acp_elicitation_pending_and_recovers(
+async def test_runner_outage_keeps_acp_elicitation_pending_and_recovers(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     endpoint: str,
-    exc_factory: Callable[[], Exception],
-) -> None:
-    """Mid-forward disconnect returns 503, leaves prompt pending, and recovers on reconnect."""
-    agent = await create_test_agent(client, f"test-acp-mid-disconnect-{endpoint}")
-    session_id = await _create_session(client, agent["id"])
-
-    scaffold = _StubScaffold()
-    ctx = TurnContext(
-        "resp_acp_mid_disconnect",
-        asyncio.Queue(),
-        asyncio.Event(),
-        session_id=session_id,
-        on_acp_elicitation_settled=scaffold._record_settled_acp_elicitation,
-    )
-    scaffold._in_flight["resp_acp_mid_disconnect"] = ctx
-    runner_client, harness_client, _recording = _build_runner_bridge(scaffold, session_id)
-
-    failing_client = _FailingRunnerClient(exc_factory)
-
-    async def _broken_get_runner_client(*_args: Any, **_kwargs: Any) -> Any:
-        return failing_client
-
-    monkeypatch.setattr(sessions_routes, "_get_runner_client", _broken_get_runner_client)
-
-    eid = f"elicit_acp_disconnect_{endpoint}"
-    elicit_task: asyncio.Task[ElicitationResult] | None = None
-    try:
-        elicit_task = asyncio.create_task(
-            ctx.elicit(
-                eid,
-                ElicitationRequestParams(mode="form", message="Confirm"),
-                hold_absolute=True,
-            )
-        )
-        await poll_until_async(
-            lambda: eid in ctx._pending_elicitations,
-            timeout_s=2.0,
-            interval_s=0.005,
-        )
-        _publish_acp_request(session_id, eid)
-
-        async with _collect_session_events(session_id) as events:
-            with caplog.at_level(logging.WARNING):
-                resp = await _post_answer(
-                    client,
-                    session_id,
-                    eid,
-                    endpoint,
-                    action="accept",
-                    content={"answer": "yes"},
-                )
-            await asyncio.sleep(0)
-
-            assert resp.status_code == 503, resp.text
-            assert resp.json()["error"]["code"] == "runner_unavailable"
-            assert any("Approval forward failed" in rec.getMessage() for rec in caplog.records)
-            assert not any(ev.get("type") == "response.elicitation_resolved" for ev in events)
-            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
-            assert eid not in _harness_pre_resolved_elicitations
-            assert not elicit_task.done()
-
-            # Runner reconnects and replays the same elicit_acp_* request; answering now succeeds.
-            async def _live_get_runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
-                return runner_client
-
-            monkeypatch.setattr(sessions_routes, "_get_runner_client", _live_get_runner_client)
-            _publish_acp_request(session_id, eid)
-
-            retry = await _post_answer(
-                client,
-                session_id,
-                eid,
-                endpoint,
-                action="accept",
-                content={"answer": "yes"},
-            )
-            assert retry.status_code == 202, retry.text
-            result = await asyncio.wait_for(elicit_task, timeout=2.0)
-            assert result == ElicitationResult(action="accept", content={"answer": "yes"})
-            await poll_until_async(
-                lambda: any(
-                    ev.get("type") == "response.elicitation_resolved"
-                    and ev.get("elicitation_id") == eid
-                    for ev in events
-                ),
-                timeout_s=2.0,
-                interval_s=0.005,
-            )
-            resolved_events = [
-                ev
-                for ev in events
-                if ev.get("type") == "response.elicitation_resolved"
-                and ev.get("elicitation_id") == eid
-            ]
-            assert len(resolved_events) == 1
-            assert resolved_events[0].get("action") == "accept"
-            assert pending_elicitations.lookup(eid, conversation_id=session_id) is None
-    finally:
-        pending_elicitations.resolve(session_id, eid)
-        _harness_pre_resolved_elicitations.pop(eid, None)
-        if elicit_task is not None and not elicit_task.done():
-            elicit_task.cancel()
-            await asyncio.gather(elicit_task, return_exceptions=True)
-        await runner_client.aclose()
-        await harness_client.aclose()
-
-
-@pytest.mark.parametrize("endpoint", ["resolve_url", "events"])
-@pytest.mark.parametrize("had_pending_in_memory", [True, False])
-async def test_no_runner_connected_keeps_acp_elicitation_pending_and_recovers(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    endpoint: str,
+    outage: Callable[[], Any],
     had_pending_in_memory: bool,
+    expected_log_detail: str | None,
 ) -> None:
-    """Missing runner returns 503, logs the failure, emits no resolved event, and recovers."""
+    """Runner disconnect or absence returns 503, keeps prompt pending, and recovers."""
     agent = await create_test_agent(
-        client, f"test-acp-no-runner-{endpoint}-{int(had_pending_in_memory)}"
+        client, f"test-acp-outage-{endpoint}-{int(had_pending_in_memory)}"
     )
     session_id = await _create_session(client, agent["id"])
 
     scaffold = _StubScaffold()
     ctx = TurnContext(
-        "resp_acp_no_runner",
+        "resp_acp_outage",
         asyncio.Queue(),
         asyncio.Event(),
         session_id=session_id,
         on_acp_elicitation_settled=scaffold._record_settled_acp_elicitation,
     )
-    scaffold._in_flight["resp_acp_no_runner"] = ctx
+    scaffold._in_flight["resp_acp_outage"] = ctx
     runner_client, harness_client, _recording = _build_runner_bridge(scaffold, session_id)
 
-    async def _missing_get_runner_client(*_args: Any, **_kwargs: Any) -> None:
-        return None
+    outage_client = outage()
 
-    monkeypatch.setattr(sessions_routes, "_get_runner_client", _missing_get_runner_client)
+    async def _outage_get_runner_client(*_args: Any, **_kwargs: Any) -> Any:
+        return outage_client
 
-    eid = f"elicit_acp_norunner_{endpoint}_{int(had_pending_in_memory)}"
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", _outage_get_runner_client)
+
+    eid = f"elicit_acp_outage_{endpoint}_{int(had_pending_in_memory)}"
     elicit_task: asyncio.Task[ElicitationResult] | None = None
     try:
         elicit_task = asyncio.create_task(
@@ -3221,7 +3149,7 @@ async def test_no_runner_connected_keeps_acp_elicitation_pending_and_recovers(
         if had_pending_in_memory:
             _publish_acp_request(session_id, eid)
 
-        async with _collect_session_events(session_id) as events:
+        async with _collect_session_events(session_id) as collector:
             with caplog.at_level(logging.WARNING):
                 resp = await _post_answer(
                     client,
@@ -3231,16 +3159,20 @@ async def test_no_runner_connected_keeps_acp_elicitation_pending_and_recovers(
                     action="accept",
                     content={"answer": "yes"},
                 )
-            await asyncio.sleep(0)
+            await collector.drain()
 
             assert resp.status_code == 503, resp.text
             assert resp.json()["error"]["code"] == "runner_unavailable"
             assert any(
                 "Approval forward failed" in rec.getMessage()
-                and "no runner" in rec.getMessage().lower()
+                and (
+                    expected_log_detail is None or expected_log_detail in rec.getMessage().lower()
+                )
                 for rec in caplog.records
             )
-            assert not any(ev.get("type") == "response.elicitation_resolved" for ev in events)
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved" for ev in collector.events
+            )
             if had_pending_in_memory:
                 assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
             assert eid not in _harness_pre_resolved_elicitations
@@ -3264,15 +3196,15 @@ async def test_no_runner_connected_keeps_acp_elicitation_pending_and_recovers(
             assert retry.status_code == 202, retry.text
             result = await asyncio.wait_for(elicit_task, timeout=2.0)
             assert result == ElicitationResult(action="accept", content={"answer": "yes"})
-            await poll_until_async(
-                lambda: any(
-                    ev.get("type") == "response.elicitation_resolved"
-                    and ev.get("elicitation_id") == eid
-                    for ev in events
-                ),
-                timeout_s=2.0,
-                interval_s=0.005,
-            )
+            await collector.drain()
+            resolved_events = [
+                ev
+                for ev in collector.events
+                if ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+            ]
+            assert len(resolved_events) == 1
+            assert resolved_events[0].get("action") == "accept"
             assert pending_elicitations.lookup(eid, conversation_id=session_id) is None
     finally:
         pending_elicitations.resolve(session_id, eid)
@@ -3287,6 +3219,13 @@ async def test_no_runner_connected_keeps_acp_elicitation_pending_and_recovers(
 @pytest.mark.parametrize(
     ("runner_status", "runner_body", "expected_status", "expected_code"),
     [
+        pytest.param(
+            307,
+            {"detail": "temporary redirect"},
+            503,
+            "runner_unavailable",
+            id="307_redirect",
+        ),
         pytest.param(503, {"error": "no_harness"}, 503, "runner_unavailable", id="503_no_harness"),
         pytest.param(
             502,
@@ -3333,15 +3272,17 @@ async def test_runner_non_2xx_keeps_acp_elicitation_pending(
     _publish_acp_request(session_id, eid)
 
     try:
-        async with _collect_session_events(session_id) as events:
+        async with _collect_session_events(session_id) as collector:
             with caplog.at_level(logging.WARNING):
                 resp = await _post_answer(client, session_id, eid, "resolve_url", action="accept")
-            await asyncio.sleep(0)
+            await collector.drain()
 
             assert resp.status_code == expected_status, resp.text
             assert resp.json()["error"]["code"] == expected_code
             assert any("Approval forward failed" in rec.getMessage() for rec in caplog.records)
-            assert not any(ev.get("type") == "response.elicitation_resolved" for ev in events)
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved" for ev in collector.events
+            )
             assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
             assert eid not in _harness_pre_resolved_elicitations
     finally:
@@ -3379,15 +3320,17 @@ async def test_no_runner_on_wrong_replica_returns_wrong_replica(
     eid = "elicit_acp_wrong_replica_01"
     _publish_acp_request(session_id, eid)
     try:
-        async with _collect_session_events(session_id) as events:
+        async with _collect_session_events(session_id) as collector:
             with caplog.at_level(logging.WARNING):
                 resp = await _post_answer(client, session_id, eid, "resolve_url", action="accept")
-            await asyncio.sleep(0)
+            await collector.drain()
 
             assert resp.status_code == 503, resp.text
             assert resp.json()["error"]["code"] == "wrong_replica"
             assert any("Approval forward failed" in rec.getMessage() for rec in caplog.records)
-            assert not any(ev.get("type") == "response.elicitation_resolved" for ev in events)
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved" for ev in collector.events
+            )
             assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
             assert eid not in _harness_pre_resolved_elicitations
     finally:
