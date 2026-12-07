@@ -10777,7 +10777,14 @@ def create_runner_app(
             )
         out = _forward_harness_response(resp)
         if body_type == "approval" and 200 <= resp.status_code < 300:
-            out.headers["x-omnigent-acp-elicitation-relayed"] = "1"
+            _approval_data = body.get("data") or body
+            _approval_eid = (
+                _approval_data.get("elicitation_id")
+                if isinstance(_approval_data, Mapping)
+                else None
+            )
+            if isinstance(_approval_eid, str) and _approval_eid.startswith("elicit_acp_"):
+                out.headers["x-omnigent-acp-elicitation-relayed"] = "1"
         return out
 
     async def _ensure_session_registered(session_id: str) -> None:
