@@ -18,6 +18,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.runner import create_runner_app
 from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
+from omnigent.server import acp_elicitation_handoff as _acp_handoff
 from omnigent.server import acp_session_settings as _acp_set
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions import orchestration as sessions_orchestration
@@ -1133,7 +1134,7 @@ async def test_acp_resolve_during_backoff_cancelling_or_no_waiter_204_falls_back
             monkeypatch.setattr(_acp_set, "on_relay_stream_disconnected", _gated_disconnected)
             relay_handle.task.cancel()
             assert relay_handle.task.cancelling() > 0
-            assert _acp_set._live_relay_streams.get(session_id)
+            assert _acp_handoff._live_relay_streams.get(session_id)
             r2 = await client.post(
                 f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
                 json={"action": "decline"},
@@ -1142,7 +1143,7 @@ async def test_acp_resolve_during_backoff_cancelling_or_no_waiter_204_falls_back
             # Still cancelling and stream token still registered before cleanup releases.
             assert relay_handle.task.cancelling() > 0
             assert not relay_handle.task.done()
-            assert _acp_set._live_relay_streams.get(session_id)
+            assert _acp_handoff._live_relay_streams.get(session_id)
             # Fallback published immediately without waiting for disconnect cleanup.
             await poll_until_async(
                 lambda: any(

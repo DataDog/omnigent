@@ -10,21 +10,16 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import contextlib
 import contextvars
-import itertools
 import logging
 import re
 import threading
 import time
 import uuid
 import weakref
-from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
-
-from cachetools import LRUCache
 
 from omnigent.acp_extensions import (
     advertised_option_values,
@@ -41,14 +36,13 @@ from omnigent.acp_extensions import (
     stamp_opted_settlement_token,
     to_grants,
 )
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, OmnigentError
-from omnigent.runtime import pending_elicitations
 from omnigent.server.acp_extension_metrics import record_negotiation_outcome
 
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.host_store import Host, HostStore
 
@@ -686,185 +680,32 @@ ACP_ELICITATION_RELAYED_HEADER = "x-omnigent-acp-elicitation-relayed"
 AcpForwardOutcome = Literal["relayed", "not_relayed", "unknown"]
 
 
-@dataclass(eq=False)
-class _AcpForwardAttempt:
-    action: str | None
-    relayed: bool = False
-    settled: bool = False
-    superseded: bool = False
-
-
-@dataclass
-class _AcpDeferredResolution:
-    action: str | None
-    stream_token: int
-
-
-_WS_LRU_SLOT = 0
-_FALLBACK_TWINS_LRU_MAXSIZE = 2048
-_MAX_FALLBACK_TWINS_PER_KEY = 8
-_relay_stream_token_counter = itertools.count(1)
-_acp_handoff_lock = threading.Lock()
-# custom-lint: disable-next=workspace-scoped-cache -- holds asyncio.Task objects to prevent GC
-_background_mirror_tasks: set[asyncio.Task[None]] = set()
-_live_relay_streams: WorkspaceScopedCache[str, set[int]] = WorkspaceScopedCache()
-# Active forwarding attempts and deferred resolutions live in plain dicts (never LRUs)
-# so churn in any workspace can never evict or supersede an in-flight handoff.
-_acp_forwarding_attempts: WorkspaceScopedCache[tuple[str, str], list[_AcpForwardAttempt]] = (
-    WorkspaceScopedCache()
-)
-_acp_deferred_resolutions: WorkspaceScopedCache[tuple[str, str], _AcpDeferredResolution] = (
-    WorkspaceScopedCache()
-)
-# Historical fallback-suppression twins get an independent per-workspace LRU so one
-# workspace's churn never evicts another workspace's state.
-_acp_fallback_twins: WorkspaceScopedCache[int, LRUCache[tuple[str, str], deque[str | None]]] = (
-    WorkspaceScopedCache()
-)
-
-
-def _get_ws_fallback_twins_lru() -> LRUCache[tuple[str, str], deque[str | None]]:
-    lru = _acp_fallback_twins.get(_WS_LRU_SLOT)
-    if lru is None:
-        lru = LRUCache(maxsize=_FALLBACK_TWINS_LRU_MAXSIZE)
-        _acp_fallback_twins[_WS_LRU_SLOT] = lru
-    return lru
-
-
-def _record_fallback_twin(key: tuple[str, str], action: str | None) -> None:
-    lru = _get_ws_fallback_twins_lru()
-    twins = lru.get(key)
-    if twins is None:
-        twins = deque(maxlen=_MAX_FALLBACK_TWINS_PER_KEY)
-    twins.append(action)
-    lru[key] = twins
-
-
-def _clear_fallback_twins(key: tuple[str, str], *, action: str | None = None) -> None:
-    lru = _acp_fallback_twins.get(_WS_LRU_SLOT)
-    if lru is None:
-        return
-    if action is None:
-        lru.pop(key, None)
-        return
-    twins = lru.get(key)
-    if not twins:
-        return
-    kept = deque(
-        (item for item in twins if item != action),
-        maxlen=_MAX_FALLBACK_TWINS_PER_KEY,
-    )
-    if kept:
-        lru[key] = kept
-    else:
-        lru.pop(key, None)
-
-
-def _actions_match(frame_action: Any, expected_action: str | None) -> bool:
-    return frame_action is None or frame_action == expected_action
-
-
-def _settle_active_attempts(key: tuple[str, str]) -> None:
-    attempts = _acp_forwarding_attempts.get(key)
-    if not attempts:
-        return
-    remaining = []
-    for attempt in attempts:
-        if not attempt.superseded:
-            attempt.settled = True
-        else:
-            remaining.append(attempt)
-    if remaining:
-        _acp_forwarding_attempts[key] = remaining
-    else:
-        _acp_forwarding_attempts.pop(key, None)
-
-
-def _consume_matching_fallback_twin(key: tuple[str, str], action: Any, reason: Any) -> bool:
-    if reason is not None:
-        return False
-    lru = _acp_fallback_twins.get(_WS_LRU_SLOT)
-    if lru is None:
-        return False
-    twins = lru.get(key)
-    if not twins:
-        return False
-    for idx, pending_action in enumerate(twins):
-        if action is None or action == pending_action:
-            del twins[idx]
-            if not twins:
-                lru.pop(key, None)
-            else:
-                lru[key] = twins
-            return True
-    return False
-
-
-def _remove_forwarding_attempt(key: tuple[str, str], attempt: _AcpForwardAttempt) -> None:
-    attempts = _acp_forwarding_attempts.get(key)
-    if attempts is None:
-        return
-    remaining = [item for item in attempts if item is not attempt]
-    if remaining:
-        _acp_forwarding_attempts[key] = remaining
-    else:
-        _acp_forwarding_attempts.pop(key, None)
-
-
 def next_relay_stream_token() -> int:
     """Return a unique token identifying one runner relay stream attempt."""
-    return next(_relay_stream_token_counter)
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return _handoff.next_relay_stream_token()
 
 
 def mark_relay_stream_connected(session_id: str, stream_token: int) -> None:
     """Mark a runner relay stream attempt as actively connected after its ready heartbeat."""
-    with _acp_handoff_lock:
-        tokens = _live_relay_streams.get(session_id)
-        if tokens is None:
-            tokens = set()
-            _live_relay_streams[session_id] = tokens
-        tokens.add(stream_token)
+    from omnigent.server import acp_elicitation_handoff as _handoff
 
-
-def _active_relay_stream_token(session_id: str, relay_handle: Any) -> int | None:
-    if relay_handle is None:
-        return None
-    task = getattr(relay_handle, "task", None)
-    ready = getattr(relay_handle, "ready", None)
-    if task is None or task.done() or ready is None or not ready.is_set():
-        return None
-    cancelling = getattr(task, "cancelling", None)
-    if callable(cancelling) and cancelling():
-        return None
-    with _acp_handoff_lock:
-        tokens = _live_relay_streams.get(session_id)
-        return max(tokens) if tokens else None
+    _handoff.mark_relay_stream_connected(session_id, stream_token)
 
 
 def classify_acp_approval_forward_response(resp: Any) -> AcpForwardOutcome:
     """Classify a runner approval HTTP response as relayed, not_relayed, or unknown."""
-    status_code = getattr(resp, "status_code", None)
-    if not isinstance(status_code, int):
-        return "not_relayed"
-    if status_code >= 500:
-        return "unknown"
-    if not (200 <= status_code < 300):
-        return "not_relayed"
-    headers = getattr(resp, "headers", None)
-    if headers is not None and headers.get(ACP_ELICITATION_RELAYED_HEADER) == "1":
-        return "relayed"
-    return "not_relayed"
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return _handoff.classify_acp_approval_forward_response(resp)
 
 
 def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
     """Mark active in-flight resolves superseded and clear stale deferrals on re-park."""
-    if not elicitation_id.startswith("elicit_acp_"):
-        return
-    key = (session_id, elicitation_id)
-    with _acp_handoff_lock:
-        for attempt in _acp_forwarding_attempts.get(key, ()):
-            attempt.superseded = True
-        _acp_deferred_resolutions.pop(key, None)
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    _handoff.on_acp_elicitation_request(session_id, elicitation_id)
 
 
 async def forward_acp_elicitation_resolve(
@@ -876,109 +717,24 @@ async def forward_acp_elicitation_resolve(
     get_relay_handle: Callable[[], Any],
 ) -> bool:
     """Forward an ACP approval and coordinate ephemeral vs. relayed resolution."""
-    key = (session_id, elicitation_id)
-    normalized_action = action if isinstance(action, str) else None
-    attempt = _AcpForwardAttempt(action=normalized_action)
-    with _acp_handoff_lock:
-        attempts = _acp_forwarding_attempts.get(key)
-        if attempts is None:
-            attempts = []
-            _acp_forwarding_attempts[key] = attempts
-        attempts.append(attempt)
-    try:
-        outcome = await forward()
-    except BaseException:
-        with _acp_handoff_lock:
-            _remove_forwarding_attempt(key, attempt)
-        raise
+    from omnigent.server import acp_elicitation_handoff as _handoff
 
-    stream_token = _active_relay_stream_token(session_id, get_relay_handle())
-    clear_pending = False
-    skip_ephemeral = False
-    with _acp_handoff_lock:
-        _remove_forwarding_attempt(key, attempt)
-        has_active_sibling = key in _acp_deferred_resolutions or any(
-            not other.superseded for other in _acp_forwarding_attempts.get(key, ())
-        )
-        if attempt.relayed:
-            # The live relay already delivered the sequenced resolved event while awaiting.
-            skip_ephemeral = True
-        elif attempt.superseded:
-            # A newer prompt with the same id parked before the HTTP ack returned.
-            skip_ephemeral = True
-        elif outcome == "relayed" and stream_token is not None:
-            _acp_deferred_resolutions[key] = _AcpDeferredResolution(
-                action=normalized_action,
-                stream_token=stream_token,
-            )
-            # Drop stale same-action fallback twins from an earlier dropped relay frame
-            # without erasing different-action twins that may still arrive late.
-            _clear_fallback_twins(key, action=normalized_action)
-            clear_pending = True
-            skip_ephemeral = True
-        elif attempt.settled and outcome in ("not_relayed", "unknown"):
-            # A relayed resolution already settled this prompt while awaiting; do not
-            # publish a false unsequenced verdict for a losing or ambiguous response.
-            skip_ephemeral = True
-        elif outcome == "not_relayed" and has_active_sibling:
-            # A sibling resolve attempt or live deferral already owns this elicitation;
-            # skip publishing a false unsequenced fallback verdict ahead of the winner.
-            skip_ephemeral = True
-        else:
-            # Publish fallback now; record a twin when the runner either woke a waiter
-            # without a live relay or failed ambiguously (e.g. ReadTimeout/5xx) and may
-            # still relay the sequenced frame.
-            if outcome in ("relayed", "unknown"):
-                _record_fallback_twin(key, normalized_action)
-            skip_ephemeral = False
-    if clear_pending:
-        pending_elicitations.resolve(session_id, elicitation_id)
-    return skip_ephemeral
+    return await _handoff.forward_acp_elicitation_resolve(
+        session_id,
+        elicitation_id,
+        action=action,
+        forward=forward,
+        get_relay_handle=get_relay_handle,
+    )
 
 
 def should_suppress_relayed_acp_elicitation_resolved(
     session_id: str, event: Mapping[str, Any]
 ) -> bool:
     """Coordinate a relayed ACP elicitation_resolved against server-side handoff state."""
-    elicitation_id = event.get("elicitation_id")
-    if not isinstance(elicitation_id, str) or not elicitation_id.startswith("elicit_acp_"):
-        return False
-    key = (session_id, elicitation_id)
-    reason = event.get("reason")
-    action = event.get("action")
-    with _acp_handoff_lock:
-        # Check action-matching active deferrals and non-superseded in-flight attempts
-        # FIRST so a stale same-action twin never swallows a new active answer, while a
-        # delayed different-action frame from answer 1 falls through to its own twin.
-        deferred = _acp_deferred_resolutions.get(key)
-        deferred_matches = deferred is not None and (
-            reason is not None or _actions_match(action, deferred.action)
-        )
-        attempts = _acp_forwarding_attempts.get(key)
-        matching_attempts = (
-            [
-                a
-                for a in attempts
-                if not a.superseded and (reason is not None or _actions_match(action, a.action))
-            ]
-            if attempts
-            else []
-        )
-        if deferred_matches or matching_attempts:
-            if deferred_matches:
-                _acp_deferred_resolutions.pop(key, None)
-            for attempt in matching_attempts:
-                attempt.relayed = True
-            _settle_active_attempts(key)
-            if reason is None and isinstance(action, str):
-                _clear_fallback_twins(key, action=action)
-            return False
-        if _consume_matching_fallback_twin(key, action, reason):
-            return True
-        # Relayed resolution will publish and settle the current prompt; mark every
-        # overlapping non-superseded in-flight attempt settled regardless of action.
-        _settle_active_attempts(key)
-        return False
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return _handoff.should_suppress_relayed_acp_elicitation_resolved(session_id, event)
 
 
 async def on_relay_stream_disconnected(
@@ -989,46 +745,15 @@ async def on_relay_stream_disconnected(
     conversation_store: Any,
 ) -> None:
     """Mark relay disconnected, finish all live publishes synchronously, then mirror."""
-    with _acp_handoff_lock:
-        tokens = _live_relay_streams.get(session_id)
-        if tokens is not None:
-            tokens.discard(stream_token)
-            if not tokens:
-                _live_relay_streams.pop(session_id, None)
-    to_mirror: list[tuple[str, str | None]] = []
-    while True:
-        claimed: tuple[str, str | None] | None = None
-        with _acp_handoff_lock:
-            for key, entry in list(_acp_deferred_resolutions.items()):
-                sid, eid = key
-                if sid == session_id and entry.stream_token == stream_token:
-                    _acp_deferred_resolutions.pop(key, None)
-                    claimed = (eid, entry.action)
-                    break
-        if claimed is None:
-            break
-        eid, action = claimed
-        publish_resolved(session_id, eid, action=action)
-        # Record fallback suppression only AFTER live publish succeeded; complete all
-        # synchronous live publishes before awaiting ancestor mirroring so cancellation
-        # during mirror #1 cannot strand subsequent deferred items on the dead token.
-        with _acp_handoff_lock:
-            _record_fallback_twin((session_id, eid), action)
-            _settle_active_attempts((session_id, eid))
-        to_mirror.append((eid, action))
-    if conversation_store is not None and to_mirror:
+    from omnigent.server import acp_elicitation_handoff as _handoff
 
-        async def _run_mirrors() -> None:
-            for eid, action in to_mirror:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        publish_ancestors, conversation_store, session_id, eid, action
-                    )
-
-        mirror_task = asyncio.create_task(_run_mirrors())
-        _background_mirror_tasks.add(mirror_task)
-        mirror_task.add_done_callback(_background_mirror_tasks.discard)
-        await asyncio.shield(mirror_task)
+    await _handoff.on_relay_stream_disconnected(
+        session_id,
+        stream_token,
+        publish_resolved,
+        publish_ancestors,
+        conversation_store,
+    )
 
 
 def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
