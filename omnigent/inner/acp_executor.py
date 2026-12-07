@@ -4002,33 +4002,6 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        pre_prompt_cancel = asyncio.Event()
-        self._turn_seen = True
-        self._pre_prompt_cancel = pre_prompt_cancel
-        try:
-            async for event in self._run_turn_impl(
-                messages,
-                tools,
-                system_prompt,
-                config,
-                pre_prompt_cancel=pre_prompt_cancel,
-            ):
-                if self._pre_prompt_cancel is pre_prompt_cancel:
-                    self._pre_prompt_cancel = None
-                yield event
-        finally:
-            if self._pre_prompt_cancel is pre_prompt_cancel:
-                self._pre_prompt_cancel = None
-
-    async def _run_turn_impl(
-        self,
-        messages: list[Message],
-        tools: list[ToolSpec],
-        system_prompt: str,
-        config: ExecutorConfig | None = None,
-        *,
-        pre_prompt_cancel: asyncio.Event,
-    ) -> AsyncIterator[ExecutorEvent]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -4061,6 +4034,14 @@ class AcpExecutor(Executor):
         # to back the MCP relay. Storing them when the relay is disabled would
         # let stale data accidentally reach the session/prompt path (#4917).
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
+        pre_prompt_cancel = asyncio.Event()
+        self._turn_seen = True
+        self._pre_prompt_cancel = pre_prompt_cancel
+
+        def _clear_pre_prompt() -> None:
+            if self._pre_prompt_cancel is pre_prompt_cancel:
+                self._pre_prompt_cancel = None
+
         from omnigent.inner.acp_negotiation import AcpExtensionError  # acp-ext: negotiation
 
         try:
@@ -4079,19 +4060,28 @@ class AcpExecutor(Executor):
                 await self._ensure_initialized()
                 session_id = await self._ensure_session()
         except AcpExtensionError as exc:  # acp-ext: negotiation
+            _clear_pre_prompt()
             yield ExecutorError(
                 message=str(exc), code=exc.code, remediation=exc.remediation, retryable=False
             )
             return
         except Exception as exc:  # noqa: BLE001
+            _clear_pre_prompt()
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
+        except BaseException:
+            _clear_pre_prompt()
+            raise
 
         # Apply a ``/model`` pick to the live session before prompting, so the
         # switch takes effect on this turn with the transcript intact. Drain first:
         # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
-        await self._drain_stale_queue()
+        try:
+            await self._drain_stale_queue()
+        except BaseException:
+            _clear_pre_prompt()
+            raise
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -4103,6 +4093,7 @@ class AcpExecutor(Executor):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None
+                _clear_pre_prompt()
                 yield ExecutorError(
                     message=f"ACP model selection failed: {describe_exception(exc)}. "
                     "No prompt was sent; retry or select another configured model.",
@@ -4118,6 +4109,9 @@ class AcpExecutor(Executor):
                 return
             self._model_switch_supported = False
             logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
+        except BaseException:
+            _clear_pre_prompt()
+            raise
 
         # A fresh ACP session holds no prior context. Captured before the latch
         # flips so we know whether to replay history into this turn.
@@ -4136,6 +4130,7 @@ class AcpExecutor(Executor):
                     history_prefix_fn=self._history_prefix,
                 )
             except _acp_prompt.AcpPromptBlockError as exc:
+                _clear_pre_prompt()
                 yield ExecutorError(
                     message=str(exc),
                     code=exc.code,
@@ -4190,11 +4185,14 @@ class AcpExecutor(Executor):
             prompt_blocks.extend(image_blocks)
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
-        await self._drain_stale_queue()
+        try:
+            await self._drain_stale_queue()
+        except BaseException:
+            _clear_pre_prompt()
+            raise
 
         if pre_prompt_cancel.is_set():
-            if self._pre_prompt_cancel is pre_prompt_cancel:
-                self._pre_prompt_cancel = None
+            _clear_pre_prompt()
             yield TurnCancelled(reason="user_cancelled")
             return
 
@@ -4379,8 +4377,7 @@ class AcpExecutor(Executor):
                 return not pre_prompt_cancel.is_set()
 
             def _mark_prompt_written() -> None:
-                if self._pre_prompt_cancel is pre_prompt_cancel:
-                    self._pre_prompt_cancel = None
+                _clear_pre_prompt()
                 self._active_prompt_request_id = req_id
                 self._active_prompt_response_received = False
                 self._cancel_grace_deadline = None
@@ -4403,8 +4400,7 @@ class AcpExecutor(Executor):
                 on_written=_mark_prompt_written,
             )
             if not sent_prompt:
-                if self._pre_prompt_cancel is pre_prompt_cancel:
-                    self._pre_prompt_cancel = None
+                _clear_pre_prompt()
                 self._pending.pop(req_id, None)
                 turn_finished_cleanly = True
                 yield TurnCancelled(reason="user_cancelled")
@@ -4599,6 +4595,7 @@ class AcpExecutor(Executor):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
         finally:
+            _clear_pre_prompt()
             if turn_finished_cleanly or (cleanup_task is not None and cleanup_task.done()):
                 await _stop_waiters()
             else:
