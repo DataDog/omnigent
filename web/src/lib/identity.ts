@@ -103,7 +103,7 @@ function hostScopeForUrl(url: string): UrlHostScope {
 // `/items`, ...) concurrently with — and often before — the session snapshot
 // that would seed the map. Those early requests would read a null host and fall
 // back to the modal host (a best-effort guess = possibly the WRONG host) → land
-// on the wrong replica → 400 wrong_replica → keyless re-address. That wastes a
+// on the wrong replica → 503 wrong_replica → keyless re-address. That wastes a
 // round-trip and, worse, conscripts the keyless fallback (whose real job is the
 // genuine wrong-replica case: an old CLI that dialed its tunnel keyless) to paper
 // over "we hadn't learned the host yet."
@@ -533,15 +533,16 @@ export function getCurrentAuthorId(): string | null {
  */
 /**
  * Whether a response is the server's wrong-replica signal
- * ({@link WRONG_REPLICA_CODE}). Gated on 400 first so the body is only read
- * on the rare failure; reads a CLONE so the original response body stays intact
- * for the caller when this returns false.
+ * ({@link WRONG_REPLICA_CODE}). Gated on 503 (and legacy 400 during rolling
+ * upgrades) first so the body is only read on the rare failure; reads a CLONE
+ * so the original response body stays intact for the caller when this returns
+ * false.
  *
  * @param res The response to inspect.
  * @returns `true` when the JSON body carries `error.code === "wrong_replica"`.
  */
 async function _isWrongReplica(res: Response): Promise<boolean> {
-  if (res.status !== 400) return false;
+  if (res.status !== 503 && res.status !== 400) return false;
   try {
     const body = (await res.clone().json()) as { error?: { code?: string } };
     return body.error?.code === WRONG_REPLICA_CODE;
@@ -622,7 +623,7 @@ export async function authenticatedFetch(
   });
 
   // Wrong-replica fallback: a keyed request that reached the wrong replica comes
-  // back 400 wrong_replica. Re-address ONCE with the key removed so it routes by
+  // back 503 wrong_replica. Re-address ONCE with the key removed so it routes by
   // the default (client and host may be out of sync on which sharding strategy
   // the host registered under, so we can't know up front — try keyed, then fall
   // back). Only when WE stamped the key; a genuinely-offline runner returns

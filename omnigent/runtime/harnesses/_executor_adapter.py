@@ -918,9 +918,9 @@ class ExecutorAdapter(HarnessApp):
 
                             record_cancellation(agent_span)
                             tctx.end_agent_span(agent_span, response=None, error="cancelled")
-                        # Inner executor wound down cleanly.
+                        # Detach on unsolicited agent cancellation so the next turn resumes.
                         _turn_outcome = "cancelled"
-                        clean_exit = True
+                        clean_exit = event.reason != "agent_cancelled"
                         return
                     if isinstance(event, ExecutorError):
                         _turn_outcome = "error"

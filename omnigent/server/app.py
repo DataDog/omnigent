@@ -1833,9 +1833,9 @@ def create_app(
         root deployment.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
-        for a live host whose tunnel is on another replica returns 400
+        for a live host whose tunnel is on another replica returns 503
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
-        400 recovers only for a client that sent the slice-key header and
+        503 recovers only for a client that sent the slice-key header and
         retries without it, which the web client does only for requests it
         keyed itself.
     :returns: A fully configured :class:`FastAPI` application.
@@ -2957,18 +2957,19 @@ def create_app(
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
         )
-        if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
+        if exc.code in (ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.WRONG_REPLICA):
+            is_wrong_replica = exc.code == ErrorCode.WRONG_REPLICA
             # A session state, not a fault: the user's machine is asleep or
             # the host disconnected, and clients render it as a reconnect
             # affordance. Through the 5xx arm every poll of an offline
             # session added an "Internal error" plus a stack, which is what
             # buried the real 500s.
             _logger.warning(
-                "Runner unavailable: %s",
+                "Wrong replica: %s" if is_wrong_replica else "Runner unavailable: %s",
                 exc.message,
                 extra=_error_audit_extra(
                     request,
-                    phase="unavailable",
+                    phase="routing" if is_wrong_replica else "unavailable",
                     code=str(exc.code),
                     http_status="503",
                     error_category=exc.category.value,

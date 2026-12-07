@@ -545,7 +545,7 @@ async def test_refused_model_change_keeps_the_new_replicas_same_selection(
         release_refusal.set()
         refused = await asyncio.wait_for(first, timeout=5)
 
-    assert refused.status_code == 400, refused.text
+    assert refused.status_code == 503, refused.text
     assert "wrong_replica" in refused.text
     assert (
         session.store.get_conversation(session.session_id).model_override

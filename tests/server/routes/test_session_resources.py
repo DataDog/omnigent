@@ -3690,7 +3690,7 @@ async def test_unlink_on_the_wrong_replica_asks_the_client_to_re_address(
     response = await pr_client.delete(
         f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR}
     )
-    assert response.status_code == 400
+    assert response.status_code == 503
     assert response.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
 
 

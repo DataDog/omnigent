@@ -293,8 +293,8 @@ async def _authorize_host_for_workspace(
     # from. If the host is live per the store but its tunnel isn't on this
     # replica, the create landed on the wrong replica — surface WRONG_REPLICA
     # so the client re-addresses WITHOUT the key. A genuinely offline host
-    # falls through to the invalid_input case. Both are 400; the distinct
-    # code, not the status, is what tells the client to re-address rather
+    # falls through to the invalid_input case (400). WRONG_REPLICA is 503 and
+    # its distinct code tells the client to re-address rather
     # than give up. Safe to raise here: workspace validation runs BEFORE
     # create_conversation, so no orphan row is left.
     if host_registry is not None and host_registry.get(host_id) is None and host_is_live(host):

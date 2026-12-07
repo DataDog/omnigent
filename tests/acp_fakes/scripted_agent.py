@@ -103,6 +103,7 @@ import json
 import os
 import queue
 import shlex
+import signal
 import sys
 import threading
 import time
@@ -135,6 +136,12 @@ class _ScriptedAgentRuntime:
             self._turns: list[list[dict[str, Any]]] = raw_turns
         else:
             self._turns = [list(spec.get("prompt_steps") or [])]
+        raw_resume_turns = spec.get("resume_turns")
+        self._resume_turns: list[list[dict[str, Any]]] | None = (
+            raw_resume_turns if isinstance(raw_resume_turns, list) and raw_resume_turns else None
+        )
+        self._resumed_session = False
+        self._sigterm_cancel_exit_delay = spec.get("sigterm_cancel_exit_delay")
 
         self._io_lock = threading.Lock()
         self._log_fh: TextIO | None = None
@@ -311,6 +318,9 @@ class _ScriptedAgentRuntime:
             and self._bump_fail_counter(fail_state_path) < fail_before_resume_count
         ):
             sys.exit(1)
+
+        with self._state_lock:
+            self._resumed_session = True
 
         resume_error = self._spec.get("resume_error")
         if resume_error is not None:
@@ -749,6 +759,29 @@ class _ScriptedAgentRuntime:
         ):
             sys.exit(1)
 
+        if self._sigterm_cancel_exit_delay is not None:
+
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                prompt_id = self._active_prompt_id
+                if prompt_id is not None:
+                    raw_cancel = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": prompt_id,
+                            "result": {"stopReason": "cancelled"},
+                        },
+                        separators=(",", ":"),
+                    )
+                    sys.stdout.write(raw_cancel + "\n")
+                    sys.stdout.flush()
+                delay = float(self._sigterm_cancel_exit_delay or 0.0)
+                if delay > 0:
+                    time.sleep(delay)
+                os._exit(0)
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+
         self._worker.start()
         try:
             for raw_line in sys.stdin:
@@ -773,14 +806,19 @@ class _ScriptedAgentRuntime:
                 elif method == "session/prompt":
                     sid = str(params.get("sessionId") or self._session_id)
                     with self._state_lock:
-                        idx = min(self._turn_index, len(self._turns) - 1)
+                        active_turns = (
+                            self._resume_turns
+                            if (self._resumed_session and self._resume_turns)
+                            else self._turns
+                        )
+                        idx = min(self._turn_index, len(active_turns) - 1)
                         self._turn_index += 1
                         turn_num = self._turn_index
                         self._active_prompt_id = mid
                         self._active_prompt_replied = False
                         self._active_sid = sid
                         baseline = dict(self._notification_counts)
-                    self._turn_queue.put((turn_num, mid, sid, list(self._turns[idx]), baseline))
+                    self._turn_queue.put((turn_num, mid, sid, list(active_turns[idx]), baseline))
                 elif mid is not None and method is None:
                     with self._state_cond:
                         self._received_reply_ids.add(mid)
@@ -1092,6 +1130,8 @@ def _build_legacy_spec(
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
+    resume_turns: list[list[dict[str, Any]]] | None = None,
+    sigterm_cancel_exit_delay: float | None = None,
     log_outbound: bool = True,
     compat_config_options: bool = False,
 ) -> dict[str, Any]:
@@ -1128,6 +1168,10 @@ def _build_legacy_spec(
         spec["fail_before_resume_count"] = fail_before_resume_count
     if pid_path is not None:
         spec["pid_file"] = str(pid_path)
+    if resume_turns is not None:
+        spec["resume_turns"] = resume_turns
+    if sigterm_cancel_exit_delay is not None:
+        spec["sigterm_cancel_exit_delay"] = sigterm_cancel_exit_delay
     return spec
 
 
@@ -1146,6 +1190,8 @@ def build_scripted_acp_command(
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
+    resume_turns: list[list[dict[str, Any]]] | None = None,
+    sigterm_cancel_exit_delay: float | None = None,
 ) -> tuple[str, Path]:
     """Write a scripted fake ACP agent to *tmp_path* and return ``(cmd, log_path)``.
 
@@ -1166,6 +1212,8 @@ def build_scripted_acp_command(
         fail_start_count=fail_start_count,
         fail_before_resume_count=fail_before_resume_count,
         pid_path=pid_path,
+        resume_turns=resume_turns,
+        sigterm_cancel_exit_delay=sigterm_cancel_exit_delay,
         log_outbound=False,
         compat_config_options=True,
     )

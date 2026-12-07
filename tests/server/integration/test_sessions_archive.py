@@ -310,7 +310,7 @@ _SHARDED_HOST_ID = "c1b2c3d4e5f61234567890abcdef0123"
 
 @pytest.mark.parametrize(
     ("host_state", "status"),
-    [("on_other_replica", 400), ("on_this_replica", 200), ("offline", 200)],
+    [("on_other_replica", 503), ("on_this_replica", 200), ("offline", 200)],
 )
 async def test_sharded_archive_requires_the_host_replica(
     client: httpx.AsyncClient,
@@ -360,7 +360,7 @@ async def test_sharded_archive_requires_the_host_replica(
             await _drain_detached_stops()
         assert resp.status_code == status, resp.text
         archived = (await client.get(f"/v1/sessions/{session_id}")).json()["archived"]
-        if status == 400:
+        if status == 503:
             assert resp.json()["error"]["code"] == "wrong_replica"
             assert archived is False
             mock_teardown.assert_not_awaited()

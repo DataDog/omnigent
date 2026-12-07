@@ -80,16 +80,20 @@ def session_lost_error(reason: str, *, attempted_resume: bool) -> AcpExtensionEr
 
 
 def should_abandon_dead_opted_executor(executor: Any) -> bool:
-    """Return True when a live-slot opted executor's subprocess died between turns.
+    """Return True when a live-slot opted executor must be torn down and resumed.
 
-    Genuine durable journal write failures (e.g. ``OSError`` / journal errors)
+    Genuine durable journal write failures (including sink ``EOFError``)
     return False so they remain ``acp_extension_delivery_failed``.
     """
     if executor is None:
         return False
+    from omnigent.inner.acp_extension_relay import AcpTransportEofError
+
     report_failure = getattr(executor, "_report_failure", None)
     if report_failure is not None:
-        return isinstance(report_failure, EOFError)
+        return isinstance(report_failure, AcpTransportEofError)
+    if getattr(executor, "_unsolicited_cancelled", False):
+        return True
     proc = getattr(executor, "_proc", None)
     return proc is not None and getattr(proc, "returncode", None) is not None
 

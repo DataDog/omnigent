@@ -723,7 +723,7 @@ async def test_workspace_reads_allow_view_only_when_shared(
     [
         ("viewer@example.com", None, 200, None),
         ("viewer@example.com", ErrorCode.RUNNER_UNAVAILABLE, 403, ErrorCode.FORBIDDEN),
-        ("owner@example.com", ErrorCode.WRONG_REPLICA, 400, ErrorCode.WRONG_REPLICA),
+        ("owner@example.com", ErrorCode.WRONG_REPLICA, 503, ErrorCode.WRONG_REPLICA),
     ],
 )
 async def test_shared_download_does_not_wake_without_edit_access_or_on_wrong_replica(

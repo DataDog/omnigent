@@ -49,7 +49,9 @@ async def execute_message_tool(
                 response = await post_on_host(
                     client, path, host_id=None, headers=headers, json=payload, timeout=60
                 )
-        if response.status_code >= 500 or response.status_code in (408, 429):
+        if not is_wrong_replica(response) and (
+            response.status_code >= 500 or response.status_code in (408, 429)
+        ):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except (httpx.HTTPError, ValueError):
         return json.dumps(

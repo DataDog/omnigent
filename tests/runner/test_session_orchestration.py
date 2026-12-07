@@ -293,7 +293,7 @@ async def test_message_timeout_is_not_retried(failure, after_routing):
             return httpx.Response(200, json={"host_id": "worker"})
         requests.append(request)
         if after_routing and len(requests) == 1:
-            return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+            return httpx.Response(503, json={"error": {"code": "wrong_replica"}})
         if failure == "non_json":
             return httpx.Response(202, text="Accepted")
         if failure in ("null", "list"):
@@ -488,7 +488,7 @@ async def test_message_routing_lookup_and_keyless_delivery(outcome):
             )
         requests.append(request)
         if len(requests) == 1:
-            return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+            return httpx.Response(503, json={"error": {"code": "wrong_replica"}})
         if outcome in {"send_timeout", "hop_limit"}:
             raise httpx.ReadTimeout("Keyless delivery is uncertain")
         return httpx.Response(202, json={"queued": True})
@@ -607,6 +607,64 @@ async def test_message_content_validation_is_distinct_from_invalid_id(message):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (503, {"error": {"code": "wrong_replica"}}, True),
+        (400, {"error": {"code": "wrong_replica"}}, True),
+        (503, {"error": {"code": "runner_unavailable"}}, False),
+        (500, {"error": {"code": "wrong_replica"}}, False),
+    ],
+)
+async def test_is_wrong_replica_accepts_503_and_legacy_400(status, body, expected):
+    from omnigent.runner.session_requests import is_wrong_replica
+
+    assert is_wrong_replica(httpx.Response(status, json=body)) is expected
+
+
+@pytest.mark.parametrize(
+    ("terminal_body", "expected_posts", "expect_refusal"),
+    [
+        ({"error": {"code": "wrong_replica", "message": "runner is on another replica"}}, 3, True),
+        ({"error": {"code": "runner_unavailable", "message": "runner is offline"}}, 2, False),
+    ],
+    ids=["exhausted_wrong_replica_refusal", "unrelated_503_ambiguous_delivery"],
+)
+async def test_exhausted_503_wrong_replica_preserves_explicit_refusal(
+    terminal_body, expected_posts, expect_refusal
+):
+    posts = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"host_id": "worker"})
+        posts.append(request)
+        if len(posts) == 1:
+            return httpx.Response(
+                503, json={"error": {"code": "wrong_replica", "message": "on another replica"}}
+            )
+        return httpx.Response(503, json=terminal_body)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_message",
+                arguments=json.dumps({"session_id": uuid4().hex, "message": "Work"}),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+
+    assert len(posts) == expected_posts
+    if expect_refusal:
+        assert result["error"] == "Session message refused"
+        assert "wrong_replica" in result["detail"]
+    else:
+        assert "do not automatically resend" in result["error"]
+
+
 @pytest.mark.parametrize("target_kind", ["root", "child", "side_chat"])
 async def test_managed_message_resolves_host_after_wrong_replica(target_kind):
     from omnigent.runner.session_requests import REQUEST_HOST_EXTENSION
@@ -628,7 +686,7 @@ async def test_managed_message_resolves_host_after_wrong_replica(target_kind):
                 }
             return httpx.Response(200, json=snapshot)
         if len(requests) == 1:
-            return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+            return httpx.Response(503, json={"error": {"code": "wrong_replica"}})
         assert request.extensions[REQUEST_HOST_EXTENSION] == "worker"
         return httpx.Response(202, json={"queued": True})
 

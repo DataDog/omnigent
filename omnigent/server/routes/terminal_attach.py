@@ -209,7 +209,7 @@ def create_terminal_attach_router(
                 # on this replica (the key routed here, but the host homed its
                 # tunnel elsewhere). Signal 4400 so the client re-dials WITHOUT
                 # the key and reaches the replica that holds the tunnel — the WS
-                # analogue of the fetch path's keyless re-address on a 400.
+                # analogue of the fetch path's keyless re-address on a 503.
                 await websocket.close(
                     code=_WS_CLOSE_WRONG_REPLICA,
                     reason="host on another replica; retry without slice key",

@@ -1118,9 +1118,9 @@ async def test_peer_message_readdresses_across_replicas(
     assert result.get("queued") is True, result
     posts = [(key, status) for method, path, key, status in received if method == "POST"]
     assert posts == (
-        [("sender-host", 400), (host_id, 400), (None, 202)]
+        [("sender-host", 503), (host_id, 503), (None, 202)]
         if legacy_host
-        else [("sender-host", 400), (host_id, 202)]
+        else [("sender-host", 503), (host_id, 202)]
     )
     delivered = [body for path, body in captured.get("posts", []) if path.endswith("/events")]
     assert len(delivered) == 1
@@ -1314,7 +1314,7 @@ async def test_same_host_creation_across_replicas(
     assert len(posts) == 1
     if routing in {"wrong_replica", "disconnect", "offline"}:
         assert "do not automatically retry" in result["error"], result
-        assert posts == [(host_id, 409 if routing == "offline" else 400)]
+        assert posts == [(host_id, 409 if routing == "offline" else 503)]
         assert len(created) == (0 if routing == "wrong_replica" else 1)
         assert launches == []
     else:
