@@ -10669,9 +10669,13 @@ def create_runner_app(
                     # Known ACP identities never fall through to a parent or
                     # pending-approval handler after their child waiter settles.
                     action_subscriber = _acp_session_action_subscribers.get(conversation_id)
-                    if action_subscriber is not None:
-                        action_subscriber.resolve_approval(_data)
-                    return Response(status_code=204)
+                    resolved_waiter = (
+                        action_subscriber is not None and action_subscriber.resolve_approval(_data)
+                    )
+                    headers = (
+                        {"x-omnigent-acp-elicitation-relayed": "1"} if resolved_waiter else None
+                    )
+                    return Response(status_code=204, headers=headers)
             _elicit_action = _data.get("action", "")
             # ``content`` is the person's answer when the prompt asked for
             # more than consent (an MCP ``requestedSchema``). Dropping it here
@@ -10771,7 +10775,10 @@ def create_runner_app(
                     "event_type": body_type,
                 },
             )
-        return _forward_harness_response(resp)
+        out = _forward_harness_response(resp)
+        if body_type == "approval" and 200 <= resp.status_code < 300:
+            out.headers["x-omnigent-acp-elicitation-relayed"] = "1"
+        return out
 
     async def _ensure_session_registered(session_id: str) -> None:
         if session_id in _session_start_cache:

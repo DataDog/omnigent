@@ -3552,8 +3552,7 @@ async def _forward_approval_to_runner(
             timeout=10.0,
         )
         _acp_set.raise_if_elicitation_already_resolved(resp)
-        status_code = getattr(resp, "status_code", None)
-        return isinstance(status_code, int) and 200 <= status_code < 300
+        return _acp_set.response_signals_relayed_acp_resolution(resp)
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",

@@ -161,8 +161,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             count = len(ids)
         if elicitation_id.startswith("elicit_acp_"):  # acp-ext: metrics
             from omnigent.server.acp_extension_metrics import record_elicitation_opened
+            from omnigent.server.acp_session_settings import on_acp_elicitation_request
 
             record_elicitation_opened(elicitation_id)
+            on_acp_elicitation_request(conversation_id, elicitation_id)
         _notify_count_hook(conversation_id, count)
         _notify_observer(conversation_id, event)
         return

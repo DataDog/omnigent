@@ -10,16 +10,20 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
+import itertools
 import logging
 import re
 import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+
+from cachetools import LRUCache
 
 from omnigent.acp_extensions import (
     advertised_option_values,
@@ -36,13 +40,14 @@ from omnigent.acp_extensions import (
     stamp_opted_settlement_token,
     to_grants,
 )
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, OmnigentError
+from omnigent.runtime import pending_elicitations
 from omnigent.server.acp_extension_metrics import record_negotiation_outcome
 
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from omnigent.db.workspace_cache import WorkspaceScopedCache
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.host_store import Host, HostStore
 
@@ -676,13 +681,205 @@ def raise_if_elicitation_already_resolved(resp: Any) -> None:
         )
 
 
-def should_defer_acp_elicitation_resolved(runner_accepted: bool, relay_handle: Any) -> bool:
-    """Return whether the live runner relay will deliver the sequenced resolved event."""
-    if not runner_accepted or relay_handle is None:
-        return False
+ACP_ELICITATION_RELAYED_HEADER = "x-omnigent-acp-elicitation-relayed"
+
+
+@dataclass
+class _AcpResolutionHandoff:
+    state: Literal["forwarding", "deferred", "published_fallback"]
+    action: str | None
+    request_gen: int
+    stream_token: int | None = None
+    relayed: bool = False
+    superseded_by_request: bool = False
+
+
+_relay_stream_token_counter = itertools.count(1)
+_acp_handoff_lock = threading.Lock()
+_live_relay_streams: WorkspaceScopedCache[str, set[int]] = WorkspaceScopedCache()
+_acp_resolution_handoffs: WorkspaceScopedCache[tuple[str, str], _AcpResolutionHandoff] = (
+    WorkspaceScopedCache(lambda: LRUCache(maxsize=2048))
+)
+_acp_request_generations: WorkspaceScopedCache[tuple[str, str], int] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+
+
+def next_relay_stream_token() -> int:
+    """Return a unique token identifying one runner relay stream attempt."""
+    return next(_relay_stream_token_counter)
+
+
+def mark_relay_stream_connected(session_id: str, stream_token: int) -> None:
+    """Mark a runner relay stream attempt as actively connected after its ready heartbeat."""
+    with _acp_handoff_lock:
+        tokens = _live_relay_streams.get(session_id)
+        if tokens is None:
+            tokens = set()
+            _live_relay_streams[session_id] = tokens
+        tokens.add(stream_token)
+
+
+def _active_relay_stream_token(session_id: str, relay_handle: Any) -> int | None:
+    if relay_handle is None:
+        return None
     task = getattr(relay_handle, "task", None)
     ready = getattr(relay_handle, "ready", None)
-    return task is not None and not task.done() and ready is not None and bool(ready.is_set())
+    if task is None or task.done() or ready is None or not ready.is_set():
+        return None
+    cancelling = getattr(task, "cancelling", None)
+    if callable(cancelling) and cancelling():
+        return None
+    with _acp_handoff_lock:
+        tokens = _live_relay_streams.get(session_id)
+        return max(tokens) if tokens else None
+
+
+def response_signals_relayed_acp_resolution(resp: Any) -> bool:
+    """Return whether a runner approval response explicitly confirmed a live waiter."""
+    status_code = getattr(resp, "status_code", None)
+    if not isinstance(status_code, int) or not (200 <= status_code < 300):
+        return False
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return False
+    return headers.get(ACP_ELICITATION_RELAYED_HEADER) == "1"
+
+
+def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
+    """Advance request generation and clear prior handoff state when an ACP prompt parks."""
+    if not elicitation_id.startswith("elicit_acp_"):
+        return
+    key = (session_id, elicitation_id)
+    with _acp_handoff_lock:
+        _acp_request_generations[key] = _acp_request_generations.get(key, 0) + 1
+        prior = _acp_resolution_handoffs.pop(key, None)
+        if prior is not None:
+            prior.superseded_by_request = True
+
+
+async def forward_acp_elicitation_resolve(
+    session_id: str,
+    elicitation_id: str,
+    *,
+    action: Any,
+    forward: Callable[[], Awaitable[bool]],
+    get_relay_handle: Callable[[], Any],
+) -> bool:
+    """Forward an ACP approval and coordinate ephemeral vs. relayed resolution."""
+    key = (session_id, elicitation_id)
+    normalized_action = action if isinstance(action, str) else None
+    with _acp_handoff_lock:
+        request_gen = _acp_request_generations.get(key, 0)
+        attempt = _AcpResolutionHandoff(
+            state="forwarding",
+            action=normalized_action,
+            request_gen=request_gen,
+        )
+        existing = _acp_resolution_handoffs.get(key)
+        if (
+            existing is None
+            or existing.request_gen != request_gen
+            or existing.state == "published_fallback"
+        ):
+            _acp_resolution_handoffs[key] = attempt
+    try:
+        runner_signaled_relayed = await forward()
+    except BaseException:
+        with _acp_handoff_lock:
+            if _acp_resolution_handoffs.get(key) is attempt:
+                _acp_resolution_handoffs.pop(key, None)
+        raise
+
+    stream_token = _active_relay_stream_token(session_id, get_relay_handle())
+    clear_pending = False
+    skip_ephemeral = False
+    with _acp_handoff_lock:
+        current_gen = _acp_request_generations.get(key, 0)
+        superseded = attempt.superseded_by_request or current_gen != attempt.request_gen
+        if attempt.relayed:
+            # The live relay already delivered the sequenced resolved event while awaiting.
+            skip_ephemeral = True
+        elif superseded:
+            # A newer prompt with the same id parked before the HTTP ack returned.
+            skip_ephemeral = True
+        elif runner_signaled_relayed and stream_token is not None:
+            attempt.state = "deferred"
+            attempt.stream_token = stream_token
+            _acp_resolution_handoffs[key] = attempt
+            clear_pending = True
+            skip_ephemeral = True
+        else:
+            # Publish fallback now; suppress a matching delayed relay copy if one arrives.
+            attempt.state = "published_fallback"
+            attempt.stream_token = None
+            _acp_resolution_handoffs[key] = attempt
+            skip_ephemeral = False
+    if clear_pending:
+        pending_elicitations.resolve(session_id, elicitation_id)
+    return skip_ephemeral
+
+
+def should_suppress_relayed_acp_elicitation_resolved(
+    session_id: str, event: Mapping[str, Any]
+) -> bool:
+    """Coordinate a relayed ACP elicitation_resolved against server-side handoff state."""
+    elicitation_id = event.get("elicitation_id")
+    if not isinstance(elicitation_id, str) or not elicitation_id.startswith("elicit_acp_"):
+        return False
+    key = (session_id, elicitation_id)
+    with _acp_handoff_lock:
+        entry = _acp_resolution_handoffs.get(key)
+        if entry is None:
+            return False
+        if entry.state == "forwarding":
+            entry.relayed = True
+            _acp_resolution_handoffs.pop(key, None)
+            return False
+        if entry.state == "deferred":
+            _acp_resolution_handoffs.pop(key, None)
+            return False
+        # entry.state == 'published_fallback'
+        _acp_resolution_handoffs.pop(key, None)
+        reason = event.get("reason")
+        action = event.get("action")
+        if reason is not None:
+            return False
+        return action is None or action == entry.action
+
+
+async def on_relay_stream_disconnected(
+    session_id: str,
+    stream_token: int,
+    publish_resolved: Callable[..., None],
+    publish_ancestors: Callable[..., None],
+    conversation_store: Any,
+) -> None:
+    """Mark a relay stream disconnected and flush any deferred ACP resolutions."""
+    deferred: list[tuple[str, str | None]] = []
+    with _acp_handoff_lock:
+        tokens = _live_relay_streams.get(session_id)
+        if tokens is not None:
+            tokens.discard(stream_token)
+            if not tokens:
+                _live_relay_streams.pop(session_id, None)
+        for key, entry in list(_acp_resolution_handoffs.items()):
+            sid, eid = key
+            if (
+                sid == session_id
+                and entry.state == "deferred"
+                and entry.stream_token == stream_token
+            ):
+                entry.state = "published_fallback"
+                entry.stream_token = None
+                deferred.append((eid, entry.action))
+    for eid, action in deferred:
+        publish_resolved(session_id, eid, action=action)
+        if conversation_store is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    publish_ancestors, conversation_store, session_id, eid, action
+                )
 
 
 def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
