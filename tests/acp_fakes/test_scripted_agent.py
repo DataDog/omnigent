@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import shlex
+import signal
 import subprocess
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TextIO, cast
+
+import pytest
 
 from tests._helpers.live_server import terminate_process
 from tests._helpers.polling import poll_until
@@ -16,6 +21,7 @@ from tests.acp_fakes.scripted_agent import (
     ScriptedAgentSpecFiles,
     WireLog,
     build_scripted_acp_command,
+    run_scripted_agent_cli,
     write_scripted_agent_spec,
 )
 
@@ -825,3 +831,114 @@ def test_dsl_config_option_update_populates_subsequent_session_new(tmp_path: Pat
         second_new = _read(proc)
         assert second_new["id"] == 4
         assert second_new["result"]["configOptions"] == learned_options
+
+
+def test_sigterm_during_active_prompt_emits_only_cancelled(tmp_path: Path) -> None:
+    """SIGTERM during a prompt emits cancelled once without a duplicate end_turn."""
+    ready_file = tmp_path / "sigterm_ready.txt"
+    spec = {
+        "session_id": "sigterm-single-reply-1",
+        "sigterm_cancel_exit_delay": 0.25,
+        "turns": [
+            [
+                {"op": "touch_file", "path": str(ready_file), "content": "ready"},
+                {"op": "sleep", "seconds": 0.08},
+                {"op": "done", "stop_reason": "end_turn"},
+            ]
+        ],
+    }
+    with _spawn_scripted(tmp_path, "sigterm-single-reply", spec) as (proc, files):
+        assert proc.stdout is not None
+        _init_and_new(proc)
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sigterm-single-reply-1",
+                    "prompt": [{"type": "text", "text": "slow turn"}],
+                },
+            },
+        )
+        poll_until(ready_file.exists, timeout_s=5.0, interval_s=0.01)
+
+        proc.send_signal(signal.SIGTERM)
+        exit_code = proc.wait(timeout=3.0)
+        assert exit_code == 0
+
+        remaining = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
+        prompt_replies = [msg for msg in remaining if msg.get("id") == 3]
+        assert prompt_replies == [
+            {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}}
+        ]
+
+        logged_replies = [msg for msg in files.wire_log.sent() if msg.get("id") == 3]
+        assert len(logged_replies) == 1
+        assert logged_replies[0]["result"] == {"stopReason": "cancelled"}
+
+
+def test_sigterm_with_full_unread_stdout_pipe_exits_boundedly(tmp_path: Path) -> None:
+    """SIGTERM still exits boundedly when the worker holds _io_lock on a full stdout pipe."""
+    payload = "x" * 16_384
+    spec = {
+        "session_id": "sigterm-full-pipe-1",
+        "sigterm_cancel_exit_delay": 0.05,
+        "prompt_steps": [
+            *[{"op": "chunk", "text": payload} for _ in range(80)],
+            {"op": "done", "stop_reason": "end_turn"},
+        ],
+    }
+    with _spawn_scripted(tmp_path, "sigterm-full-pipe", spec) as (proc, files):
+        assert proc.stdout is not None
+        _init_and_new(proc)
+        _write(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sigterm-full-pipe-1",
+                    "prompt": [{"type": "text", "text": "flood"}],
+                },
+            },
+        )
+        poll_until(
+            lambda: any(m.get("method") == "session/update" for m in files.wire_log.sent()),
+            timeout_s=5.0,
+            interval_s=0.02,
+        )
+
+        started = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        exit_code = proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert exit_code == 0
+        assert elapsed < 2.0
+
+
+def test_run_scripted_agent_cli_restores_sigterm_on_fail_start_count(tmp_path: Path) -> None:
+    """In-process run_scripted_agent_cli restores SIGTERM even on fail_start_count exit."""
+    spec = {
+        "session_id": "sigterm-restore-1",
+        "sigterm_cancel_exit_delay": 0.0,
+        "fail_start_count": 1,
+        "fail_state_path": str(tmp_path / "fail_count.txt"),
+    }
+    spec_path = tmp_path / "spec.json"
+    log_path = tmp_path / "wire.jsonl"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    def _sentinel_handler(_signum: int, _frame: Any) -> None:
+        return None
+
+    original = signal.signal(signal.SIGTERM, _sentinel_handler)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            run_scripted_agent_cli([str(spec_path), str(log_path)])
+        assert exc_info.value.code == 1
+        assert signal.getsignal(signal.SIGTERM) is _sentinel_handler
+    finally:
+        signal.signal(signal.SIGTERM, original)

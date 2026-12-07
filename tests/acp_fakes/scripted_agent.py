@@ -150,6 +150,7 @@ class _ScriptedAgentRuntime:
         self._state_lock = threading.RLock()
         self._state_cond = threading.Condition(self._state_lock)
         self._shutdown = False
+        self._sigterm_received = False
 
         self._received_reply_ids: set[Any] = set()
         self._received_replies: dict[Any, dict[str, Any]] = {}
@@ -225,10 +226,34 @@ class _ScriptedAgentRuntime:
         batch = list(outbound)
         outbound.clear()
         with self._io_lock:
+            if self._sigterm_received:
+                return
             if self._log_outbound:
                 self._log_frames_locked("out", batch)
             sys.stdout.write("".join(f"{raw}\n" for raw in batch))
             sys.stdout.flush()
+
+    def _emit_prompt_terminal(
+        self, prompt_id: Any, frame: dict[str, Any], outbound: list[str]
+    ) -> bool:
+        """Atomically flush *outbound* and emit a single terminal prompt reply."""
+        raw = json.dumps(frame, separators=(",", ":"))
+        with self._io_lock:
+            if self._sigterm_received:
+                outbound.clear()
+                return False
+            if prompt_id is not None and prompt_id == self._active_prompt_id:
+                if self._active_prompt_replied:
+                    return False
+                self._active_prompt_replied = True
+            batch = list(outbound)
+            outbound.clear()
+            batch.append(raw)
+            if self._log_outbound:
+                self._log_frames_locked("out", batch)
+            sys.stdout.write("".join(f"{item}\n" for item in batch))
+            sys.stdout.flush()
+        return True
 
     def _send(self, obj: dict[str, Any], *, outbound: list[str] | None = None) -> None:
         raw = json.dumps(obj, separators=(",", ":"))
@@ -651,16 +676,12 @@ class _ScriptedAgentRuntime:
             result_obj: dict[str, Any] = {"stopReason": step.get("stop_reason", "end_turn")}
             if step.get("usage") is not None:
                 result_obj["usage"] = step["usage"]
-            with self._state_lock:
-                if prompt_id is not None and prompt_id == self._active_prompt_id:
-                    if self._active_prompt_replied:
-                        return
-                    self._active_prompt_replied = True
-            self._send(
-                {"jsonrpc": "2.0", "id": prompt_id, "result": result_obj}, outbound=outbound
+            emitted = self._emit_prompt_terminal(
+                prompt_id,
+                {"jsonrpc": "2.0", "id": prompt_id, "result": result_obj},
+                outbound,
             )
-            self._flush_outbound(outbound)
-            if turn_num is not None:
+            if emitted and turn_num is not None:
                 self._schedule_between_turns(turn_num, sid)
         elif op == "prompt_error":
             err_obj: dict[str, Any] = {
@@ -669,13 +690,11 @@ class _ScriptedAgentRuntime:
             }
             if step.get("data") is not None:
                 err_obj["data"] = step["data"]
-            with self._state_lock:
-                if prompt_id is not None and prompt_id == self._active_prompt_id:
-                    if self._active_prompt_replied:
-                        return
-                    self._active_prompt_replied = True
-            self._send({"jsonrpc": "2.0", "id": prompt_id, "error": err_obj}, outbound=outbound)
-            self._flush_outbound(outbound)
+            self._emit_prompt_terminal(
+                prompt_id,
+                {"jsonrpc": "2.0", "id": prompt_id, "error": err_obj},
+                outbound,
+            )
         elif op == "sleep":
             self._flush_outbound(outbound)
             time.sleep(float(step["seconds"]))
@@ -756,24 +775,28 @@ class _ScriptedAgentRuntime:
 
             def _on_sigterm(_signum: int, _frame: Any) -> None:
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                self._sigterm_received = True
+                self._shutdown = True
                 prompt_id = self._active_prompt_id
                 if prompt_id is not None and not self._active_prompt_replied:
-                    raw = json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": prompt_id,
-                            "result": {"stopReason": "cancelled"},
-                        },
-                        separators=(",", ":"),
-                    )
                     acquired = self._io_lock.acquire(timeout=0.05)
-                    try:
-                        if self._log_outbound:
-                            self._log_frames_locked("out", [raw])
-                        sys.stdout.write(raw + "\n")
-                        sys.stdout.flush()
-                    finally:
-                        if acquired:
+                    if acquired:
+                        try:
+                            if not self._active_prompt_replied:
+                                self._active_prompt_replied = True
+                                raw = json.dumps(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": prompt_id,
+                                        "result": {"stopReason": "cancelled"},
+                                    },
+                                    separators=(",", ":"),
+                                )
+                                if self._log_outbound:
+                                    self._log_frames_locked("out", [raw])
+                                sys.stdout.write(raw + "\n")
+                                sys.stdout.flush()
+                        finally:
                             self._io_lock.release()
                 if delay > 0:
                     time.sleep(delay)
@@ -782,24 +805,26 @@ class _ScriptedAgentRuntime:
             prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
             installed_sigterm = True
 
-        pid_file = self._spec.get("pid_file") or self._spec.get("pid_path")
-        if isinstance(pid_file, str) and pid_file:
-            p = Path(pid_file)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(str(os.getpid()), encoding="utf-8")
-
-        fail_state_path = self._spec.get("fail_state_path")
-        fail_start_count = int(self._spec.get("fail_start_count", 0))
-        if (
-            isinstance(fail_state_path, str)
-            and fail_state_path
-            and fail_start_count > 0
-            and self._bump_fail_counter(fail_state_path) < fail_start_count
-        ):
-            sys.exit(1)
-
-        self._worker.start()
+        worker_started = False
         try:
+            pid_file = self._spec.get("pid_file") or self._spec.get("pid_path")
+            if isinstance(pid_file, str) and pid_file:
+                p = Path(pid_file)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(str(os.getpid()), encoding="utf-8")
+
+            fail_state_path = self._spec.get("fail_state_path")
+            fail_start_count = int(self._spec.get("fail_start_count", 0))
+            if (
+                isinstance(fail_state_path, str)
+                and fail_state_path
+                and fail_start_count > 0
+                and self._bump_fail_counter(fail_state_path) < fail_start_count
+            ):
+                sys.exit(1)
+
+            self._worker.start()
+            worker_started = True
             for raw_line in sys.stdin:
                 raw = raw_line.rstrip("\n")
                 if not raw.strip():
@@ -830,8 +855,9 @@ class _ScriptedAgentRuntime:
                         idx = min(self._turn_index, len(active_turns) - 1)
                         self._turn_index += 1
                         turn_num = self._turn_index
-                        self._active_prompt_id = mid
+                        self._active_prompt_id = None
                         self._active_prompt_replied = False
+                        self._active_prompt_id = mid
                         self._active_sid = sid
                         baseline = dict(self._notification_counts)
                     self._turn_queue.put((turn_num, mid, sid, list(active_turns[idx]), baseline))
@@ -885,12 +911,15 @@ class _ScriptedAgentRuntime:
             with self._state_cond:
                 self._shutdown = True
                 self._state_cond.notify_all()
-            self._turn_queue.put(None)
-            join_deadline = time.monotonic() + 1.0
-            threads = (self._worker, *self._bg_threads)
-            for thread in threads:
-                thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
-            still_running = any(thread.is_alive() for thread in threads)
+            if worker_started:
+                self._turn_queue.put(None)
+                join_deadline = time.monotonic() + 1.0
+                threads = (self._worker, *self._bg_threads)
+                for thread in threads:
+                    thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
+                still_running = any(thread.is_alive() for thread in threads)
+            else:
+                still_running = False
             lock_acquired = self._io_lock.acquire(timeout=0.5)
             if lock_acquired:
                 try:
