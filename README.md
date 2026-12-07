@@ -76,6 +76,60 @@ alongside Omnigent, or reuses an existing CLI that supports workspace login.
 Pass `--no-databricks` to omit them.
 
 <details>
+<summary>Installing from a private Python package index (macOS & Linux)</summary>
+
+To install `omni` from an internal PEP 503 wheel index with a fallback PyPI
+mirror (see [docs/omni-cli-distribution.md](docs/omni-cli-distribution.md) for
+packaging, wheel contents, and release-channel guidance), replace the example
+URLs below with your index URLs. Always pass the release/testing index first
+with `--index` and the fallback mirror last with `--default-index` so `uv`
+resolves `omnigent` from your channel first:
+
+**Testing / prerelease channel:**
+
+```bash
+uv tool install --python 3.12 --prerelease=allow \
+  --index https://packages.example.com/testing/simple/ \
+  --default-index https://pypi.example.com/simple/ \
+  omnigent
+```
+
+**Stable channel:**
+
+```bash
+uv tool install --python 3.12 \
+  --index https://packages.example.com/simple/ \
+  --default-index https://pypi.example.com/simple/ \
+  omnigent
+```
+
+Verify the installed build (prints version, 8-character commit SHA, and UTC
+build timestamp):
+
+```bash
+omni --version
+omni --help
+```
+
+Upgrade to a newer build:
+
+```bash
+# Testing / prerelease channel:
+uv tool upgrade --prerelease=allow \
+  --index https://packages.example.com/testing/simple/ \
+  --default-index https://pypi.example.com/simple/ \
+  omnigent
+
+# Stable channel:
+uv tool upgrade \
+  --index https://packages.example.com/simple/ \
+  --default-index https://pypi.example.com/simple/ \
+  omnigent
+```
+
+</details>
+
+<details>
 <summary>Optional integrations and extras</summary>
 
 Need an optional integration? Pass one or more extras to the installer:
