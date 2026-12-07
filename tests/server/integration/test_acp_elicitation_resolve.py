@@ -1908,10 +1908,16 @@ async def test_acp_mid_flush_cancellation_does_not_suppress_unemitted_items() ->
         release_ancestor_thread = asyncio.Event()
         loop = asyncio.get_running_loop()
 
-        def _blocking_ancestors(_store: Any, _sid: str, _eid: str, _act: Any) -> None:
+        mirrored: list[str] = []
+        all_mirrored = asyncio.Event()
+
+        def _blocking_ancestors(_store: Any, _sid: str, eid: str, _act: Any) -> None:
             loop.call_soon_threadsafe(in_first_ancestor_publish.set)
             fut = asyncio.run_coroutine_threadsafe(release_ancestor_thread.wait(), loop)
             fut.result(timeout=5.0)
+            mirrored.append(eid)
+            if len(mirrored) == 2:
+                loop.call_soon_threadsafe(all_mirrored.set)
 
         flush_task = asyncio.create_task(
             _acp_set.on_relay_stream_disconnected(
@@ -1929,6 +1935,8 @@ async def test_acp_mid_flush_cancellation_does_not_suppress_unemitted_items() ->
         release_ancestor_thread.set()
         with pytest.raises(asyncio.CancelledError):
             await flush_task
+        await asyncio.wait_for(all_mirrored.wait(), timeout=5.0)
+        assert mirrored == [eid_1, eid_2]
 
         # Neither item was stranded; both were published live and are suppressed on recovery.
         for eid in (eid_1, eid_2):
@@ -2759,3 +2767,156 @@ async def test_acp_resolve_502_publishes_fallback_and_dedupes_late_relay_frame(
     st = await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
     assert st.status_code == 200
     assert st.json()["status"] == "resolved"
+
+
+async def test_acp_concurrent_winner_settled_skips_loser_bare_204_and_502_fallback() -> None:
+    """Settled prompt marks all concurrent attempts so bare-204/502 losers skip fallback."""
+    session_id = "sess_settled_loser"
+    stream_token = _acp_set.next_relay_stream_token()
+    ready_ev = asyncio.Event()
+    ready_ev.set()
+    hold = asyncio.Event()
+    relay_task = asyncio.create_task(hold.wait())
+
+    class _FakeRelay:
+        task = relay_task
+        ready = ready_ev
+
+    try:
+        _acp_set.mark_relay_stream_connected(session_id, stream_token)
+        for loser_outcome in ("not_relayed", "unknown"):
+            eid = f"elicit_acp_settled_{loser_outcome}"
+            _acp_set.on_acp_elicitation_request(session_id, eid)
+            winner_entered = asyncio.Event()
+            winner_release = asyncio.Event()
+            loser_entered = asyncio.Event()
+            loser_release = asyncio.Event()
+
+            async def _winner_fwd(
+                ev_in: asyncio.Event = winner_entered,
+                ev_out: asyncio.Event = winner_release,
+            ) -> _acp_set.AcpForwardOutcome:
+                ev_in.set()
+                await ev_out.wait()
+                return "relayed"
+
+            async def _loser_fwd(
+                ev_in: asyncio.Event = loser_entered,
+                ev_out: asyncio.Event = loser_release,
+                out: _acp_set.AcpForwardOutcome = loser_outcome,
+            ) -> _acp_set.AcpForwardOutcome:
+                ev_in.set()
+                await ev_out.wait()
+                return out
+
+            winner_task = asyncio.create_task(
+                _acp_set.forward_acp_elicitation_resolve(
+                    session_id,
+                    eid,
+                    action="accept",
+                    forward=_winner_fwd,
+                    get_relay_handle=lambda: _FakeRelay(),
+                )
+            )
+            loser_task = asyncio.create_task(
+                _acp_set.forward_acp_elicitation_resolve(
+                    session_id,
+                    eid,
+                    action="decline",
+                    forward=_loser_fwd,
+                    get_relay_handle=lambda: _FakeRelay(),
+                )
+            )
+            await asyncio.wait_for(winner_entered.wait(), timeout=5.0)
+            await asyncio.wait_for(loser_entered.wait(), timeout=5.0)
+
+            # Winning 'accept' frame arrives on relay before either HTTP ack completes.
+            assert (
+                _acp_set.should_suppress_relayed_acp_elicitation_resolved(
+                    session_id,
+                    {
+                        "type": "response.elicitation_resolved",
+                        "elicitation_id": eid,
+                        "action": "accept",
+                    },
+                )
+                is False
+            )
+            winner_release.set()
+            assert await asyncio.wait_for(winner_task, timeout=5.0) is True
+
+            # Winner is already gone; loser returns bare-204 or 502 and must skip fallback.
+            loser_release.set()
+            assert await asyncio.wait_for(loser_task, timeout=5.0) is True
+    finally:
+        hold.set()
+        await asyncio.gather(relay_task, return_exceptions=True)
+
+
+async def test_acp_disconnect_cancel_mid_mirror_completes_all_ancestor_mirrors() -> None:
+    """Canceling disconnect flush mid-mirror still finishes mirroring every published item."""
+    session_id = "sess_cancel_mirror_complete"
+    eid_1 = "elicit_acp_mirror_1"
+    eid_2 = "elicit_acp_mirror_2"
+    stream_token = _acp_set.next_relay_stream_token()
+    ready_ev = asyncio.Event()
+    ready_ev.set()
+    hold = asyncio.Event()
+    relay_task = asyncio.create_task(hold.wait())
+
+    class _FakeRelay:
+        task = relay_task
+        ready = ready_ev
+
+    try:
+        _acp_set.mark_relay_stream_connected(session_id, stream_token)
+        for eid in (eid_1, eid_2):
+            _acp_set.on_acp_elicitation_request(session_id, eid)
+            assert (
+                await _acp_set.forward_acp_elicitation_resolve(
+                    session_id,
+                    eid,
+                    action="accept",
+                    forward=lambda: asyncio.sleep(0, result="relayed"),
+                    get_relay_handle=lambda: _FakeRelay(),
+                )
+                is True
+            )
+
+        published: list[str] = []
+        mirrored: list[tuple[str, Any]] = []
+        in_first_mirror = asyncio.Event()
+        release_first_mirror = asyncio.Event()
+        both_mirrored = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _ancestor_mirror(_store: Any, _sid: str, eid: str, act: Any) -> None:
+            if eid == eid_1:
+                loop.call_soon_threadsafe(in_first_mirror.set)
+                fut = asyncio.run_coroutine_threadsafe(release_first_mirror.wait(), loop)
+                fut.result(timeout=5.0)
+            mirrored.append((eid, act))
+            if len(mirrored) == 2:
+                loop.call_soon_threadsafe(both_mirrored.set)
+
+        flush_task = asyncio.create_task(
+            _acp_set.on_relay_stream_disconnected(
+                session_id,
+                stream_token,
+                lambda _sid, eid, action=None: published.append(eid),
+                _ancestor_mirror,
+                object(),
+            )
+        )
+        await asyncio.wait_for(in_first_mirror.wait(), timeout=5.0)
+        flush_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await flush_task
+
+        release_first_mirror.set()
+        await asyncio.wait_for(both_mirrored.wait(), timeout=5.0)
+        assert published == [eid_1, eid_2]
+        assert mirrored == [(eid_1, "accept"), (eid_2, "accept")]
+    finally:
+        hold.set()
+        await asyncio.gather(relay_task, return_exceptions=True)

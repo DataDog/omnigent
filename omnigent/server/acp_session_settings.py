@@ -690,6 +690,7 @@ AcpForwardOutcome = Literal["relayed", "not_relayed", "unknown"]
 class _AcpForwardAttempt:
     action: str | None
     relayed: bool = False
+    settled: bool = False
     superseded: bool = False
 
 
@@ -704,6 +705,8 @@ _FALLBACK_TWINS_LRU_MAXSIZE = 2048
 _MAX_FALLBACK_TWINS_PER_KEY = 8
 _relay_stream_token_counter = itertools.count(1)
 _acp_handoff_lock = threading.Lock()
+# custom-lint: disable-next=workspace-scoped-cache -- holds asyncio.Task objects to prevent GC
+_background_mirror_tasks: set[asyncio.Task[None]] = set()
 _live_relay_streams: WorkspaceScopedCache[str, set[int]] = WorkspaceScopedCache()
 # Active forwarding attempts and deferred resolutions live in plain dicts (never LRUs)
 # so churn in any workspace can never evict or supersede an in-flight handoff.
@@ -897,6 +900,10 @@ async def forward_acp_elicitation_resolve(
             _clear_fallback_twins(key, action=normalized_action)
             clear_pending = True
             skip_ephemeral = True
+        elif attempt.settled and outcome in ("not_relayed", "unknown"):
+            # A relayed resolution already settled this prompt while awaiting; do not
+            # publish a false unsequenced verdict for a losing or ambiguous response.
+            skip_ephemeral = True
         elif outcome == "not_relayed" and has_active_sibling:
             # A sibling resolve attempt or live deferral already owns this elicitation;
             # skip publishing a false unsequenced fallback verdict ahead of the winner.
@@ -946,9 +953,13 @@ def should_suppress_relayed_acp_elicitation_resolved(
                 _acp_deferred_resolutions.pop(key, None)
             for attempt in matching_attempts:
                 attempt.relayed = True
-            if attempts and matching_attempts:
-                matched_ids = {id(a) for a in matching_attempts}
-                remaining = [a for a in attempts if id(a) not in matched_ids]
+            if attempts:
+                remaining = []
+                for attempt in attempts:
+                    if not attempt.superseded:
+                        attempt.settled = True
+                    else:
+                        remaining.append(attempt)
                 if remaining:
                     _acp_forwarding_attempts[key] = remaining
                 else:
@@ -958,6 +969,19 @@ def should_suppress_relayed_acp_elicitation_resolved(
             return False
         if _consume_matching_fallback_twin(key, action, reason):
             return True
+        # Relayed resolution will publish and settle the current prompt; mark every
+        # overlapping non-superseded in-flight attempt settled regardless of action.
+        if attempts:
+            remaining = []
+            for attempt in attempts:
+                if not attempt.superseded:
+                    attempt.settled = True
+                else:
+                    remaining.append(attempt)
+            if remaining:
+                _acp_forwarding_attempts[key] = remaining
+            else:
+                _acp_forwarding_attempts.pop(key, None)
         return False
 
 
@@ -995,12 +1019,19 @@ async def on_relay_stream_disconnected(
         with _acp_handoff_lock:
             _record_fallback_twin((session_id, eid), action)
         to_mirror.append((eid, action))
-    if conversation_store is not None:
-        for eid, action in to_mirror:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    publish_ancestors, conversation_store, session_id, eid, action
-                )
+    if conversation_store is not None and to_mirror:
+
+        async def _run_mirrors() -> None:
+            for eid, action in to_mirror:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        publish_ancestors, conversation_store, session_id, eid, action
+                    )
+
+        mirror_task = asyncio.create_task(_run_mirrors())
+        _background_mirror_tasks.add(mirror_task)
+        mirror_task.add_done_callback(_background_mirror_tasks.discard)
+        await asyncio.shield(mirror_task)
 
 
 def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
