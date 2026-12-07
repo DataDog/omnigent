@@ -2375,10 +2375,11 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+        startup_cancelled_pre_dispatch = False
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
             startup = getattr(request.app.state, "startup_inputs", None)
             if startup is not None:
-                await startup.cancel(session_id)
+                startup_cancelled_pre_dispatch = await startup.cancel(session_id)
         stop_codex_side_chat = (
             body.type == _STOP_SESSION_TYPE
             and _is_codex_native_subagent(conv)
@@ -2431,41 +2432,76 @@ def register_events_routes(
                     codex_side_turn_id=response_id.removeprefix("codex_"),
                 )
             else:
-                _publish_interrupted(session_id)
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
                 queued_pending_ids = pending_inputs.pending_ids(session_id)
-            runner_client = await _get_runner_client(
-                target_session_id,
-                runner_router,
-            )
+            runner_client: httpx.AsyncClient | None = None
             interrupt_delivered = False
-            if runner_client is not None:
-                try:
-                    interrupt_resp = await runner_client.post(
-                        f"/v1/sessions/{target_session_id}/events",
-                        json=interrupt_payload,
-                        timeout=5.0,
-                    )
-                    interrupt_delivered = interrupt_resp.status_code < 400
-                except (httpx.HTTPError, ConnectionError):
-                    # WSTunnelTransport raises bare ConnectionError on tunnel close.
-                    _logger.exception(
-                        "Interrupt forward failed for %r",
-                        session_id,
-                    )
+            forward_exc: Exception | None = None
+            try:
+                runner_client = await _get_runner_client(
+                    target_session_id,
+                    runner_router,
+                )
+                if runner_client is not None:
+                    try:
+                        interrupt_resp = await runner_client.post(
+                            f"/v1/sessions/{target_session_id}/events",
+                            json=interrupt_payload,
+                            timeout=5.0,
+                        )
+                        if interrupt_resp.status_code < 400:
+                            interrupt_delivered = True
+                        else:
+                            _logger.warning(
+                                "Interrupt forward failed for %r: runner returned status %s",
+                                session_id,
+                                interrupt_resp.status_code,
+                                extra={
+                                    "session_id": session_id,
+                                    "status_code": interrupt_resp.status_code,
+                                },
+                            )
+                    except (httpx.HTTPError, ConnectionError) as exc:
+                        forward_exc = exc
+                        # WSTunnelTransport raises bare ConnectionError on tunnel close.
+                        _logger.exception(
+                            "Interrupt forward failed for %r",
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+            finally:
+                if not interrupt_delivered and not codex_child:
+                    # The turn keeps running and nothing else lifts the fence —
+                    # remove it so the turn's remaining output isn't dropped.
+                    _interrupt_fenced_sessions.discard(session_id)
             if not interrupt_delivered:
-                if codex_child:
-                    raise OmnigentError(
-                        "Couldn't interrupt the side chat. Please try again.",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                if runner_client is None:
+                    if not codex_child and startup_cancelled_pre_dispatch:
+                        return {"queued": False}
+                    _logger.warning(
+                        "Interrupt forward failed for %r: no runner connected",
+                        session_id,
+                        extra={"session_id": session_id},
                     )
-                # The turn keeps running and nothing else lifts the fence —
-                # remove it so the turn's remaining output isn't dropped.
-                _interrupt_fenced_sessions.discard(session_id)
-            elif not codex_child:
+                    await _raise_if_runner_on_another_replica(
+                        conv, request.app.state, conversation_store
+                    )
+                if codex_child:
+                    error_message = "Couldn't interrupt the side chat. Please try again."
+                else:
+                    error_message = (
+                        "Couldn't interrupt the session because the runner is unavailable. "
+                        "Please try again."
+                    )
+                raise OmnigentError(
+                    error_message,
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                ) from forward_exc
+            if not codex_child:
+                _publish_interrupted(session_id)
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
             if stop_codex_side_chat:
                 await asyncio.to_thread(

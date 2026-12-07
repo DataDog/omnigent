@@ -586,11 +586,18 @@ class ManagedStartupInputs:
                 )
         return changed
 
-    async def cancel(self, session_id: str) -> None:
+    async def cancel(self, session_id: str) -> bool:
+        """Cancel pending managed startup work.
+
+        Returns ``True`` when pre-dispatch startup state or inputs were
+        cancelled before reaching a runner, and ``False`` when no startup work
+        existed or an item had already been submitted (``"incomplete"``).
+        """
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if not items and (conv is None or conv.labels.get(STARTUP_LABEL) != "pending"):
-            return
+        was_pending_startup = conv is not None and conv.labels.get(STARTUP_LABEL) == "pending"
+        if not items and not was_pending_startup:
+            return False
         await asyncio.to_thread(
             self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
         )
@@ -599,19 +606,24 @@ class ManagedStartupInputs:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        cancelled_item = False
+        had_incomplete = False
         for item in items:
             if item.status == "incomplete":
+                had_incomplete = True
                 pending_inputs.mark_interrupted(
                     session_id, [pending_inputs.make_pending_id(session_id, item.id)]
                 )
             else:
-                await asyncio.to_thread(
+                cancelled_item |= await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected=item.status,
                     status=None,
                 )
+        return not had_incomplete and (was_pending_startup or cancelled_item)
 
     async def _report_failure(self, session_id: str, failure_id: str, message: str) -> None:
         """Record a startup failure in the transcript and the session's status."""
