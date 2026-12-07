@@ -34,7 +34,9 @@ import threading
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
@@ -105,7 +107,45 @@ class _Subscriber:
             return item
 
 
+_RESOLVED_ELICITATION_DEDUPE_MAX_ENTRIES = 4096
 _subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache()
+# Bounded per-workspace dedupe for response.elicitation_resolved so server
+# resolution and runner/harness relay do not fan out two events for one answer.
+_resolved_elicitations: WorkspaceScopedCache[
+    tuple[str, str], Literal["unanswered", "resolved"]
+] = WorkspaceScopedCache(lambda: LRUCache(maxsize=_RESOLVED_ELICITATION_DEDUPE_MAX_ENTRIES))
+
+
+def _should_publish_elicitation_event(conversation_id: str, event: dict[str, Any]) -> bool:
+    """Suppress duplicate ``response.elicitation_resolved`` publishes per conversation and id."""
+    event_type = event.get("type")
+    if event_type == "response.elicitation_request":
+        elicitation_id = event.get("elicitation_id")
+        if isinstance(elicitation_id, str) and elicitation_id:
+            with _lock:
+                _resolved_elicitations.pop((conversation_id, elicitation_id), None)
+        return True
+    if event_type != "response.elicitation_resolved":
+        return True
+    elicitation_id = event.get("elicitation_id")
+    if not isinstance(elicitation_id, str) or not elicitation_id:
+        return True
+    state: Literal["unanswered", "resolved"] = (
+        "unanswered" if event.get("reason") == "unanswered" else "resolved"
+    )
+    key = (conversation_id, elicitation_id)
+    with _lock:
+        previous = _resolved_elicitations.get(key)
+        if previous == "resolved" or (previous == "unanswered" and state == "unanswered"):
+            return False
+        _resolved_elicitations[key] = state
+    return True
+
+
+def reset_for_tests() -> None:
+    """Clear elicitation-resolution dedupe state for test isolation."""
+    with _lock:
+        _resolved_elicitations.clear()
 
 
 def _schedule_delivery(
@@ -392,6 +432,8 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
         use this to fail fast instead of awaiting a response that can never
         arrive; most callers ignore it.
     """
+    if not _should_publish_elicitation_event(conversation_id, event):
+        return 0
     # Mirror the emitted event to the debug-log sinks (best-effort, no content,
     # no-op unless a sink is enabled). Done first so it captures every event the
     # server produces — including ones with no live subscriber.

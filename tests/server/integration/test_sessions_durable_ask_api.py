@@ -532,3 +532,91 @@ async def test_recovery_wake_targets_owner_not_resolving_session(
     consume_calls = [body for _p, body in captured if body.get("type") == "durable_ask_consumed"]
     assert len(consume_calls) == 1
     assert consume_calls[0]["data"]["elicitation_id"] == elicitation_id
+
+
+async def test_durable_resolve_emits_single_resolved_event_and_keeps_durable_record(
+    client: httpx.AsyncClient, _wired_store
+) -> None:
+    """Durable resolve emits one response.elicitation_resolved while preserving the DB record."""
+    import asyncio
+    import contextlib
+
+    from omnigent.runtime import session_stream
+    from tests._helpers.polling import poll_until_async
+
+    agent = await create_test_agent(client, "durable-dedupe")
+    session_id = await _create_session(client, agent["id"])
+    registered = await _register_durable(client, session_id)
+    elicitation_id = registered["elicitation_id"]
+
+    received: list[dict] = []
+    ready = asyncio.Event()
+
+    async def _collect() -> None:
+        async with contextlib.aclosing(session_stream.subscribe(session_id)) as gen:
+            ready.set()
+            async for ev in gen:
+                received.append(ev)
+
+    collector = asyncio.create_task(_collect())
+    try:
+        await ready.wait()
+        await asyncio.sleep(0)
+
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept", "content": {"answer": "staging"}},
+        )
+        assert resp.status_code == 202, resp.text
+
+        # Runner pending_approvals.finally and idempotent retries must not emit duplicates.
+        session_stream.publish(
+            session_id,
+            {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+        )
+        retry = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept", "content": {"answer": "staging"}},
+        )
+        assert retry.status_code == 202, retry.text
+        session_stream.publish(session_id, {"type": "response.output_text.delta", "delta": "done"})
+        await poll_until_async(
+            lambda: any(ev.get("delta") == "done" for ev in received),
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+
+        resolved = [
+            ev
+            for ev in received
+            if ev.get("type") == "response.elicitation_resolved"
+            and ev.get("elicitation_id") == elicitation_id
+        ]
+        assert len(resolved) == 1, f"expected 1 resolved event, got {resolved!r}"
+        assert resolved[0].get("action") == "accept"
+
+        # Durable record stays intact, live index is cleared, and once consumed
+        # snapshot replay no longer lists the prompt.
+        from omnigent.runtime import pending_elicitations
+
+        assert pending_elicitations.count_for(session_id) == 0
+        state = await client.get(f"/v1/sessions/{session_id}/elicitations/{elicitation_id}")
+        assert state.status_code == 200, state.text
+        assert state.json() == {
+            "status": "resolved",
+            "action": "accept",
+            "content": {"answer": "staging"},
+            "durable": True,
+        }
+        consumed = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "durable_ask_consumed", "data": {"elicitation_id": elicitation_id}},
+        )
+        assert consumed.status_code in {200, 202}, consumed.text
+        snap = await client.get(f"/v1/sessions/{session_id}")
+        assert snap.status_code == 200, snap.text
+        assert snap.json()["pending_elicitations"] == []
+    finally:
+        collector.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await collector
