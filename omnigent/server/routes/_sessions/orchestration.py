@@ -2836,6 +2836,22 @@ async def _resolve_elicitation(
         and targeted_owner is not None
         and _harness_elicitation_owners.get(elicitation_id) == owner_session_id
     )
+    acp_forwarded = (
+        not server_harness_owns_approval
+        and harness_future is None
+        and isinstance(elicitation_id, str)
+        and elicitation_id.startswith("elicit_acp_")
+    )
+    acp_skip_ephemeral = False
+    if acp_forwarded:
+        acp_skip_ephemeral = await _acp_set.resolve_acp_elicitation_via_runner(
+            owner_session_id,
+            data,
+            runner_router,
+            get_runner_client=_get_runner_client,
+            get_relay_handle=lambda: _runner_relay_tasks.get(owner_session_id),
+            conversation_store=conversation_store,
+        )
     if harness_future is not None and not harness_future.done():
         # Only the session that owns this elicitation
         # may resolve its server-side Future. A mismatch skips
@@ -2877,7 +2893,12 @@ async def _resolve_elicitation(
                     )
                 )
                 _prune_pre_resolved_harness_elicitations()
-    elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
+    elif (
+        not acp_forwarded
+        and harness_future is None
+        and isinstance(elicitation_id, str)
+        and elicitation_id
+    ):
         # Nothing parked (severed long-poll mid-retry, or a runner-side
         # id that just ages out) — tombstone the verdict so a re-park
         # returns it; consume is session-checked, so no cross-session use.
@@ -2922,20 +2943,7 @@ async def _resolve_elicitation(
         ):
             _parked.resolved_elsewhere.set()
 
-    acp_forwarded = (
-        not server_harness_owns_approval
-        and isinstance(elicitation_id, str)
-        and elicitation_id.startswith("elicit_acp_")
-    )
-    acp_skip_ephemeral = False
-    if acp_forwarded:
-        acp_skip_ephemeral = await _acp_set.forward_acp_elicitation_resolve(
-            owner_session_id,
-            elicitation_id,
-            action=data.get("action"),
-            forward=lambda: _forward_approval_to_runner(owner_session_id, data, runner_router),
-            get_relay_handle=lambda: _runner_relay_tasks.get(owner_session_id),
-        )
+
     # Fan-out for every other subscribed client (other tabs, REPL
     # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
     # finally / harness hook finally — those also publish for the id.

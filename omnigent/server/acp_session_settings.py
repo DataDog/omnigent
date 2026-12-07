@@ -21,6 +21,8 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+import httpx
+
 from omnigent.acp_extensions import (
     advertised_option_values,
     allow_report_ctx,
@@ -674,6 +676,125 @@ def raise_if_elicitation_already_resolved(resp: Any) -> None:
             message if isinstance(message, str) and message else "Elicitation already resolved.",
             code=ErrorCode.ELICITATION_ALREADY_RESOLVED,
         )
+
+
+async def _resolve_unavailable_error_code(
+    session_id: str,
+    runner_router: Any,
+    conversation_store: Any,
+) -> str:
+    """Return ``WRONG_REPLICA`` when the session's host is live on another replica."""
+    if runner_router is None or conversation_store is None:
+        return ErrorCode.RUNNER_UNAVAILABLE
+    host_check = getattr(runner_router, "host_is_on_another_replica", None)
+    get_conv = getattr(conversation_store, "get_conversation", None)
+    if not callable(host_check) or not callable(get_conv):
+        return ErrorCode.RUNNER_UNAVAILABLE
+    from omnigent.runner.routing import routing_host_id
+
+    def _lookup_host_id() -> str | None:
+        conv: Any = get_conv(session_id)
+        if conv is None:
+            return None
+        return routing_host_id(conv, conversation_store)
+
+    host_id = await asyncio.to_thread(_lookup_host_id)
+    if host_id and host_check(host_id):
+        return ErrorCode.WRONG_REPLICA
+    return ErrorCode.RUNNER_UNAVAILABLE
+
+
+async def forward_acp_approval_to_runner(
+    session_id: str,
+    data: Mapping[str, Any],
+    runner_router: Any,
+    *,
+    get_runner_client: Callable[..., Awaitable[Any]],
+    conversation_store: Any = None,
+) -> AcpForwardOutcome:
+    """Forward an ``elicit_acp_*`` approval verdict to the runner, failing loudly on outage."""
+    elicitation_id = data.get("elicitation_id")
+    runner_client = await get_runner_client(session_id, runner_router)
+    if runner_client is None:
+        code = await _resolve_unavailable_error_code(
+            session_id,
+            runner_router,
+            conversation_store,
+        )
+        _logger.warning(
+            "Approval forward failed for %r: no runner connected (elicitation_id=%r)",
+            session_id,
+            elicitation_id,
+            extra={"session_id": session_id},
+        )
+        raise OmnigentError(
+            "Runner is unavailable; could not deliver elicitation answer.",
+            code=code,
+        )
+    try:
+        resp = await runner_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "approval", "data": dict(data)},
+            timeout=10.0,
+        )
+    except (httpx.HTTPError, ConnectionError) as exc:
+        _logger.exception(
+            "Approval forward failed for %r",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        raise OmnigentError(
+            "Runner is unavailable; could not deliver elicitation answer.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        ) from exc
+
+    raise_if_elicitation_already_resolved(resp)
+    if resp.status_code >= 400:
+        _logger.warning(
+            "Approval forward failed for %r: runner returned HTTP %d (elicitation_id=%r)",
+            session_id,
+            resp.status_code,
+            elicitation_id,
+            extra={"session_id": session_id},
+        )
+        if resp.status_code == 404:
+            raise OmnigentError(
+                "Elicitation is no longer pending on the runner.",
+                code=ErrorCode.NOT_FOUND,
+            )
+        raise OmnigentError(
+            "Runner is unavailable; could not deliver elicitation answer.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    return classify_acp_approval_forward_response(resp)
+
+
+async def resolve_acp_elicitation_via_runner(
+    session_id: str,
+    data: Mapping[str, Any],
+    runner_router: Any,
+    *,
+    get_runner_client: Callable[..., Awaitable[Any]],
+    get_relay_handle: Callable[[], Any],
+    conversation_store: Any = None,
+) -> bool:
+    """Forward an ``elicit_acp_*`` approval strictly and coordinate relay handoff."""
+    elicitation_id = data.get("elicitation_id")
+    if not isinstance(elicitation_id, str) or not elicitation_id:
+        return False
+    return await forward_acp_elicitation_resolve(
+        session_id,
+        elicitation_id,
+        action=data.get("action"),
+        forward=lambda: forward_acp_approval_to_runner(
+            session_id,
+            data,
+            runner_router,
+            get_runner_client=get_runner_client,
+            conversation_store=conversation_store,
+        ),
+        get_relay_handle=get_relay_handle,
+    )
 
 
 ACP_ELICITATION_RELAYED_HEADER = "x-omnigent-acp-elicitation-relayed"
