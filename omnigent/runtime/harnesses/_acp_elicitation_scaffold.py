@@ -28,6 +28,28 @@ def init_turn_state(
     ctx._elicitation_settle_reasons = {}
     ctx._on_acp_elicitation_settled = on_acp_elicitation_settled
     ctx._long_human_waits = 0
+    ctx._interrupted_executor = None
+
+
+def mark_executor_interrupted(ctx: Any, executor: Any) -> None:
+    """Record that *executor* has already been interrupted for *ctx*'s turn."""
+    if ctx is not None:
+        ctx._interrupted_executor = executor
+
+
+def is_executor_interrupted(ctx: Any, executor: Any) -> bool:
+    """Return True if *executor* was already interrupted for *ctx*'s turn."""
+    return getattr(ctx, "_interrupted_executor", None) is executor
+
+
+async def interrupt_executor_once(ctx: Any, executor: Any, session_key: str) -> bool:
+    """Interrupt *executor* at most once per turn context, allowing retries after failure."""
+    if is_executor_interrupted(ctx, executor):
+        return False
+    interrupted = bool(await executor.interrupt_session(session_key))
+    if interrupted:
+        mark_executor_interrupted(ctx, executor)
+    return interrupted
 
 
 def set_settle_reason(ctx: Any, elicitation_id: str, reason: str | None) -> None:
@@ -132,8 +154,12 @@ async def interrupt_adapter_session(
         return await base_interrupt()
     targets = tuple(adapter._in_flight.items())
     target_ctxs = {ctx for _, ctx in targets}
+    executor = adapter._executor
     try:
-        await adapter._executor.interrupt_session(adapter._session_key)
+        if any(not is_executor_interrupted(ctx, executor) for _, ctx in targets):
+            if await executor.interrupt_session(adapter._session_key):
+                for _, ctx in targets:
+                    mark_executor_interrupted(ctx, executor)
     finally:
         for response_id, ctx in targets:
             if adapter._in_flight.get(response_id) is ctx:

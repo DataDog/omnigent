@@ -825,7 +825,7 @@ class ExecutorAdapter(HarnessApp):
                             agent_span = None
                         # Mark clean_exit AFTER the interrupt completes: if it raises,
                         # the finally's _safe_interrupt fallback still fires.
-                        await executor.interrupt_session(self._session_key)
+                        await _acp_elicit.interrupt_executor_once(ctx, executor, self._session_key)
                         _turn_outcome = "cancelled"
                         clean_exit = True
                         return
@@ -992,7 +992,7 @@ class ExecutorAdapter(HarnessApp):
                 tctx.end_agent_span(agent_span, response=None)
             ctx.cancelled.set()
             if self._executor is not None:
-                await self._executor.interrupt_session(self._session_key)
+                await _acp_elicit.interrupt_executor_once(ctx, self._executor, self._session_key)
         except BaseException as exc:
             _turn_outcome = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             if input_identity and not input_outcome_logged:
@@ -1051,9 +1051,9 @@ class ExecutorAdapter(HarnessApp):
                 self._opted_session_id = getattr(executor, "_session_id", None)
             # Detach before background cleanup so a continuation cannot reuse this executor.
             if not clean_exit:
-                self._abandon_executor(executor)
+                self._abandon_executor(executor, ctx=ctx)
 
-    def _abandon_executor(self, executor: Executor) -> None:
+    def _abandon_executor(self, executor: Executor, *, ctx: TurnContext | None = None) -> None:
         """Detach *executor* and reap it in the background so no later turn can reuse it.
 
         No-op once *executor* is detached so a late-ending turn cannot reap its replacement.
@@ -1065,7 +1065,7 @@ class ExecutorAdapter(HarnessApp):
         if status is not None:
             self._session_report_source_status = status
         self._executor = None
-        cleanup = asyncio.create_task(self._safe_interrupt(executor, self._session_key))
+        cleanup = asyncio.create_task(self._safe_interrupt(executor, self._session_key, ctx=ctx))
         self._abandoned_executor_cleanup = cleanup
         self._bg_tasks.add(cleanup)
         cleanup.add_done_callback(self._bg_tasks.discard)
@@ -1115,7 +1115,13 @@ class ExecutorAdapter(HarnessApp):
         except Exception:
             _logger.exception("unpublished executor teardown failed or timed out")
 
-    async def _safe_interrupt(self, executor: Executor | None, session_key: str) -> bool:
+    async def _safe_interrupt(
+        self,
+        executor: Executor | None,
+        session_key: str,
+        *,
+        ctx: TurnContext | None = None,
+    ) -> bool:
         """Best-effort bounded interrupt + close of a detached abandoned executor.
 
         Scheduled from run_turn's finally and awaited before any recovery retry. The interrupt
@@ -1130,7 +1136,8 @@ class ExecutorAdapter(HarnessApp):
             return True
         try:
             await asyncio.wait_for(
-                executor.interrupt_session(session_key), timeout=_INTERRUPT_SLICE_S
+                _acp_elicit.interrupt_executor_once(ctx, executor, session_key),
+                timeout=_INTERRUPT_SLICE_S,
             )
         except _HARNESS_ALREADY_GONE_ERRORS as exc:
             _logger.warning(
