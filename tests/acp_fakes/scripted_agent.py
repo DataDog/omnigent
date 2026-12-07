@@ -140,8 +140,10 @@ class _ScriptedAgentRuntime:
         self._resume_turns: list[list[dict[str, Any]]] | None = (
             raw_resume_turns if isinstance(raw_resume_turns, list) and raw_resume_turns else None
         )
-        self._resumed_session = False
-        self._sigterm_cancel_exit_delay = spec.get("sigterm_cancel_exit_delay")
+        raw_sigterm_delay = spec.get("sigterm_cancel_exit_delay")
+        self._sigterm_cancel_exit_delay: float | None = (
+            float(raw_sigterm_delay) if raw_sigterm_delay is not None else None
+        )
 
         self._io_lock = threading.Lock()
         self._log_fh: TextIO | None = None
@@ -155,6 +157,7 @@ class _ScriptedAgentRuntime:
         self._notification_counts: dict[str, int] = {}
 
         self._turn_index = 0
+        self._resumed_session = False
         self._active_prompt_id: Any = None
         self._active_prompt_replied = False
         self._active_sid: str = self._session_id
@@ -743,6 +746,42 @@ class _ScriptedAgentRuntime:
             )
 
     def run(self) -> None:
+        prev_sigterm: Any = None
+        installed_sigterm = False
+        if (
+            self._sigterm_cancel_exit_delay is not None
+            and threading.current_thread() is threading.main_thread()
+        ):
+            delay = self._sigterm_cancel_exit_delay
+
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                prompt_id = self._active_prompt_id
+                if prompt_id is not None and not self._active_prompt_replied:
+                    raw = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": prompt_id,
+                            "result": {"stopReason": "cancelled"},
+                        },
+                        separators=(",", ":"),
+                    )
+                    acquired = self._io_lock.acquire(timeout=0.05)
+                    try:
+                        if self._log_outbound:
+                            self._log_frames_locked("out", [raw])
+                        sys.stdout.write(raw + "\n")
+                        sys.stdout.flush()
+                    finally:
+                        if acquired:
+                            self._io_lock.release()
+                if delay > 0:
+                    time.sleep(delay)
+                os._exit(0)
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            installed_sigterm = True
+
         pid_file = self._spec.get("pid_file") or self._spec.get("pid_path")
         if isinstance(pid_file, str) and pid_file:
             p = Path(pid_file)
@@ -758,29 +797,6 @@ class _ScriptedAgentRuntime:
             and self._bump_fail_counter(fail_state_path) < fail_start_count
         ):
             sys.exit(1)
-
-        if self._sigterm_cancel_exit_delay is not None:
-
-            def _on_sigterm(_signum: int, _frame: Any) -> None:
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                prompt_id = self._active_prompt_id
-                if prompt_id is not None:
-                    raw_cancel = json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": prompt_id,
-                            "result": {"stopReason": "cancelled"},
-                        },
-                        separators=(",", ":"),
-                    )
-                    sys.stdout.write(raw_cancel + "\n")
-                    sys.stdout.flush()
-                delay = float(self._sigterm_cancel_exit_delay or 0.0)
-                if delay > 0:
-                    time.sleep(delay)
-                os._exit(0)
-
-            signal.signal(signal.SIGTERM, _on_sigterm)
 
         self._worker.start()
         try:
@@ -883,6 +899,8 @@ class _ScriptedAgentRuntime:
                         self._log_fh = None
                 finally:
                     self._io_lock.release()
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, prev_sigterm)
             self.clean_shutdown = not still_running and lock_acquired
 
 
@@ -1242,6 +1260,8 @@ def make_scripted_acp_agent(
     fail_start_count: int = 0,
     fail_before_resume_count: int = 0,
     pid_path: Path | None = None,
+    resume_turns: list[list[dict[str, Any]]] | None = None,
+    sigterm_cancel_exit_delay: float | None = None,
     acp_extensions: tuple[str, ...] = (),
     standard_subagents: bool = True,
 ) -> ScriptedAcpAgent:
@@ -1267,6 +1287,8 @@ def make_scripted_acp_agent(
         fail_start_count=fail_start_count,
         fail_before_resume_count=fail_before_resume_count,
         pid_path=pid_path,
+        resume_turns=resume_turns,
+        sigterm_cancel_exit_delay=sigterm_cancel_exit_delay,
         log_outbound=True,
     )
     files = write_scripted_agent_spec(tmp_path, name=name, spec=spec)
