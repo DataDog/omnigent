@@ -2927,14 +2927,18 @@ async def _resolve_elicitation(
         and isinstance(elicitation_id, str)
         and elicitation_id.startswith("elicit_acp_")
     )
+    acp_relayed_resolution = False
     if acp_forwarded:
-        await _forward_approval_to_runner(owner_session_id, data, runner_router)
+        acp_accepted = await _forward_approval_to_runner(owner_session_id, data, runner_router)
+        acp_relayed_resolution = _acp_set.should_defer_acp_elicitation_resolved(
+            acp_accepted, _runner_relay_tasks.get(owner_session_id)
+        )
+        if acp_relayed_resolution and isinstance(elicitation_id, str):
+            pending_elicitations.resolve(owner_session_id, elicitation_id)
     # Fan-out for every other subscribed client (other tabs, REPL
-    # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
-    # finally / harness hook finally — those also publish for the id.
-    # The verdict rides along so the parent-side resolution notice
-    # states how the gate was answered instead of a bare "resolved".
-    if isinstance(elicitation_id, str) and elicitation_id:
+    # TUI). Skip the ephemeral copy when a live runner relay will
+    # deliver the harness's sequenced ElicitationResolvedEvent.
+    if isinstance(elicitation_id, str) and elicitation_id and not acp_relayed_resolution:
         _publish_elicitation_resolved(owner_session_id, elicitation_id, action=data.get("action"))
         if conversation_store is not None:
             await asyncio.to_thread(

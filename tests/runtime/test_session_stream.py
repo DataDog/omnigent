@@ -44,10 +44,8 @@ def _clean_session_stream_registry() -> None:
     of every later test by retaining the leak's slot.
     """
     session_stream._subscribers.clear()
-    session_stream.reset_for_tests()
     yield
     session_stream._subscribers.clear()
-    session_stream.reset_for_tests()
 
 
 async def _collect(conv_id: str, expected: int) -> list[dict[str, Any]]:
@@ -1522,109 +1520,3 @@ def test_failed_event_logs_omit_unrecognized_sources(
     for record in [*sse_records, *audit_records]:
         assert record.attributes["error_code"] == "failed"
         assert "error_source" not in record.attributes
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        (
-            {
-                "type": "response.elicitation_resolved",
-                "elicitation_id": "elicit_acp_1",
-                "action": "accept",
-            },
-            {
-                "type": "response.elicitation_resolved",
-                "elicitation_id": "elicit_acp_1",
-                "action": "accept",
-                "sequence_number": 31,
-            },
-        ),
-        (
-            {
-                "type": "response.elicitation_resolved",
-                "elicitation_id": "elicit_acp_2",
-                "action": "accept",
-                "sequence_number": 31,
-            },
-            {
-                "type": "response.elicitation_resolved",
-                "elicitation_id": "elicit_acp_2",
-                "action": "accept",
-            },
-        ),
-    ],
-)
-async def test_publish_dedupes_elicitation_resolved_regardless_of_arrival_order(
-    first: dict[str, Any],
-    second: dict[str, Any],
-) -> None:
-    """Subscribers receive one response.elicitation_resolved even when both paths publish."""
-    conv_id = f"conv_dedupe_{first['elicitation_id']}"
-    task = asyncio.create_task(_collect(conv_id, expected=2))
-    await asyncio.sleep(0)
-
-    assert session_stream.publish(conv_id, first) == 1
-    assert session_stream.publish(conv_id, second) == 0
-    assert session_stream.publish(conv_id, {"type": "sentinel"}) == 1
-
-    received = await asyncio.wait_for(task, timeout=2.0)
-    assert received == [first, {"type": "sentinel"}]
-
-
-@pytest.mark.asyncio
-async def test_publish_resets_resolved_dedupe_on_repark_and_allows_native_upgrade() -> None:
-    """A re-parked request clears dedupe, and unanswered may upgrade to confirmed once."""
-    conv_id = "conv_repark_upgrade"
-    task = asyncio.create_task(_collect(conv_id, expected=6))
-    await asyncio.sleep(0)
-
-    req = {"type": "response.elicitation_request", "elicitation_id": "elicit_shared"}
-    expired = {
-        "type": "response.elicitation_resolved",
-        "elicitation_id": "elicit_shared",
-        "reason": "unanswered",
-    }
-    confirmed = {
-        "type": "response.elicitation_resolved",
-        "elicitation_id": "elicit_shared",
-    }
-
-    assert session_stream.publish(conv_id, req) == 1
-    assert session_stream.publish(conv_id, expired) == 1
-    # Duplicate unanswered is suppressed.
-    assert session_stream.publish(conv_id, expired) == 0
-    # Native confirmation upgrades unanswered -> confirmed once.
-    assert session_stream.publish(conv_id, confirmed) == 1
-    assert session_stream.publish(conv_id, confirmed) == 0
-    # Re-opening the same id resets dedupe for the next lifecycle.
-    assert session_stream.publish(conv_id, req) == 1
-    assert session_stream.publish(conv_id, confirmed) == 1
-    assert session_stream.publish(conv_id, {"type": "done"}) == 1
-
-    received = await asyncio.wait_for(task, timeout=2.0)
-    assert received == [req, expired, confirmed, req, confirmed, {"type": "done"}]
-
-
-@pytest.mark.asyncio
-async def test_publish_elicitation_resolved_dedupe_is_workspace_scoped() -> None:
-    """Dedupe state in one workspace must not suppress another workspace's resolution."""
-    from omnigent.db.db_models import workspace_scope
-
-    resolved = {
-        "type": "response.elicitation_resolved",
-        "elicitation_id": "elicit_ws_shared",
-        "action": "accept",
-    }
-    with workspace_scope(1):
-        task_1 = asyncio.create_task(_collect("conv_ws", expected=1))
-        await asyncio.sleep(0)
-        assert session_stream.publish("conv_ws", resolved) == 1
-        assert session_stream.publish("conv_ws", resolved) == 0
-        assert await asyncio.wait_for(task_1, timeout=2.0) == [resolved]
-    with workspace_scope(2):
-        task_2 = asyncio.create_task(_collect("conv_ws", expected=1))
-        await asyncio.sleep(0)
-        assert session_stream.publish("conv_ws", resolved) == 1
-        assert await asyncio.wait_for(task_2, timeout=2.0) == [resolved]

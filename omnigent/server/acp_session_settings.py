@@ -676,6 +676,15 @@ def raise_if_elicitation_already_resolved(resp: Any) -> None:
         )
 
 
+def should_defer_acp_elicitation_resolved(runner_accepted: bool, relay_handle: Any) -> bool:
+    """Return whether the live runner relay will deliver the sequenced resolved event."""
+    if not runner_accepted or relay_handle is None:
+        return False
+    task = getattr(relay_handle, "task", None)
+    ready = getattr(relay_handle, "ready", None)
+    return task is not None and not task.done() and ready is not None and bool(ready.is_set())
+
+
 def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
     """Wrap-serializer dropping unset ``acp`` so legacy payloads stay byte-identical."""
     data = handler(self)
