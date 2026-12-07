@@ -747,25 +747,33 @@ async def test_interrupt_ack_does_not_hide_or_block_followup_sent_while_awaiting
             stop_resp = await asyncio.wait_for(stop_task, timeout=5)
             assert stop_resp.status_code == 202, stop_resp.text
 
-            # The session must not be marked cancelled and the follow-up stays visible.
+            # The session must not be marked cancelled and settlement must survive restart.
             conv = env.conv_store.get_conversation(session_id)
             assert conv is not None and conv.labels.get(STARTUP_LABEL) != "cancelled"
+            assert conv.host_id is not None
+            pending_inputs.reset_for_tests()
+            await restore_pending_inputs(env.conv_store, session_id)
+            assert pending_inputs.snapshot_for(session_id) == []
             queued, _ = await env.app.state.startup_inputs.snapshot(session_id)
             assert [item["pending_id"] for item in queued] == [followup_pending_id]
             snap = (await env.client.get(f"/v1/sessions/{session_id}")).json()
             assert [item["pending_id"] for item in snap["pending_inputs"]] == [followup_pending_id]
 
-            # Delivering the follow-up is not blocked by a cancelled label and keeps it live.
-            followup_item = next(
-                item
-                for item in env.conv_store.list_pending_inputs(session_id)
-                if pending_inputs.make_pending_id(session_id, item.id) == followup_pending_id
+            # Worker recovery selects and forwards the follow-up after restart.
+            connection = _connect_host(env, conv.host_id)
+            assert (
+                await env.app.state.startup_inputs._recover_session(
+                    env.app, session_id, connection
+                )
+                is True
             )
-            await env.app.state.startup_inputs._deliver(env.app, session_id, followup_item)
+            await poll_until_async(
+                lambda: [payload.get("type") for payload in forwarded] == ["interrupt", "message"],
+                timeout_s=5.0,
+            )
             assert [item["pending_id"] for item in pending_inputs.snapshot_for(session_id)] == [
                 followup_pending_id
             ]
-            assert [payload.get("type") for payload in forwarded] == ["interrupt", "message"]
         finally:
             await runner.aclose()
     finally:

@@ -47,12 +47,6 @@ _logger = logging.getLogger(__name__)
 STARTUP_LABEL = "omnigent.startup"
 
 
-def _interrupted_pending_ids(session_id: str) -> set[str]:
-    """Return pending IDs recorded in pending_inputs that were interrupted."""
-    live = {entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)}
-    return {pid for pid in pending_inputs.pending_ids(session_id) if pid not in live}
-
-
 def initial_input_id(session_id: str) -> str:
     """Stable identity for a create request's first input."""
     return uuid5(NAMESPACE_URL, f"initial-input:{session_id}").hex
@@ -300,15 +294,11 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
             return [], []
-        interrupted_ids = _interrupted_pending_ids(session_id)
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            pending_id = pending_inputs.make_pending_id(session_id, item.id)
-            if item.status == "incomplete" and pending_id in interrupted_ids:
-                continue
             entry = {
-                "pending_id": pending_id,
+                "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
@@ -377,20 +367,8 @@ class ManagedStartupInputs:
             return False
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
-        # transcript receipt still does until Stop is acknowledged.
-        interrupted_ids = _interrupted_pending_ids(session_id)
-        head = next(
-            (
-                item
-                for item in items
-                if item.status != "failed"
-                and not (
-                    item.status == "incomplete"
-                    and pending_inputs.make_pending_id(session_id, item.id) in interrupted_ids
-                )
-            ),
-            None,
-        )
+        # transcript receipt still does: it may already have run.
+        head = next((item for item in items if item.status != "failed"), None)
         if head is not None:
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
@@ -711,31 +689,16 @@ class ManagedStartupInputs:
             return
         for item in items:
             if item.status == "incomplete":
-                pending_id = pending_inputs.make_pending_id(session_id, item.id)
-                if pending_inputs.pending_id_for_stable_id(session_id, item.id) is None:
-                    options = (
-                        item.data.startup_options
-                        if isinstance(item.data, (MessageData, SlashCommandData))
-                        else None
-                    )
-                    pending_id = pending_inputs.record(
-                        session_id,
-                        input_content(item),
-                        stable_id=item.id,
-                        created_by=item.created_by,
-                        background_titles_enabled=bool(
-                            options and options.background_titles_enabled
-                        ),
-                    )
-                pending_inputs.mark_interrupted(session_id, [pending_id])
-            else:
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected=item.status,
-                    status=None,
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
                 )
+            await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item.id,
+                expected=item.status,
+                status=None,
+            )
 
     async def _report_failure(self, session_id: str, failure_id: str, message: str) -> None:
         """Record a startup failure in the transcript and the session's status."""
