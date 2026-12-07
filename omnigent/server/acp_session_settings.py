@@ -22,7 +22,7 @@ import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cachetools import LRUCache
 
@@ -683,44 +683,39 @@ def raise_if_elicitation_already_resolved(resp: Any) -> None:
 
 
 ACP_ELICITATION_RELAYED_HEADER = "x-omnigent-acp-elicitation-relayed"
+AcpForwardOutcome = Literal["relayed", "not_relayed", "unknown"]
 
 
-@dataclass
+@dataclass(eq=False)
 class _AcpForwardAttempt:
     action: str | None
-    request_gen: int
     relayed: bool = False
-    superseded_by_request: bool = False
+    superseded: bool = False
 
 
 @dataclass
 class _AcpDeferredResolution:
     action: str | None
-    request_gen: int
     stream_token: int
 
 
 _WS_LRU_SLOT = 0
 _FALLBACK_TWINS_LRU_MAXSIZE = 2048
-_REQUEST_GEN_LRU_MAXSIZE = 4096
 _MAX_FALLBACK_TWINS_PER_KEY = 8
 _relay_stream_token_counter = itertools.count(1)
 _acp_handoff_lock = threading.Lock()
 _live_relay_streams: WorkspaceScopedCache[str, set[int]] = WorkspaceScopedCache()
 # Active forwarding attempts and deferred resolutions live in plain dicts (never LRUs)
-# so churn in any workspace can never evict an in-flight handoff.
+# so churn in any workspace can never evict or supersede an in-flight handoff.
 _acp_forwarding_attempts: WorkspaceScopedCache[tuple[str, str], list[_AcpForwardAttempt]] = (
     WorkspaceScopedCache()
 )
 _acp_deferred_resolutions: WorkspaceScopedCache[tuple[str, str], _AcpDeferredResolution] = (
     WorkspaceScopedCache()
 )
-# Historical fallback-suppression twins and request generations each get an independent
-# per-workspace LRU so one workspace's churn never evicts another workspace's state.
+# Historical fallback-suppression twins get an independent per-workspace LRU so one
+# workspace's churn never evicts another workspace's state.
 _acp_fallback_twins: WorkspaceScopedCache[int, LRUCache[tuple[str, str], deque[str | None]]] = (
-    WorkspaceScopedCache()
-)
-_acp_request_generations: WorkspaceScopedCache[int, LRUCache[tuple[str, str], int]] = (
     WorkspaceScopedCache()
 )
 
@@ -733,14 +728,6 @@ def _get_ws_fallback_twins_lru() -> LRUCache[tuple[str, str], deque[str | None]]
     return lru
 
 
-def _get_ws_request_gen_lru() -> LRUCache[tuple[str, str], int]:
-    lru = _acp_request_generations.get(_WS_LRU_SLOT)
-    if lru is None:
-        lru = LRUCache(maxsize=_REQUEST_GEN_LRU_MAXSIZE)
-        _acp_request_generations[_WS_LRU_SLOT] = lru
-    return lru
-
-
 def _record_fallback_twin(key: tuple[str, str], action: str | None) -> None:
     lru = _get_ws_fallback_twins_lru()
     twins = lru.get(key)
@@ -748,6 +735,12 @@ def _record_fallback_twin(key: tuple[str, str], action: str | None) -> None:
         twins = deque(maxlen=_MAX_FALLBACK_TWINS_PER_KEY)
     twins.append(action)
     lru[key] = twins
+
+
+def _clear_fallback_twins(key: tuple[str, str]) -> None:
+    lru = _acp_fallback_twins.get(_WS_LRU_SLOT)
+    if lru is not None:
+        lru.pop(key, None)
 
 
 def _consume_matching_fallback_twin(key: tuple[str, str], action: Any, reason: Any) -> bool:
@@ -774,11 +767,10 @@ def _remove_forwarding_attempt(key: tuple[str, str], attempt: _AcpForwardAttempt
     attempts = _acp_forwarding_attempts.get(key)
     if attempts is None:
         return
-    try:
-        attempts.remove(attempt)
-    except ValueError:
-        return
-    if not attempts:
+    remaining = [item for item in attempts if item is not attempt]
+    if remaining:
+        _acp_forwarding_attempts[key] = remaining
+    else:
         _acp_forwarding_attempts.pop(key, None)
 
 
@@ -812,27 +804,25 @@ def _active_relay_stream_token(session_id: str, relay_handle: Any) -> int | None
         return max(tokens) if tokens else None
 
 
-def response_signals_relayed_acp_resolution(resp: Any) -> bool:
-    """Return whether a runner approval response explicitly confirmed a live waiter."""
+def classify_acp_approval_forward_response(resp: Any) -> AcpForwardOutcome:
+    """Classify a runner approval HTTP response as relayed or not_relayed."""
     status_code = getattr(resp, "status_code", None)
     if not isinstance(status_code, int) or not (200 <= status_code < 300):
-        return False
+        return "not_relayed"
     headers = getattr(resp, "headers", None)
-    if headers is None:
-        return False
-    return headers.get(ACP_ELICITATION_RELAYED_HEADER) == "1"
+    if headers is not None and headers.get(ACP_ELICITATION_RELAYED_HEADER) == "1":
+        return "relayed"
+    return "not_relayed"
 
 
 def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
-    """Advance generation and mark in-flight resolves superseded without dropping twins."""
+    """Mark active in-flight resolves superseded and clear stale deferrals on re-park."""
     if not elicitation_id.startswith("elicit_acp_"):
         return
     key = (session_id, elicitation_id)
     with _acp_handoff_lock:
-        gen_lru = _get_ws_request_gen_lru()
-        gen_lru[key] = gen_lru.get(key, 0) + 1
         for attempt in _acp_forwarding_attempts.get(key, ()):
-            attempt.superseded_by_request = True
+            attempt.superseded = True
         _acp_deferred_resolutions.pop(key, None)
 
 
@@ -841,26 +831,21 @@ async def forward_acp_elicitation_resolve(
     elicitation_id: str,
     *,
     action: Any,
-    forward: Callable[[], Awaitable[bool]],
+    forward: Callable[[], Awaitable[AcpForwardOutcome]],
     get_relay_handle: Callable[[], Any],
 ) -> bool:
     """Forward an ACP approval and coordinate ephemeral vs. relayed resolution."""
     key = (session_id, elicitation_id)
     normalized_action = action if isinstance(action, str) else None
+    attempt = _AcpForwardAttempt(action=normalized_action)
     with _acp_handoff_lock:
-        gen_lru = _get_ws_request_gen_lru()
-        request_gen = gen_lru.get(key, 0)
-        attempt = _AcpForwardAttempt(
-            action=normalized_action,
-            request_gen=request_gen,
-        )
         attempts = _acp_forwarding_attempts.get(key)
         if attempts is None:
             attempts = []
             _acp_forwarding_attempts[key] = attempts
         attempts.append(attempt)
     try:
-        runner_signaled_relayed = await forward()
+        outcome = await forward()
     except BaseException:
         with _acp_handoff_lock:
             _remove_forwarding_attempt(key, attempt)
@@ -871,25 +856,27 @@ async def forward_acp_elicitation_resolve(
     skip_ephemeral = False
     with _acp_handoff_lock:
         _remove_forwarding_attempt(key, attempt)
-        current_gen = _get_ws_request_gen_lru().get(key, 0)
-        superseded = attempt.superseded_by_request or current_gen != attempt.request_gen
         if attempt.relayed:
             # The live relay already delivered the sequenced resolved event while awaiting.
             skip_ephemeral = True
-        elif superseded:
+        elif attempt.superseded:
             # A newer prompt with the same id parked before the HTTP ack returned.
             skip_ephemeral = True
-        elif runner_signaled_relayed and stream_token is not None:
+        elif outcome == "relayed" and stream_token is not None:
             _acp_deferred_resolutions[key] = _AcpDeferredResolution(
                 action=normalized_action,
-                request_gen=attempt.request_gen,
                 stream_token=stream_token,
             )
+            # Drop any stale fallback twin from an earlier dropped relay frame so
+            # this live-deferred answer's sequenced frame is never swallowed.
+            _clear_fallback_twins(key)
             clear_pending = True
             skip_ephemeral = True
         else:
-            # Publish fallback now; record twin only when the runner woke a live waiter.
-            if runner_signaled_relayed:
+            # Publish fallback now; record a twin when the runner either woke a waiter
+            # without a live relay or failed ambiguously (e.g. ReadTimeout) and may
+            # still relay the sequenced frame.
+            if outcome in ("relayed", "unknown"):
                 _record_fallback_twin(key, normalized_action)
             skip_ephemeral = False
     if clear_pending:
@@ -908,24 +895,25 @@ def should_suppress_relayed_acp_elicitation_resolved(
     reason = event.get("reason")
     action = event.get("action")
     with _acp_handoff_lock:
-        # Consume any pending fallback-published twin first so a late relay copy from an
-        # earlier fallback cannot clear a re-parked same-ID prompt or emit a duplicate.
+        # Check active deferrals and non-superseded in-flight attempts FIRST so a
+        # stale fallback twin from an earlier dropped relay frame never swallows
+        # a newer active answer's sequenced resolution.
+        deferred = _acp_deferred_resolutions.pop(key, None)
+        attempts = _acp_forwarding_attempts.get(key)
+        active_attempts = [a for a in attempts if not a.superseded] if attempts else []
+        if deferred is not None or active_attempts:
+            for attempt in active_attempts:
+                attempt.relayed = True
+            if attempts:
+                remaining = [a for a in attempts if a.superseded]
+                if remaining:
+                    _acp_forwarding_attempts[key] = remaining
+                else:
+                    _acp_forwarding_attempts.pop(key, None)
+            _clear_fallback_twins(key)
+            return False
         if _consume_matching_fallback_twin(key, action, reason):
             return True
-        current_gen = _get_ws_request_gen_lru().get(key, 0)
-        attempts = _acp_forwarding_attempts.get(key)
-        if attempts:
-            remaining: list[_AcpForwardAttempt] = []
-            for attempt in attempts:
-                if attempt.request_gen == current_gen:
-                    attempt.relayed = True
-                else:
-                    remaining.append(attempt)
-            if remaining:
-                _acp_forwarding_attempts[key] = remaining
-            else:
-                _acp_forwarding_attempts.pop(key, None)
-        _acp_deferred_resolutions.pop(key, None)
         return False
 
 
@@ -936,20 +924,25 @@ async def on_relay_stream_disconnected(
     publish_ancestors: Callable[..., None],
     conversation_store: Any,
 ) -> None:
-    """Mark a relay stream disconnected and flush deferred ACP resolutions one by one."""
-    deferred: list[tuple[str, str | None]] = []
+    """Mark a relay stream disconnected and claim deferred ACP resolutions one by one."""
     with _acp_handoff_lock:
         tokens = _live_relay_streams.get(session_id)
         if tokens is not None:
             tokens.discard(stream_token)
             if not tokens:
                 _live_relay_streams.pop(session_id, None)
-        for key, entry in list(_acp_deferred_resolutions.items()):
-            sid, eid = key
-            if sid == session_id and entry.stream_token == stream_token:
-                _acp_deferred_resolutions.pop(key, None)
-                deferred.append((eid, entry.action))
-    for eid, action in deferred:
+    while True:
+        claimed: tuple[str, str | None] | None = None
+        with _acp_handoff_lock:
+            for key, entry in list(_acp_deferred_resolutions.items()):
+                sid, eid = key
+                if sid == session_id and entry.stream_token == stream_token:
+                    _acp_deferred_resolutions.pop(key, None)
+                    claimed = (eid, entry.action)
+                    break
+        if claimed is None:
+            break
+        eid, action = claimed
         publish_resolved(session_id, eid, action=action)
         # Record fallback suppression only AFTER live publish succeeded so mid-flush
         # cancellation leaves un-emitted items un-suppressed for recovery delivery.
