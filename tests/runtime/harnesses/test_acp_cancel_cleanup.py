@@ -1073,3 +1073,90 @@ async def test_followup_while_stopped_prompt_waits_on_write_lock_sends_only_foll
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending_task
         await harness.adapter.on_shutdown()
+
+
+@pytest.mark.parametrize("opted", [False, True], ids=["non_opted", "opted"])
+async def test_pre_entry_stop_with_followup_running_sends_no_stray_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    opted: bool,
+) -> None:
+    """Pre-entry stopped turn resuming while a follow-up runs must not cancel the follow-up."""
+    harness = _make_acp_stdio_harness(monkeypatch, tmp_path, opted=opted)
+    ctx1 = _make_turn_ctx(opted=opted)
+    harness.adapter._in_flight[ctx1.response_id] = ctx1
+    task1 = asyncio.create_task(
+        harness.adapter.run_turn(_build_turn_request("warmup", opted=opted), ctx1)
+    )
+    task3: asyncio.Task[None] | None = None
+    stream2: Any = None
+    try:
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        await _complete_and_await_turn(harness, task1)
+        harness.adapter._in_flight.pop(ctx1.response_id, None)
+        assert len(harness.prompt_messages) == 1
+        assert harness.executor._session_id == "stub"
+
+        # Start turn 2 via the real SSE stream and pause after its initial
+        # response.created / response.in_progress events, before _guarded_run_turn
+        # has even been spawned.
+        harness.reset_prompt_ready()
+        req2 = _build_turn_request("stopped before entry", opted=opted)
+        ctx2 = _make_turn_ctx(opted=opted)
+        harness.adapter._in_flight[ctx2.response_id] = ctx2
+        stream2 = harness.adapter._stream_turn(req2, ctx2, model=req2.model or "agent")
+        first_chunk = await asyncio.wait_for(anext(stream2), timeout=2)
+        second_chunk = await asyncio.wait_for(anext(stream2), timeout=2)
+        assert b"response.created" in first_chunk
+        assert b"response.in_progress" in second_chunk
+
+        # Stop turn 2 before its run_turn starts.
+        reply = await asyncio.wait_for(harness.adapter._handle_interrupt_event(), timeout=2)
+        assert reply.status_code == 204
+        assert ctx2.cancelled.is_set()
+        harness.adapter._in_flight.pop(ctx2.response_id, None)
+
+        # Start follow-up turn 3 and wait until its session/prompt reaches the agent.
+        ctx3 = _make_turn_ctx(opted=opted)
+        harness.adapter._in_flight[ctx3.response_id] = ctx3
+        task3 = asyncio.create_task(
+            harness.adapter.run_turn(_build_turn_request("followup active", opted=opted), ctx3)
+        )
+        await asyncio.wait_for(harness.prompt_ready.wait(), timeout=2)
+        assert len(harness.prompt_messages) == 2
+        assert harness.cancel_messages == []
+
+        # Now resume the earlier stopped stream to completion while turn 3 is active.
+        remaining_chunks = [chunk async for chunk in stream2]
+        stream2 = None
+        # Turn 2 must NOT have sent a stray session/cancel or clobbered turn 3.
+        assert harness.cancel_messages == []
+        assert any(b"response.cancelled" in chunk for chunk in remaining_chunks)
+        assert harness.adapter._current_ctx is ctx3
+
+        # Follow-up turn 3 finishes cleanly on its own prompt.
+        await _complete_and_await_turn(harness, task3)
+        assert harness.cancel_messages == []
+        assert len(harness.prompt_messages) == 2
+        prompt_texts = [
+            "\n".join(
+                block.get("text", "")
+                for block in msg["params"]["prompt"]
+                if isinstance(block, dict)
+            )
+            for msg in harness.prompt_messages
+        ]
+        assert "warmup" in prompt_texts[0]
+        assert "followup active" in prompt_texts[1]
+        assert all("stopped before entry" not in text for text in prompt_texts)
+    finally:
+        harness.cleanup_timers()
+        if stream2 is not None:
+            with contextlib.suppress(Exception):
+                await stream2.aclose()
+        for pending_task in (task1, task3):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
+        await harness.adapter.on_shutdown()

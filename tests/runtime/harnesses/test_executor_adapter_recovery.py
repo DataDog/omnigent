@@ -308,11 +308,12 @@ async def test_terminal_event_records_one_correlated_input_outcome(
     already_cancelled: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    executor = _FakeExecutor(events=[terminal_event])
-    adapter = ExecutorAdapter(executor_factory=lambda: executor)
     ctx = _ctx("resp_terminal")
-    if already_cancelled:
-        ctx.cancelled.set()
+    executor = _FakeExecutor(
+        events=[terminal_event],
+        on_iter=ctx.cancelled.set if already_cancelled else None,
+    )
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
     request = CreateResponseRequest(
         model="agent", input="private prompt", input_stable_id="a" * 32
     )
@@ -498,12 +499,10 @@ class _InterruptScriptExecutor(_FakeExecutor):
 
 async def test_failing_inline_interrupt_falls_back_to_detached(monkeypatch: Any) -> None:
     """Failing inline interrupt falls back to the detached bounded interrupt."""
-    executor = _InterruptScriptExecutor(events=[TextChunk(text="x")])
-    adapter = ExecutorAdapter(executor_factory=lambda: executor)
-
     ctx = _ctx("resp_cancelled_inline")
-    # Pre-set cancellation so the first event hits the inline-interrupt branch.
-    ctx.cancelled.set()
+    # Cancel on executor entry so the first event hits the inline-interrupt branch.
+    executor = _InterruptScriptExecutor(events=[TextChunk(text="x")], on_iter=ctx.cancelled.set)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
 
     with pytest.raises(RuntimeError, match="inline interrupt boom"):
         await adapter.run_turn(_request(), ctx)
