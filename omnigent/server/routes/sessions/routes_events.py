@@ -2375,11 +2375,14 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+        startup = getattr(request.app.state, "startup_inputs", None)
         startup_cancelled_pre_dispatch = False
-        if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
-            startup = getattr(request.app.state, "startup_inputs", None)
-            if startup is not None:
-                startup_cancelled_pre_dispatch = await startup.cancel(session_id)
+        startup_remaining_ids: set[str] = set()
+        if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE) and startup is not None:
+            (
+                startup_cancelled_pre_dispatch,
+                startup_remaining_ids,
+            ) = await startup.cancel_pre_dispatch(session_id)
         stop_codex_side_chat = (
             body.type == _STOP_SESSION_TYPE
             and _is_codex_native_subagent(conv)
@@ -2392,6 +2395,7 @@ def register_events_routes(
             interrupt_payload: dict[str, Any] = {"type": "interrupt"}
             codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
             response_id = None
+            active_response_before: str | None = None
             queued_pending_ids: list[str] = []
             if codex_child:
                 # Native child boundaries come from the Codex forwarder.
@@ -2432,6 +2436,7 @@ def register_events_routes(
                     codex_side_turn_id=response_id.removeprefix("codex_"),
                 )
             else:
+                active_response_before = _session_active_response_cache.get(session_id)
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
@@ -2501,8 +2506,18 @@ def register_events_routes(
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 ) from forward_exc
             if not codex_child:
-                _publish_interrupted(session_id)
+                active_response_after = _session_active_response_cache.get(session_id)
+                successor_turn_started = (
+                    active_response_after is not None
+                    and active_response_after != active_response_before
+                )
+                if successor_turn_started:
+                    _interrupt_fenced_sessions.discard(session_id)
+                else:
+                    _publish_interrupted(session_id)
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                if startup is not None and startup_remaining_ids:
+                    await startup.mark_submitted_interrupted(session_id, startup_remaining_ids)
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,
@@ -2531,6 +2546,8 @@ def register_events_routes(
             if not stop_delivered:
                 # No runner resolved: nothing else lifts the fence (same as interrupt).
                 _interrupt_fenced_sessions.discard(session_id)
+            if startup is not None and startup_remaining_ids:
+                await startup.mark_submitted_interrupted(session_id, startup_remaining_ids)
             if (
                 stop_delivered
                 and not conv.host_id

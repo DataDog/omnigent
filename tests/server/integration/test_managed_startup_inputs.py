@@ -557,6 +557,108 @@ async def test_uncertain_native_submission_is_not_retried_on_restart(
     assert env.conv_store.list_pending_inputs(session_id) == []
 
 
+async def test_rejected_stop_preserves_incomplete_startup_input_snapshot(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 503 Stop must not hide an already-submitted (incomplete) startup input."""
+    from omnigent.server.startup_inputs import restore_pending_inputs
+
+    env = startup_env
+    pending_inputs.reset_for_tests()
+    try:
+        session_id = await _create(env, name=CODEX_NATIVE_CODING_AGENT.agent_name)
+        entry = _bind(env, session_id)
+        ctx = StartupInputContext(env.app, Headers(), None, entry.id)
+        assert await ctx.claim(env.conv_store, session_id)
+        await restore_pending_inputs(env.conv_store, session_id)
+        expected_pending_id = pending_inputs.make_pending_id(session_id, entry.id)
+
+        # No runner connected: Stop fails closed with 503 and preserves the snapshot.
+        rejected = await env.client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+        )
+        assert rejected.status_code == 503, rejected.text
+        assert rejected.json()["error"]["code"] == "runner_unavailable"
+        conv = env.conv_store.get_conversation(session_id)
+        assert conv is not None and conv.labels.get(STARTUP_LABEL) != "cancelled"
+        queued, failed = await env.app.state.startup_inputs.snapshot(session_id)
+        assert [item["pending_id"] for item in queued] == [expected_pending_id]
+        assert failed == []
+        assert [item["pending_id"] for item in pending_inputs.snapshot_for(session_id)] == [
+            expected_pending_id
+        ]
+        snap = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+        assert [item["pending_id"] for item in snap["pending_inputs"]] == [expected_pending_id]
+
+        # Once a runner is connected and acknowledges Stop, the submitted input is settled.
+        forwarded: list[dict[str, Any]] = []
+        runner = _stub_runner(monkeypatch, forwarded)
+        try:
+            accepted = await env.client.post(
+                f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+            )
+        finally:
+            await runner.aclose()
+        assert accepted.status_code == 202, accepted.text
+        assert forwarded == [{"type": "interrupt"}]
+        queued_after, _ = await env.app.state.startup_inputs.snapshot(session_id)
+        assert queued_after == []
+        assert pending_inputs.snapshot_for(session_id) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+async def test_concurrent_startup_claim_during_interrupt_returns_503_without_runner(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent in_progress -> incomplete claim must not yield a false 202."""
+    env = startup_env
+    session_id = await _create(env)
+    entry = env.conv_store.list_pending_inputs(session_id)[0]
+    assert entry.status == "in_progress"
+    real_transition = env.conv_store.transition_pending_input
+    raced = False
+
+    def racing_transition(
+        conversation_id: str,
+        item_id: str,
+        *,
+        expected: str,
+        status: str | None,
+    ) -> bool:
+        nonlocal raced
+        if (
+            not raced
+            and conversation_id == session_id
+            and item_id == entry.id
+            and expected == "in_progress"
+            and status is None
+        ):
+            raced = True
+            # Another replica claims the item just before our conditional delete.
+            assert real_transition(
+                conversation_id, item_id, expected="in_progress", status="incomplete"
+            )
+        return real_transition(conversation_id, item_id, expected=expected, status=status)
+
+    monkeypatch.setattr(env.conv_store, "transition_pending_input", racing_transition)
+
+    response = await env.client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+    )
+    assert raced
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "runner_unavailable"
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.labels.get(STARTUP_LABEL) != "cancelled"
+    items = env.conv_store.list_pending_inputs(session_id)
+    assert len(items) == 1 and items[0].status == "incomplete"
+    queued, _ = await env.app.state.startup_inputs.snapshot(session_id)
+    assert [item["pending_id"] for item in queued] == [
+        pending_inputs.make_pending_id(session_id, entry.id)
+    ]
+
+
 @pytest.mark.parametrize(
     "auth_app,user_id,revoke_access",
     [(False, "alice", False), (False, "alice", True), (True, "local", False)],

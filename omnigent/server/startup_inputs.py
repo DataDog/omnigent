@@ -586,44 +586,102 @@ class ManagedStartupInputs:
                 )
         return changed
 
-    async def cancel(self, session_id: str) -> bool:
-        """Cancel pending managed startup work.
+    async def cancel_pre_dispatch(self, session_id: str) -> tuple[bool, set[str]]:
+        """Cancel pending managed startup work that has not reached a runner yet.
 
-        Returns ``True`` when pre-dispatch startup state or inputs were
-        cancelled before reaching a runner, and ``False`` when no startup work
-        existed or an item had already been submitted (``"incomplete"``).
+        Returns ``(cancelled_pre_dispatch, remaining_item_ids)``. The first
+        element is ``True`` only with positive proof that pre-dispatch startup
+        work was cancelled before submission (every saved input was deleted via
+        conditional transition, or a ``pending`` startup with no runner and no
+        saved inputs was marked ``cancelled``). Already-submitted
+        (``"incomplete"``) inputs and the ``cancelled`` label are left untouched
+        so a rejected Stop does not hide them.
         """
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        if any(item.status == "incomplete" for item in items):
+            return False, {item.id for item in items}
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        was_pending_startup = conv is not None and conv.labels.get(STARTUP_LABEL) == "pending"
-        if not items and not was_pending_startup:
-            return False
-        await asyncio.to_thread(
-            self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
-        )
         key = (current_workspace_id(), session_id)
         task = self._deliveries.get(key)
+        was_pending_startup = (
+            conv is not None
+            and conv.labels.get(STARTUP_LABEL) == "pending"
+            and conv.runner_id is None
+        )
+        if not items and not was_pending_startup and task is None:
+            return False, set()
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
-        cancelled_item = False
-        had_incomplete = False
-        for item in items:
-            if item.status == "incomplete":
-                had_incomplete = True
-                pending_inputs.mark_interrupted(
-                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
-                )
-            else:
-                cancelled_item |= await asyncio.to_thread(
+            if any(item.status == "incomplete" for item in items):
+                return False, {item.id for item in items}
+        if items:
+            # Delete in-progress inputs before failed ones so a concurrent
+            # claim (in_progress -> incomplete) aborts immediately without
+            # mutating other entries or setting the cancelled label.
+            ordered = [i for i in items if i.status != "failed"] + [
+                i for i in items if i.status == "failed"
+            ]
+            for item in ordered:
+                deleted = await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected=item.status,
                     status=None,
                 )
-        return not had_incomplete and (was_pending_startup or cancelled_item)
+                if not deleted:
+                    remaining = await asyncio.to_thread(
+                        self.conversations.list_pending_inputs, session_id
+                    )
+                    return False, {entry.id for entry in remaining}
+            remaining = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+            if any(item.status == "incomplete" for item in remaining):
+                return False, {entry.id for entry in remaining}
+            await asyncio.to_thread(
+                self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
+            )
+            return True, set()
+        fresh_conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        fresh_items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        if (
+            fresh_conv is None
+            or fresh_conv.labels.get(STARTUP_LABEL) != "pending"
+            or fresh_conv.runner_id is not None
+            or fresh_items
+        ):
+            return False, {entry.id for entry in fresh_items}
+        await asyncio.to_thread(
+            self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
+        )
+        return True, set()
+
+    async def mark_submitted_interrupted(
+        self, session_id: str, item_ids: set[str] | None = None
+    ) -> None:
+        """Finalize startup cancellation after the runner acknowledges Stop."""
+        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        if item_ids is not None:
+            items = [item for item in items if item.id in item_ids]
+        if not items:
+            return
+        await asyncio.to_thread(
+            self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
+        )
+        for item in items:
+            if item.status == "incomplete":
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
+                )
+            else:
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected=item.status,
+                    status=None,
+                )
 
     async def _report_failure(self, session_id: str, failure_id: str, message: str) -> None:
         """Record a startup failure in the transcript and the session's status."""

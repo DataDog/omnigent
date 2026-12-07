@@ -12526,6 +12526,48 @@ async def test_interrupt_after_runner_reconnect_cancels_normally_without_queuing
         await live_runner.aclose()
 
 
+async def test_late_interrupt_ack_does_not_interrupt_or_fence_successor_turn(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late runner 202 must not emit session.interrupted or fence a successor turn."""
+    from omnigent.server.routes._sessions.common import (
+        _interrupt_fenced_sessions,
+        _session_active_response_cache,
+    )
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    _session_active_response_cache[session_id] = "resp_stopped"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        del request
+        # Simulate a newer turn taking over while the interrupt POST is in flight.
+        _session_active_response_cache[session_id] = "resp_successor"
+        return httpx.Response(202, json={"queued": False})
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler),
+            base_url="http://runner",
+        ) as fake_runner:
+            _route_to_runner(monkeypatch, fake_runner)
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "interrupt", "data": {}},
+            )
+
+        assert resp.status_code == 202, resp.text
+        assert [e for _sid, e in published if e.get("type") == "session.interrupted"] == []
+        assert session_id not in _interrupt_fenced_sessions
+    finally:
+        _interrupt_fenced_sessions.discard(session_id)
+        _session_active_response_cache.pop(session_id, None)
+
+
 async def test_interrupt_codex_side_chat_leaves_queued_native_messages_pending(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
