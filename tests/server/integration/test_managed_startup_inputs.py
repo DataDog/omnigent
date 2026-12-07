@@ -659,6 +659,119 @@ async def test_concurrent_startup_claim_during_interrupt_returns_503_without_run
     ]
 
 
+async def test_bound_disconnected_runner_with_failed_startup_input_returns_503(
+    startup_env: _Env,
+) -> None:
+    """A bound session with a disconnected runner and a failed row must not return 202."""
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    env.conv_store.set_runner_id(session_id, uuid4().hex)
+    assert env.conv_store.transition_pending_input(
+        session_id, entry.id, expected="in_progress", status="failed"
+    )
+
+    response = await env.client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+    )
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "runner_unavailable"
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.labels.get(STARTUP_LABEL) != "cancelled"
+    items = env.conv_store.list_pending_inputs(session_id)
+    assert len(items) == 1 and items[0].status == "failed"
+
+
+async def test_interrupt_ack_does_not_hide_or_block_followup_sent_while_awaiting_runner(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Settling an incomplete startup input on Stop ack must keep concurrent follow-ups live."""
+    from omnigent.server.startup_inputs import restore_pending_inputs
+
+    env = startup_env
+    pending_inputs.reset_for_tests()
+    try:
+        session_id = await _create(env, name=CODEX_NATIVE_CODING_AGENT.agent_name)
+        entry = _bind(env, session_id)
+        env.conv_store.set_runner_id(session_id, uuid4().hex)
+        ctx = StartupInputContext(env.app, Headers(), None, entry.id)
+        assert await ctx.claim(env.conv_store, session_id)
+        await restore_pending_inputs(env.conv_store, session_id)
+        initial_pending_id = pending_inputs.make_pending_id(session_id, entry.id)
+
+        interrupt_entered = asyncio.Event()
+        release_interrupt = asyncio.Event()
+        forwarded: list[dict[str, Any]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if not request.url.path.endswith("/events"):
+                return httpx.Response(200, json={})
+            payload = json.loads(request.content)
+            forwarded.append(payload)
+            if payload.get("type") == "interrupt":
+                interrupt_entered.set()
+                await release_interrupt.wait()
+                return httpx.Response(204)
+            return httpx.Response(202, json={"queued": True})
+
+        runner = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://runner"
+        )
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client",
+            AsyncMock(return_value=runner),
+        )
+        try:
+            stop_task = asyncio.create_task(
+                env.client.post(f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
+            )
+            await asyncio.wait_for(interrupt_entered.wait(), timeout=5)
+
+            # Send a follow-up while the runner interrupt POST is in flight.
+            followup_text = "Follow-up sent while Stop is awaiting runner ack."
+            followup_resp = await env.client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": followup_text}],
+                    },
+                },
+            )
+            assert followup_resp.status_code == 202, followup_resp.text
+            followup_pending_id = followup_resp.json()["pending_id"]
+            assert followup_pending_id != initial_pending_id
+
+            release_interrupt.set()
+            stop_resp = await asyncio.wait_for(stop_task, timeout=5)
+            assert stop_resp.status_code == 202, stop_resp.text
+
+            # The session must not be marked cancelled and the follow-up stays visible.
+            conv = env.conv_store.get_conversation(session_id)
+            assert conv is not None and conv.labels.get(STARTUP_LABEL) != "cancelled"
+            queued, _ = await env.app.state.startup_inputs.snapshot(session_id)
+            assert [item["pending_id"] for item in queued] == [followup_pending_id]
+            snap = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+            assert [item["pending_id"] for item in snap["pending_inputs"]] == [followup_pending_id]
+
+            # Delivering the follow-up is not blocked by a cancelled label and keeps it live.
+            followup_item = next(
+                item
+                for item in env.conv_store.list_pending_inputs(session_id)
+                if pending_inputs.make_pending_id(session_id, item.id) == followup_pending_id
+            )
+            await env.app.state.startup_inputs._deliver(env.app, session_id, followup_item)
+            assert [item["pending_id"] for item in pending_inputs.snapshot_for(session_id)] == [
+                followup_pending_id
+            ]
+            assert [payload.get("type") for payload in forwarded] == ["interrupt", "message"]
+        finally:
+            await runner.aclose()
+    finally:
+        pending_inputs.reset_for_tests()
+
+
 @pytest.mark.parametrize(
     "auth_app,user_id,revoke_access",
     [(False, "alice", False), (False, "alice", True), (True, "local", False)],

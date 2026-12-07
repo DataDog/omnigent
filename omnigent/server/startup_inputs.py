@@ -47,6 +47,12 @@ _logger = logging.getLogger(__name__)
 STARTUP_LABEL = "omnigent.startup"
 
 
+def _interrupted_pending_ids(session_id: str) -> set[str]:
+    """Return pending IDs recorded in pending_inputs that were interrupted."""
+    live = {entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)}
+    return {pid for pid in pending_inputs.pending_ids(session_id) if pid not in live}
+
+
 def initial_input_id(session_id: str) -> str:
     """Stable identity for a create request's first input."""
     return uuid5(NAMESPACE_URL, f"initial-input:{session_id}").hex
@@ -294,11 +300,15 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
             return [], []
+        interrupted_ids = _interrupted_pending_ids(session_id)
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            pending_id = pending_inputs.make_pending_id(session_id, item.id)
+            if item.status == "incomplete" and pending_id in interrupted_ids:
+                continue
             entry = {
-                "pending_id": pending_inputs.make_pending_id(session_id, item.id),
+                "pending_id": pending_id,
                 "content": input_content(item),
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
@@ -367,8 +377,20 @@ class ManagedStartupInputs:
             return False
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
-        # transcript receipt still does: it may already have run.
-        head = next((item for item in items if item.status != "failed"), None)
+        # transcript receipt still does until Stop is acknowledged.
+        interrupted_ids = _interrupted_pending_ids(session_id)
+        head = next(
+            (
+                item
+                for item in items
+                if item.status != "failed"
+                and not (
+                    item.status == "incomplete"
+                    and pending_inputs.make_pending_id(session_id, item.id) in interrupted_ids
+                )
+            ),
+            None,
+        )
         if head is not None:
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
@@ -591,44 +613,44 @@ class ManagedStartupInputs:
 
         Returns ``(cancelled_pre_dispatch, remaining_item_ids)``. The first
         element is ``True`` only with positive proof that pre-dispatch startup
-        work was cancelled before submission (every saved input was deleted via
-        conditional transition, or a ``pending`` startup with no runner and no
-        saved inputs was marked ``cancelled``). Already-submitted
-        (``"incomplete"``) inputs and the ``cancelled`` label are left untouched
-        so a rejected Stop does not hide them.
+        work was cancelled before a runner was bound (every saved
+        ``"in_progress"`` input was deleted via conditional transition on an
+        unbound session, or a ``pending`` startup with no runner and no saved
+        inputs was marked ``cancelled``). Bound sessions, ``"failed"``-only
+        rows, and already-submitted (``"incomplete"``) inputs never qualify
+        for local pre-dispatch cancellation and are left untouched until the
+        runner acknowledges Stop.
         """
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        if conv is None or conv.runner_id is not None:
+            return False, {item.id for item in items}
         if any(item.status == "incomplete" for item in items):
             return False, {item.id for item in items}
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         key = (current_workspace_id(), session_id)
         task = self._deliveries.get(key)
-        was_pending_startup = (
-            conv is not None
-            and conv.labels.get(STARTUP_LABEL) == "pending"
-            and conv.runner_id is None
-        )
-        if not items and not was_pending_startup and task is None:
-            return False, set()
+        was_pending_startup = conv.labels.get(STARTUP_LABEL) == "pending"
+        has_in_progress = any(item.status == "in_progress" for item in items)
+        if not has_in_progress and not was_pending_startup and task is None:
+            return False, {item.id for item in items}
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
             if any(item.status == "incomplete" for item in items):
                 return False, {item.id for item in items}
-        if items:
-            # Delete in-progress inputs before failed ones so a concurrent
-            # claim (in_progress -> incomplete) aborts immediately without
-            # mutating other entries or setting the cancelled label.
-            ordered = [i for i in items if i.status != "failed"] + [
-                i for i in items if i.status == "failed"
-            ]
-            for item in ordered:
+            has_in_progress = any(item.status == "in_progress" for item in items)
+        if has_in_progress:
+            # Delete in-progress inputs first so a concurrent claim
+            # (in_progress -> incomplete) aborts immediately without mutating
+            # other entries or setting the cancelled label.
+            in_progress_items = [item for item in items if item.status == "in_progress"]
+            for item in in_progress_items:
                 deleted = await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
-                    expected=item.status,
+                    expected="in_progress",
                     status=None,
                 )
                 if not deleted:
@@ -636,13 +658,29 @@ class ManagedStartupInputs:
                         self.conversations.list_pending_inputs, session_id
                     )
                     return False, {entry.id for entry in remaining}
+            fresh_conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
             remaining = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
-            if any(item.status == "incomplete" for item in remaining):
+            if (
+                fresh_conv is None
+                or fresh_conv.runner_id is not None
+                or any(item.status == "incomplete" for item in remaining)
+            ):
                 return False, {entry.id for entry in remaining}
+            for item in remaining:
+                if item.status == "failed":
+                    await asyncio.to_thread(
+                        self.conversations.transition_pending_input,
+                        session_id,
+                        item.id,
+                        expected="failed",
+                        status=None,
+                    )
             await asyncio.to_thread(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
             )
             return True, set()
+        # No in-progress inputs existed; only cancel a still-pending, unbound launch
+        # with no remaining saved inputs (a failed-only row never qualifies).
         fresh_conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         fresh_items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         if (
@@ -660,20 +698,36 @@ class ManagedStartupInputs:
     async def mark_submitted_interrupted(
         self, session_id: str, item_ids: set[str] | None = None
     ) -> None:
-        """Finalize startup cancellation after the runner acknowledges Stop."""
+        """Finalize captured startup inputs after the runner acknowledges Stop.
+
+        Never sets a session-wide ``cancelled`` label because the session is
+        already past pre-dispatch startup and follow-up inputs accepted while
+        awaiting runner acknowledgment must remain visible and deliverable.
+        """
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         if item_ids is not None:
             items = [item for item in items if item.id in item_ids]
         if not items:
             return
-        await asyncio.to_thread(
-            self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
-        )
         for item in items:
             if item.status == "incomplete":
-                pending_inputs.mark_interrupted(
-                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
-                )
+                pending_id = pending_inputs.make_pending_id(session_id, item.id)
+                if pending_inputs.pending_id_for_stable_id(session_id, item.id) is None:
+                    options = (
+                        item.data.startup_options
+                        if isinstance(item.data, (MessageData, SlashCommandData))
+                        else None
+                    )
+                    pending_id = pending_inputs.record(
+                        session_id,
+                        input_content(item),
+                        stable_id=item.id,
+                        created_by=item.created_by,
+                        background_titles_enabled=bool(
+                            options and options.background_titles_enabled
+                        ),
+                    )
+                pending_inputs.mark_interrupted(session_id, [pending_id])
             else:
                 await asyncio.to_thread(
                     self.conversations.transition_pending_input,
