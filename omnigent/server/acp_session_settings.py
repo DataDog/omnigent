@@ -737,10 +737,28 @@ def _record_fallback_twin(key: tuple[str, str], action: str | None) -> None:
     lru[key] = twins
 
 
-def _clear_fallback_twins(key: tuple[str, str]) -> None:
+def _clear_fallback_twins(key: tuple[str, str], *, action: str | None = None) -> None:
     lru = _acp_fallback_twins.get(_WS_LRU_SLOT)
-    if lru is not None:
+    if lru is None:
+        return
+    if action is None:
         lru.pop(key, None)
+        return
+    twins = lru.get(key)
+    if not twins:
+        return
+    kept = deque(
+        (item for item in twins if item != action),
+        maxlen=_MAX_FALLBACK_TWINS_PER_KEY,
+    )
+    if kept:
+        lru[key] = kept
+    else:
+        lru.pop(key, None)
+
+
+def _actions_match(frame_action: Any, expected_action: str | None) -> bool:
+    return frame_action is None or frame_action == expected_action
 
 
 def _consume_matching_fallback_twin(key: tuple[str, str], action: Any, reason: Any) -> bool:
@@ -805,9 +823,13 @@ def _active_relay_stream_token(session_id: str, relay_handle: Any) -> int | None
 
 
 def classify_acp_approval_forward_response(resp: Any) -> AcpForwardOutcome:
-    """Classify a runner approval HTTP response as relayed or not_relayed."""
+    """Classify a runner approval HTTP response as relayed, not_relayed, or unknown."""
     status_code = getattr(resp, "status_code", None)
-    if not isinstance(status_code, int) or not (200 <= status_code < 300):
+    if not isinstance(status_code, int):
+        return "not_relayed"
+    if status_code >= 500:
+        return "unknown"
+    if not (200 <= status_code < 300):
         return "not_relayed"
     headers = getattr(resp, "headers", None)
     if headers is not None and headers.get(ACP_ELICITATION_RELAYED_HEADER) == "1":
@@ -856,6 +878,9 @@ async def forward_acp_elicitation_resolve(
     skip_ephemeral = False
     with _acp_handoff_lock:
         _remove_forwarding_attempt(key, attempt)
+        has_active_sibling = key in _acp_deferred_resolutions or any(
+            not other.superseded for other in _acp_forwarding_attempts.get(key, ())
+        )
         if attempt.relayed:
             # The live relay already delivered the sequenced resolved event while awaiting.
             skip_ephemeral = True
@@ -867,14 +892,18 @@ async def forward_acp_elicitation_resolve(
                 action=normalized_action,
                 stream_token=stream_token,
             )
-            # Drop any stale fallback twin from an earlier dropped relay frame so
-            # this live-deferred answer's sequenced frame is never swallowed.
-            _clear_fallback_twins(key)
+            # Drop stale same-action fallback twins from an earlier dropped relay frame
+            # without erasing different-action twins that may still arrive late.
+            _clear_fallback_twins(key, action=normalized_action)
             clear_pending = True
+            skip_ephemeral = True
+        elif outcome == "not_relayed" and has_active_sibling:
+            # A sibling resolve attempt or live deferral already owns this elicitation;
+            # skip publishing a false unsequenced fallback verdict ahead of the winner.
             skip_ephemeral = True
         else:
             # Publish fallback now; record a twin when the runner either woke a waiter
-            # without a live relay or failed ambiguously (e.g. ReadTimeout) and may
+            # without a live relay or failed ambiguously (e.g. ReadTimeout/5xx) and may
             # still relay the sequenced frame.
             if outcome in ("relayed", "unknown"):
                 _record_fallback_twin(key, normalized_action)
@@ -895,22 +924,37 @@ def should_suppress_relayed_acp_elicitation_resolved(
     reason = event.get("reason")
     action = event.get("action")
     with _acp_handoff_lock:
-        # Check active deferrals and non-superseded in-flight attempts FIRST so a
-        # stale fallback twin from an earlier dropped relay frame never swallows
-        # a newer active answer's sequenced resolution.
-        deferred = _acp_deferred_resolutions.pop(key, None)
+        # Check action-matching active deferrals and non-superseded in-flight attempts
+        # FIRST so a stale same-action twin never swallows a new active answer, while a
+        # delayed different-action frame from answer 1 falls through to its own twin.
+        deferred = _acp_deferred_resolutions.get(key)
+        deferred_matches = deferred is not None and (
+            reason is not None or _actions_match(action, deferred.action)
+        )
         attempts = _acp_forwarding_attempts.get(key)
-        active_attempts = [a for a in attempts if not a.superseded] if attempts else []
-        if deferred is not None or active_attempts:
-            for attempt in active_attempts:
+        matching_attempts = (
+            [
+                a
+                for a in attempts
+                if not a.superseded and (reason is not None or _actions_match(action, a.action))
+            ]
+            if attempts
+            else []
+        )
+        if deferred_matches or matching_attempts:
+            if deferred_matches:
+                _acp_deferred_resolutions.pop(key, None)
+            for attempt in matching_attempts:
                 attempt.relayed = True
-            if attempts:
-                remaining = [a for a in attempts if a.superseded]
+            if attempts and matching_attempts:
+                matched_ids = {id(a) for a in matching_attempts}
+                remaining = [a for a in attempts if id(a) not in matched_ids]
                 if remaining:
                     _acp_forwarding_attempts[key] = remaining
                 else:
                     _acp_forwarding_attempts.pop(key, None)
-            _clear_fallback_twins(key)
+            if reason is None and isinstance(action, str):
+                _clear_fallback_twins(key, action=action)
             return False
         if _consume_matching_fallback_twin(key, action, reason):
             return True
@@ -924,13 +968,14 @@ async def on_relay_stream_disconnected(
     publish_ancestors: Callable[..., None],
     conversation_store: Any,
 ) -> None:
-    """Mark a relay stream disconnected and claim deferred ACP resolutions one by one."""
+    """Mark relay disconnected, finish all live publishes synchronously, then mirror."""
     with _acp_handoff_lock:
         tokens = _live_relay_streams.get(session_id)
         if tokens is not None:
             tokens.discard(stream_token)
             if not tokens:
                 _live_relay_streams.pop(session_id, None)
+    to_mirror: list[tuple[str, str | None]] = []
     while True:
         claimed: tuple[str, str | None] | None = None
         with _acp_handoff_lock:
@@ -944,11 +989,14 @@ async def on_relay_stream_disconnected(
             break
         eid, action = claimed
         publish_resolved(session_id, eid, action=action)
-        # Record fallback suppression only AFTER live publish succeeded so mid-flush
-        # cancellation leaves un-emitted items un-suppressed for recovery delivery.
+        # Record fallback suppression only AFTER live publish succeeded; complete all
+        # synchronous live publishes before awaiting ancestor mirroring so cancellation
+        # during mirror #1 cannot strand subsequent deferred items on the dead token.
         with _acp_handoff_lock:
             _record_fallback_twin((session_id, eid), action)
-        if conversation_store is not None:
+        to_mirror.append((eid, action))
+    if conversation_store is not None:
+        for eid, action in to_mirror:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(
                     publish_ancestors, conversation_store, session_id, eid, action
