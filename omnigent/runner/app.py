@@ -6346,22 +6346,25 @@ def create_runner_app(
                             extra={"session_id": conv_id},
                         )
                     forwarded = False
-                turn_start_404 = not forwarded and not had_live_response and not had_pending_elicit
-                if (
-                    turn_start_404
-                    and not target.done()
-                    and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
-                    and _active_turns.get(conv_id) is target
-                    and (conv_id in _live_response_id or bool(_acp_elicit.pending(conv_id)))
-                ):
-                    forwarded = await _acp_r.bounded_forward(
-                        _forward_harness_interrupt(
-                            conv_id, turn_epoch=turn_epoch, had_live_response=True
-                        ),
-                        deadline=deadline,
-                        background_tasks=_background_tasks,
-                        conv_id=conv_id,
-                    )
+                forwarded = await _acp_r.resolve_turn_start_404(
+                    forwarded=forwarded,
+                    had_live=had_live_response or had_pending_elicit,
+                    target=target,
+                    turn_active=lambda: (
+                        not target.done()
+                        and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
+                        and _active_turns.get(conv_id) is target
+                    ),
+                    became_live=lambda: (
+                        conv_id in _live_response_id or bool(_acp_elicit.pending(conv_id))
+                    ),
+                    retry_forward=lambda: _forward_harness_interrupt(
+                        conv_id, turn_epoch=turn_epoch, had_live_response=True
+                    ),
+                    deadline=deadline,
+                    background_tasks=_background_tasks,
+                    conv_id=conv_id,
+                )
                 drain_timeout = min(_INTERRUPT_DRAIN_TIMEOUT_S, max(0.0, deadline - loop.time()))
                 if (
                     forwarded
@@ -6371,15 +6374,6 @@ def create_runner_app(
                     and _active_turns.get(conv_id) is target
                 ):
                     await asyncio.wait({target}, timeout=drain_timeout)
-                elif (
-                    not forwarded
-                    and not had_live_response
-                    and not had_pending_elicit
-                    and not target.done()
-                    and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
-                    and _active_turns.get(conv_id) is target
-                ):
-                    target.cancel()
                 cancel_task = asyncio.create_task(
                     _cancel_active_turn(conv_id, expected_task=target)
                 )
@@ -8591,10 +8585,14 @@ def create_runner_app(
 
             if _action_generation is not None and _action_origin_token is not None:
                 try:
-                    _bind_resp = await server_client.post(
-                        f"/v1/sessions/{conv_id}/action-origins/{_action_origin_token}/bind",
-                        json={"generation": _action_generation},
-                        timeout=10.0,
+                    _bind_resp = await _acp_r.shield_bind(
+                        server_client,
+                        conv_id,
+                        _action_origin_token,
+                        _action_generation,
+                        _acp_action_origin_generations,
+                        _settle_acp_action_origin,
+                        _background_tasks,
                     )
                     _bind_resp.raise_for_status()
                     _bind_result = _bind_resp.json()

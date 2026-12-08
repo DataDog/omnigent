@@ -1218,8 +1218,12 @@ async def test_overlapping_resync_preserves_drain_when_harness_returns_404() -> 
 
 
 @pytest.mark.asyncio
-async def test_opted_acp_interrupt_during_setup_aborts_before_post_no_stranded_card() -> None:
+async def test_opted_acp_interrupt_during_setup_aborts_before_post_no_stranded_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Stop during opted-ACP setup aborts before harness POST and never strands an elicitation."""
+    monkeypatch.setattr(runner_app, "_INTERRUPT_DRAIN_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(runner_app, "_INTERRUPT_TOTAL_BUDGET_S", 60.0)
     conv_id = "c9-opted-acp-setup-race"
     agent_id = "agent-opted-acp-setup-race"
     elicitation_id = "elicit_acp_setup_race_1"
@@ -1317,7 +1321,6 @@ async def test_opted_acp_interrupt_during_setup_aborts_before_post_no_stranded_c
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
 
-    loop = asyncio.get_running_loop()
     async with _runner_client(app) as client:
         init_resp = await client.post(
             "/v1/sessions",
@@ -1346,15 +1349,17 @@ async def test_opted_acp_interrupt_during_setup_aborts_before_post_no_stranded_c
         await asyncio.wait_for(setup_entered.wait(), timeout=5.0)
         _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
 
-        started = loop.time()
-        int_resp = await client.post(
-            f"/v1/sessions/{conv_id}/events",
-            json={"type": "interrupt"},
+        int_resp = await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "interrupt"},
+            ),
+            timeout=5.0,
         )
-        elapsed = loop.time() - started
         assert int_resp.status_code == 204, int_resp.text
 
-    assert elapsed < 1.0, f"Setup-phase Stop slept in grace instead of aborting: {elapsed:.3f}s"
+    assert harness.interrupt_returned_404.is_set()
+    assert not harness.elicitation_emitted.is_set()
     assert harness.posted_bodies == [], (
         "Interrupted opted-ACP turn posted to harness after Stop already arrived"
     )
@@ -1443,8 +1448,14 @@ async def test_opted_acp_interrupt_404_at_turn_start_reforwards_and_drains_cance
                     # response.created + elicitation_request arrive on the SSE stream in flight.
                     emit_turn_start.set()
                     await asyncio.wait_for(elicitation_emitted.wait(), timeout=5.0)
-                    # Yield a tick so proxy_stream processes the SSE frames into runner state.
-                    await asyncio.sleep(0.01)
+                    await poll_until_async(
+                        lambda: (
+                            conv_id in app.state.live_response_id
+                            and bool(app.state.acp_elicitation_ledger.pending(conv_id))
+                        ),
+                        timeout_s=5.0,
+                        interval_s=0.005,
+                    )
                     return httpx.Response(404)
                 interrupt_delivered.set()
                 return httpx.Response(204)
@@ -1515,6 +1526,149 @@ async def test_opted_acp_interrupt_404_at_turn_start_reforwards_and_drains_cance
     assert resolved["elicitation_id"] == elicitation_id
     assert resolved.get("action") == "cancel"
     assert resolved.get("reason") is None
+
+
+@pytest.mark.asyncio
+async def test_opted_acp_interrupt_during_action_origin_bind_settles_committed_bind() -> None:
+    """Stop cancelling setup after server commits /bind still settles the bound action origin."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+    from tests.runner.test_acp_extension_private_keys import (
+        _RelayInfoServerClient,
+        _ReportCapableProcessManager,
+        _ReportingHarnessClient,
+    )
+    from tests.runner.test_acp_session_actions import _complete_action_origin_bind_result
+
+    conv_id = "c9-opted-acp-bind-cancel-race"
+    agent_id = "agent-opted-acp-bind-cancel-race"
+    origin_token = "a" * 32
+    bind_committed = asyncio.Event()
+    release_bind_response = asyncio.Event()
+    settled_event = asyncio.Event()
+
+    class _BindRacingServerClient(_RelayInfoServerClient):
+        def __init__(self) -> None:
+            super().__init__(relay_version=2)
+            self.bind_calls: list[str] = []
+            self.settle_calls: list[tuple[str, dict[str, Any]]] = []
+            self.discard_calls: list[str] = []
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            request = httpx.Request("POST", f"http://server{url}")
+            if url.endswith(f"/action-origins/{origin_token}/bind"):
+                self.bind_calls.append(url)
+                # Server commits the bind before the HTTP response reaches the runner.
+                bind_committed.set()
+                await release_bind_response.wait()
+                return httpx.Response(
+                    200,
+                    json=_complete_action_origin_bind_result(conv_id),
+                    request=request,
+                )
+            if url.endswith(f"/action-origins/{origin_token}/settle"):
+                self.settle_calls.append((url, dict(kwargs.get("json") or {})))
+                settled_event.set()
+                return httpx.Response(200, json={"settled": True}, request=request)
+            if url.endswith(f"/action-origins/{origin_token}/discard"):
+                self.discard_calls.append(url)
+                return httpx.Response(403, json={"detail": "already bound"}, request=request)
+            return await super().post(url, **kwargs)
+
+    class _404InterruptReportingHarness(_ReportingHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            del url, timeout
+            self.patched_events.append(json)
+            if json.get("type") == "interrupt":
+                return httpx.Response(404)
+            return httpx.Response(200)
+
+    acp_spec = AgentSpec(spec_version=1, name="opted-acp", executor=ExecutorSpec(type="acp"))
+
+    async def _acp_spec_resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        return acp_spec
+
+    harness = _404InterruptReportingHarness([])
+    pm = _ReportCapableProcessManager(harness)
+    server_client = _BindRacingServerClient()
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_acp_spec_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=conv_id,
+        agent_id=agent_id,
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-bind-cancel-1",
+    )
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": conv_id,
+                "agent_id": agent_id,
+                "harness_override": "acp",
+                "session_init": envelope.model_dump(mode="json"),
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert init_resp.status_code in (200, 201), init_resp.text
+
+        msg_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "agent_id": agent_id,
+                "content": [{"type": "input_text", "text": "reissue"}],
+                "harness": "acp",
+                "_omnigent_action_origin_token": origin_token,
+            },
+        )
+        assert msg_resp.status_code == 202, msg_resp.text
+        await asyncio.wait_for(bind_committed.wait(), timeout=5.0)
+        _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+
+        # Stop arrives while the runner awaits the committed /bind HTTP response.
+        int_resp = await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "interrupt"},
+            ),
+            timeout=5.0,
+        )
+        assert int_resp.status_code == 204, int_resp.text
+
+        # Now deliver the server's committed /bind response to the shielded bind task.
+        release_bind_response.set()
+        await asyncio.wait_for(settled_event.wait(), timeout=5.0)
+        await poll_until_async(
+            lambda: conv_id not in app.state.acp_action_origin_generations,
+            timeout_s=5.0,
+            interval_s=0.005,
+        )
+
+    assert len(server_client.bind_calls) == 1
+    assert server_client.discard_calls == []
+    assert server_client.settle_calls == [
+        (
+            f"/v1/sessions/{conv_id}/action-origins/{origin_token}/settle",
+            {"generation": "sub-gen-1"},
+        )
+    ]
+    assert harness.posted_bodies == []
+    assert conv_id not in app.state.active_turns
+    assert conv_id not in app.state.acp_action_origin_generations
 
 
 @pytest.mark.asyncio

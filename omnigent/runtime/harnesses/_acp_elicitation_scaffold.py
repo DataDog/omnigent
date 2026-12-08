@@ -133,12 +133,15 @@ async def interrupt_adapter_session(
         return await base_interrupt()
     targets = tuple(adapter._in_flight.items())
     target_ctxs = {ctx for _, ctx in targets}
+    # Fence admitted turns before awaiting interrupt_session so late
+    # elicitation/create requests arriving before session/cancel reply cancel
+    # directly instead of opening a card that a peer $/cancel_request withdraws.
+    for response_id, ctx in targets:
+        if adapter._in_flight.get(response_id) is ctx:
+            ctx.cancelled.set()
     try:
         await executor.interrupt_session(adapter._session_key)
     finally:
-        for response_id, ctx in targets:
-            if adapter._in_flight.get(response_id) is ctx:
-                ctx.cancelled.set()
         try:
             router = getattr(executor, "_agent_request_router", None)
             if router is not None:

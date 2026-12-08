@@ -4154,15 +4154,23 @@ async def test_acp_stop_at_turn_start_emits_single_numbered_resolved_and_cancell
                 live_events, sub_task, subscribed = _start_stream_collector(session_id)
                 await asyncio.wait_for(subscribed.wait(), timeout=2.0)
 
-                async def _watch_runner_ledger() -> None:
+                saw_server_pending = False
+
+                async def _watch_pending_registration() -> None:
+                    nonlocal saw_server_pending
                     await poll_until_async(
-                        lambda: bool(runner_app.state.acp_elicitation_ledger.pending(session_id)),
+                        lambda: (
+                            bool(runner_app.state.acp_elicitation_ledger.pending(session_id))
+                            and pending_elicitations.lookup(eid, conversation_id=session_id)
+                            is not None
+                        ),
                         timeout_s=5.0,
                         interval_s=0.005,
                     )
+                    saw_server_pending = True
                     card_observed_by_runner.set()
 
-                watcher = asyncio.create_task(_watch_runner_ledger())
+                watcher = asyncio.create_task(_watch_pending_registration())
                 try:
                     start_resp = await runner_client.post(
                         f"/v1/sessions/{session_id}/events",
@@ -4212,6 +4220,7 @@ async def test_acp_stop_at_turn_start_emits_single_numbered_resolved_and_cancell
                 assert len(cancelled) == 1, f"Expected 1 response.cancelled, got {live_events}"
                 assert isinstance(cancelled[0].get("sequence_number"), int)
                 assert resolved[0]["sequence_number"] < cancelled[0]["sequence_number"]
+                assert saw_server_pending, "Card never reached server pending_elicitations index"
                 assert pending_elicitations.snapshot_for(session_id) == []
 
                 snap = await client.get(f"/v1/sessions/{session_id}")
