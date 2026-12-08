@@ -843,11 +843,12 @@ def on_acp_elicitation_request(
     session_id: str,
     elicitation_id: str,
     event: Mapping[str, Any] | None = None,
+    previous_event: Mapping[str, Any] | None = None,
 ) -> None:
     """Mark active in-flight resolves superseded and clear stale deferrals on re-park."""
     from omnigent.server import acp_elicitation_handoff as _handoff
 
-    _handoff.on_acp_elicitation_request(session_id, elicitation_id, event)
+    _handoff.on_acp_elicitation_request(session_id, elicitation_id, event, previous_event)
 
 
 async def forward_acp_elicitation_resolve(

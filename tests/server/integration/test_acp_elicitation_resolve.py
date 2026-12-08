@@ -3155,17 +3155,20 @@ async def test_acp_resolve_timeout_or_502_then_repark_suppresses_old_resolution(
 
 
 @pytest.mark.parametrize("failure_mode", ["read_timeout", "http_502"])
+@pytest.mark.parametrize("with_unrelated_churn", [False, True], ids=["direct", "after_churn"])
 async def test_acp_resolve_timeout_or_502_then_verbatim_replay_delivers_authoritative_resolution(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     failure_mode: str,
+    with_unrelated_churn: bool,
 ) -> None:
     """Verbatim reconnect replay keeps an authoritative late resolution deliverable."""
-    agent = await create_test_agent(client, f"test-acp-verbatim-replay-{failure_mode}")
+    suffix = "churn" if with_unrelated_churn else "direct"
+    agent = await create_test_agent(client, f"test-acp-verbatim-replay-{failure_mode}-{suffix}")
     session_id = await _create_session(client, agent["id"])
     conv_store = SqlAlchemyConversationStore(db_uri)
-    eid = f"elicit_acp_verbatim_replay_{failure_mode}"
+    eid = f"elicit_acp_verbatim_replay_{failure_mode}_{suffix}"
 
     stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
     fake_runner = FastAPI()
@@ -3258,6 +3261,22 @@ async def test_acp_resolve_timeout_or_502_then_verbatim_replay_delivers_authorit
             )
             assert resp.status_code == 503, resp.text
             assert resp.json()["error"]["code"] == "runner_unavailable"
+
+            if with_unrelated_churn:
+                # Register 2,500 unrelated requests in the same workspace before replay;
+                # unrelated traffic must never evict or desync this prompt's replay identity.
+                for idx in range(2500):
+                    other_eid = f"elicit_acp_churn_{suffix}_{idx}"
+                    _acp_set.on_acp_elicitation_request(
+                        session_id,
+                        other_eid,
+                        {
+                            "type": "response.elicitation_request",
+                            "elicitation_id": other_eid,
+                            "params": {"mode": "form", "message": f"Churn {idx}"},
+                            "sequence_number": idx + 100,
+                        },
+                    )
 
             # Verbatim reconnect replay of seq 2 (same ID, params, and sequence_number).
             await stream_queue.put(dict(original_request))
