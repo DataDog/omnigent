@@ -547,10 +547,34 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
+
+        def _record_pre_entry_cancelled() -> None:
+            from omnigent.runtime.telemetry import current_session_id, session_scope
+
+            turn_session_id = ctx.session_id or current_session_id() or self._session_key
+            input_identity = input_attributes(request.model_dump(include=set(INPUT_FIELDS)))
+            with (
+                session_scope(turn_session_id),
+                phase_scope(ErrorPhase.TURN),
+                input_delivery_scope(input_identity, response_id=ctx.response_id),
+            ):
+                log_input_event(
+                    _logger,
+                    "native_input_execution_finished",
+                    session_id=turn_session_id,
+                    outcome="cancelled",
+                )
+
+        if ctx.cancelled.is_set():
+            _record_pre_entry_cancelled()
+            return
         if request._acp_extensions:
             self._opted_session_requested = True
         # acp-ext: continuity
         executor = await _acp_resume.prepare_adapter_executor(self, request)
+        if ctx.cancelled.is_set():
+            _record_pre_entry_cancelled()
+            return
         report_features = request._standard_acp_report_features
         action_features = request._standard_acp_action_features
         report_features_proven = (
@@ -802,6 +826,28 @@ class ExecutorAdapter(HarnessApp):
                         model=request.model_override or request.model,
                     )
 
+                async def _finish_cancelled(*, interrupt_executor: bool = True) -> None:
+                    nonlocal input_outcome_logged, agent_span, _turn_outcome, clean_exit
+                    log_input_event(
+                        _logger,
+                        "native_input_execution_finished",
+                        session_id=turn_session_id,
+                        outcome="cancelled",
+                    )
+                    input_outcome_logged = True
+                    if tctx is not None and agent_span is not None:
+                        from omnigent.runtime.telemetry import record_cancellation
+
+                        record_cancellation(agent_span)
+                        tctx.end_agent_span(agent_span, response=None)
+                        agent_span = None
+                    # Mark clean_exit AFTER the interrupt completes: if it raises,
+                    # the finally's _safe_interrupt fallback still fires.
+                    if interrupt_executor:
+                        await executor.interrupt_session(self._session_key)
+                    _turn_outcome = "cancelled"
+                    clean_exit = True
+
                 response_text: str | None = None
                 async for event in executor.run_turn(
                     messages=messages,
@@ -810,24 +856,7 @@ class ExecutorAdapter(HarnessApp):
                     config=config,
                 ):
                     if ctx.cancelled.is_set():
-                        log_input_event(
-                            _logger,
-                            "native_input_execution_finished",
-                            session_id=turn_session_id,
-                            outcome="cancelled",
-                        )
-                        input_outcome_logged = True
-                        if tctx is not None and agent_span is not None:
-                            from omnigent.runtime.telemetry import record_cancellation
-
-                            record_cancellation(agent_span)
-                            tctx.end_agent_span(agent_span, response=None)
-                            agent_span = None
-                        # Mark clean_exit AFTER the interrupt completes: if it raises,
-                        # the finally's _safe_interrupt fallback still fires.
-                        await executor.interrupt_session(self._session_key)
-                        _turn_outcome = "cancelled"
-                        clean_exit = True
+                        await _finish_cancelled(interrupt_executor=self._current_ctx is ctx)
                         return
                     # --- Tracing: emit spans per event ---
                     if tctx is not None:
