@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -51,3 +52,52 @@ def test_pytest_does_not_inherit_debug_log_delivery_credentials() -> None:
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pytest_strips_structlog_stdlib_handlers() -> None:
+    """Plugin import side effects must not leave Rich/structlog handlers on stdlib loggers."""
+    import structlog
+
+    from tests import conftest as root_conftest
+
+    loggers: list[logging.Logger] = [
+        logging.getLogger(),
+        *(
+            entry
+            for entry in logging.Logger.manager.loggerDict.values()
+            if isinstance(entry, logging.Logger)
+        ),
+    ]
+    for logger in loggers:
+        for handler in logger.handlers:
+            assert not type(handler).__module__.startswith("structlog_config."), (
+                f"Unexpected structlog_config handler on {logger.name!r}: {handler!r}"
+            )
+            formatter = getattr(handler, "formatter", None)
+            if formatter is not None:
+                assert not type(formatter).__module__.startswith("structlog."), (
+                    f"Unexpected structlog formatter on {logger.name!r}: {formatter!r}"
+                )
+
+    probe_name = "omnigent.test_structlog_strip_probe"
+    probe = logging.getLogger(probe_name)
+    injected = logging.NullHandler()
+    injected.setFormatter(
+        structlog.stdlib.ProcessorFormatter(processor=structlog.dev.ConsoleRenderer())
+    )
+    kept = logging.NullHandler()
+    probe.handlers = [injected]
+    probe.propagate = False
+    try:
+        root_conftest._strip_structlog_stdlib_handlers()
+        assert probe.handlers == []
+        assert probe.propagate is True
+
+        probe.handlers = [injected, kept]
+        probe.propagate = False
+        root_conftest._strip_structlog_stdlib_handlers()
+        assert probe.handlers == [kept]
+        assert probe.propagate is False
+    finally:
+        probe.handlers.clear()
+        probe.propagate = True
