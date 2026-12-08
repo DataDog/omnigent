@@ -2927,14 +2927,21 @@ async def _resolve_elicitation(
         and isinstance(elicitation_id, str)
         and elicitation_id.startswith("elicit_acp_")
     )
+    acp_skip_ephemeral = False
     if acp_forwarded:
-        await _forward_approval_to_runner(owner_session_id, data, runner_router)
+        acp_skip_ephemeral = await _acp_set.forward_acp_elicitation_resolve(
+            owner_session_id,
+            elicitation_id,
+            action=data.get("action"),
+            forward=lambda: _forward_approval_to_runner(owner_session_id, data, runner_router),
+            get_relay_handle=lambda: _runner_relay_tasks.get(owner_session_id),
+        )
     # Fan-out for every other subscribed client (other tabs, REPL
     # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
     # finally / harness hook finally — those also publish for the id.
     # The verdict rides along so the parent-side resolution notice
     # states how the gate was answered instead of a bare "resolved".
-    if isinstance(elicitation_id, str) and elicitation_id:
+    if isinstance(elicitation_id, str) and elicitation_id and not acp_skip_ephemeral:
         _publish_elicitation_resolved(owner_session_id, elicitation_id, action=data.get("action"))
         if conversation_store is not None:
             await asyncio.to_thread(
@@ -10091,6 +10098,7 @@ async def _relay_runner_stream_once(
     # default (5s); ``write``/``pool`` are not rate-limiting here.
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
+    _acp_stream_token = _acp_set.next_relay_stream_token()
     _acp_ext_failures = TurnFailureObserver()  # acp-ext: metrics
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
@@ -10154,6 +10162,7 @@ async def _relay_runner_stream_once(
                     if evt_type == "session.heartbeat":
                         if not heartbeat_seen:
                             heartbeat_seen = True
+                            _acp_set.mark_relay_stream_connected(session_id, _acp_stream_token)
                             _logger.info(
                                 "Relay: runner stream ready for session=%s",
                                 session_id,
@@ -10873,6 +10882,10 @@ async def _relay_runner_stream_once(
                         )
                         continue
                     if evt_type == "response.elicitation_resolved":
+                        if _acp_set.should_suppress_relayed_acp_elicitation_resolved(
+                            session_id, event
+                        ):
+                            continue
                         session_stream.publish(session_id, event)
                         elicitation_id = event.get("elicitation_id")
                         if isinstance(elicitation_id, str) and elicitation_id:
@@ -10943,6 +10956,13 @@ async def _relay_runner_stream_once(
         # snapshot overlays next time. Cancel in-flight fetches so they can't
         # land stale values from the dead runner; the model catalog is only
         # marked stale so the picker keeps serving it while the session sleeps.
+        await _acp_set.on_relay_stream_disconnected(
+            session_id,
+            _acp_stream_token,
+            _publish_elicitation_resolved,
+            _publish_elicitation_resolved_to_ancestors,
+            conversation_store,
+        )
         _invalidate_runner_backed_snapshot_state(
             session_id, cancel_inflight=True, drop_model_options=False
         )
