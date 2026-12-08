@@ -12440,6 +12440,94 @@ async def test_interrupt_no_runner_on_this_replica_returns_wrong_replica_503(
             _interrupt_fenced_sessions.discard(session_id)
 
 
+async def test_interrupt_hung_ws_tunnel_times_out_returns_503_and_skips_interrupted_signal(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A hung WSTunnelTransport times out, returns 503, and emits no interrupted event."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        RequestCancelFrame,
+        RequestFrame,
+        decode_frame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import (
+        _interrupt_fenced_sessions,
+    )
+    from omnigent.server.routes.sessions import (
+        routes_events as routes_events_module,
+    )
+
+    class _HungWS:
+        async def send_text(self, data: str) -> None:
+            del data
+
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
+    reg = TunnelRegistry()
+    tunnel_session = reg.register(
+        "r-hung",
+        _HungWS(),
+        HelloFrame(runner_version="0.1.0", frame_protocol_version=1, harnesses=[], envs=[]),
+    )
+    # Match RunnerRouter._client_for_runner's real client timeout (read=None default).
+    runner_client = httpx.AsyncClient(
+        transport=WSTunnelTransport(reg, "r-hung"),
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    )
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    monkeypatch.setattr(routes_events_module, "_INTERRUPT_FORWARD_TIMEOUT_S", 0.05, raising=False)
+    pending_inputs.reset_for_tests()
+    session_id: str | None = None
+    try:
+        agent = await create_test_agent(client)
+        session = await _create_session(client, agent["id"])
+        session_id = session["id"]
+        _route_to_runner(monkeypatch, runner_client)
+        queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "still live"}])
+
+        with caplog.at_level(logging.WARNING):
+            resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "interrupt", "data": {}},
+                ),
+                timeout=0.5,
+            )
+
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+        assert any("Interrupt forward failed" in record.getMessage() for record in caplog.records)
+        assert [e for _sid, e in published if e.get("type") == "session.interrupted"] == []
+        assert session_id not in _interrupt_fenced_sessions
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
+        assert tunnel_session.in_flight == {}
+
+        sent_frames = []
+        while not tunnel_session.outbound_queue.empty():
+            item = tunnel_session.outbound_queue.get_nowait()
+            assert item is not None
+            sent_frames.append(decode_frame(item.data))
+        assert len(sent_frames) == 2
+        assert isinstance(sent_frames[0], RequestFrame)
+        assert isinstance(sent_frames[1], RequestCancelFrame)
+        assert sent_frames[1].id == sent_frames[0].id
+        assert sent_frames[1].reason == "timeout"
+    finally:
+        reg.deregister("r-hung")
+        pending_inputs.reset_for_tests()
+        if session_id is not None:
+            _interrupt_fenced_sessions.discard(session_id)
+        await runner_client.aclose()
+
+
 @pytest.mark.parametrize("outage_mode", ["no_runner_client", "bare_connection_error"])
 async def test_interrupt_after_runner_reconnect_cancels_normally_without_queuing(
     client: httpx.AsyncClient,

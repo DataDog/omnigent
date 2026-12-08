@@ -22,6 +22,8 @@ abort propagates as a ``ConnectionError`` from the body iterator.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -36,11 +38,45 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_body,
     encode_frame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import RequestState, TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    RequestState,
+    RunnerSession,
+    TunnelRegistry,
+)
 
 # A session event sent to the runner: a user message, approval, or other input
 # that can start work there.
 _SESSION_EVENTS_PATH = re.compile(r"^/v1/sessions/[^/]+/events$")
+# Bound best-effort RequestCancelFrame sends so a wedged tunnel cannot hang
+# timeout or cancellation cleanup.
+_CANCEL_SEND_TIMEOUT_S = 1.0
+
+
+def _timeout_value(request: httpx.Request, key: str) -> float | None:
+    """Return one httpx timeout component from request.extensions if numeric."""
+    timeout = request.extensions.get("timeout")
+    if isinstance(timeout, dict):
+        value = timeout.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+async def _best_effort_send_cancel(
+    registry: TunnelRegistry,
+    session: RunnerSession,
+    req_id: str,
+    reason: str,
+) -> None:
+    """Send a bounded RequestCancelFrame without masking caller errors."""
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        await asyncio.wait_for(
+            registry.send_text(
+                session,
+                encode_frame(RequestCancelFrame(id=req_id, reason=reason)),
+            ),
+            timeout=_CANCEL_SEND_TIMEOUT_S,
+        )
 
 
 class _TunneledByteStream(httpx.AsyncByteStream):
@@ -84,24 +120,19 @@ class _TunneledByteStream(httpx.AsyncByteStream):
         # client disconnect). The transport translates this into a
         # request.cancel frame so the runner aborts.
         state = self._state
-        if self._registry.request_is_open(state.session, self._req_id):
-            try:  # noqa: SIM105 — contextlib.suppress doesn't work with await
-                await self._registry.send_text(
-                    state.session,
-                    encode_frame(
-                        RequestCancelFrame(
-                            id=self._req_id,
-                            reason="client_disconnected",
-                        )
-                    ),
-                )
-            except Exception:  # noqa: BLE001 — best-effort cleanup
-                pass
+        still_open = self._registry.request_is_open(state.session, self._req_id)
         self._registry.close_request(
             self._runner_id,
             self._req_id,
             session=state.session,
         )
+        if still_open:
+            await _best_effort_send_cancel(
+                self._registry,
+                state.session,
+                self._req_id,
+                "client_disconnected",
+            )
 
 
 class WSTunnelTransport(httpx.AsyncBaseTransport):
@@ -160,33 +191,71 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             )
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
-        try:
-            await self._registry.send_text(
-                state.session,
-                encode_frame(
-                    RequestFrame(
-                        id=req_id,
-                        method=request.method,
-                        path=request.url.path,
-                        query_string=request.url.query.decode("utf-8"),
-                        headers=[[k, v] for k, v in request.headers.items()],
-                        body=body_str,
-                        encoding=encoding,
-                        # Best-effort hint for streaming responses;
-                        # not load-bearing on the runner side.
-                        stream=True,
-                    )
-                ),
+        write_timeout = _timeout_value(request, "write")
+        read_timeout = _timeout_value(request, "read")
+        request_frame = encode_frame(
+            RequestFrame(
+                id=req_id,
+                method=request.method,
+                path=request.url.path,
+                query_string=request.url.query.decode("utf-8"),
+                headers=[[k, v] for k, v in request.headers.items()],
+                body=body_str,
+                encoding=encoding,
+                # Best-effort hint for streaming responses;
+                # not load-bearing on the runner side.
+                stream=True,
             )
+        )
+        request_sent = False
+        try:
+            if write_timeout is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._registry.send_text(state.session, request_frame),
+                        timeout=write_timeout,
+                    )
+                except TimeoutError as exc:
+                    raise httpx.WriteTimeout(
+                        f"timed out sending request to runner {self._runner_id!r}",
+                        request=request,
+                    ) from exc
+            else:
+                await self._registry.send_text(state.session, request_frame)
+            request_sent = True
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
-            # Block until the response head arrives (or the tunnel
-            # aborts the request).
-            head = await state.head_future
-        except BaseException:
-            # If we failed before getting head, clean up the slot so
-            # we don't leak in_flight state.
+            # Block until the response head arrives (or the tunnel aborts the request).
+            if read_timeout is not None:
+                try:
+                    head = await asyncio.wait_for(state.head_future, timeout=read_timeout)
+                except TimeoutError as exc:
+                    raise httpx.ReadTimeout(
+                        f"timed out waiting for response head from runner {self._runner_id!r}",
+                        request=request,
+                    ) from exc
+            else:
+                head = await state.head_future
+        except BaseException as exc:
+            still_open = self._registry.request_is_open(state.session, req_id)
+            # Close the slot before sending cancel so late response heads are ignored
+            # and cleanup cannot leak even if sending the cancel frame stalls.
             self._registry.close_request(self._runner_id, req_id, session=state.session)
+            if request_sent and still_open:
+                cancel_reason = (
+                    "timeout"
+                    if isinstance(exc, httpx.ReadTimeout)
+                    else "client_disconnected"
+                    if isinstance(exc, asyncio.CancelledError)
+                    else None
+                )
+                if cancel_reason is not None:
+                    await _best_effort_send_cancel(
+                        self._registry,
+                        state.session,
+                        req_id,
+                        cancel_reason,
+                    )
             raise
 
         # Wrap the body queue as an httpx AsyncByteStream. The stream

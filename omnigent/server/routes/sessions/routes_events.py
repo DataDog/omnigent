@@ -442,6 +442,7 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR = 2.0
 
 _ACP_ROSTER_INVALIDATION_BATCH_SIZE = 500
+_INTERRUPT_FORWARD_TIMEOUT_S = 5.0
 
 
 def _enqueue_acp_child_roster_invalidation(
@@ -2455,7 +2456,7 @@ def register_events_routes(
                         interrupt_resp = await runner_client.post(
                             f"/v1/sessions/{target_session_id}/events",
                             json=interrupt_payload,
-                            timeout=5.0,
+                            timeout=_INTERRUPT_FORWARD_TIMEOUT_S,
                         )
                         if interrupt_resp.status_code < 400:
                             interrupt_delivered = True
