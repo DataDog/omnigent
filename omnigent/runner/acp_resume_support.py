@@ -568,9 +568,9 @@ class RunnerAcpReportSupport:
             if 200 <= status_code < 300 or status_code == 404:
                 _forget_local_origin()
                 return
-            if status_code >= 500 or status_code == 429:
+            if status_code >= 500 or status_code in (409, 429):
                 _logger.warning(
-                    "Transient HTTP %s discarding cancelled ACP action-origin bind; retrying",
+                    "Retryable HTTP %s discarding cancelled ACP action-origin bind; retrying",
                     status_code,
                     extra={"session_id": conv_id},
                 )

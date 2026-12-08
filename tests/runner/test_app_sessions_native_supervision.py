@@ -1691,6 +1691,7 @@ async def test_opted_acp_interrupt_lost_bind_response_recovers_after_discard_503
     bind_committed = asyncio.Event()
     drop_bind_response = asyncio.Event()
     first_discard_503 = asyncio.Event()
+    second_discard_409 = asyncio.Event()
     settled_event = asyncio.Event()
 
     class _LostBind503ServerClient(_RelayInfoServerClient):
@@ -1707,10 +1708,15 @@ async def test_opted_acp_interrupt_lost_bind_response_recovers_after_discard_503
                 await drop_bind_response.wait()
                 raise httpx.ReadError("connection reset after bind commit", request=request)
             if url.endswith(f"/action-origins/{origin_token}/discard"):
-                if not self.discard_statuses:
+                if len(self.discard_statuses) == 0:
                     self.discard_statuses.append(503)
                     first_discard_503.set()
                     return httpx.Response(503, json={"detail": "transient"}, request=request)
+                if len(self.discard_statuses) == 1:
+                    # CAS conflict while concurrent /bind commits between read and release.
+                    self.discard_statuses.append(409)
+                    second_discard_409.set()
+                    return httpx.Response(409, json={"detail": "conflict"}, request=request)
                 self.discard_statuses.append(403)
                 return httpx.Response(403, json={"detail": "already bound"}, request=request)
             if url.endswith(f"/action-origins/{origin_token}/settle"):
@@ -1790,7 +1796,12 @@ async def test_opted_acp_interrupt_lost_bind_response_recovers_after_discard_503
 
         drop_bind_response.set()
         await asyncio.wait_for(first_discard_503.wait(), timeout=5.0)
-        # Origin stays retained across the transient 503 until retry resolves it.
+        # Origin stays retained across transient 503 and CAS 409 until retry resolves it.
+        assert app.state.acp_action_origin_generations.get(conv_id, {}).get(origin_token) == (
+            "sub-gen-1",
+            True,
+        )
+        await asyncio.wait_for(second_discard_409.wait(), timeout=5.0)
         assert app.state.acp_action_origin_generations.get(conv_id, {}).get(origin_token) == (
             "sub-gen-1",
             True,
@@ -1802,7 +1813,7 @@ async def test_opted_acp_interrupt_lost_bind_response_recovers_after_discard_503
             interval_s=0.005,
         )
 
-    assert server_client.discard_statuses == [503, 403]
+    assert server_client.discard_statuses == [503, 409, 403]
     assert server_client.settle_calls == [
         (
             f"/v1/sessions/{conv_id}/action-origins/{origin_token}/settle",
