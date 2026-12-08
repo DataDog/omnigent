@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import sys
@@ -124,7 +125,44 @@ def pytest_configure(config: pytest.Config) -> None:
         worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
         _PROGRESS_LOG_PATH = os.path.join(log_dir, f"progress-{worker}.log")
 
+    _strip_structlog_stdlib_handlers()
     _run_test_environment_guardrails(config)
+
+
+def _strip_structlog_stdlib_handlers() -> None:
+    """Remove stdlib logging handlers installed by ``structlog_config``.
+
+    ``pytest-playwright-visual-snapshot`` calls
+    ``structlog_config.configure_logger()`` at import time, attaching a
+    ``structlog.stdlib.ProcessorFormatter`` backed by Rich's
+    ``show_locals=True`` traceback renderer to Python's root logger and
+    several library loggers. Any ``logger.error(..., exc_info=True)`` from a
+    large module such as ``omnigent/runner/app.py`` then lexes the whole file
+    via Pygments and pretty-prints closure locals synchronously on the event
+    loop for several seconds, tripping bounded-timeout tests.
+    """
+
+    def _is_structlog_handler(handler: logging.Handler) -> bool:
+        if type(handler).__module__.startswith("structlog_config."):
+            return True
+        formatter = getattr(handler, "formatter", None)
+        return formatter is not None and type(formatter).__module__.startswith("structlog.")
+
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        if _is_structlog_handler(handler):
+            root_logger.removeHandler(handler)
+
+    for entry in list(logging.Logger.manager.loggerDict.values()):
+        if not isinstance(entry, logging.Logger):
+            continue
+        removed = False
+        for handler in list(entry.handlers):
+            if _is_structlog_handler(handler):
+                entry.removeHandler(handler)
+                removed = True
+        if removed and not entry.handlers:
+            entry.propagate = True
 
 
 def _run_test_environment_guardrails(config: pytest.Config) -> None:
@@ -638,6 +676,8 @@ def cleanup_snapshot_failures(pytestconfig: pytest.Config) -> Generator[None, No
     import shutil
 
     from pytest_playwright_visual_snapshot.plugin import SnapshotPaths, _get_option
+
+    _strip_structlog_stdlib_handlers()
 
     root_dir = Path(pytestconfig.rootdir)  # type: ignore[arg-type]
 
