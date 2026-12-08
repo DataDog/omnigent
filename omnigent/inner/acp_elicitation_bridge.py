@@ -394,7 +394,13 @@ class AcpElicitationBridge:
         if owner is None:
             return False
         get_ctx = getattr(owner, "_callback_context", None)
-        return callable(get_ctx) and get_ctx() is None
+        if not callable(get_ctx):
+            return False
+        ctx = get_ctx()
+        if ctx is None:
+            return True
+        cancelled = getattr(ctx, "cancelled", None)
+        return bool(cancelled is not None and cancelled.is_set())
 
     def _on_max_wait_expired(self, req_id: Any, wire_token: object) -> None:
         existing = self._pending.get(req_id)

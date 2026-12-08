@@ -8,6 +8,7 @@ projection outside ``omnigent/runner/app.py`` so fork hook diffs stay minimal.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, cast
@@ -362,6 +363,54 @@ class RunnerAcpReportSupport:
         if settle is not None and live_switch is not None:
             target_model, turn_client = live_switch
             settle(conv_id, succeeded=succeeded, target_model=target_model, client=turn_client)
+
+    def needs_cancel_drain(
+        self,
+        conv_id: str,
+        session_harness_name: Callable[[str], str | None],
+    ) -> bool:
+        """Return True when an opted, non-desynced ACP session should drain on cancel."""
+        is_opted = bool((self._acp_cfg.get(conv_id) or {}).get("_omnigent_acp_extensions"))
+        if not is_opted or conv_id in self._desynced_sessions:
+            return False
+        harness = session_harness_name(conv_id)
+        return isinstance(harness, str) and (harness == "acp" or harness.startswith("acp:"))
+
+    async def bounded_forward(
+        self,
+        coro: Coroutine[Any, Any, bool],
+        *,
+        deadline: float,
+        background_tasks: set[asyncio.Task[Any]],
+        conv_id: str,
+    ) -> bool:
+        """Run a single bounded interrupt-forward coroutine within *deadline*."""
+        loop = asyncio.get_running_loop()
+
+        def _finish(task: asyncio.Task[bool]) -> None:
+            background_tasks.discard(task)
+            if not task.cancelled():
+                with contextlib.suppress(Exception):
+                    task.exception()
+
+        forward_task = asyncio.create_task(coro)
+        forward_task.add_done_callback(_finish)
+        background_tasks.add(forward_task)
+        done, _ = await asyncio.wait({forward_task}, timeout=max(0.0, deadline - loop.time()))
+        if (
+            forward_task in done
+            and not forward_task.cancelled()
+            and forward_task.exception() is None
+        ):
+            return forward_task.result()
+        if forward_task not in done:
+            forward_task.cancel()
+            _logger.warning(
+                "Timed out forwarding interrupt to harness for %s",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+        return False
 
     async def grace(
         self,

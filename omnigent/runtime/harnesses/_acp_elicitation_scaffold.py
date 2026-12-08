@@ -128,19 +128,29 @@ async def interrupt_adapter_session(
     base_interrupt: Callable[[], Awaitable[Response]],
 ) -> Response:
     """Snapshot admitted turns, interrupt executor first, then cancel only admitted turns."""
-    if not adapter._in_flight or adapter._executor is None:
+    executor = adapter._executor
+    if not adapter._in_flight or executor is None:
         return await base_interrupt()
     targets = tuple(adapter._in_flight.items())
     target_ctxs = {ctx for _, ctx in targets}
     try:
-        await adapter._executor.interrupt_session(adapter._session_key)
+        await executor.interrupt_session(adapter._session_key)
     finally:
         for response_id, ctx in targets:
             if adapter._in_flight.get(response_id) is ctx:
                 ctx.cancelled.set()
-                ctx._cancel_pending()
-        if adapter._active_turn_ctx in target_ctxs:
-            async with adapter._lock:
-                if adapter._active_turn_ctx in target_ctxs:
-                    adapter._active_turn_ctx = None
+        try:
+            router = getattr(executor, "_agent_request_router", None)
+            if router is not None:
+                from omnigent.inner.acp_extension_relay import cancel_router_elicitations
+
+                await cancel_router_elicitations(router)
+        finally:
+            for response_id, ctx in targets:
+                if adapter._in_flight.get(response_id) is ctx:
+                    ctx._cancel_pending()
+            if adapter._active_turn_ctx in target_ctxs:
+                async with adapter._lock:
+                    if adapter._active_turn_ctx in target_ctxs:
+                        adapter._active_turn_ctx = None
     return Response(status_code=204)

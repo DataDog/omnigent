@@ -1218,6 +1218,306 @@ async def test_overlapping_resync_preserves_drain_when_harness_returns_404() -> 
 
 
 @pytest.mark.asyncio
+async def test_opted_acp_interrupt_during_setup_aborts_before_post_no_stranded_card() -> None:
+    """Stop during opted-ACP setup aborts before harness POST and never strands an elicitation."""
+    conv_id = "c9-opted-acp-setup-race"
+    agent_id = "agent-opted-acp-setup-race"
+    elicitation_id = "elicit_acp_setup_race_1"
+    arm_setup_block = asyncio.Event()
+    setup_entered = asyncio.Event()
+    release_setup = asyncio.Event()
+
+    class _TurnStartRaceHarnessClient(_ScriptedHarnessClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.interrupt_returned_404 = asyncio.Event()
+            self.interrupt_received = asyncio.Event()
+            self.elicitation_emitted = asyncio.Event()
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            del method, url, timeout
+            self.posted_bodies.append(json)
+            outer = self
+
+            class _Ctx:
+                status_code = 200
+
+                async def __aenter__(self) -> Any:
+                    return _Handle()
+
+                async def __aexit__(self, *_: Any) -> None:
+                    return None
+
+            class _Handle:
+                status_code = 200
+
+                async def aiter_text(self) -> Any:
+                    yield _sse({"type": "response.created", "response": {"id": "resp_setup_race"}})
+                    yield _sse(
+                        {
+                            "type": "response.elicitation_request",
+                            "elicitation_id": elicitation_id,
+                            "params": {
+                                "mode": "form",
+                                "message": "Late setup question",
+                                "requestedSchema": {"type": "object", "properties": {}},
+                            },
+                        }
+                    )
+                    outer.elicitation_emitted.set()
+                    await outer.interrupt_received.wait()
+                    yield _sse(
+                        {
+                            "type": "response.elicitation_resolved",
+                            "elicitation_id": elicitation_id,
+                            "action": "cancel",
+                        }
+                    )
+                    yield _sse(
+                        {
+                            "type": "response.cancelled",
+                            "response": {"id": "resp_setup_race", "status": "cancelled"},
+                        }
+                    )
+
+            return _Ctx()
+
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            del url, timeout
+            self.patched_events.append(json)
+            if json.get("type") == "interrupt":
+                if not self.posted_bodies:
+                    self.interrupt_returned_404.set()
+                    # Simulate setup unblocking right as the pre-POST 404 returns.
+                    release_setup.set()
+                    return httpx.Response(404)
+                self.interrupt_received.set()
+                return httpx.Response(204)
+            return httpx.Response(200)
+
+    class _SetupBlockingProcessManager(_FakeProcessManager):
+        async def get_client(
+            self, conversation_id: str, harness_arg: str, env: Any = None
+        ) -> _ScriptedHarnessClient:
+            if arm_setup_block.is_set() and harness_arg == "acp":
+                setup_entered.set()
+                await release_setup.wait()
+            return await super().get_client(conversation_id, harness_arg, env=env)
+
+    acp_spec = AgentSpec(spec_version=1, name="opted-acp", executor=ExecutorSpec(type="acp"))
+
+    async def _acp_spec_resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        return acp_spec
+
+    harness = _TurnStartRaceHarnessClient()
+    app = create_runner_app(
+        process_manager=_SetupBlockingProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_acp_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    loop = asyncio.get_running_loop()
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": conv_id,
+                "agent_id": agent_id,
+                "harness_override": "acp",
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert init_resp.status_code in (200, 201), init_resp.text
+        arm_setup_block.set()
+
+        msg_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "agent_id": agent_id,
+                "content": [{"type": "input_text", "text": "reissue"}],
+                "harness": "acp",
+            },
+        )
+        assert msg_resp.status_code == 202, msg_resp.text
+        await asyncio.wait_for(setup_entered.wait(), timeout=5.0)
+        _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+
+        started = loop.time()
+        int_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "interrupt"},
+        )
+        elapsed = loop.time() - started
+        assert int_resp.status_code == 204, int_resp.text
+
+    assert elapsed < 1.0, f"Setup-phase Stop slept in grace instead of aborting: {elapsed:.3f}s"
+    assert harness.posted_bodies == [], (
+        "Interrupted opted-ACP turn posted to harness after Stop already arrived"
+    )
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
+    post_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    assert any(
+        ev.get("type") == "session.status" and ev.get("status") == "idle" for ev in post_events
+    ), post_events
+
+
+@pytest.mark.asyncio
+async def test_opted_acp_interrupt_404_at_turn_start_reforwards_and_drains_cancel() -> None:
+    """Turn-start interrupt beating harness registration (404) re-forwards once turn goes live."""
+    conv_id = "c9-opted-acp-404-turn-start"
+    agent_id = "agent-opted-acp-404-turn-start"
+    elicitation_id = "elicit_acp_turn_start_404_1"
+    stream_entered = asyncio.Event()
+    emit_turn_start = asyncio.Event()
+    elicitation_emitted = asyncio.Event()
+    interrupt_delivered = asyncio.Event()
+
+    class _TurnStart404HarnessClient(_ScriptedHarnessClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.interrupt_attempts = 0
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            del method, url, timeout
+            self.posted_bodies.append(json)
+
+            class _Ctx:
+                status_code = 200
+
+                async def __aenter__(self) -> Any:
+                    return _Handle()
+
+                async def __aexit__(self, *_: Any) -> None:
+                    return None
+
+            class _Handle:
+                status_code = 200
+
+                async def aiter_text(self) -> Any:
+                    stream_entered.set()
+                    await emit_turn_start.wait()
+                    yield _sse(
+                        {"type": "response.created", "response": {"id": "resp_turn_start_404"}}
+                    )
+                    yield _sse(
+                        {
+                            "type": "response.elicitation_request",
+                            "elicitation_id": elicitation_id,
+                            "params": {
+                                "mode": "form",
+                                "message": "Question asked during Stop race",
+                                "requestedSchema": {"type": "object", "properties": {}},
+                            },
+                        }
+                    )
+                    elicitation_emitted.set()
+                    await interrupt_delivered.wait()
+                    yield _sse(
+                        {
+                            "type": "response.elicitation_resolved",
+                            "elicitation_id": elicitation_id,
+                            "action": "cancel",
+                        }
+                    )
+                    yield _sse(
+                        {
+                            "type": "response.cancelled",
+                            "response": {"id": "resp_turn_start_404", "status": "cancelled"},
+                        }
+                    )
+
+            return _Ctx()
+
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            del url, timeout
+            self.patched_events.append(json)
+            if json.get("type") == "interrupt":
+                self.interrupt_attempts += 1
+                if self.interrupt_attempts == 1:
+                    # First interrupt beats harness _in_flight registration -> 404, while
+                    # response.created + elicitation_request arrive on the SSE stream in flight.
+                    emit_turn_start.set()
+                    await asyncio.wait_for(elicitation_emitted.wait(), timeout=5.0)
+                    # Yield a tick so proxy_stream processes the SSE frames into runner state.
+                    await asyncio.sleep(0.01)
+                    return httpx.Response(404)
+                interrupt_delivered.set()
+                return httpx.Response(204)
+            return httpx.Response(200)
+
+    acp_spec = AgentSpec(spec_version=1, name="opted-acp", executor=ExecutorSpec(type="acp"))
+
+    async def _acp_spec_resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        return acp_spec
+
+    harness = _TurnStart404HarnessClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_acp_spec_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": conv_id,
+                "agent_id": agent_id,
+                "harness_override": "acp",
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert init_resp.status_code in (200, 201), init_resp.text
+
+        msg_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "agent_id": agent_id,
+                "content": [{"type": "input_text", "text": "reissue"}],
+                "harness": "acp",
+            },
+        )
+        assert msg_resp.status_code == 202, msg_resp.text
+        await asyncio.wait_for(stream_entered.wait(), timeout=5.0)
+        _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+
+        int_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "interrupt"},
+        )
+        assert int_resp.status_code == 204, int_resp.text
+
+    assert harness.interrupt_attempts == 2
+    assert app.state.acp_elicitation_ledger.pending(conv_id) == []
+    assert conv_id not in app.state.active_turns
+    post_events = _drain_session_event_queue(app.state.session_event_queues.get(conv_id))
+    post_types = [ev.get("type") for ev in post_events]
+    assert "response.elicitation_resolved" in post_types, post_events
+    assert "response.cancelled" in post_types, post_events
+    resolved_idx = post_types.index("response.elicitation_resolved")
+    cancelled_idx = post_types.index("response.cancelled")
+    idle_idx = next(
+        i
+        for i, ev in enumerate(post_events)
+        if ev.get("type") == "session.status" and ev.get("status") == "idle"
+    )
+    assert resolved_idx < cancelled_idx < idle_idx, post_events
+    resolved = post_events[resolved_idx]
+    assert resolved["elicitation_id"] == elicitation_id
+    assert resolved.get("action") == "cancel"
+    assert resolved.get("reason") is None
+
+
+@pytest.mark.asyncio
 async def test_stop_session_cancels_inprocess_turn() -> None:
     """``stop_session`` cancels an in-process harness's in-flight turn.
 
