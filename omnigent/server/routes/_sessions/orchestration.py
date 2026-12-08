@@ -2851,6 +2851,8 @@ async def _resolve_elicitation(
             get_runner_client=_get_runner_client,
             get_relay_handle=lambda: _runner_relay_tasks.get(owner_session_id),
             conversation_store=conversation_store,
+            publish_resolved=_publish_elicitation_resolved,
+            publish_ancestors=_publish_elicitation_resolved_to_ancestors,
         )
     if harness_future is not None and not harness_future.done():
         # Only the session that owns this elicitation

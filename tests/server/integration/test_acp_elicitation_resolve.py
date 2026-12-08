@@ -2646,6 +2646,167 @@ async def test_acp_bare_204_loser_skips_fallback_when_sibling_active() -> None:
         await asyncio.gather(relay_task, return_exceptions=True)
 
 
+async def test_acp_bare_204_success_publishes_when_overlapping_sibling_fails_502(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A confirmed headerless 204 still resolves the prompt if its held sibling fails 502."""
+    agent = await create_test_agent(client, "test-acp-bare-204-sibling-502")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = "elicit_acp_bare_204_sibling_502"
+
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    sibling_b_entered = asyncio.Event()
+    release_sibling_b = asyncio.Event()
+    fake_runner = FastAPI()
+
+    @fake_runner.get("/v1/sessions/{sid}/stream")
+    async def _runner_stream(sid: str) -> StreamingResponse:
+        assert sid == session_id
+
+        async def _gen() -> AsyncIterator[str]:
+            hb = json.dumps({"type": "session.heartbeat"})
+            yield f"data: {hb}\n\n"
+            while True:
+                item = await stream_queue.get()
+                if item is None:
+                    return
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @fake_runner.post("/v1/sessions/{sid}/events")
+    async def _runner_events(sid: str, body: dict[str, Any]) -> Response:
+        assert sid == session_id
+        action = (body.get("data") or {}).get("action")
+        if action == "decline":
+            sibling_b_entered.set()
+            await release_sibling_b.wait()
+            return Response(
+                status_code=502,
+                content=json.dumps({"error": {"code": "harness_forward_failed"}}),
+                media_type="application/json",
+            )
+        # Confirmed headerless 204 (not_relayed) for sibling A ("accept").
+        return Response(status_code=204)
+
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    sibling_b_task: asyncio.Task[httpx.Response] | None = None
+    async with _serve_asgi_loopback(fake_runner) as runner_url:
+        runner_client = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+
+        async def _fake_get_runner_client(*_a: Any, **_k: Any) -> httpx.AsyncClient:
+            return runner_client
+
+        monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+        try:
+            events, sub_task, subscribed = _start_stream_collector(session_id)
+            await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+            relay_handle = sessions_routes._ensure_runner_relay(
+                session_id, "runner_bare204_502", runner_client, conv_store
+            )
+            assert relay_handle is not None
+            await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Overlapping bare-204 prompt"},
+                    "sequence_number": 2,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("elicitation_id") == eid
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Hold sibling B ("decline") inside the runner POST.
+            sibling_b_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                    json={"action": "decline"},
+                )
+            )
+            await asyncio.wait_for(sibling_b_entered.wait(), timeout=5.0)
+
+            # Complete sibling A ("accept") with a headerless 204 -> 202 Accepted.
+            resp_a = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            )
+            assert resp_a.status_code == 202, resp_a.text
+
+            # Release sibling B to fail with 502 -> 503 runner_unavailable, while
+            # sibling A's confirmed verdict is published so the card never strands.
+            release_sibling_b.set()
+            resp_b = await asyncio.wait_for(sibling_b_task, timeout=5.0)
+            assert resp_b.status_code == 503, resp_b.text
+            assert resp_b.json()["error"]["code"] == "runner_unavailable"
+
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_resolved"
+                    and ev.get("elicitation_id") == eid
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+            # If sibling B's ambiguous 502 also triggers a late relay copy, suppress it.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": "decline",
+                    "sequence_number": 4,
+                }
+            )
+            await stream_queue.put(
+                {"type": "response.output_text.delta", "delta": "done", "sequence_number": 5}
+            )
+            await poll_until_async(
+                lambda: any(ev.get("type") == "response.output_text.delta" for ev in events),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+        finally:
+            release_sibling_b.set()
+            if sibling_b_task is not None and not sibling_b_task.done():
+                await asyncio.gather(sibling_b_task, return_exceptions=True)
+            await stream_queue.put(None)
+            if relay_handle is not None and not relay_handle.task.done():
+                relay_handle.task.cancel()
+                await asyncio.gather(relay_handle.task, return_exceptions=True)
+            if sub_task is not None and not sub_task.done():
+                sub_task.cancel()
+                await asyncio.gather(sub_task, return_exceptions=True)
+            await runner_client.aclose()
+
+    live_resolved = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.elicitation_resolved" and ev.get("elicitation_id") == eid
+    ]
+    assert len(live_resolved) == 1, live_resolved
+    assert live_resolved[0].get("action") == "accept"
+    st = await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
+    assert st.status_code == 200
+    assert st.json()["status"] == "resolved"
+    snap = await client.get(f"/v1/sessions/{session_id}")
+    assert snap.status_code == 200
+    assert snap.json()["pending_elicitations"] == []
+
+
 async def test_acp_resolve_502_fails_503_and_delivers_late_relay_frame(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -2778,6 +2939,217 @@ async def test_acp_resolve_502_fails_503_and_delivers_late_relay_frame(
     st = await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
     assert st.status_code == 200
     assert st.json()["status"] == "resolved"
+
+
+@pytest.mark.parametrize("failure_mode", ["read_timeout", "http_502"])
+async def test_acp_resolve_timeout_or_502_then_repark_suppresses_old_resolution(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Late frame from a timed-out/502 resolve must never clear a newer same-ID park."""
+    agent = await create_test_agent(client, f"test-acp-repark-after-{failure_mode}")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = f"elicit_acp_repark_{failure_mode}"
+
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    fail_next_post = True
+    fake_runner = FastAPI()
+
+    @fake_runner.get("/v1/sessions/{sid}/stream")
+    async def _runner_stream(sid: str) -> StreamingResponse:
+        assert sid == session_id
+
+        async def _gen() -> AsyncIterator[str]:
+            hb = json.dumps({"type": "session.heartbeat"})
+            yield f"data: {hb}\n\n"
+            while True:
+                item = await stream_queue.get()
+                if item is None:
+                    return
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @fake_runner.post("/v1/sessions/{sid}/events")
+    async def _runner_events(sid: str) -> Response:
+        nonlocal fail_next_post
+        assert sid == session_id
+        if fail_next_post and failure_mode == "http_502":
+            fail_next_post = False
+            return Response(
+                status_code=502,
+                content=json.dumps({"error": {"code": "harness_forward_failed"}}),
+                media_type="application/json",
+            )
+        return Response(
+            status_code=204,
+            headers={"x-omnigent-acp-elicitation-relayed": "1"},
+        )
+
+    class _FirstPostTimeoutClient:
+        def __init__(self, inner: httpx.AsyncClient) -> None:
+            self._inner = inner
+
+        def stream(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.stream(*args, **kwargs)
+
+        async def post(self, url: str, *args: Any, **kwargs: Any) -> httpx.Response:
+            nonlocal fail_next_post
+            if fail_next_post and failure_mode == "read_timeout" and url.endswith("/events"):
+                fail_next_post = False
+                raise httpx.ReadTimeout("simulated approval ack timeout")
+            return await self._inner.post(url, *args, **kwargs)
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    async with _serve_asgi_loopback(fake_runner) as runner_url:
+        raw_runner = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+        runner_client = _FirstPostTimeoutClient(raw_runner)
+
+        async def _fake_get_runner_client(*_a: Any, **_k: Any) -> Any:
+            return runner_client
+
+        monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+        try:
+            events, sub_task, subscribed = _start_stream_collector(session_id)
+            await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+            relay_handle = sessions_routes._ensure_runner_relay(
+                session_id, f"runner_repark_{failure_mode}", cast(Any, runner_client), conv_store
+            )
+            assert relay_handle is not None
+            await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+            # Original prompt seq 2.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Original prompt"},
+                    "sequence_number": 2,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("params", {}).get("message") == "Original prompt"
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # First resolve fails ambiguously with 503 runner_unavailable.
+            resp_1 = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            )
+            assert resp_1.status_code == 503, resp_1.text
+            assert resp_1.json()["error"]["code"] == "runner_unavailable"
+
+            # Newer same-ID prompt seq 3 parks before the old resolution arrives.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Newer prompt"},
+                    "sequence_number": 3,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("params", {}).get("message") == "Newer prompt"
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Old resolution seq 4 from the timed-out/502 attempt arrives -> must be suppressed.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": "accept",
+                    "sequence_number": 4,
+                }
+            )
+            await stream_queue.put(
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "after-stale-resolved",
+                    "sequence_number": 5,
+                }
+            )
+            await poll_until_async(
+                lambda: any(ev.get("delta") == "after-stale-resolved" for ev in events),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+                for ev in events
+            )
+            snap_pending = await client.get(f"/v1/sessions/{session_id}")
+            assert snap_pending.status_code == 200
+            pending_cards = snap_pending.json()["pending_elicitations"]
+            assert len(pending_cards) == 1, pending_cards
+            assert pending_cards[0]["elicitation_id"] == eid
+            assert pending_cards[0]["params"]["message"] == "Newer prompt"
+
+            # Answering the newer prompt still resolves cleanly with a single sequenced event.
+            resp_2 = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "decline"},
+            )
+            assert resp_2.status_code == 202, resp_2.text
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": "decline",
+                    "sequence_number": 6,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_resolved"
+                    and ev.get("elicitation_id") == eid
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+        finally:
+            await stream_queue.put(None)
+            if relay_handle is not None and not relay_handle.task.done():
+                relay_handle.task.cancel()
+                await asyncio.gather(relay_handle.task, return_exceptions=True)
+            if sub_task is not None and not sub_task.done():
+                sub_task.cancel()
+                await asyncio.gather(sub_task, return_exceptions=True)
+            await runner_client.aclose()
+
+    live_resolved = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.elicitation_resolved" and ev.get("elicitation_id") == eid
+    ]
+    assert len(live_resolved) == 1, live_resolved
+    assert live_resolved[0].get("action") == "decline"
+    assert live_resolved[0].get("sequence_number") == 6
+    snap_done = await client.get(f"/v1/sessions/{session_id}")
+    assert snap_done.status_code == 200
+    assert snap_done.json()["pending_elicitations"] == []
 
 
 async def test_acp_concurrent_winner_settled_skips_loser_bare_204_and_502_fallback() -> None:

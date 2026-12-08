@@ -38,6 +38,11 @@ class _AcpDeferredResolution:
     stream_token: int
 
 
+@dataclass
+class _AcpPendingFallback:
+    action: str | None
+
+
 _WS_LRU_SLOT = 0
 _FALLBACK_TWINS_LRU_MAXSIZE = 2048
 _MAX_FALLBACK_TWINS_PER_KEY = 8
@@ -46,19 +51,26 @@ _acp_handoff_lock = threading.Lock()
 # custom-lint: disable-next=workspace-scoped-cache -- holds asyncio.Task objects to prevent GC
 _background_mirror_tasks: set[asyncio.Task[None]] = set()
 _live_relay_streams: WorkspaceScopedCache[str, set[int]] = WorkspaceScopedCache()
-# Active forwarding attempts and deferred resolutions live in plain dicts (never LRUs)
-# so churn in any workspace can never evict or supersede an in-flight handoff.
+# Active forwarding attempts, deferred resolutions, and confirmed not_relayed
+# handoff fallbacks live in plain dicts (never LRUs) so churn in any workspace
+# can never evict or supersede an in-flight handoff.
 _acp_forwarding_attempts: WorkspaceScopedCache[tuple[str, str], list[_AcpForwardAttempt]] = (
     WorkspaceScopedCache()
 )
 _acp_deferred_resolutions: WorkspaceScopedCache[tuple[str, str], _AcpDeferredResolution] = (
     WorkspaceScopedCache()
 )
-# Historical fallback-suppression twins get an independent per-workspace LRU so one
-# workspace's churn never evicts another workspace's state.
+_acp_handoff_fallbacks: WorkspaceScopedCache[tuple[str, str], _AcpPendingFallback] = (
+    WorkspaceScopedCache()
+)
+# Historical fallback-suppression twins and unresolved ambiguous failures get
+# independent per-workspace LRUs so one workspace's churn never evicts another.
 _acp_fallback_twins: WorkspaceScopedCache[int, LRUCache[tuple[str, str], deque[str | None]]] = (
     WorkspaceScopedCache()
 )
+_acp_ambiguous_failures: WorkspaceScopedCache[
+    int, LRUCache[tuple[str, str], deque[str | None]]
+] = WorkspaceScopedCache()
 
 
 def _get_ws_fallback_twins_lru() -> LRUCache[tuple[str, str], deque[str | None]]:
@@ -67,6 +79,59 @@ def _get_ws_fallback_twins_lru() -> LRUCache[tuple[str, str], deque[str | None]]
         lru = LRUCache(maxsize=_FALLBACK_TWINS_LRU_MAXSIZE)
         _acp_fallback_twins[_WS_LRU_SLOT] = lru
     return lru
+
+
+def _get_ws_ambiguous_failures_lru() -> LRUCache[tuple[str, str], deque[str | None]]:
+    lru = _acp_ambiguous_failures.get(_WS_LRU_SLOT)
+    if lru is None:
+        lru = LRUCache(maxsize=_FALLBACK_TWINS_LRU_MAXSIZE)
+        _acp_ambiguous_failures[_WS_LRU_SLOT] = lru
+    return lru
+
+
+def _record_ambiguous_failure(key: tuple[str, str], action: str | None) -> None:
+    lru = _get_ws_ambiguous_failures_lru()
+    failed = lru.get(key)
+    if failed is None:
+        failed = deque(maxlen=_MAX_FALLBACK_TWINS_PER_KEY)
+    failed.append(action)
+    lru[key] = failed
+
+
+def _pop_ambiguous_failures(key: tuple[str, str]) -> tuple[str | None, ...]:
+    lru = _acp_ambiguous_failures.get(_WS_LRU_SLOT)
+    if lru is None:
+        return ()
+    failed = lru.pop(key, None)
+    return tuple(failed) if failed else ()
+
+
+def _clear_ambiguous_failures(key: tuple[str, str]) -> None:
+    lru = _acp_ambiguous_failures.get(_WS_LRU_SLOT)
+    if lru is not None:
+        lru.pop(key, None)
+
+
+async def _mirror_resolved_to_ancestors(
+    session_id: str,
+    items: list[tuple[str, str | None]],
+    publish_ancestors: Callable[..., None],
+    conversation_store: Any,
+) -> None:
+    if conversation_store is None or not items:
+        return
+
+    async def _run_mirrors() -> None:
+        for eid, action in items:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    publish_ancestors, conversation_store, session_id, eid, action
+                )
+
+    mirror_task = asyncio.create_task(_run_mirrors())
+    _background_mirror_tasks.add(mirror_task)
+    mirror_task.add_done_callback(_background_mirror_tasks.discard)
+    await asyncio.shield(mirror_task)
 
 
 def _record_fallback_twin(key: tuple[str, str], action: str | None) -> None:
@@ -203,6 +268,9 @@ def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
         for attempt in _acp_forwarding_attempts.get(key, ()):
             attempt.superseded = True
         _acp_deferred_resolutions.pop(key, None)
+        _acp_handoff_fallbacks.pop(key, None)
+        for failed_action in _pop_ambiguous_failures(key):
+            _record_fallback_twin(key, failed_action)
 
 
 async def forward_acp_elicitation_resolve(
@@ -212,6 +280,9 @@ async def forward_acp_elicitation_resolve(
     action: Any,
     forward: Callable[[], Awaitable[AcpForwardOutcome]],
     get_relay_handle: Callable[[], Any],
+    publish_resolved: Callable[..., None] | None = None,
+    publish_ancestors: Callable[..., None] | None = None,
+    conversation_store: Any = None,
 ) -> bool:
     """Forward an ACP approval and coordinate ephemeral vs. relayed resolution."""
     key = (session_id, elicitation_id)
@@ -225,9 +296,43 @@ async def forward_acp_elicitation_resolve(
         attempts.append(attempt)
     try:
         outcome = await forward()
-    except BaseException:
+    except BaseException as exc:
+        is_ambiguous = bool(getattr(exc, "ambiguous_forward", False))
+        fallback_action: str | None = None
+        should_publish_fallback = False
         with _acp_handoff_lock:
             _remove_forwarding_attempt(key, attempt)
+            has_active_sibling = key in _acp_deferred_resolutions or any(
+                not other.superseded for other in _acp_forwarding_attempts.get(key, ())
+            )
+            if not attempt.relayed and not attempt.settled:
+                if attempt.superseded:
+                    if is_ambiguous:
+                        _record_fallback_twin(key, normalized_action)
+                elif not has_active_sibling:
+                    pending_fallback = _acp_handoff_fallbacks.pop(key, None)
+                    if pending_fallback is not None and publish_resolved is not None:
+                        should_publish_fallback = True
+                        fallback_action = pending_fallback.action
+                    elif is_ambiguous:
+                        _record_ambiguous_failure(key, normalized_action)
+                elif is_ambiguous:
+                    _record_ambiguous_failure(key, normalized_action)
+        if should_publish_fallback and publish_resolved is not None:
+            publish_resolved(session_id, elicitation_id, action=fallback_action)
+            with _acp_handoff_lock:
+                if is_ambiguous:
+                    _record_fallback_twin(key, normalized_action)
+                _clear_ambiguous_failures(key)
+                _settle_active_attempts(key)
+            if conversation_store is not None and publish_ancestors is not None:
+                with contextlib.suppress(BaseException):
+                    await _mirror_resolved_to_ancestors(
+                        session_id,
+                        [(elicitation_id, fallback_action)],
+                        publish_ancestors,
+                        conversation_store,
+                    )
         raise
 
     stream_token = _active_relay_stream_token(session_id, get_relay_handle())
@@ -235,9 +340,11 @@ async def forward_acp_elicitation_resolve(
     skip_ephemeral = False
     with _acp_handoff_lock:
         _remove_forwarding_attempt(key, attempt)
-        has_active_sibling = key in _acp_deferred_resolutions or any(
+        has_deferred_sibling = key in _acp_deferred_resolutions
+        has_inflight_sibling = any(
             not other.superseded for other in _acp_forwarding_attempts.get(key, ())
         )
+        has_active_sibling = has_deferred_sibling or has_inflight_sibling
         if attempt.relayed:
             # The live relay already delivered the sequenced resolved event while awaiting.
             skip_ephemeral = True
@@ -252,6 +359,8 @@ async def forward_acp_elicitation_resolve(
             # Drop stale same-action fallback twins from an earlier dropped relay frame
             # without erasing different-action twins that may still arrive late.
             _clear_fallback_twins(key, action=normalized_action)
+            _clear_ambiguous_failures(key)
+            _acp_handoff_fallbacks.pop(key, None)
             clear_pending = True
             skip_ephemeral = True
         elif attempt.settled and outcome in ("not_relayed", "unknown"):
@@ -260,12 +369,21 @@ async def forward_acp_elicitation_resolve(
             skip_ephemeral = True
         elif outcome == "not_relayed" and has_active_sibling:
             # A sibling resolve attempt or live deferral already owns this elicitation;
-            # skip publishing a false unsequenced fallback verdict ahead of the winner.
+            # skip publishing ahead of the winner, but retain the confirmed verdict while
+            # unconfirmed siblings remain so a failing last sibling can still publish it.
+            if (
+                has_inflight_sibling
+                and not has_deferred_sibling
+                and key not in _acp_handoff_fallbacks
+            ):
+                _acp_handoff_fallbacks[key] = _AcpPendingFallback(action=normalized_action)
             skip_ephemeral = True
         else:
             # Publish fallback now; record a twin when the runner either woke a waiter
             # without a live relay or failed ambiguously (e.g. ReadTimeout/5xx) and may
             # still relay the sequenced frame.
+            _clear_ambiguous_failures(key)
+            _acp_handoff_fallbacks.pop(key, None)
             if outcome in ("relayed", "unknown"):
                 _record_fallback_twin(key, normalized_action)
             skip_ephemeral = False
@@ -308,6 +426,8 @@ def should_suppress_relayed_acp_elicitation_resolved(
             for attempt in matching_attempts:
                 attempt.relayed = True
             _settle_active_attempts(key)
+            _acp_handoff_fallbacks.pop(key, None)
+            _clear_ambiguous_failures(key)
             if reason is None and isinstance(action, str):
                 _clear_fallback_twins(key, action=action)
             return False
@@ -316,6 +436,8 @@ def should_suppress_relayed_acp_elicitation_resolved(
         # Relayed resolution will publish and settle the current prompt; mark every
         # overlapping non-superseded in-flight attempt settled regardless of action.
         _settle_active_attempts(key)
+        _acp_handoff_fallbacks.pop(key, None)
+        _clear_ambiguous_failures(key)
         return False
 
 
@@ -353,17 +475,9 @@ async def on_relay_stream_disconnected(
         with _acp_handoff_lock:
             _record_fallback_twin((session_id, eid), action)
             _settle_active_attempts((session_id, eid))
+            _acp_handoff_fallbacks.pop((session_id, eid), None)
+            _clear_ambiguous_failures((session_id, eid))
         to_mirror.append((eid, action))
-    if conversation_store is not None and to_mirror:
-
-        async def _run_mirrors() -> None:
-            for eid, action in to_mirror:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        publish_ancestors, conversation_store, session_id, eid, action
-                    )
-
-        mirror_task = asyncio.create_task(_run_mirrors())
-        _background_mirror_tasks.add(mirror_task)
-        mirror_task.add_done_callback(_background_mirror_tasks.discard)
-        await asyncio.shield(mirror_task)
+    await _mirror_resolved_to_ancestors(
+        session_id, to_mirror, publish_ancestors, conversation_store
+    )
