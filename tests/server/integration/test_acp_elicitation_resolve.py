@@ -4047,3 +4047,195 @@ async def test_no_runner_on_wrong_replica_returns_wrong_replica(
     finally:
         pending_elicitations.resolve(session_id, eid)
         _harness_pre_resolved_elicitations.pop(eid, None)
+
+
+async def test_acp_stop_at_turn_start_emits_single_numbered_resolved_and_cancelled(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop racing turn-start elicitation emits numbered resolved(cancel), cancelled, and idle."""
+    agent = await create_test_agent(client, "test-acp-stop-turn-start-race")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = "elicit_acp_turn_start_srv_1"
+
+    class _CancelAwareElicitingScaffold(_ElicitingStubScaffold):
+        async def _handle_interrupt_event(self) -> Response:
+            for ctx in list(self._in_flight.values()):
+                for pending_id in list(ctx._pending_elicitations):
+                    ctx.set_elicitation_settle_reason(pending_id, None)
+                    ctx._complete_elicitation(pending_id, ElicitationResult(action="cancel"))
+            return await super()._handle_interrupt_event()
+
+    scaffold = _CancelAwareElicitingScaffold([eid])
+    harness_app = scaffold.build()
+    harness_app.state.conversation_id = session_id
+
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+    card_observed_by_runner = asyncio.Event()
+
+    class _TurnStartRaceProxy(_RecordingHarnessClient):
+        def __init__(self, inner: httpx.AsyncClient) -> None:
+            super().__init__(inner)
+            self._interrupt_calls = 0
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> Any:
+            outer = self
+
+            @contextlib.asynccontextmanager
+            async def _delayed_stream() -> AsyncIterator[httpx.Response]:
+                stream_started.set()
+                await release_stream.wait()
+                async with outer._inner.stream(method, url, **kwargs) as resp:
+                    yield resp
+
+            return _delayed_stream()
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            payload = kwargs.get("json")
+            if isinstance(payload, dict) and payload.get("type") == "interrupt":
+                self._interrupt_calls += 1
+                if self._interrupt_calls == 1:
+                    # Simulate Stop hitting the harness before _in_flight registration (404),
+                    # while the in-flight message POST arrives and parks the elicitation.
+                    release_stream.set()
+                    await asyncio.wait_for(card_observed_by_runner.wait(), timeout=5.0)
+                    return httpx.Response(404)
+            return await super().post(url, **kwargs)
+
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    async with _serve_asgi_loopback(harness_app) as harness_url:
+        harness_client = httpx.AsyncClient(base_url=harness_url, timeout=stream_timeout)
+        from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+        acp_spec = AgentSpec(spec_version=1, name="opted-acp", executor=ExecutorSpec(type="acp"))
+
+        async def _acp_spec_resolver(_aid: str, _sid: str | None = None) -> AgentSpec:
+            return acp_spec
+
+        proxy_harness = _TurnStartRaceProxy(harness_client)
+        runner_app = create_runner_app(
+            process_manager=cast(Any, _FakeProcessManager(cast(Any, proxy_harness))),
+            spec_resolver=_acp_spec_resolver,
+            server_client=cast(Any, NullServerClient()),
+        )
+        async with _serve_asgi_loopback(runner_app) as runner_url:
+            runner_client = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+
+            async def _fake_get_runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+                return runner_client
+
+            monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+            try:
+                init_resp = await runner_client.post(
+                    "/v1/sessions",
+                    json={
+                        "session_id": session_id,
+                        "agent_id": agent["id"],
+                        "harness_override": "acp",
+                        "_omnigent_acp_extensions": ["com.example/demo@1"],
+                    },
+                )
+                assert init_resp.status_code in (200, 201), init_resp.text
+
+                relay_handle = sessions_routes._ensure_runner_relay(
+                    session_id,
+                    "runner_test_stop_turn_start",
+                    runner_client,
+                    conv_store,
+                )
+                assert relay_handle is not None
+                await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+                live_events, sub_task, subscribed = _start_stream_collector(session_id)
+                await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+
+                saw_server_pending = False
+
+                async def _watch_pending_registration() -> None:
+                    nonlocal saw_server_pending
+                    await poll_until_async(
+                        lambda: (
+                            bool(runner_app.state.acp_elicitation_ledger.pending(session_id))
+                            and pending_elicitations.lookup(eid, conversation_id=session_id)
+                            is not None
+                        ),
+                        timeout_s=5.0,
+                        interval_s=0.005,
+                    )
+                    saw_server_pending = True
+                    card_observed_by_runner.set()
+
+                watcher = asyncio.create_task(_watch_pending_registration())
+                try:
+                    start_resp = await runner_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "role": "user",
+                            "model": "test-agent",
+                            "content": [{"type": "input_text", "text": "reissue"}],
+                            "harness": "acp",
+                        },
+                    )
+                    assert start_resp.status_code == 202, start_resp.text
+                    await asyncio.wait_for(stream_started.wait(), timeout=5.0)
+
+                    # Send plain Stop through the real server interrupt route.
+                    stop_resp = await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert stop_resp.status_code == 202, stop_resp.text
+                    await asyncio.wait_for(watcher, timeout=5.0)
+                finally:
+                    if not watcher.done():
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+
+                await poll_until_async(
+                    lambda: any(
+                        ev.get("type") == "session.status" and ev.get("status") == "idle"
+                        for ev in live_events
+                    ),
+                    timeout_s=5.0,
+                    interval_s=0.01,
+                )
+
+                resolved = [
+                    ev
+                    for ev in live_events
+                    if ev.get("type") == "response.elicitation_resolved"
+                    and ev.get("elicitation_id") == eid
+                ]
+                cancelled = [ev for ev in live_events if ev.get("type") == "response.cancelled"]
+                assert len(resolved) == 1, f"Expected 1 resolved event, got {live_events}"
+                assert isinstance(resolved[0].get("sequence_number"), int)
+                assert resolved[0].get("action") == "cancel"
+                assert resolved[0].get("reason") is None
+                assert len(cancelled) == 1, f"Expected 1 response.cancelled, got {live_events}"
+                assert isinstance(cancelled[0].get("sequence_number"), int)
+                assert resolved[0]["sequence_number"] < cancelled[0]["sequence_number"]
+                assert saw_server_pending, "Card never reached server pending_elicitations index"
+                assert pending_elicitations.snapshot_for(session_id) == []
+
+                snap = await client.get(f"/v1/sessions/{session_id}")
+                assert snap.status_code == 200
+                assert snap.json()["pending_elicitations"] == []
+            finally:
+                if relay_handle is not None and not relay_handle.task.done():
+                    relay_handle.task.cancel()
+                    await asyncio.gather(relay_handle.task, return_exceptions=True)
+                if sub_task is not None and not sub_task.done():
+                    sub_task.cancel()
+                    await asyncio.gather(sub_task, return_exceptions=True)
+                release_stream.set()
+                for ctx in list(scaffold._in_flight.values()):
+                    ctx.cancelled.set()
+                    ctx._cancel_pending()
+                await runner_client.aclose()
+                await harness_client.aclose()

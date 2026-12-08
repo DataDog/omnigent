@@ -1778,3 +1778,164 @@ async def test_max_wait_expiry_blocked_on_write_lock_cancelled_on_close(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await turn_task
         await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_elicitation_create_after_ctx_cancelled_replies_cancel_no_card() -> None:
+    """An elicitation/create arriving after ctx.cancelled.set() replies cancel without a card."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    cancelled = asyncio.Event()
+    cancelled.set()
+    ctx = TurnContext("resp_cancelled", queue, cancelled, session_id="conv_cancelled")
+    handler_calls: list[str] = []
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._active_turn_ctx = turn_ctx
+
+        def _callback_context(self) -> TurnContext | None:
+            return self._active_turn_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            handler_calls.append(eid)
+            assert self._active_turn_ctx is not None
+            return await self._active_turn_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    port = _FakePort(handler=adapter._stable_form_elicitation_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    await bridge.handle(_make_create(1201))
+    assert handler_calls == []
+    assert not bridge.pending
+    assert queue.empty()
+    assert port.sent == [{"jsonrpc": "2.0", "id": 1201, "result": {"action": "cancel"}}]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_adapter_cancels_elicitation_arriving_during_interrupt() -> None:
+    """Late elicitation/create + peer $/cancel_request during interrupt_session replies cancel."""
+    from fastapi import Response
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.runtime.harnesses import _acp_elicitation_scaffold as _elicit_scaffold
+
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_late_create", queue, asyncio.Event(), session_id="conv_late_create")
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._in_flight: dict[str, TurnContext] = {turn_ctx.response_id: turn_ctx}
+            self._active_turn_ctx: TurnContext | None = turn_ctx
+            self._lock = asyncio.Lock()
+            self._session_key = "stub"
+            self._executor: Any = None
+
+        def _callback_context(self) -> TurnContext | None:
+            return self._active_turn_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            assert self._active_turn_ctx is not None
+            return await self._active_turn_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    port = _FakePort(handler=adapter._stable_form_elicitation_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    class _ExecutorStub:
+        def __init__(self) -> None:
+            self._agent_request_router = AgentRequestRouter(
+                relay=None,  # type: ignore[arg-type]
+                elicitation_bridge=bridge,
+            )
+
+        async def interrupt_session(self, session_key: str) -> bool:
+            del session_key
+            # The ACP elicitation bridge is fenced before interrupt_session awaits
+            # without mutating ctx.cancelled early, so a late elicitation/create
+            # followed by peer $/cancel_request never opens a card or emits withdrawn.
+            assert not ctx.cancelled.is_set()
+            await bridge.handle(_make_create(1202))
+            await bridge.handle(
+                {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 1202}}
+            )
+            return True
+
+    adapter._executor = _ExecutorStub()
+
+    async def _base_interrupt() -> Response:
+        return Response(status_code=204)
+
+    resp = await _elicit_scaffold.interrupt_adapter_session(adapter, _base_interrupt)
+    assert resp.status_code == 204
+    assert ctx.cancelled.is_set()
+    assert adapter._active_turn_ctx is None
+    assert not bridge.pending
+    assert queue.empty()
+    assert port.sent == [{"jsonrpc": "2.0", "id": 1202, "result": {"action": "cancel"}}]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_adapter_finally_sweep_settles_preexisting_elicitation_as_cancel() -> None:
+    """Defense-in-depth finally sweep settles any still-pending elicitation as cancel."""
+    from fastapi import Response
+
+    from omnigent.inner.acp_extension_relay import AgentRequestRouter
+    from omnigent.runtime.harnesses import _acp_elicitation_scaffold as _elicit_scaffold
+
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_preexisting", queue, asyncio.Event(), session_id="conv_preexisting")
+
+    class _AdapterStub:
+        def __init__(self, turn_ctx: TurnContext) -> None:
+            self._in_flight: dict[str, TurnContext] = {turn_ctx.response_id: turn_ctx}
+            self._active_turn_ctx: TurnContext | None = turn_ctx
+            self._lock = asyncio.Lock()
+            self._session_key = "stub"
+            self._executor: Any = None
+
+        def _callback_context(self) -> TurnContext | None:
+            return self._active_turn_ctx
+
+        async def _stable_form_elicitation_handler(
+            self, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            assert self._active_turn_ctx is not None
+            return await self._active_turn_ctx.elicit(eid, params)
+
+    adapter = _AdapterStub(ctx)
+    port = _FakePort(handler=adapter._stable_form_elicitation_handler)
+    bridge = AcpElicitationBridge(port, meta_namespaces=(_NS,), hold_absolute=True)
+
+    await bridge.handle(_make_create(1203))
+    req_ev = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(req_ev, ElicitationRequestEvent)
+
+    class _ExecutorStub:
+        def __init__(self) -> None:
+            self._agent_request_router = AgentRequestRouter(
+                relay=None,  # type: ignore[arg-type]
+                elicitation_bridge=bridge,
+            )
+
+        async def interrupt_session(self, session_key: str) -> bool:
+            del session_key
+            return True
+
+    adapter._executor = _ExecutorStub()
+
+    async def _base_interrupt() -> Response:
+        return Response(status_code=204)
+
+    resp = await _elicit_scaffold.interrupt_adapter_session(adapter, _base_interrupt)
+    assert resp.status_code == 204
+    assert not bridge.pending
+    resolved_ev = await asyncio.wait_for(queue.get(), timeout=5)
+    assert isinstance(resolved_ev, ElicitationResolvedEvent)
+    assert resolved_ev.action == "cancel"
+    assert resolved_ev.reason is None
+    assert port.sent == [{"jsonrpc": "2.0", "id": 1203, "result": {"action": "cancel"}}]

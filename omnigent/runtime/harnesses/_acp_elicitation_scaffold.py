@@ -128,19 +128,38 @@ async def interrupt_adapter_session(
     base_interrupt: Callable[[], Awaitable[Response]],
 ) -> Response:
     """Snapshot admitted turns, interrupt executor first, then cancel only admitted turns."""
-    if not adapter._in_flight or adapter._executor is None:
+    executor = adapter._executor
+    if not adapter._in_flight or executor is None:
         return await base_interrupt()
     targets = tuple(adapter._in_flight.items())
     target_ctxs = {ctx for _, ctx in targets}
+    router = getattr(executor, "_agent_request_router", None)
+    bridge = None
+    if router is not None:
+        from omnigent.inner.acp_extension_relay import router_elicitation_bridge
+
+        bridge = router_elicitation_bridge(router)
+    if bridge is not None and callable(getattr(bridge, "fence_turns", None)):
+        bridge.fence_turns(target_ctxs)
     try:
-        await adapter._executor.interrupt_session(adapter._session_key)
+        await executor.interrupt_session(adapter._session_key)
     finally:
         for response_id, ctx in targets:
             if adapter._in_flight.get(response_id) is ctx:
                 ctx.cancelled.set()
-                ctx._cancel_pending()
-        if adapter._active_turn_ctx in target_ctxs:
-            async with adapter._lock:
-                if adapter._active_turn_ctx in target_ctxs:
-                    adapter._active_turn_ctx = None
+        try:
+            if router is not None:
+                from omnigent.inner.acp_extension_relay import cancel_router_elicitations
+
+                await cancel_router_elicitations(router)
+        finally:
+            if bridge is not None and callable(getattr(bridge, "unfence_turns", None)):
+                bridge.unfence_turns(target_ctxs)
+            for response_id, ctx in targets:
+                if adapter._in_flight.get(response_id) is ctx:
+                    ctx._cancel_pending()
+            if adapter._active_turn_ctx in target_ctxs:
+                async with adapter._lock:
+                    if adapter._active_turn_ctx in target_ctxs:
+                        adapter._active_turn_ctx = None
     return Response(status_code=204)
