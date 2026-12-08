@@ -68,8 +68,8 @@ async def _best_effort_send_cancel(
     req_id: str,
     reason: str,
 ) -> None:
-    """Send a bounded RequestCancelFrame without masking caller errors."""
-    with contextlib.suppress(Exception, asyncio.CancelledError):
+    """Send a bounded RequestCancelFrame without masking caller errors or cancellation."""
+    with contextlib.suppress(Exception):
         await asyncio.wait_for(
             registry.send_text(
                 session,
@@ -88,17 +88,36 @@ class _TunneledByteStream(httpx.AsyncByteStream):
         runner_id: str,
         req_id: str,
         state: RequestState,
+        *,
+        read_timeout: float | None = None,
+        request: httpx.Request | None = None,
     ) -> None:
         self._registry = registry
         self._runner_id = runner_id
         self._req_id = req_id
         self._state = state
+        self._read_timeout = read_timeout
+        self._request = request
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         state = self._state
+        timed_out = False
         try:
             while True:
-                item = await state.body_queue.get()
+                if self._read_timeout is not None:
+                    try:
+                        item = await asyncio.wait_for(
+                            state.body_queue.get(),
+                            timeout=self._read_timeout,
+                        )
+                    except TimeoutError as exc:
+                        timed_out = True
+                        raise httpx.ReadTimeout(
+                            f"timed out waiting for response body from runner {self._runner_id!r}",
+                            request=self._request,
+                        ) from exc
+                else:
+                    item = await state.body_queue.get()
                 if state.aborted_with is not None:
                     raise state.aborted_with
                 if item is None:
@@ -108,11 +127,19 @@ class _TunneledByteStream(httpx.AsyncByteStream):
                 if isinstance(item, ResponseBodyFrame):
                     yield decode_body(item.body, item.encoding)
         finally:
+            still_open = self._registry.request_is_open(state.session, self._req_id)
             self._registry.close_request(
                 self._runner_id,
                 self._req_id,
                 session=state.session,
             )
+            if timed_out and still_open:
+                await _best_effort_send_cancel(
+                    self._registry,
+                    state.session,
+                    self._req_id,
+                    "timeout",
+                )
 
     async def aclose(self) -> None:
         # Close the request from the caller side — typically called
@@ -121,17 +148,24 @@ class _TunneledByteStream(httpx.AsyncByteStream):
         # request.cancel frame so the runner aborts.
         state = self._state
         still_open = self._registry.request_is_open(state.session, self._req_id)
-        self._registry.close_request(
-            self._runner_id,
-            self._req_id,
-            session=state.session,
-        )
-        if still_open:
-            await _best_effort_send_cancel(
-                self._registry,
-                state.session,
+        try:
+            self._registry.close_request(
+                self._runner_id,
                 self._req_id,
-                "client_disconnected",
+                session=state.session,
+            )
+            if still_open:
+                await _best_effort_send_cancel(
+                    self._registry,
+                    state.session,
+                    self._req_id,
+                    "client_disconnected",
+                )
+        finally:
+            self._registry.close_request(
+                self._runner_id,
+                self._req_id,
+                session=state.session,
             )
 
 
@@ -212,7 +246,11 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             if write_timeout is not None:
                 try:
                     await asyncio.wait_for(
-                        self._registry.send_text(state.session, request_frame),
+                        self._registry.send_text(
+                            state.session,
+                            request_frame,
+                            only_if_request_open=req_id,
+                        ),
                         timeout=write_timeout,
                     )
                 except TimeoutError as exc:
@@ -221,7 +259,11 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                         request=request,
                     ) from exc
             else:
-                await self._registry.send_text(state.session, request_frame)
+                await self._registry.send_text(
+                    state.session,
+                    request_frame,
+                    only_if_request_open=req_id,
+                )
             request_sent = True
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
@@ -239,12 +281,12 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
         except BaseException as exc:
             still_open = self._registry.request_is_open(state.session, req_id)
             # Close the slot before sending cancel so late response heads are ignored
-            # and cleanup cannot leak even if sending the cancel frame stalls.
+            # and any deferred owner-loop enqueue skips sending the timed-out request.
             self._registry.close_request(self._runner_id, req_id, session=state.session)
-            if request_sent and still_open:
+            if (request_sent or state.request_enqueued) and still_open:
                 cancel_reason = (
                     "timeout"
-                    if isinstance(exc, httpx.ReadTimeout)
+                    if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout))
                     else "client_disconnected"
                     if isinstance(exc, asyncio.CancelledError)
                     else None
@@ -261,7 +303,14 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
         # Wrap the body queue as an httpx AsyncByteStream. The stream
         # owns close_request() — cleanup happens when the response
         # iterator finishes or the consumer's `async with` exits.
-        stream = _TunneledByteStream(self._registry, self._runner_id, req_id, state)
+        stream = _TunneledByteStream(
+            self._registry,
+            self._runner_id,
+            req_id,
+            state,
+            read_timeout=read_timeout,
+            request=request,
+        )
         return httpx.Response(
             status_code=head.status,
             headers=[(k, v) for k, v in head.headers],

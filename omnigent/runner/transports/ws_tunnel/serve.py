@@ -159,6 +159,9 @@ _GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S = 5.0
 _GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S = 5.0
 # Cap per-tick buffered frame draining so a burst cannot starve event-loop tasks.
 _MAX_BUFFERED_FRAME_DRAIN = 64
+# Keepalive Ping/Pong frames do not consume the non-keepalive drain budget, but
+# still have a hard per-tick cap for fairness.
+_MAX_BUFFERED_KEEPALIVE_DRAIN = 512
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
@@ -1223,12 +1226,19 @@ async def _serve_tunnel_once(
             if shutdown_event is not None and shutdown_event.is_set():
                 return
             frames: list[str | bytes] = [raw]
+            cancelled_request_ids: set[str] = set()
             # Drain already-buffered frames before spawning dispatch_via_asgi so a
             # RequestCancelFrame delivered in the same post-partition burst skips
-            # executing the timed-out request. If TCP splits the two frames across
-            # separate bursts, the later cancel still cancels the in-flight task.
+            # executing the timed-out request. Interleaved Ping/Pong keepalives do
+            # not consume the non-keepalive drain cap. If TCP splits the two frames
+            # across separate bursts, the later cancel still cancels the task.
             if isinstance(_try_decode_frame(raw), RequestFrame):
-                for _ in range(_MAX_BUFFERED_FRAME_DRAIN):
+                non_keepalive_drained = 0
+                keepalive_drained = 0
+                while (
+                    non_keepalive_drained < _MAX_BUFFERED_FRAME_DRAIN
+                    and keepalive_drained < _MAX_BUFFERED_KEEPALIVE_DRAIN
+                ):
                     probe = asyncio.create_task(ws.recv())
                     try:
                         await asyncio.sleep(0)
@@ -1239,14 +1249,15 @@ async def _serve_tunnel_once(
                     if not probe.done() or probe.cancelled() or probe.exception() is not None:
                         pending_recv = probe
                         break
-                    frames.append(probe.result())
-
-            cancelled_request_ids: set[str] = set()
-            if len(frames) > 1:
-                for buffered in frames[1:]:
+                    buffered = probe.result()
+                    frames.append(buffered)
                     decoded = _try_decode_frame(buffered)
-                    if isinstance(decoded, RequestCancelFrame):
-                        cancelled_request_ids.add(decoded.id)
+                    if isinstance(decoded, (PingFrame, PongFrame)):
+                        keepalive_drained += 1
+                    else:
+                        non_keepalive_drained += 1
+                        if isinstance(decoded, RequestCancelFrame):
+                            cancelled_request_ids.add(decoded.id)
 
             for item in frames:
                 if shutdown_event is not None and shutdown_event.is_set():

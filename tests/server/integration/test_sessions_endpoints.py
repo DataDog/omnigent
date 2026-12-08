@@ -12528,6 +12528,108 @@ async def test_interrupt_hung_ws_tunnel_times_out_returns_503_and_skips_interrup
         await runner_client.aclose()
 
 
+async def test_interrupt_ws_tunnel_post_head_body_timeout_returns_503(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 202 ResponseHeadFrame with a withheld ResponseEndFrame times out and returns 503."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        RequestCancelFrame,
+        RequestFrame,
+        ResponseHeadFrame,
+        decode_frame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+    from omnigent.server.routes.sessions import routes_events as routes_events_module
+
+    class _HungWS:
+        async def send_text(self, data: str) -> None:
+            del data
+
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
+    reg = TunnelRegistry()
+    tunnel_session = reg.register(
+        "r-stalled-body",
+        _HungWS(),
+        HelloFrame(runner_version="0.1.0", frame_protocol_version=1, harnesses=[], envs=[]),
+    )
+    real_send_text = reg.send_text
+
+    async def _ack_head_only(*args: object, **kwargs: object) -> None:
+        await real_send_text(*args, **kwargs)  # type: ignore[arg-type]
+        data = args[1]
+        assert isinstance(data, str)
+        frame = decode_frame(data)
+        if isinstance(frame, RequestFrame):
+            reg.route_response_frame(
+                "r-stalled-body",
+                ResponseHeadFrame(
+                    id=frame.id,
+                    status=202,
+                    headers=[["content-type", "application/json"]],
+                ),
+            )
+
+    reg.send_text = _ack_head_only  # type: ignore[method-assign]
+    runner_client = httpx.AsyncClient(
+        transport=WSTunnelTransport(reg, "r-stalled-body"),
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    )
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    monkeypatch.setattr(routes_events_module, "_INTERRUPT_FORWARD_TIMEOUT_S", 0.05, raising=False)
+    pending_inputs.reset_for_tests()
+    session_id: str | None = None
+    try:
+        agent = await create_test_agent(client)
+        session = await _create_session(client, agent["id"])
+        session_id = session["id"]
+        _route_to_runner(monkeypatch, runner_client)
+        queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "still live"}])
+
+        with caplog.at_level(logging.WARNING):
+            resp = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "interrupt", "data": {}},
+                ),
+                timeout=0.5,
+            )
+
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+        assert any("Interrupt forward failed" in record.getMessage() for record in caplog.records)
+        assert [e for _sid, e in published if e.get("type") == "session.interrupted"] == []
+        assert session_id not in _interrupt_fenced_sessions
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
+        assert tunnel_session.in_flight == {}
+
+        sent_frames = []
+        while not tunnel_session.outbound_queue.empty():
+            item = tunnel_session.outbound_queue.get_nowait()
+            assert item is not None
+            sent_frames.append(decode_frame(item.data))
+        assert len(sent_frames) == 2
+        assert isinstance(sent_frames[0], RequestFrame)
+        assert isinstance(sent_frames[1], RequestCancelFrame)
+        assert sent_frames[1].id == sent_frames[0].id
+        assert sent_frames[1].reason == "timeout"
+    finally:
+        reg.deregister("r-stalled-body")
+        pending_inputs.reset_for_tests()
+        if session_id is not None:
+            _interrupt_fenced_sessions.discard(session_id)
+        await runner_client.aclose()
+
+
 @pytest.mark.parametrize("outage_mode", ["no_runner_client", "bare_connection_error"])
 async def test_interrupt_after_runner_reconnect_cancels_normally_without_queuing(
     client: httpx.AsyncClient,
