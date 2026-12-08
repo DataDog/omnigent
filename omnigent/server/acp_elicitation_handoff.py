@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -71,6 +72,9 @@ _acp_fallback_twins: WorkspaceScopedCache[int, LRUCache[tuple[str, str], deque[s
 _acp_ambiguous_failures: WorkspaceScopedCache[
     int, LRUCache[tuple[str, str], deque[str | None]]
 ] = WorkspaceScopedCache()
+_acp_active_request_signatures: WorkspaceScopedCache[int, LRUCache[tuple[str, str], str]] = (
+    WorkspaceScopedCache()
+)
 
 
 def _get_ws_fallback_twins_lru() -> LRUCache[tuple[str, str], deque[str | None]]:
@@ -110,6 +114,24 @@ def _clear_ambiguous_failures(key: tuple[str, str]) -> None:
     lru = _acp_ambiguous_failures.get(_WS_LRU_SLOT)
     if lru is not None:
         lru.pop(key, None)
+
+
+def _get_ws_request_signatures_lru() -> LRUCache[tuple[str, str], str]:
+    lru = _acp_active_request_signatures.get(_WS_LRU_SLOT)
+    if lru is None:
+        lru = LRUCache(maxsize=_FALLBACK_TWINS_LRU_MAXSIZE)
+        _acp_active_request_signatures[_WS_LRU_SLOT] = lru
+    return lru
+
+
+def _clear_active_request_signature(key: tuple[str, str]) -> None:
+    lru = _acp_active_request_signatures.get(_WS_LRU_SLOT)
+    if lru is not None:
+        lru.pop(key, None)
+
+
+def _elicitation_request_fingerprint(event: Mapping[str, Any]) -> str:
+    return json.dumps(event, sort_keys=True, separators=(",", ":"), default=str)
 
 
 async def _mirror_resolved_to_ancestors(
@@ -259,12 +281,29 @@ def classify_acp_approval_forward_response(resp: Any) -> AcpForwardOutcome:
     return "not_relayed"
 
 
-def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
-    """Mark active in-flight resolves superseded and clear stale deferrals on re-park."""
+def on_acp_elicitation_request(
+    session_id: str,
+    elicitation_id: str,
+    event: Mapping[str, Any] | None = None,
+) -> None:
+    """Mark active in-flight resolves superseded and clear stale deferrals on re-park.
+
+    A verbatim reconnect replay of the already-open request (identical event payload
+    and sequence number) keeps existing handoff state intact so an authoritative late
+    resolution for that prompt is not falsely suppressed.
+    """
     if not elicitation_id.startswith("elicit_acp_"):
         return
     key = (session_id, elicitation_id)
+    fingerprint = _elicitation_request_fingerprint(event) if event is not None else None
     with _acp_handoff_lock:
+        if fingerprint is not None:
+            sig_lru = _get_ws_request_signatures_lru()
+            if sig_lru.get(key) == fingerprint:
+                return
+            sig_lru[key] = fingerprint
+        else:
+            _clear_active_request_signature(key)
         for attempt in _acp_forwarding_attempts.get(key, ()):
             attempt.superseded = True
         _acp_deferred_resolutions.pop(key, None)
@@ -321,9 +360,16 @@ async def forward_acp_elicitation_resolve(
         if should_publish_fallback and publish_resolved is not None:
             publish_resolved(session_id, elicitation_id, action=fallback_action)
             with _acp_handoff_lock:
-                if is_ambiguous:
+                recorded_twins: set[str | None] = {fallback_action}
+                _record_fallback_twin(key, fallback_action)
+                if is_ambiguous and normalized_action not in recorded_twins:
                     _record_fallback_twin(key, normalized_action)
-                _clear_ambiguous_failures(key)
+                    recorded_twins.add(normalized_action)
+                for failed_action in _pop_ambiguous_failures(key):
+                    if failed_action not in recorded_twins:
+                        _record_fallback_twin(key, failed_action)
+                        recorded_twins.add(failed_action)
+                _clear_active_request_signature(key)
                 _settle_active_attempts(key)
             if conversation_store is not None and publish_ancestors is not None:
                 with contextlib.suppress(BaseException):
@@ -383,6 +429,7 @@ async def forward_acp_elicitation_resolve(
             # without a live relay or failed ambiguously (e.g. ReadTimeout/5xx) and may
             # still relay the sequenced frame.
             _clear_ambiguous_failures(key)
+            _clear_active_request_signature(key)
             _acp_handoff_fallbacks.pop(key, None)
             if outcome in ("relayed", "unknown"):
                 _record_fallback_twin(key, normalized_action)
@@ -428,6 +475,7 @@ def should_suppress_relayed_acp_elicitation_resolved(
             _settle_active_attempts(key)
             _acp_handoff_fallbacks.pop(key, None)
             _clear_ambiguous_failures(key)
+            _clear_active_request_signature(key)
             if reason is None and isinstance(action, str):
                 _clear_fallback_twins(key, action=action)
             return False
@@ -438,6 +486,7 @@ def should_suppress_relayed_acp_elicitation_resolved(
         _settle_active_attempts(key)
         _acp_handoff_fallbacks.pop(key, None)
         _clear_ambiguous_failures(key)
+        _clear_active_request_signature(key)
         return False
 
 
@@ -477,6 +526,7 @@ async def on_relay_stream_disconnected(
             _settle_active_attempts((session_id, eid))
             _acp_handoff_fallbacks.pop((session_id, eid), None)
             _clear_ambiguous_failures((session_id, eid))
+            _clear_active_request_signature((session_id, eid))
         to_mirror.append((eid, action))
     await _mirror_resolved_to_ancestors(
         session_id, to_mirror, publish_ancestors, conversation_store

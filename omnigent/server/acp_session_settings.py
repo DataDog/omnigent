@@ -839,11 +839,15 @@ def classify_acp_approval_forward_response(resp: Any) -> AcpForwardOutcome:
     return _handoff.classify_acp_approval_forward_response(resp)
 
 
-def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
+def on_acp_elicitation_request(
+    session_id: str,
+    elicitation_id: str,
+    event: Mapping[str, Any] | None = None,
+) -> None:
     """Mark active in-flight resolves superseded and clear stale deferrals on re-park."""
     from omnigent.server import acp_elicitation_handoff as _handoff
 
-    _handoff.on_acp_elicitation_request(session_id, elicitation_id)
+    _handoff.on_acp_elicitation_request(session_id, elicitation_id, event)
 
 
 async def forward_acp_elicitation_resolve(
