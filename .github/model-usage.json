@@ -95,6 +95,7 @@
     "needs-info-expiry.yml",
     "nightly-failure-monitor.yml",
     "nightly-release.yml",
+    "omni-wheel-smoke.yml",
     "oss-publish-images.yml",
     "oss-regen-on-comment.yml",
     "oss-regenerate-and-smoke.yml",
