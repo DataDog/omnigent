@@ -6251,8 +6251,7 @@ def create_runner_app(
             )
             status_code = getattr(resp, "status_code", 204)
             return isinstance(status_code, int) and (
-                status_code < 400
-                or (status_code == 404 and (had_live_response or conv_id in _live_response_id))
+                status_code < 400 or (status_code == 404 and had_live_response)
             )
         except NoLiveHarnessError:
             _logger.debug(
@@ -6298,13 +6297,16 @@ def create_runner_app(
         if teardown is not None and not teardown.done():
             await asyncio.shield(teardown)
             return
-        if not drain or not _acp_elicit.pending(conv_id):
+        opted_acp_drain = _acp_r.needs_cancel_drain(  # acp-ext: session-settings
+            conv_id, _session_harness_name
+        )
+        if not drain or (not _acp_elicit.pending(conv_id) and not opted_acp_drain):
             await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
-            await _acp_r.grace(target, conv_id, _session_harness_name)  # acp-ext: session-settings
             await _cancel_active_turn(conv_id, expected_task=target)
             return
 
         had_live_response = conv_id in _live_response_id
+        had_pending_elicit = bool(_acp_elicit.pending(conv_id))
 
         async def _run_teardown() -> None:
             loop = asyncio.get_running_loop()
@@ -6344,6 +6346,25 @@ def create_runner_app(
                             extra={"session_id": conv_id},
                         )
                     forwarded = False
+                forwarded = await _acp_r.resolve_turn_start_404(
+                    forwarded=forwarded,
+                    had_live=had_live_response or had_pending_elicit,
+                    target=target,
+                    turn_active=lambda: (
+                        not target.done()
+                        and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
+                        and _active_turns.get(conv_id) is target
+                    ),
+                    became_live=lambda: (
+                        conv_id in _live_response_id or bool(_acp_elicit.pending(conv_id))
+                    ),
+                    retry_forward=lambda: _forward_harness_interrupt(
+                        conv_id, turn_epoch=turn_epoch, had_live_response=True
+                    ),
+                    deadline=deadline,
+                    background_tasks=_background_tasks,
+                    conv_id=conv_id,
+                )
                 drain_timeout = min(_INTERRUPT_DRAIN_TIMEOUT_S, max(0.0, deadline - loop.time()))
                 if (
                     forwarded
@@ -8564,10 +8585,14 @@ def create_runner_app(
 
             if _action_generation is not None and _action_origin_token is not None:
                 try:
-                    _bind_resp = await server_client.post(
-                        f"/v1/sessions/{conv_id}/action-origins/{_action_origin_token}/bind",
-                        json={"generation": _action_generation},
-                        timeout=10.0,
+                    _bind_resp = await _acp_r.shield_bind(
+                        server_client,
+                        conv_id,
+                        _action_origin_token,
+                        _action_generation,
+                        _acp_action_origin_generations,
+                        _settle_acp_action_origin,
+                        _background_tasks,
                     )
                     _bind_resp.raise_for_status()
                     _bind_result = _bind_resp.json()
@@ -9194,6 +9219,12 @@ def create_runner_app(
                 )
                 await _settle_finished_action_origins(conv_id)
                 return lifecycle_event
+
+            if conv_id in _interrupted_sessions and _acp_r.needs_cancel_drain(
+                conv_id, _session_harness_name
+            ):
+                await _finish_harness_stream()
+                return
 
             try:
                 async with stream_client.stream(

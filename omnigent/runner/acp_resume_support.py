@@ -8,6 +8,7 @@ projection outside ``omnigent/runner/app.py`` so fork hook diffs stay minimal.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, cast
@@ -362,6 +363,225 @@ class RunnerAcpReportSupport:
         if settle is not None and live_switch is not None:
             target_model, turn_client = live_switch
             settle(conv_id, succeeded=succeeded, target_model=target_model, client=turn_client)
+
+    def needs_cancel_drain(
+        self,
+        conv_id: str,
+        session_harness_name: Callable[[str], str | None],
+    ) -> bool:
+        """Return True when an opted, non-desynced ACP session should drain on cancel."""
+        is_opted = bool((self._acp_cfg.get(conv_id) or {}).get("_omnigent_acp_extensions"))
+        if not is_opted or conv_id in self._desynced_sessions:
+            return False
+        harness = session_harness_name(conv_id)
+        return isinstance(harness, str) and (harness == "acp" or harness.startswith("acp:"))
+
+    async def bounded_forward(
+        self,
+        coro: Coroutine[Any, Any, bool],
+        *,
+        deadline: float,
+        background_tasks: set[asyncio.Task[Any]],
+        conv_id: str,
+    ) -> bool:
+        """Run a single bounded interrupt-forward coroutine within *deadline*."""
+        loop = asyncio.get_running_loop()
+
+        def _finish(task: asyncio.Task[bool]) -> None:
+            background_tasks.discard(task)
+            if not task.cancelled():
+                with contextlib.suppress(Exception):
+                    task.exception()
+
+        forward_task = asyncio.create_task(coro)
+        forward_task.add_done_callback(_finish)
+        background_tasks.add(forward_task)
+        done, _ = await asyncio.wait({forward_task}, timeout=max(0.0, deadline - loop.time()))
+        if (
+            forward_task in done
+            and not forward_task.cancelled()
+            and forward_task.exception() is None
+        ):
+            return forward_task.result()
+        if forward_task not in done:
+            forward_task.cancel()
+            _logger.warning(
+                "Timed out forwarding interrupt to harness for %s",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+        return False
+
+    async def resolve_turn_start_404(
+        self,
+        *,
+        forwarded: bool,
+        had_live: bool,
+        target: asyncio.Task[Any],
+        turn_active: Callable[[], bool],
+        became_live: Callable[[], bool],
+        retry_forward: Callable[[], Coroutine[Any, Any, bool]],
+        deadline: float,
+        background_tasks: set[asyncio.Task[Any]],
+        conv_id: str,
+    ) -> bool:
+        """Re-forward once if a turn-start 404 raced with startup; else cancel synchronously."""
+        if forwarded or had_live or not turn_active():
+            return forwarded
+        if became_live():
+            forwarded = await self.bounded_forward(
+                retry_forward(),
+                deadline=deadline,
+                background_tasks=background_tasks,
+                conv_id=conv_id,
+            )
+            if forwarded:
+                return True
+        if turn_active():
+            target.cancel()
+        return False
+
+    async def shield_bind(
+        self,
+        server_client: Any,
+        conv_id: str,
+        token: str,
+        generation: str,
+        origin_generations: dict[str, dict[str, tuple[str, bool]]],
+        settle_origin: Callable[..., Coroutine[Any, Any, bool]],
+        background_tasks: set[asyncio.Task[Any]],
+    ) -> Any:
+        """POST /action-origins/{token}/bind without leaking a committed bind on cancel."""
+        bind_task = asyncio.create_task(
+            server_client.post(
+                f"/v1/sessions/{conv_id}/action-origins/{token}/bind",
+                json={"generation": generation},
+                timeout=10.0,
+            ),
+            name=f"acp-action-origin-bind:{conv_id}:{token[:8]}",
+        )
+        background_tasks.add(bind_task)
+
+        def _forget_bind(task: asyncio.Task[Any]) -> None:
+            background_tasks.discard(task)
+            if not task.cancelled():
+                with contextlib.suppress(Exception):
+                    task.exception()
+
+        bind_task.add_done_callback(_forget_bind)
+        try:
+            return await asyncio.shield(bind_task)
+        except asyncio.CancelledError:
+            cleanup = asyncio.create_task(
+                self._cleanup_cancelled_bind(
+                    bind_task,
+                    server_client=server_client,
+                    conv_id=conv_id,
+                    token=token,
+                    generation=generation,
+                    origin_generations=origin_generations,
+                    settle_origin=settle_origin,
+                ),
+                name=f"acp-action-origin-bind-cleanup:{conv_id}:{token[:8]}",
+            )
+            background_tasks.add(cleanup)
+            cleanup.add_done_callback(background_tasks.discard)
+            raise
+
+    async def _cleanup_cancelled_bind(
+        self,
+        bind_task: asyncio.Task[Any],
+        *,
+        server_client: Any,
+        conv_id: str,
+        token: str,
+        generation: str,
+        origin_generations: dict[str, dict[str, tuple[str, bool]]],
+        settle_origin: Callable[..., Coroutine[Any, Any, bool]],
+    ) -> None:
+        """Settle or discard an in-flight /bind whose owning turn was cancelled."""
+        bound = False
+        bind_failed = False
+        try:
+            resp = await bind_task
+            resp.raise_for_status()
+            payload = resp.json()
+            bound = isinstance(payload, dict) and payload.get("bound") is True
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            bind_failed = True
+            _logger.warning(
+                "Cancelled ACP action-origin bind did not return a confirmed response",
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+        # Retain the origin as finished until /settle or /discard confirms cleanup
+        # so transient server errors (e.g. 503) cannot strand a committed bind.
+        origin_generations.setdefault(conv_id, {})[token] = (generation, True)
+
+        def _forget_local_origin() -> None:
+            states = origin_generations.get(conv_id)
+            if states is not None and states.get(token, (None, False))[0] == generation:
+                states.pop(token, None)
+                if not states:
+                    origin_generations.pop(conv_id, None)
+
+        delay = 0.0
+        known_bound = bound
+        while True:
+            states = origin_generations.get(conv_id)
+            if states is None or states.get(token, (None, False))[0] != generation:
+                return
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+                states = origin_generations.get(conv_id)
+                if states is None or states.get(token, (None, False))[0] != generation:
+                    return
+            delay = 0.2 if delay == 0.0 else min(delay * 2.0, 30.0)
+            if known_bound:
+                if await settle_origin(conv_id, token, generation, handlers_drained=True):
+                    return
+                continue
+            try:
+                discard_resp = await server_client.post(
+                    f"/v1/sessions/{conv_id}/action-origins/{token}/discard",
+                    json={},
+                    timeout=10.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.warning(
+                    "ACP action-origin discard after cancelled bind failed; retrying",
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+                continue
+            status_code = getattr(discard_resp, "status_code", 200)
+            if status_code == 403 and bind_failed:
+                # Server committed /bind before transport dropped; switch to /settle.
+                known_bound = True
+                if await settle_origin(conv_id, token, generation, handlers_drained=True):
+                    return
+                continue
+            if 200 <= status_code < 300 or status_code == 404:
+                _forget_local_origin()
+                return
+            if status_code >= 500 or status_code in (409, 429):
+                _logger.warning(
+                    "Retryable HTTP %s discarding cancelled ACP action-origin bind; retrying",
+                    status_code,
+                    extra={"session_id": conv_id},
+                )
+                continue
+            _logger.warning(
+                "Non-retryable HTTP %s discarding cancelled ACP action-origin bind",
+                status_code,
+                extra={"session_id": conv_id},
+            )
+            _forget_local_origin()
+            return
 
     async def grace(
         self,

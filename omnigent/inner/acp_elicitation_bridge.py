@@ -177,6 +177,10 @@ class AcpElicitationBridge:
         self._expire_tasks: dict[asyncio.Task[None], tuple[Any, object]] = {}
         self._settle_epoch: int = 0
         self._seen_tool_calls: set[str] = set()
+        # Ref-counted ids of TurnContexts currently being interrupted; rejects
+        # late elicitation/create requests without mutating TurnContext.cancelled
+        # before interrupt_session() completes.
+        self._fenced_ctx_ids: dict[int, int] = {}
 
     @property
     def pending(self) -> bool:
@@ -191,6 +195,22 @@ class AcpElicitationBridge:
     def reset_epoch(self) -> None:
         """Clear per-epoch observed root tool call ids."""
         self._seen_tool_calls.clear()
+
+    def fence_turns(self, ctxs: Iterable[Any]) -> None:
+        """Reject new elicitation/create requests for turns currently being interrupted."""
+        for ctx in ctxs:
+            ctx_id = id(ctx)
+            self._fenced_ctx_ids[ctx_id] = self._fenced_ctx_ids.get(ctx_id, 0) + 1
+
+    def unfence_turns(self, ctxs: Iterable[Any]) -> None:
+        """Release the interrupt fence once turn cancellation has finalized."""
+        for ctx in ctxs:
+            ctx_id = id(ctx)
+            count = self._fenced_ctx_ids.get(ctx_id, 0)
+            if count <= 1:
+                self._fenced_ctx_ids.pop(ctx_id, None)
+            else:
+                self._fenced_ctx_ids[ctx_id] = count - 1
 
     def observe_notification(self, msg: Mapping[str, Any]) -> None:
         """Track root ``tool_call`` ids announced via ``session/update`` before queue drain."""
@@ -386,15 +406,22 @@ class AcpElicitationBridge:
             entry.timer.cancel()
             entry.timer = None
 
-    @staticmethod
-    def _is_out_of_turn_handler(handler: FormElicitationHandler | None) -> bool:
+    def _is_out_of_turn_handler(self, handler: FormElicitationHandler | None) -> bool:
         if handler is None:
             return True
         owner = getattr(handler, "__self__", None)
         if owner is None:
             return False
         get_ctx = getattr(owner, "_callback_context", None)
-        return callable(get_ctx) and get_ctx() is None
+        if not callable(get_ctx):
+            return False
+        ctx = get_ctx()
+        if ctx is None:
+            return True
+        if id(ctx) in self._fenced_ctx_ids:
+            return True
+        cancelled = getattr(ctx, "cancelled", None)
+        return bool(cancelled is not None and cancelled.is_set())
 
     def _on_max_wait_expired(self, req_id: Any, wire_token: object) -> None:
         existing = self._pending.get(req_id)
