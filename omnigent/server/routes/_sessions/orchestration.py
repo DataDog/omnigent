@@ -2943,7 +2943,6 @@ async def _resolve_elicitation(
         ):
             _parked.resolved_elsewhere.set()
 
-
     # Fan-out for every other subscribed client (other tabs, REPL
     # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
     # finally / harness hook finally — those also publish for the id.

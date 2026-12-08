@@ -2311,12 +2311,12 @@ async def test_acp_disconnect_flush_claims_one_by_one_without_clobbering_replace
         await asyncio.gather(relay_task, return_exceptions=True)
 
 
-async def test_acp_resolve_read_timeout_publishes_fallback_and_dedupes_late_relay_frame(
+async def test_acp_resolve_read_timeout_fails_503_and_delivers_late_relay_frame(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ReadTimeout on runner approval forward publishes fallback and dedupes late relay frame."""
+    """ReadTimeout returns 503 without premature resolve, then delivers a late relay frame once."""
     agent = await create_test_agent(client, "test-acp-read-timeout")
     session_id = await _create_session(client, agent["id"])
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -2395,21 +2395,25 @@ async def test_acp_resolve_read_timeout_publishes_fallback_and_dedupes_late_rela
                 interval_s=0.005,
             )
 
-            # POST /resolve hits ReadTimeout -> fallback ephemeral event publishes immediately.
+            # POST /resolve hits ReadTimeout -> returns 503 and emits no premature resolved event.
             resp = await client.post(
                 f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
                 json={"action": "accept"},
             )
-            assert resp.status_code == 202
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "runner_unavailable"
+            session_stream.publish(session_id, {"type": "test.after_read_timeout_flush"})
             await poll_until_async(
-                lambda: any(
-                    ev.get("type") == "response.elicitation_resolved"
-                    and ev.get("elicitation_id") == eid
-                    for ev in events
-                ),
+                lambda: any(ev.get("type") == "test.after_read_timeout_flush" for ev in events),
                 timeout_s=5.0,
                 interval_s=0.005,
             )
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+                for ev in events
+            )
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
 
             # Runner actually accepted it and later relays the sequenced resolved frame.
             await stream_queue.put(
@@ -2642,12 +2646,12 @@ async def test_acp_bare_204_loser_skips_fallback_when_sibling_active() -> None:
         await asyncio.gather(relay_task, return_exceptions=True)
 
 
-async def test_acp_resolve_502_publishes_fallback_and_dedupes_late_relay_frame(
+async def test_acp_resolve_502_fails_503_and_delivers_late_relay_frame(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Runner 502 (harness_forward_failed) publishes fallback and dedupes late relay frame."""
+    """Runner 502 returns 503 without premature resolve, then delivers a late relay frame once."""
     agent = await create_test_agent(client, "test-acp-502-unknown")
     session_id = await _create_session(client, agent["id"])
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -2717,21 +2721,25 @@ async def test_acp_resolve_502_publishes_fallback_and_dedupes_late_relay_frame(
                 interval_s=0.005,
             )
 
-            # Runner returns 502 -> fallback ephemeral event publishes immediately.
+            # Runner returns 502 -> returns 503 and emits no premature resolved event.
             resp = await client.post(
                 f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
                 json={"action": "accept"},
             )
-            assert resp.status_code == 202
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "runner_unavailable"
+            session_stream.publish(session_id, {"type": "test.after_502_flush"})
             await poll_until_async(
-                lambda: any(
-                    ev.get("type") == "response.elicitation_resolved"
-                    and ev.get("elicitation_id") == eid
-                    for ev in events
-                ),
+                lambda: any(ev.get("type") == "test.after_502_flush" for ev in events),
                 timeout_s=5.0,
                 interval_s=0.005,
             )
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+                for ev in events
+            )
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
 
             # Harness actually accepted it before the 502 and later relays the sequenced frame.
             await stream_queue.put(
