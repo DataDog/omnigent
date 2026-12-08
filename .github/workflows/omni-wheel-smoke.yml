@@ -1,0 +1,169 @@
+name: Omni CLI wheel smoke test
+
+# Builds the three lockstep Python wheels (omnigent, omnigent-client,
+# omnigent-ui-sdk) with the bundled web UI and verifies `uv tool install`,
+# `omni --version`, and `omni --help` on both macOS and Linux.
+#
+# Verification only: no publish job and no secrets. See
+# docs/omni-cli-distribution.md for packaging and private-index guidance.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/omni-wheel-smoke.yml"
+      - "pyproject.toml"
+      - "setup.py"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "web/**"
+      - "scripts/build_subpackages.py"
+      - "scripts/update_versions.py"
+      - "sdks/python-client/**"
+      - "sdks/ui/**"
+      - "omnigent/version.py"
+      - "omnigent/cli.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omni-wheel-smoke-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-wheels:
+    name: Build lockstep wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: false
+
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Verify lockstep package versions
+        run: uv run --no-project --with packaging python scripts/update_versions.py check
+
+      - name: Build web UI bundle
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: |
+          rm -rf omnigent/server/static/web-ui
+          pnpm install --frozen-lockfile --filter web
+          pnpm --filter web run build
+
+      - name: Build lockstep wheels
+        run: |
+          rm -rf dist
+          uv build --wheel --out-dir dist
+          uv run --no-project --with build python scripts/build_subpackages.py \
+            --out-dir dist --wheel omnigent-client omnigent-ui-sdk
+          ls -la dist/
+
+      - name: Verify wheelhouse contents
+        run: |
+          uv run --no-project python - <<'PY'
+          import glob
+          import sys
+          import zipfile
+
+          expected_prefixes = ("omnigent-", "omnigent_client-", "omnigent_ui_sdk-")
+          whls = sorted(glob.glob("dist/*.whl"))
+          for prefix in expected_prefixes:
+              matches = [w for w in whls if w.split("/")[-1].startswith(prefix)]
+              if len(matches) != 1:
+                  sys.exit(f"expected 1 wheel matching {prefix}*, found {matches}")
+
+          core_whl = [w for w in whls if w.split("/")[-1].startswith("omnigent-")][0]
+          names = set(zipfile.ZipFile(core_whl).namelist())
+
+          has_build_info = "omnigent/_build_info.py" in names
+          has_polly = any(n.startswith("omnigent/resources/examples/polly/") for n in names)
+          has_web_ui = "omnigent/server/static/web-ui/index.html" in names
+
+          print(
+              f"{core_whl}: _build_info.py={has_build_info}, "
+              f"examples/polly={has_polly}, web-ui/index.html={has_web_ui}"
+          )
+          missing = []
+          if not has_build_info:
+              missing.append("omnigent/_build_info.py")
+          if not has_polly:
+              missing.append("omnigent/resources/examples/polly/")
+          if not has_web_ui:
+              missing.append("omnigent/server/static/web-ui/index.html")
+          if missing:
+              sys.exit(f"missing expected entries in {core_whl}: {', '.join(missing)}")
+          PY
+
+      - name: Upload wheelhouse
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omni-wheelhouse
+          path: dist/*.whl
+          retention-days: 7
+
+  smoke-test:
+    name: Smoke test (${{ matrix.os }})
+    needs: build-wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-15
+          - ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: false
+
+      - name: Download wheelhouse
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: omni-wheelhouse
+          path: dist
+
+      - name: Install omni from wheelhouse and run smoke checks
+        shell: bash
+        env:
+          UV_TOOL_DIR: ${{ runner.temp }}/omni-smoke/tools
+          UV_TOOL_BIN_DIR: ${{ runner.temp }}/omni-smoke/bin
+        run: |
+          set -euo pipefail
+          core_whl=$(ls dist/omnigent-*.whl)
+          uv tool install --python 3.12 --find-links dist --force "$core_whl"
+
+          omni_bin="$UV_TOOL_BIN_DIR/omni"
+          version_out=$("$omni_bin" --version)
+          echo "omni --version: $version_out"
+
+          expected_version=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          expected_sha=$(git rev-parse HEAD | cut -c1-8)
+          expected_prefix="omnigent ${expected_version} (${expected_sha}, built "
+
+          if [[ "$version_out" != "${expected_prefix}"* ]]; then
+            echo "::error::unexpected omni --version prefix: '$version_out' (expected prefix: '$expected_prefix')"
+            exit 1
+          fi
+
+          timestamp_suffix="${version_out#"$expected_prefix"}"
+          if [[ ! "$timestamp_suffix" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\)$ ]]; then
+            echo "::error::unexpected omni --version timestamp suffix: '$timestamp_suffix'"
+            exit 1
+          fi
+
+          "$omni_bin" --help | head -n 30
