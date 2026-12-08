@@ -516,30 +516,72 @@ class RunnerAcpReportSupport:
                 exc_info=True,
                 extra={"session_id": conv_id},
             )
-        if bound:
-            origin_generations.setdefault(conv_id, {})[token] = (generation, True)
-            await settle_origin(conv_id, token, generation, handlers_drained=True)
-            return
-        try:
-            discard_resp = await server_client.post(
-                f"/v1/sessions/{conv_id}/action-origins/{token}/discard",
-                json={},
-                timeout=10.0,
-            )
-            if getattr(discard_resp, "status_code", 200) == 403 and bind_failed:
-                # Server may have committed /bind before transport dropped; settle it.
-                origin_generations.setdefault(conv_id, {})[token] = (generation, True)
-                await settle_origin(conv_id, token, generation, handlers_drained=True)
+        # Retain the origin as finished until /settle or /discard confirms cleanup
+        # so transient server errors (e.g. 503) cannot strand a committed bind.
+        origin_generations.setdefault(conv_id, {})[token] = (generation, True)
+
+        def _forget_local_origin() -> None:
+            states = origin_generations.get(conv_id)
+            if states is not None and states.get(token, (None, False))[0] == generation:
+                states.pop(token, None)
+                if not states:
+                    origin_generations.pop(conv_id, None)
+
+        delay = 0.0
+        known_bound = bound
+        while True:
+            states = origin_generations.get(conv_id)
+            if states is None or states.get(token, (None, False))[0] != generation:
                 return
-            discard_resp.raise_for_status()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+                states = origin_generations.get(conv_id)
+                if states is None or states.get(token, (None, False))[0] != generation:
+                    return
+            delay = 0.2 if delay == 0.0 else min(delay * 2.0, 30.0)
+            if known_bound:
+                if await settle_origin(conv_id, token, generation, handlers_drained=True):
+                    return
+                continue
+            try:
+                discard_resp = await server_client.post(
+                    f"/v1/sessions/{conv_id}/action-origins/{token}/discard",
+                    json={},
+                    timeout=10.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.warning(
+                    "ACP action-origin discard after cancelled bind failed; retrying",
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+                continue
+            status_code = getattr(discard_resp, "status_code", 200)
+            if status_code == 403 and bind_failed:
+                # Server committed /bind before transport dropped; switch to /settle.
+                known_bound = True
+                if await settle_origin(conv_id, token, generation, handlers_drained=True):
+                    return
+                continue
+            if 200 <= status_code < 300 or status_code == 404:
+                _forget_local_origin()
+                return
+            if status_code >= 500 or status_code == 429:
+                _logger.warning(
+                    "Transient HTTP %s discarding cancelled ACP action-origin bind; retrying",
+                    status_code,
+                    extra={"session_id": conv_id},
+                )
+                continue
             _logger.warning(
-                "ACP action-origin cleanup after cancelled bind failed",
-                exc_info=True,
+                "Non-retryable HTTP %s discarding cancelled ACP action-origin bind",
+                status_code,
                 extra={"session_id": conv_id},
             )
+            _forget_local_origin()
+            return
 
     async def grace(
         self,

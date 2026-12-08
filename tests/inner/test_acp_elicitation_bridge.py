@@ -1855,10 +1855,10 @@ async def test_interrupt_adapter_cancels_elicitation_arriving_during_interrupt()
 
         async def interrupt_session(self, session_key: str) -> bool:
             del session_key
-            # ctx.cancelled is already fenced before interrupt_session awaits, so a
-            # late elicitation/create followed by peer $/cancel_request never opens
-            # a card or emits a withdrawn resolution.
-            assert ctx.cancelled.is_set()
+            # The ACP elicitation bridge is fenced before interrupt_session awaits
+            # without mutating ctx.cancelled early, so a late elicitation/create
+            # followed by peer $/cancel_request never opens a card or emits withdrawn.
+            assert not ctx.cancelled.is_set()
             await bridge.handle(_make_create(1202))
             await bridge.handle(
                 {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 1202}}

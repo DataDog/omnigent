@@ -133,22 +133,28 @@ async def interrupt_adapter_session(
         return await base_interrupt()
     targets = tuple(adapter._in_flight.items())
     target_ctxs = {ctx for _, ctx in targets}
-    # Fence admitted turns before awaiting interrupt_session so late
-    # elicitation/create requests arriving before session/cancel reply cancel
-    # directly instead of opening a card that a peer $/cancel_request withdraws.
-    for response_id, ctx in targets:
-        if adapter._in_flight.get(response_id) is ctx:
-            ctx.cancelled.set()
+    router = getattr(executor, "_agent_request_router", None)
+    bridge = None
+    if router is not None:
+        from omnigent.inner.acp_extension_relay import router_elicitation_bridge
+
+        bridge = router_elicitation_bridge(router)
+    if bridge is not None and callable(getattr(bridge, "fence_turns", None)):
+        bridge.fence_turns(target_ctxs)
     try:
         await executor.interrupt_session(adapter._session_key)
     finally:
+        for response_id, ctx in targets:
+            if adapter._in_flight.get(response_id) is ctx:
+                ctx.cancelled.set()
         try:
-            router = getattr(executor, "_agent_request_router", None)
             if router is not None:
                 from omnigent.inner.acp_extension_relay import cancel_router_elicitations
 
                 await cancel_router_elicitations(router)
         finally:
+            if bridge is not None and callable(getattr(bridge, "unfence_turns", None)):
+                bridge.unfence_turns(target_ctxs)
             for response_id, ctx in targets:
                 if adapter._in_flight.get(response_id) is ctx:
                     ctx._cancel_pending()

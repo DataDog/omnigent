@@ -1672,6 +1672,148 @@ async def test_opted_acp_interrupt_during_action_origin_bind_settles_committed_b
 
 
 @pytest.mark.asyncio
+async def test_opted_acp_interrupt_lost_bind_response_recovers_after_discard_503() -> None:
+    """Lost /bind response followed by transient /discard 503 retains origin and settles it."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+    from tests.runner.test_acp_extension_private_keys import (
+        _RelayInfoServerClient,
+        _ReportCapableProcessManager,
+        _ReportingHarnessClient,
+    )
+
+    conv_id = "c9-opted-acp-bind-lost-503"
+    agent_id = "agent-opted-acp-bind-lost-503"
+    origin_token = "b" * 32
+    bind_committed = asyncio.Event()
+    drop_bind_response = asyncio.Event()
+    first_discard_503 = asyncio.Event()
+    settled_event = asyncio.Event()
+
+    class _LostBind503ServerClient(_RelayInfoServerClient):
+        def __init__(self) -> None:
+            super().__init__(relay_version=2)
+            self.discard_statuses: list[int] = []
+            self.settle_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            request = httpx.Request("POST", f"http://server{url}")
+            if url.endswith(f"/action-origins/{origin_token}/bind"):
+                # Server commits the bind, then the transport drops before the response arrives.
+                bind_committed.set()
+                await drop_bind_response.wait()
+                raise httpx.ReadError("connection reset after bind commit", request=request)
+            if url.endswith(f"/action-origins/{origin_token}/discard"):
+                if not self.discard_statuses:
+                    self.discard_statuses.append(503)
+                    first_discard_503.set()
+                    return httpx.Response(503, json={"detail": "transient"}, request=request)
+                self.discard_statuses.append(403)
+                return httpx.Response(403, json={"detail": "already bound"}, request=request)
+            if url.endswith(f"/action-origins/{origin_token}/settle"):
+                self.settle_calls.append((url, dict(kwargs.get("json") or {})))
+                settled_event.set()
+                return httpx.Response(200, json={"settled": True}, request=request)
+            return await super().post(url, **kwargs)
+
+    class _404InterruptReportingHarness(_ReportingHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            del url, timeout
+            self.patched_events.append(json)
+            if json.get("type") == "interrupt":
+                return httpx.Response(404)
+            return httpx.Response(200)
+
+    acp_spec = AgentSpec(spec_version=1, name="opted-acp", executor=ExecutorSpec(type="acp"))
+
+    async def _acp_spec_resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        return acp_spec
+
+    harness = _404InterruptReportingHarness([])
+    pm = _ReportCapableProcessManager(harness)
+    server_client = _LostBind503ServerClient()
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_acp_spec_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=conv_id,
+        agent_id=agent_id,
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(created_at=0, updated_at=0),
+        acp_report_connection_attempt_id="conn-bind-lost-503",
+    )
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": conv_id,
+                "agent_id": agent_id,
+                "harness_override": "acp",
+                "session_init": envelope.model_dump(mode="json"),
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert init_resp.status_code in (200, 201), init_resp.text
+
+        msg_resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "agent_id": agent_id,
+                "content": [{"type": "input_text", "text": "reissue"}],
+                "harness": "acp",
+                "_omnigent_action_origin_token": origin_token,
+            },
+        )
+        assert msg_resp.status_code == 202, msg_resp.text
+        await asyncio.wait_for(bind_committed.wait(), timeout=5.0)
+
+        int_resp = await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "interrupt"},
+            ),
+            timeout=5.0,
+        )
+        assert int_resp.status_code == 204, int_resp.text
+
+        drop_bind_response.set()
+        await asyncio.wait_for(first_discard_503.wait(), timeout=5.0)
+        # Origin stays retained across the transient 503 until retry resolves it.
+        assert app.state.acp_action_origin_generations.get(conv_id, {}).get(origin_token) == (
+            "sub-gen-1",
+            True,
+        )
+        await asyncio.wait_for(settled_event.wait(), timeout=5.0)
+        await poll_until_async(
+            lambda: conv_id not in app.state.acp_action_origin_generations,
+            timeout_s=5.0,
+            interval_s=0.005,
+        )
+
+    assert server_client.discard_statuses == [503, 403]
+    assert server_client.settle_calls == [
+        (
+            f"/v1/sessions/{conv_id}/action-origins/{origin_token}/settle",
+            {"generation": "sub-gen-1"},
+        )
+    ]
+    assert harness.posted_bodies == []
+    assert conv_id not in app.state.acp_action_origin_generations
+
+
+@pytest.mark.asyncio
 async def test_stop_session_cancels_inprocess_turn() -> None:
     """``stop_session`` cancels an in-process harness's in-flight turn.
 
