@@ -4018,3 +4018,129 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
     monkeypatch.setattr("psutil.Process", _Process)
 
     assert serve_module._process_age_ms() is None
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_once_skips_request_when_cancel_arrives_back_to_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a partition lifts and delivers RequestFrame + RequestCancelFrame(timeout)
+    together, the runner cancels/skips the timed-out request before ASGI dispatch runs."""
+    import websockets
+
+    incoming = [
+        encode_frame(
+            RequestFrame(
+                id="req-timed-out",
+                method="POST",
+                path="/v1/sessions/s1/events",
+                body='{"type":"interrupt"}',
+                headers=[["content-type", "application/json"]],
+            )
+        ),
+        encode_frame(PingFrame(ts=42)),
+        encode_frame(RequestCancelFrame(id="req-timed-out", reason="timeout")),
+    ]
+    sent: list[str] = []
+    dispatched_paths: list[str] = []
+
+    class _BurstWS(_CleanCloseWS):
+        async def send(self, data: str) -> None:
+            sent.append(data)
+
+        async def recv(self) -> str:
+            if incoming:
+                return incoming.pop(0)
+            return await super().recv()
+
+    @contextlib.asynccontextmanager
+    async def _connect(_url: str, **_kwargs: object):
+        yield _BurstWS(1000)
+
+    async def _recording_app(scope: dict[str, Any], _receive: Any, send: Any) -> None:
+        dispatched_paths.append(scope["path"])
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    monkeypatch.setattr(websockets, "connect", _connect)
+    monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
+
+    await asyncio.wait_for(
+        _serve_tunnel_once(
+            _recording_app,
+            tunnel_url="ws://127.0.0.1:8000/v1/runners/r-burst/tunnel",
+            server_url="http://127.0.0.1:8000",
+            runner_id="r-burst",
+            runner_version="0.1.0",
+        ),
+        timeout=2.0,
+    )
+
+    assert dispatched_paths == [], (
+        f"timed-out request should not have reached ASGI app; dispatched {dispatched_paths!r}"
+    )
+    decoded_sent = [decode_frame(raw) for raw in sent]
+    assert any(isinstance(frame, PongFrame) and frame.ts == 42 for frame in decoded_sent)
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_once_skips_request_when_cancel_is_behind_many_buffered_pings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Buffered keepalive pings must not starve lookahead for a buffered RequestCancelFrame."""
+    import websockets
+
+    ping_count = 65
+    incoming = [
+        encode_frame(
+            RequestFrame(
+                id="req-behind-pings",
+                method="POST",
+                path="/v1/sessions/s1/events",
+                body='{"type":"interrupt"}',
+                headers=[["content-type", "application/json"]],
+            )
+        ),
+        *[encode_frame(PingFrame(ts=i)) for i in range(ping_count)],
+        encode_frame(RequestCancelFrame(id="req-behind-pings", reason="timeout")),
+    ]
+    sent: list[str] = []
+    dispatched_paths: list[str] = []
+
+    class _BurstWS(_CleanCloseWS):
+        async def send(self, data: str) -> None:
+            sent.append(data)
+
+        async def recv(self) -> str:
+            if incoming:
+                return incoming.pop(0)
+            return await super().recv()
+
+    @contextlib.asynccontextmanager
+    async def _connect(_url: str, **_kwargs: object):
+        yield _BurstWS(1000)
+
+    async def _recording_app(scope: dict[str, Any], _receive: Any, send: Any) -> None:
+        dispatched_paths.append(scope["path"])
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    monkeypatch.setattr(websockets, "connect", _connect)
+    monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
+
+    await asyncio.wait_for(
+        _serve_tunnel_once(
+            _recording_app,
+            tunnel_url="ws://127.0.0.1:8000/v1/runners/r-pings/tunnel",
+            server_url="http://127.0.0.1:8000",
+            runner_id="r-pings",
+            runner_version="0.1.0",
+        ),
+        timeout=2.0,
+    )
+
+    assert dispatched_paths == [], (
+        f"timed-out request behind pings should not dispatch; got {dispatched_paths!r}"
+    )
+    pongs = [f for f in (decode_frame(raw) for raw in sent) if isinstance(f, PongFrame)]
+    assert len(pongs) == ping_count

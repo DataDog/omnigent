@@ -52,6 +52,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     EventAckFrame,
     EventReadyFrame,
+    Frame,
     HelloFrame,
     PingFrame,
     PongFrame,
@@ -156,6 +157,11 @@ _GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S = 5.0
 # end-of-stream sentinel is enqueued. A task still running past this is
 # cancelled — a stuck stream must not wedge shutdown forever.
 _GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S = 5.0
+# Cap per-tick buffered frame draining so a burst cannot starve event-loop tasks.
+_MAX_BUFFERED_FRAME_DRAIN = 64
+# Keepalive Ping/Pong frames do not consume the non-keepalive drain budget, but
+# still have a hard per-tick cap for fairness.
+_MAX_BUFFERED_KEEPALIVE_DRAIN = 512
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
@@ -1199,22 +1205,76 @@ async def _serve_tunnel_once(
         async def send_text(data: str) -> None:
             await diagnostics.send(ws.send, data)
 
+        pending_recv: asyncio.Task[str | bytes] | None = None
+
+        async def next_recv() -> str | bytes:
+            nonlocal pending_recv
+            if pending_recv is not None:
+                task = pending_recv
+                pending_recv = None
+                try:
+                    return await task
+                except asyncio.CancelledError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+            return await ws.recv()
+
         async def receive_and_handle_frame() -> None:
-            raw = await ws.recv()
+            nonlocal pending_recv
+            raw = await next_recv()
             if shutdown_event is not None and shutdown_event.is_set():
                 return
-            await _handle_tunnel_frame(
-                app,
-                raw,
-                send_text,
-                dispatch_tasks,
-                ws_channels,
-                on_activity=on_activity,
-                report_keep_warm=report_keep_warm,
-                event_dispatcher=event_dispatcher,
-                diagnostics=diagnostics,
-                passive_dispatch_tasks=passive_dispatch_tasks,
-            )
+            frames: list[str | bytes] = [raw]
+            cancelled_request_ids: set[str] = set()
+            # Drain already-buffered frames before spawning dispatch_via_asgi so a
+            # RequestCancelFrame delivered in the same post-partition burst skips
+            # executing the timed-out request. Interleaved Ping/Pong keepalives do
+            # not consume the non-keepalive drain cap. If TCP splits the two frames
+            # across separate bursts, the later cancel still cancels the task.
+            if isinstance(_try_decode_frame(raw), RequestFrame):
+                non_keepalive_drained = 0
+                keepalive_drained = 0
+                while (
+                    non_keepalive_drained < _MAX_BUFFERED_FRAME_DRAIN
+                    and keepalive_drained < _MAX_BUFFERED_KEEPALIVE_DRAIN
+                ):
+                    probe = asyncio.create_task(ws.recv())
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        probe.cancel()
+                        await asyncio.gather(probe, return_exceptions=True)
+                        raise
+                    if not probe.done() or probe.cancelled() or probe.exception() is not None:
+                        pending_recv = probe
+                        break
+                    buffered = probe.result()
+                    frames.append(buffered)
+                    decoded = _try_decode_frame(buffered)
+                    if isinstance(decoded, (PingFrame, PongFrame)):
+                        keepalive_drained += 1
+                    else:
+                        non_keepalive_drained += 1
+                        if isinstance(decoded, RequestCancelFrame):
+                            cancelled_request_ids.add(decoded.id)
+
+            for item in frames:
+                if shutdown_event is not None and shutdown_event.is_set():
+                    return
+                await _handle_tunnel_frame(
+                    app,
+                    item,
+                    send_text,
+                    dispatch_tasks,
+                    ws_channels,
+                    on_activity=on_activity,
+                    report_keep_warm=report_keep_warm,
+                    event_dispatcher=event_dispatcher,
+                    diagnostics=diagnostics,
+                    passive_dispatch_tasks=passive_dispatch_tasks,
+                    cancelled_request_ids=cancelled_request_ids,
+                )
 
         async def receive_frame() -> None:
             """Bound the read and inline pong with one elapsed ownership deadline."""
@@ -1415,6 +1475,9 @@ async def _serve_tunnel_once(
                     with contextlib.suppress(asyncio.CancelledError):
                         await shutdown_wait
         finally:
+            if pending_recv is not None:
+                pending_recv.cancel()
+                await asyncio.gather(pending_recv, return_exceptions=True)
             diagnostics.freeze()
             if event_dispatcher is not None:
                 event_dispatcher.disconnected()
@@ -1560,6 +1623,15 @@ async def _send_hello(
     )
 
 
+def _try_decode_frame(raw: str | bytes) -> Frame | None:
+    """Decode one tunnel frame, returning None when malformed."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        return decode_frame(text)
+    except ValueError:
+        return None
+
+
 async def _handle_tunnel_frame(
     app: _ASGIApp,
     raw: str | bytes,
@@ -1572,6 +1644,7 @@ async def _handle_tunnel_frame(
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
     passive_dispatch_tasks: set[asyncio.Task[None]] | None = None,
+    cancelled_request_ids: frozenset[str] | set[str] | None = None,
 ) -> None:
     """Handle one server-to-runner tunnel frame.
 
@@ -1620,6 +1693,13 @@ async def _handle_tunnel_frame(
     elif isinstance(frame, RequestFrame):
         if on_activity is not None:
             on_activity()
+        if cancelled_request_ids and frame.id in cancelled_request_ids:
+            _logger.debug(
+                "runner: skipping already-cancelled request %r",
+                frame.id,
+                extra={"session_id": runner_primary_session_id()},
+            )
+            return
         task = asyncio.create_task(
             dispatch_via_asgi(app, frame, send_text),
             name=f"ws-tunnel-dispatch:{frame.id}",

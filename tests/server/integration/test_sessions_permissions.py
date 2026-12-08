@@ -955,11 +955,22 @@ async def test_edit_grant_blocked_from_stop_session_requires_owner(
     # (interrupt requires only LEVEL_EDIT). If this 403s, the setup is
     # wrong and the stop_session 403 below wouldn't prove the extra
     # owner gate — it'd just be the edit gate failing.
-    resp = await auth_client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={"type": "interrupt", "data": {}},
-        headers={"X-Forwarded-Email": "user-b"},
-    )
+    from unittest.mock import AsyncMock, patch
+
+    from omnigent.server.routes import sessions as sessions_module
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202)),
+        base_url="http://runner",
+    ) as fake_runner:
+        with patch.object(
+            sessions_module, "_get_runner_client", AsyncMock(return_value=fake_runner)
+        ):
+            resp = await auth_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "interrupt", "data": {}},
+                headers={"X-Forwarded-Email": "user-b"},
+            )
     assert resp.status_code == 202, (
         f"user-b with edit grant should be able to post interrupt "
         f"(LEVEL_EDIT), got {resp.status_code}: {resp.text}"

@@ -13,9 +13,12 @@ import pytest
 
 from omnigent.runner.transports.ws_tunnel.frames import (
     HelloFrame,
+    RequestCancelFrame,
+    RequestFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
+    decode_frame,
 )
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import (
@@ -318,3 +321,324 @@ async def test_failing_work_dispatched_hook_does_not_fail_the_request() -> None:
     reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=202, headers=[]))
     reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
     assert (await task).status_code == 202
+
+
+# ── handle_async_request: httpx timeouts & cancel ───────
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_read_timeout_cancels_and_ignores_late_head() -> None:
+    """A hung response.head times out, sends cancel, and ignores late heads."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    ) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await asyncio.wait_for(
+                client.post(
+                    "/v1/sessions/s1/events",
+                    json={"type": "interrupt"},
+                    timeout=0.05,
+                ),
+                timeout=0.5,
+            )
+
+    assert session.in_flight == {}
+
+    sent_frames = []
+    while not session.outbound_queue.empty():
+        item = session.outbound_queue.get_nowait()
+        assert item is not None
+        sent_frames.append(decode_frame(item.data))
+
+    assert len(sent_frames) == 2
+    assert isinstance(sent_frames[0], RequestFrame)
+    assert isinstance(sent_frames[1], RequestCancelFrame)
+    assert sent_frames[1].id == sent_frames[0].id
+    assert sent_frames[1].reason == "timeout"
+
+    # A late response.head arriving after timeout must be ignored cleanly.
+    assert (
+        reg.route_response_frame("r1", ResponseHeadFrame(id=sent_frames[0].id, status=204))
+        is False
+    )
+    assert session.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_write_timeout_raises_and_closes_slot() -> None:
+    """A wedged send_text raises httpx.WriteTimeout and releases the in-flight slot."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+
+    async def _hung_send_text(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Future()
+
+    reg.send_text = _hung_send_text  # type: ignore[method-assign]
+    transport = WSTunnelTransport(reg, "r1")
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, write=0.05, read=5.0),
+    ) as client:
+        with pytest.raises(httpx.WriteTimeout):
+            await asyncio.wait_for(
+                client.post("/v1/sessions/s1/events", json={"type": "interrupt"}),
+                timeout=0.5,
+            )
+
+    assert session.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_none_read_timeout_does_not_time_out_head() -> None:
+    """Callers with read=None (such as streaming clients) are not timed out waiting for head."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://runner",
+        timeout=httpx.Timeout(0.05, read=None),
+    ) as client:
+        task = asyncio.create_task(client.get("/v1/sessions/s1/stream"))
+        async with asyncio.timeout(1):
+            while not session.in_flight:
+                await asyncio.sleep(0.001)
+        req_id = next(iter(session.in_flight))
+        await asyncio.sleep(0.08)
+        assert not task.done()
+        reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=200))
+        reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
+        resp = await asyncio.wait_for(task, timeout=0.5)
+        assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_cancel_sends_request_cancel_and_closes_slot() -> None:
+    """Cancelling while awaiting head emits RequestCancelFrame and releases the slot."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    task = asyncio.create_task(
+        transport.handle_async_request(_make_request("POST", "/v1/sessions/s1/events"))
+    )
+    async with asyncio.timeout(1):
+        while not session.in_flight:
+            await asyncio.sleep(0.001)
+    req_id = next(iter(session.in_flight))
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert session.in_flight == {}
+    sent_frames = []
+    while not session.outbound_queue.empty():
+        item = session.outbound_queue.get_nowait()
+        assert item is not None
+        sent_frames.append(decode_frame(item.data))
+    assert any(
+        isinstance(frame, RequestCancelFrame)
+        and frame.id == req_id
+        and frame.reason == "client_disconnected"
+        for frame in sent_frames
+    )
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_read_timeout_bounds_wedged_cancel_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged send_text during timeout cancel cleanup must not hang ReadTimeout."""
+    from omnigent.runner.transports.ws_tunnel import transport as transport_module
+
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    real_send_text = reg.send_text
+    send_count = 0
+
+    async def _wedge_second_send(*args: object, **kwargs: object) -> None:
+        nonlocal send_count
+        send_count += 1
+        if send_count == 1:
+            await real_send_text(*args, **kwargs)  # type: ignore[arg-type]
+            return
+        await asyncio.Future()
+
+    reg.send_text = _wedge_second_send  # type: ignore[method-assign]
+    monkeypatch.setattr(transport_module, "_CANCEL_SEND_TIMEOUT_S", 0.02)
+    transport = WSTunnelTransport(reg, "r1")
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    ) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await asyncio.wait_for(
+                client.post("/v1/sessions/s1/events", json={"type": "interrupt"}, timeout=0.03),
+                timeout=0.5,
+            )
+
+    assert send_count == 2
+    assert session.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_write_timeout_cancels_deferred_owner_loop_enqueue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deferred owner-loop enqueue callback must not emit an uncanceled RequestFrame."""
+    from omnigent.runner.transports.ws_tunnel import registry as registry_module
+
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    held_callbacks: list[object] = []
+
+    def _hold_callback(_session: object, callback: object) -> None:
+        held_callbacks.append(callback)
+
+    monkeypatch.setattr(registry_module, "_call_session_soon_threadsafe", _hold_callback)
+    transport = WSTunnelTransport(reg, "r1")
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    ) as client:
+        with pytest.raises(httpx.WriteTimeout):
+            await asyncio.wait_for(
+                client.post(
+                    "/v1/sessions/s1/events",
+                    json={"type": "interrupt"},
+                    timeout=httpx.Timeout(5.0, write=0.02),
+                ),
+                timeout=0.5,
+            )
+
+    assert len(held_callbacks) == 1
+    callback = held_callbacks[0]
+    assert callable(callback)
+    callback()
+
+    assert session.in_flight == {}
+    emitted = []
+    while not session.outbound_queue.empty():
+        item = session.outbound_queue.get_nowait()
+        assert item is not None
+        emitted.append(decode_frame(item.data))
+    assert emitted == []
+
+
+@pytest.mark.asyncio
+async def test_handle_async_request_body_read_timeout_and_unbounded_control() -> None:
+    """Post-head body stall honors read timeout while read=None stays unbounded."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    real_send_text = reg.send_text
+    req_ids: list[str] = []
+
+    async def _send_and_ack_head(*args: object, **kwargs: object) -> None:
+        await real_send_text(*args, **kwargs)  # type: ignore[arg-type]
+        data = args[1]
+        assert isinstance(data, str)
+        frame = decode_frame(data)
+        if isinstance(frame, RequestFrame):
+            req_ids.append(frame.id)
+            reg.route_response_frame(
+                "r1",
+                ResponseHeadFrame(
+                    id=frame.id,
+                    status=202,
+                    headers=[["content-type", "application/json"]],
+                ),
+            )
+
+    reg.send_text = _send_and_ack_head  # type: ignore[method-assign]
+    transport = WSTunnelTransport(reg, "r1")
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    ) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await asyncio.wait_for(
+                client.post("/v1/sessions/s1/events", json={"type": "interrupt"}, timeout=0.03),
+                timeout=0.5,
+            )
+
+        assert session.in_flight == {}
+        sent_frames = []
+        while not session.outbound_queue.empty():
+            item = session.outbound_queue.get_nowait()
+            assert item is not None
+            sent_frames.append(decode_frame(item.data))
+        cancels = [f for f in sent_frames if isinstance(f, RequestCancelFrame)]
+        assert len(cancels) == 1
+        assert cancels[0].id == req_ids[0]
+        assert cancels[0].reason == "timeout"
+
+        # Control: read=None remains unbounded across a delay longer than 30 ms.
+        async def _finish_stream() -> None:
+            while len(req_ids) < 2:
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.05)
+            reg.route_response_frame("r1", ResponseBodyFrame(id=req_ids[1], body="ok"))
+            reg.route_response_frame("r1", ResponseEndFrame(id=req_ids[1]))
+
+        finisher = asyncio.create_task(_finish_stream())
+        async with client.stream("GET", "/v1/sessions/s1/stream") as resp:
+            chunks = [chunk async for chunk in resp.aiter_bytes()]
+        await finisher
+        assert b"".join(chunks) == b"ok"
+
+
+@pytest.mark.asyncio
+async def test_response_aclose_propagates_cancelled_error_and_closes_slot() -> None:
+    """Cancelling response.aclose() propagates CancelledError and still frees the slot."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    real_send_text = reg.send_text
+    cancel_started = asyncio.Event()
+    send_count = 0
+
+    async def _send_head_then_wedge_cancel(*args: object, **kwargs: object) -> None:
+        nonlocal send_count
+        send_count += 1
+        if send_count == 1:
+            await real_send_text(*args, **kwargs)  # type: ignore[arg-type]
+            data = args[1]
+            assert isinstance(data, str)
+            frame = decode_frame(data)
+            assert isinstance(frame, RequestFrame)
+            reg.route_response_frame(
+                "r1",
+                ResponseHeadFrame(id=frame.id, status=200, headers=[]),
+            )
+            return
+        cancel_started.set()
+        await asyncio.Future()
+
+    reg.send_text = _send_head_then_wedge_cancel  # type: ignore[method-assign]
+    transport = WSTunnelTransport(reg, "r1")
+    request = httpx.Request("GET", "http://runner/v1/sessions/s1/stream")
+    response = await transport.handle_async_request(request)
+    assert len(session.in_flight) == 1
+
+    close_task = asyncio.create_task(response.aclose())
+    await asyncio.wait_for(cancel_started.wait(), timeout=0.5)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert session.in_flight == {}
