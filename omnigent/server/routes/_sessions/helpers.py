@@ -3521,7 +3521,7 @@ async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
-) -> None:
+) -> _acp_set.AcpForwardOutcome:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -3544,7 +3544,7 @@ async def _forward_approval_to_runner(
     """
     runner_client = await _get_runner_client(session_id, runner_router)
     if runner_client is None:
-        return
+        return "not_relayed"
     try:
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -3552,12 +3552,14 @@ async def _forward_approval_to_runner(
             timeout=10.0,
         )
         _acp_set.raise_if_elicitation_already_resolved(resp)
+        return _acp_set.classify_acp_approval_forward_response(resp)
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
+        return "unknown"
 
 
 def _parse_external_assistant_message(

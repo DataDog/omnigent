@@ -17,9 +17,9 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.acp_extensions import (
     advertised_option_values,
@@ -674,6 +674,86 @@ def raise_if_elicitation_already_resolved(resp: Any) -> None:
             message if isinstance(message, str) and message else "Elicitation already resolved.",
             code=ErrorCode.ELICITATION_ALREADY_RESOLVED,
         )
+
+
+ACP_ELICITATION_RELAYED_HEADER = "x-omnigent-acp-elicitation-relayed"
+AcpForwardOutcome = Literal["relayed", "not_relayed", "unknown"]
+
+
+def next_relay_stream_token() -> int:
+    """Return a unique token identifying one runner relay stream attempt."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return _handoff.next_relay_stream_token()
+
+
+def mark_relay_stream_connected(session_id: str, stream_token: int) -> None:
+    """Mark a runner relay stream attempt as actively connected after its ready heartbeat."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    _handoff.mark_relay_stream_connected(session_id, stream_token)
+
+
+def classify_acp_approval_forward_response(resp: Any) -> AcpForwardOutcome:
+    """Classify a runner approval HTTP response as relayed, not_relayed, or unknown."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return _handoff.classify_acp_approval_forward_response(resp)
+
+
+def on_acp_elicitation_request(session_id: str, elicitation_id: str) -> None:
+    """Mark active in-flight resolves superseded and clear stale deferrals on re-park."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    _handoff.on_acp_elicitation_request(session_id, elicitation_id)
+
+
+async def forward_acp_elicitation_resolve(
+    session_id: str,
+    elicitation_id: str,
+    *,
+    action: Any,
+    forward: Callable[[], Awaitable[AcpForwardOutcome]],
+    get_relay_handle: Callable[[], Any],
+) -> bool:
+    """Forward an ACP approval and coordinate ephemeral vs. relayed resolution."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return await _handoff.forward_acp_elicitation_resolve(
+        session_id,
+        elicitation_id,
+        action=action,
+        forward=forward,
+        get_relay_handle=get_relay_handle,
+    )
+
+
+def should_suppress_relayed_acp_elicitation_resolved(
+    session_id: str, event: Mapping[str, Any]
+) -> bool:
+    """Coordinate a relayed ACP elicitation_resolved against server-side handoff state."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    return _handoff.should_suppress_relayed_acp_elicitation_resolved(session_id, event)
+
+
+async def on_relay_stream_disconnected(
+    session_id: str,
+    stream_token: int,
+    publish_resolved: Callable[..., None],
+    publish_ancestors: Callable[..., None],
+    conversation_store: Any,
+) -> None:
+    """Mark relay disconnected, finish all live publishes synchronously, then mirror."""
+    from omnigent.server import acp_elicitation_handoff as _handoff
+
+    await _handoff.on_relay_stream_disconnected(
+        session_id,
+        stream_token,
+        publish_resolved,
+        publish_ancestors,
+        conversation_store,
+    )
 
 
 def omit_unset_acp_field(self: Any, handler: Any) -> dict[str, Any]:
