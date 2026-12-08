@@ -130,7 +130,18 @@ def _elicitation_request_fingerprint(event: Mapping[str, Any]) -> str:
     return json.dumps(event, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def _is_different_generation(
+def _is_same_generation(
+    recorded_fingerprint: str | None,
+    incoming_fingerprint: str | None,
+) -> bool:
+    return (
+        incoming_fingerprint is not None
+        and recorded_fingerprint is not None
+        and recorded_fingerprint == incoming_fingerprint
+    )
+
+
+def _is_proven_different_generation(
     recorded_fingerprint: str | None,
     incoming_fingerprint: str | None,
     previous_fingerprint: str | None,
@@ -312,23 +323,25 @@ def on_acp_elicitation_request(
         return
     with _acp_handoff_lock:
         for attempt in _acp_forwarding_attempts.get(key, ()):
-            if _is_different_generation(attempt.request_fingerprint, incoming_fp, previous_fp):
+            if not _is_same_generation(attempt.request_fingerprint, incoming_fp):
                 attempt.superseded = True
         deferred = _acp_deferred_resolutions.get(key)
-        if deferred is not None and _is_different_generation(
-            deferred.request_fingerprint, incoming_fp, previous_fp
+        if deferred is not None and not _is_same_generation(
+            deferred.request_fingerprint, incoming_fp
         ):
             _acp_deferred_resolutions.pop(key, None)
         fallback = _acp_handoff_fallbacks.get(key)
-        if fallback is not None and _is_different_generation(
-            fallback.request_fingerprint, incoming_fp, previous_fp
+        if fallback is not None and not _is_same_generation(
+            fallback.request_fingerprint, incoming_fp
         ):
             _acp_handoff_fallbacks.pop(key, None)
         failed_entries = _pop_ambiguous_failures(key)
         if failed_entries:
             kept_failures: list[_AcpAmbiguousFailure] = []
             for entry in failed_entries:
-                if _is_different_generation(entry.request_fingerprint, incoming_fp, previous_fp):
+                if _is_proven_different_generation(
+                    entry.request_fingerprint, incoming_fp, previous_fp
+                ):
                     _record_fallback_twin(key, entry.action)
                 else:
                     if entry.request_fingerprint is None and incoming_fp is not None:
@@ -353,11 +366,9 @@ async def forward_acp_elicitation_resolve(
     """Forward an ACP approval and coordinate ephemeral vs. relayed resolution."""
     key = (session_id, elicitation_id)
     normalized_action = action if isinstance(action, str) else None
-    pending_request = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    pending_entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
     request_fingerprint = (
-        _elicitation_request_fingerprint(pending_request)
-        if isinstance(pending_request, Mapping)
-        else None
+        _elicitation_request_fingerprint(pending_entry[1]) if pending_entry is not None else None
     )
     attempt = _AcpForwardAttempt(
         action=normalized_action,
