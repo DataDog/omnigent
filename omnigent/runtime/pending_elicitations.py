@@ -156,6 +156,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             return
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
+            previous_event = ids.get(elicitation_id)
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             count = len(ids)
@@ -164,7 +165,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             from omnigent.server.acp_session_settings import on_acp_elicitation_request
 
             record_elicitation_opened(elicitation_id)
-            on_acp_elicitation_request(conversation_id, elicitation_id)
+            on_acp_elicitation_request(conversation_id, elicitation_id, event, previous_event)
         _notify_count_hook(conversation_id, count)
         _notify_observer(conversation_id, event)
         return

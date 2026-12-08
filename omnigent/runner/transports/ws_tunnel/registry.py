@@ -193,6 +193,7 @@ class RequestState:
     body_queue: asyncio.Queue[ResponseBodyFrame | None]
     end_event: asyncio.Event = field(default_factory=asyncio.Event)
     aborted_with: BaseException | None = None
+    request_enqueued: bool = False
 
 
 # Inbound channel-queue item shape:
@@ -808,7 +809,12 @@ class TunnelRegistry:
         )
 
     async def send_text(
-        self, session: RunnerSession, data: str, *, app_ping_ts: int | None = None
+        self,
+        session: RunnerSession,
+        data: str,
+        *,
+        app_ping_ts: int | None = None,
+        only_if_request_open: str | None = None,
     ) -> None:
         """Enqueue one outbound WebSocket frame on the session's owner loop.
 
@@ -816,6 +822,9 @@ class TunnelRegistry:
             the frame.
         :param data: Encoded tunnel frame JSON.
         :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
+        :param only_if_request_open: Optional request id that must still be
+            in flight when the owner-loop callback runs; skips enqueuing if
+            the caller already closed or timed out the request.
         :returns: None after the frame has been accepted into the
             route-loop outbound queue.
         :raises ConnectionError: If ``session`` is no longer the
@@ -828,14 +837,24 @@ class TunnelRegistry:
 
         def _enqueue() -> None:
             """Run on ``session.loop`` and enqueue the outbound frame."""
+            if not ack.set_running_or_notify_cancel():
+                return
             try:
                 with self._lock:
                     if self._sessions.get(session.runner_id) is not session:
                         raise ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
+                    request_state: RequestState | None = None
+                    if only_if_request_open is not None:
+                        request_state = session.in_flight.get(only_if_request_open)
+                        if request_state is None:
+                            ack.set_result(None)
+                            return
                     frame = OutboundFrame(
                         data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
                     )
                     session.outbound_queue.put_nowait(frame)
+                    if request_state is not None:
+                        request_state.request_enqueued = True
                     # Recording or logging failures cannot undo an accepted frame.
                     with contextlib.suppress(Exception):
                         try:
@@ -849,14 +868,16 @@ class TunnelRegistry:
                                 exc_info=True,
                             )
             except Exception as error:  # noqa: BLE001 — forward failures across loops.
-                if not ack.done():
-                    ack.set_exception(error)
+                ack.set_exception(error)
             else:
-                if not ack.done():
-                    ack.set_result(None)
+                ack.set_result(None)
 
         _call_session_soon_threadsafe(session, _enqueue)
-        await asyncio.wrap_future(ack)
+        try:
+            await asyncio.wrap_future(ack)
+        except asyncio.CancelledError:
+            ack.cancel()
+            raise
 
     # ── Routing incoming frames ──────────────────────────
 

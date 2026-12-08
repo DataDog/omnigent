@@ -1,11 +1,12 @@
-"""Integration tests for ACP elicitation 409 tombstones vs non-ACP 404 preservation."""
+"""Integration tests for ACP elicitation resolution, outage handling, and 409 tombstones."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Callable
 from typing import Any, cast
 
 import httpx
@@ -20,6 +21,7 @@ from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
 from omnigent.server import acp_elicitation_handoff as _acp_handoff
 from omnigent.server import acp_session_settings as _acp_set
+from omnigent.server._elicitation_registry import _harness_pre_resolved_elicitations
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions import orchestration as sessions_orchestration
 from omnigent.server.schemas import (
@@ -2309,12 +2311,12 @@ async def test_acp_disconnect_flush_claims_one_by_one_without_clobbering_replace
         await asyncio.gather(relay_task, return_exceptions=True)
 
 
-async def test_acp_resolve_read_timeout_publishes_fallback_and_dedupes_late_relay_frame(
+async def test_acp_resolve_read_timeout_fails_503_and_delivers_late_relay_frame(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ReadTimeout on runner approval forward publishes fallback and dedupes late relay frame."""
+    """ReadTimeout returns 503 without premature resolve, then delivers a late relay frame once."""
     agent = await create_test_agent(client, "test-acp-read-timeout")
     session_id = await _create_session(client, agent["id"])
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -2393,21 +2395,25 @@ async def test_acp_resolve_read_timeout_publishes_fallback_and_dedupes_late_rela
                 interval_s=0.005,
             )
 
-            # POST /resolve hits ReadTimeout -> fallback ephemeral event publishes immediately.
+            # POST /resolve hits ReadTimeout -> returns 503 and emits no premature resolved event.
             resp = await client.post(
                 f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
                 json={"action": "accept"},
             )
-            assert resp.status_code == 202
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "runner_unavailable"
+            session_stream.publish(session_id, {"type": "test.after_read_timeout_flush"})
             await poll_until_async(
-                lambda: any(
-                    ev.get("type") == "response.elicitation_resolved"
-                    and ev.get("elicitation_id") == eid
-                    for ev in events
-                ),
+                lambda: any(ev.get("type") == "test.after_read_timeout_flush" for ev in events),
                 timeout_s=5.0,
                 interval_s=0.005,
             )
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+                for ev in events
+            )
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
 
             # Runner actually accepted it and later relays the sequenced resolved frame.
             await stream_queue.put(
@@ -2640,12 +2646,175 @@ async def test_acp_bare_204_loser_skips_fallback_when_sibling_active() -> None:
         await asyncio.gather(relay_task, return_exceptions=True)
 
 
-async def test_acp_resolve_502_publishes_fallback_and_dedupes_late_relay_frame(
+@pytest.mark.parametrize("late_relay_action", ["accept", "decline"])
+async def test_acp_bare_204_success_publishes_when_overlapping_sibling_fails_502(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    late_relay_action: str,
+) -> None:
+    """A bare 204 resolves once if its held sibling fails 502, deduping either late action."""
+    agent = await create_test_agent(client, f"test-acp-bare-204-sibling-502-{late_relay_action}")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = f"elicit_acp_bare_204_sibling_502_{late_relay_action}"
+
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    sibling_b_entered = asyncio.Event()
+    release_sibling_b = asyncio.Event()
+    fake_runner = FastAPI()
+
+    @fake_runner.get("/v1/sessions/{sid}/stream")
+    async def _runner_stream(sid: str) -> StreamingResponse:
+        assert sid == session_id
+
+        async def _gen() -> AsyncIterator[str]:
+            hb = json.dumps({"type": "session.heartbeat"})
+            yield f"data: {hb}\n\n"
+            while True:
+                item = await stream_queue.get()
+                if item is None:
+                    return
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @fake_runner.post("/v1/sessions/{sid}/events")
+    async def _runner_events(sid: str, body: dict[str, Any]) -> Response:
+        assert sid == session_id
+        action = (body.get("data") or {}).get("action")
+        if action == "decline":
+            sibling_b_entered.set()
+            await release_sibling_b.wait()
+            return Response(
+                status_code=502,
+                content=json.dumps({"error": {"code": "harness_forward_failed"}}),
+                media_type="application/json",
+            )
+        # Confirmed headerless 204 (not_relayed) for sibling A ("accept").
+        return Response(status_code=204)
+
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    sibling_b_task: asyncio.Task[httpx.Response] | None = None
+    async with _serve_asgi_loopback(fake_runner) as runner_url:
+        runner_client = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+
+        async def _fake_get_runner_client(*_a: Any, **_k: Any) -> httpx.AsyncClient:
+            return runner_client
+
+        monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+        try:
+            events, sub_task, subscribed = _start_stream_collector(session_id)
+            await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+            relay_handle = sessions_routes._ensure_runner_relay(
+                session_id, "runner_bare204_502", runner_client, conv_store
+            )
+            assert relay_handle is not None
+            await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Overlapping bare-204 prompt"},
+                    "sequence_number": 2,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("elicitation_id") == eid
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Hold sibling B ("decline") inside the runner POST.
+            sibling_b_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                    json={"action": "decline"},
+                )
+            )
+            await asyncio.wait_for(sibling_b_entered.wait(), timeout=5.0)
+
+            # Complete sibling A ("accept") with a headerless 204 -> 202 Accepted.
+            resp_a = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            )
+            assert resp_a.status_code == 202, resp_a.text
+
+            # Release sibling B to fail with 502 -> 503 runner_unavailable, while
+            # sibling A's confirmed verdict is published so the card never strands.
+            release_sibling_b.set()
+            resp_b = await asyncio.wait_for(sibling_b_task, timeout=5.0)
+            assert resp_b.status_code == 503, resp_b.text
+            assert resp_b.json()["error"]["code"] == "runner_unavailable"
+
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_resolved"
+                    and ev.get("elicitation_id") == eid
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+            # Whether a late relay copy carries sibling A's action or sibling B's, suppress it.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": late_relay_action,
+                    "sequence_number": 4,
+                }
+            )
+            await stream_queue.put(
+                {"type": "response.output_text.delta", "delta": "done", "sequence_number": 5}
+            )
+            await poll_until_async(
+                lambda: any(ev.get("type") == "response.output_text.delta" for ev in events),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+        finally:
+            release_sibling_b.set()
+            if sibling_b_task is not None and not sibling_b_task.done():
+                await asyncio.gather(sibling_b_task, return_exceptions=True)
+            await stream_queue.put(None)
+            if relay_handle is not None and not relay_handle.task.done():
+                relay_handle.task.cancel()
+                await asyncio.gather(relay_handle.task, return_exceptions=True)
+            if sub_task is not None and not sub_task.done():
+                sub_task.cancel()
+                await asyncio.gather(sub_task, return_exceptions=True)
+            await runner_client.aclose()
+
+    live_resolved = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.elicitation_resolved" and ev.get("elicitation_id") == eid
+    ]
+    assert len(live_resolved) == 1, live_resolved
+    assert live_resolved[0].get("action") == "accept"
+    st = await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
+    assert st.status_code == 200
+    assert st.json()["status"] == "resolved"
+    snap = await client.get(f"/v1/sessions/{session_id}")
+    assert snap.status_code == 200
+    assert snap.json()["pending_elicitations"] == []
+
+
+async def test_acp_resolve_502_fails_503_and_delivers_late_relay_frame(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Runner 502 (harness_forward_failed) publishes fallback and dedupes late relay frame."""
+    """Runner 502 returns 503 without premature resolve, then delivers a late relay frame once."""
     agent = await create_test_agent(client, "test-acp-502-unknown")
     session_id = await _create_session(client, agent["id"])
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -2715,21 +2884,25 @@ async def test_acp_resolve_502_publishes_fallback_and_dedupes_late_relay_frame(
                 interval_s=0.005,
             )
 
-            # Runner returns 502 -> fallback ephemeral event publishes immediately.
+            # Runner returns 502 -> returns 503 and emits no premature resolved event.
             resp = await client.post(
                 f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
                 json={"action": "accept"},
             )
-            assert resp.status_code == 202
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "runner_unavailable"
+            session_stream.publish(session_id, {"type": "test.after_502_flush"})
             await poll_until_async(
-                lambda: any(
-                    ev.get("type") == "response.elicitation_resolved"
-                    and ev.get("elicitation_id") == eid
-                    for ev in events
-                ),
+                lambda: any(ev.get("type") == "test.after_502_flush" for ev in events),
                 timeout_s=5.0,
                 interval_s=0.005,
             )
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+                for ev in events
+            )
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
 
             # Harness actually accepted it before the 502 and later relays the sequenced frame.
             await stream_queue.put(
@@ -2768,6 +2941,546 @@ async def test_acp_resolve_502_publishes_fallback_and_dedupes_late_relay_frame(
     st = await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
     assert st.status_code == 200
     assert st.json()["status"] == "resolved"
+
+
+@pytest.mark.parametrize("failure_mode", ["read_timeout", "http_502"])
+async def test_acp_resolve_timeout_or_502_then_repark_suppresses_old_resolution(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Late frame from a timed-out/502 resolve must never clear a newer same-ID park."""
+    agent = await create_test_agent(client, f"test-acp-repark-after-{failure_mode}")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = f"elicit_acp_repark_{failure_mode}"
+
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    fail_next_post = True
+    fake_runner = FastAPI()
+
+    @fake_runner.get("/v1/sessions/{sid}/stream")
+    async def _runner_stream(sid: str) -> StreamingResponse:
+        assert sid == session_id
+
+        async def _gen() -> AsyncIterator[str]:
+            hb = json.dumps({"type": "session.heartbeat"})
+            yield f"data: {hb}\n\n"
+            while True:
+                item = await stream_queue.get()
+                if item is None:
+                    return
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @fake_runner.post("/v1/sessions/{sid}/events")
+    async def _runner_events(sid: str) -> Response:
+        nonlocal fail_next_post
+        assert sid == session_id
+        if fail_next_post and failure_mode == "http_502":
+            fail_next_post = False
+            return Response(
+                status_code=502,
+                content=json.dumps({"error": {"code": "harness_forward_failed"}}),
+                media_type="application/json",
+            )
+        return Response(
+            status_code=204,
+            headers={"x-omnigent-acp-elicitation-relayed": "1"},
+        )
+
+    class _FirstPostTimeoutClient:
+        def __init__(self, inner: httpx.AsyncClient) -> None:
+            self._inner = inner
+
+        def stream(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.stream(*args, **kwargs)
+
+        async def post(self, url: str, *args: Any, **kwargs: Any) -> httpx.Response:
+            nonlocal fail_next_post
+            if fail_next_post and failure_mode == "read_timeout" and url.endswith("/events"):
+                fail_next_post = False
+                raise httpx.ReadTimeout("simulated approval ack timeout")
+            return await self._inner.post(url, *args, **kwargs)
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    async with _serve_asgi_loopback(fake_runner) as runner_url:
+        raw_runner = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+        runner_client = _FirstPostTimeoutClient(raw_runner)
+
+        async def _fake_get_runner_client(*_a: Any, **_k: Any) -> Any:
+            return runner_client
+
+        monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+        try:
+            events, sub_task, subscribed = _start_stream_collector(session_id)
+            await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+            relay_handle = sessions_routes._ensure_runner_relay(
+                session_id, f"runner_repark_{failure_mode}", cast(Any, runner_client), conv_store
+            )
+            assert relay_handle is not None
+            await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+            # Original prompt seq 2.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Original prompt"},
+                    "sequence_number": 2,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("params", {}).get("message") == "Original prompt"
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # First resolve fails ambiguously with 503 runner_unavailable.
+            resp_1 = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            )
+            assert resp_1.status_code == 503, resp_1.text
+            assert resp_1.json()["error"]["code"] == "runner_unavailable"
+
+            # Newer same-ID prompt seq 3 parks before the old resolution arrives.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Newer prompt"},
+                    "sequence_number": 3,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("params", {}).get("message") == "Newer prompt"
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Old resolution seq 4 from the timed-out/502 attempt arrives -> must be suppressed.
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": "accept",
+                    "sequence_number": 4,
+                }
+            )
+            await stream_queue.put(
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "after-stale-resolved",
+                    "sequence_number": 5,
+                }
+            )
+            await poll_until_async(
+                lambda: any(ev.get("delta") == "after-stale-resolved" for ev in events),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+                for ev in events
+            )
+            snap_pending = await client.get(f"/v1/sessions/{session_id}")
+            assert snap_pending.status_code == 200
+            pending_cards = snap_pending.json()["pending_elicitations"]
+            assert len(pending_cards) == 1, pending_cards
+            assert pending_cards[0]["elicitation_id"] == eid
+            assert pending_cards[0]["params"]["message"] == "Newer prompt"
+
+            # Answering the newer prompt still resolves cleanly with a single sequenced event.
+            resp_2 = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "decline"},
+            )
+            assert resp_2.status_code == 202, resp_2.text
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": "decline",
+                    "sequence_number": 6,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_resolved"
+                    and ev.get("elicitation_id") == eid
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+        finally:
+            await stream_queue.put(None)
+            if relay_handle is not None and not relay_handle.task.done():
+                relay_handle.task.cancel()
+                await asyncio.gather(relay_handle.task, return_exceptions=True)
+            if sub_task is not None and not sub_task.done():
+                sub_task.cancel()
+                await asyncio.gather(sub_task, return_exceptions=True)
+            await runner_client.aclose()
+
+    live_resolved = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.elicitation_resolved" and ev.get("elicitation_id") == eid
+    ]
+    assert len(live_resolved) == 1, live_resolved
+    assert live_resolved[0].get("action") == "decline"
+    assert live_resolved[0].get("sequence_number") == 6
+    snap_done = await client.get(f"/v1/sessions/{session_id}")
+    assert snap_done.status_code == 200
+    assert snap_done.json()["pending_elicitations"] == []
+
+
+@pytest.mark.parametrize("failure_mode", ["read_timeout", "http_502"])
+@pytest.mark.parametrize("with_unrelated_churn", [False, True], ids=["direct", "after_churn"])
+async def test_acp_resolve_timeout_or_502_then_verbatim_replay_delivers_authoritative_resolution(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+    with_unrelated_churn: bool,
+) -> None:
+    """Verbatim reconnect replay keeps an authoritative late resolution deliverable."""
+    suffix = "churn" if with_unrelated_churn else "direct"
+    agent = await create_test_agent(client, f"test-acp-verbatim-replay-{failure_mode}-{suffix}")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = f"elicit_acp_verbatim_replay_{failure_mode}_{suffix}"
+
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    fake_runner = FastAPI()
+
+    @fake_runner.get("/v1/sessions/{sid}/stream")
+    async def _runner_stream(sid: str) -> StreamingResponse:
+        assert sid == session_id
+
+        async def _gen() -> AsyncIterator[str]:
+            hb = json.dumps({"type": "session.heartbeat"})
+            yield f"data: {hb}\n\n"
+            while True:
+                item = await stream_queue.get()
+                if item is None:
+                    return
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @fake_runner.post("/v1/sessions/{sid}/events")
+    async def _runner_events(sid: str) -> Response:
+        assert sid == session_id
+        return Response(
+            status_code=502,
+            content=json.dumps({"error": {"code": "harness_forward_failed"}}),
+            media_type="application/json",
+        )
+
+    class _TimeoutPostClient:
+        def __init__(self, inner: httpx.AsyncClient) -> None:
+            self._inner = inner
+
+        def stream(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.stream(*args, **kwargs)
+
+        async def post(self, url: str, *args: Any, **kwargs: Any) -> httpx.Response:
+            if failure_mode == "read_timeout" and url.endswith("/events"):
+                raise httpx.ReadTimeout("simulated approval ack timeout")
+            return await self._inner.post(url, *args, **kwargs)
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    original_request = {
+        "type": "response.elicitation_request",
+        "elicitation_id": eid,
+        "params": {"mode": "form", "message": "Original prompt"},
+        "sequence_number": 2,
+    }
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    async with _serve_asgi_loopback(fake_runner) as runner_url:
+        raw_runner = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+        runner_client = _TimeoutPostClient(raw_runner)
+
+        async def _fake_get_runner_client(*_a: Any, **_k: Any) -> Any:
+            return runner_client
+
+        monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+        try:
+            events, sub_task, subscribed = _start_stream_collector(session_id)
+            await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+            relay_handle = sessions_routes._ensure_runner_relay(
+                session_id, f"runner_replay_{failure_mode}", cast(Any, runner_client), conv_store
+            )
+            assert relay_handle is not None
+            await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+            # Original request seq 2.
+            await stream_queue.put(dict(original_request))
+            await poll_until_async(
+                lambda: (
+                    sum(
+                        1
+                        for ev in events
+                        if ev.get("type") == "response.elicitation_request"
+                        and ev.get("elicitation_id") == eid
+                    )
+                    == 1
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Resolve fails ambiguously with 503 runner_unavailable.
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            )
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "runner_unavailable"
+
+            if with_unrelated_churn:
+                # Register 2,500 unrelated requests in the same workspace before replay;
+                # unrelated traffic must never evict or desync this prompt's replay identity.
+                for idx in range(2500):
+                    other_eid = f"elicit_acp_churn_{suffix}_{idx}"
+                    _acp_set.on_acp_elicitation_request(
+                        session_id,
+                        other_eid,
+                        {
+                            "type": "response.elicitation_request",
+                            "elicitation_id": other_eid,
+                            "params": {"mode": "form", "message": f"Churn {idx}"},
+                            "sequence_number": idx + 100,
+                        },
+                    )
+
+            # Verbatim reconnect replay of seq 2 (same ID, params, and sequence_number).
+            await stream_queue.put(dict(original_request))
+            await poll_until_async(
+                lambda: (
+                    sum(
+                        1
+                        for ev in events
+                        if ev.get("type") == "response.elicitation_request"
+                        and ev.get("elicitation_id") == eid
+                    )
+                    == 2
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Authoritative resolution seq 4 arrives -> must be delivered once (not swallowed).
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": eid,
+                    "action": "accept",
+                    "sequence_number": 4,
+                }
+            )
+            await stream_queue.put(
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "after-verbatim-replay-resolved",
+                    "sequence_number": 5,
+                }
+            )
+            await poll_until_async(
+                lambda: any(ev.get("delta") == "after-verbatim-replay-resolved" for ev in events),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+        finally:
+            await stream_queue.put(None)
+            if relay_handle is not None and not relay_handle.task.done():
+                relay_handle.task.cancel()
+                await asyncio.gather(relay_handle.task, return_exceptions=True)
+            if sub_task is not None and not sub_task.done():
+                sub_task.cancel()
+                await asyncio.gather(sub_task, return_exceptions=True)
+            await runner_client.aclose()
+
+    live_resolved = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.elicitation_resolved" and ev.get("elicitation_id") == eid
+    ]
+    assert len(live_resolved) == 1, live_resolved
+    assert live_resolved[0].get("action") == "accept"
+    assert live_resolved[0].get("sequence_number") == 4
+    snap = await client.get(f"/v1/sessions/{session_id}")
+    assert snap.status_code == 200
+    assert snap.json()["pending_elicitations"] == []
+
+
+async def test_acp_deferred_resolve_cleared_by_newer_same_id_repark_before_disconnect(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer same-ID prompt after a deferred resolve clears the stale deferral on disconnect."""
+    agent = await create_test_agent(client, "test-acp-deferred-repark-disconnect")
+    session_id = await _create_session(client, agent["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    eid = "elicit_acp_deferred_repark_disconnect"
+
+    stream_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    fake_runner = FastAPI()
+
+    @fake_runner.get("/v1/sessions/{sid}/stream")
+    async def _runner_stream(sid: str) -> StreamingResponse:
+        assert sid == session_id
+
+        async def _gen() -> AsyncIterator[str]:
+            hb = json.dumps({"type": "session.heartbeat"})
+            yield f"data: {hb}\n\n"
+            while True:
+                item = await stream_queue.get()
+                if item is None:
+                    return
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @fake_runner.post("/v1/sessions/{sid}/events")
+    async def _runner_events(sid: str) -> Response:
+        assert sid == session_id
+        return Response(
+            status_code=204,
+            headers={"x-omnigent-acp-elicitation-relayed": "1"},
+        )
+
+    disconnect_flushed = asyncio.Event()
+    orig_disconnected = _acp_set.on_relay_stream_disconnected
+
+    async def _observe_disconnected(*args: Any, **kwargs: Any) -> None:
+        try:
+            await orig_disconnected(*args, **kwargs)
+        finally:
+            disconnect_flushed.set()
+
+    monkeypatch.setattr(_acp_set, "on_relay_stream_disconnected", _observe_disconnected)
+
+    stream_timeout = httpx.Timeout(30.0, read=None)
+    relay_handle = None
+    sub_task: asyncio.Task[None] | None = None
+    async with _serve_asgi_loopback(fake_runner) as runner_url:
+        runner_client = httpx.AsyncClient(base_url=runner_url, timeout=stream_timeout)
+
+        async def _fake_get_runner_client(*_a: Any, **_k: Any) -> httpx.AsyncClient:
+            return runner_client
+
+        monkeypatch.setattr(sessions_routes, "_get_runner_client", _fake_get_runner_client)
+        try:
+            events, sub_task, subscribed = _start_stream_collector(session_id)
+            await asyncio.wait_for(subscribed.wait(), timeout=2.0)
+            relay_handle = sessions_routes._ensure_runner_relay(
+                session_id, "runner_deferred_repark", runner_client, conv_store
+            )
+            assert relay_handle is not None
+            await asyncio.wait_for(relay_handle.ready.wait(), timeout=5.0)
+
+            # Publish seq 2 "Original" and confirm accept as relayed (deferred; pending cleared).
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Original"},
+                    "sequence_number": 2,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("params", {}).get("message") == "Original"
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            )
+            assert resp.status_code == 202, resp.text
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is None
+
+            # Publish seq 3 "Replacement" with the same ID (previous_event is absent).
+            await stream_queue.put(
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": {"mode": "form", "message": "Replacement"},
+                    "sequence_number": 3,
+                }
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("type") == "response.elicitation_request"
+                    and ev.get("params", {}).get("message") == "Replacement"
+                    for ev in events
+                ),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+
+            # Drop the relay stream -> stale deferral from seq 2 must NOT flush onto seq 3.
+            await stream_queue.put(None)
+            await asyncio.wait_for(disconnect_flushed.wait(), timeout=5.0)
+            session_stream.publish(session_id, {"type": "test.after_disconnect_flush"})
+            await poll_until_async(
+                lambda: any(ev.get("type") == "test.after_disconnect_flush" for ev in events),
+                timeout_s=5.0,
+                interval_s=0.005,
+            )
+        finally:
+            await stream_queue.put(None)
+            if relay_handle is not None and not relay_handle.task.done():
+                relay_handle.task.cancel()
+                await asyncio.gather(relay_handle.task, return_exceptions=True)
+            if sub_task is not None and not sub_task.done():
+                sub_task.cancel()
+                await asyncio.gather(sub_task, return_exceptions=True)
+            await runner_client.aclose()
+
+    assert not any(
+        ev.get("type") == "response.elicitation_resolved" and ev.get("elicitation_id") == eid
+        for ev in events
+    )
+    pending_entry = pending_elicitations.lookup(eid, conversation_id=session_id)
+    assert pending_entry is not None
+    assert pending_entry[1]["params"]["message"] == "Replacement"
+    snap = await client.get(f"/v1/sessions/{session_id}")
+    assert snap.status_code == 200
+    pending_cards = snap.json()["pending_elicitations"]
+    assert len(pending_cards) == 1, pending_cards
+    assert pending_cards[0]["elicitation_id"] == eid
+    assert pending_cards[0]["params"]["message"] == "Replacement"
 
 
 async def test_acp_concurrent_winner_settled_skips_loser_bare_204_and_502_fallback() -> None:
@@ -2971,3 +3684,366 @@ async def test_acp_disconnect_cancel_mid_mirror_completes_all_ancestor_mirrors()
     finally:
         hold.set()
         await asyncio.gather(relay_task, return_exceptions=True)
+
+
+def _publish_acp_request(session_id: str, eid: str) -> None:
+    session_stream.publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eid,
+            "params": {"mode": "form", "message": "Confirm"},
+        },
+    )
+
+
+async def _post_answer(
+    client: httpx.AsyncClient,
+    session_id: str,
+    eid: str,
+    endpoint: str,
+    *,
+    action: str = "accept",
+    content: dict[str, Any] | None = None,
+) -> httpx.Response:
+    verdict: dict[str, Any] = {"action": action}
+    if content is not None:
+        verdict["content"] = content
+    if endpoint == "resolve_url":
+        return await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+            json=verdict,
+        )
+    return await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "approval", "data": {"elicitation_id": eid, **verdict}},
+    )
+
+
+class _SessionEventCollector:
+    """Live session_stream subscriber with a deterministic FIFO drain fence."""
+
+    def __init__(self, session_id: str) -> None:
+        self._session_id = session_id
+        self.events: list[dict[str, Any]] = []
+        self._drain_seq = 0
+        self._drain_waiters: dict[int, asyncio.Event] = {}
+
+    def handle(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "_test_drain":
+            token = ev.get("token")
+            if isinstance(token, int) and token in self._drain_waiters:
+                self._drain_waiters.pop(token).set()
+            return
+        self.events.append(ev)
+
+    async def drain(self) -> None:
+        self._drain_seq += 1
+        token = self._drain_seq
+        seen = asyncio.Event()
+        self._drain_waiters[token] = seen
+        session_stream.publish(self._session_id, {"type": "_test_drain", "token": token})
+        await asyncio.wait_for(seen.wait(), timeout=2.0)
+
+
+@contextlib.asynccontextmanager
+async def _collect_session_events(session_id: str) -> AsyncIterator[_SessionEventCollector]:
+    collector = _SessionEventCollector(session_id)
+    ready = asyncio.Event()
+
+    async def _reader() -> None:
+        async for ev in session_stream.subscribe(session_id, ready_event={"type": "_test_ready"}):
+            if ev.get("type") == "_test_ready":
+                ready.set()
+                continue
+            collector.handle(ev)
+
+    task = asyncio.create_task(_reader())
+    await asyncio.wait_for(ready.wait(), timeout=2.0)
+    try:
+        yield collector
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+class _FailingRunnerClient:
+    """Stub runner client that raises a transport exception on POST."""
+
+    def __init__(self, exc_factory: Callable[[], Exception]) -> None:
+        self._exc_factory = exc_factory
+
+    async def post(self, _url: str, **_kwargs: Any) -> httpx.Response:
+        raise self._exc_factory()
+
+
+class _StaticResponseRunnerClient:
+    """Stub runner client returning a fixed HTTP response on POST."""
+
+    def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+        self._status_code = status_code
+        self._body = body
+
+    async def post(self, _url: str, **_kwargs: Any) -> httpx.Response:
+        return httpx.Response(self._status_code, json=self._body)
+
+
+@pytest.mark.parametrize("endpoint", ["resolve_url", "events"])
+@pytest.mark.parametrize(
+    ("outage", "had_pending_in_memory", "expected_log_detail"),
+    [
+        pytest.param(
+            lambda: _FailingRunnerClient(lambda: ConnectionError("tunnel closed")),
+            True,
+            None,
+            id="disconnect_connection_error",
+        ),
+        pytest.param(
+            lambda: _FailingRunnerClient(lambda: httpx.ConnectError("connect failed")),
+            True,
+            None,
+            id="disconnect_httpx_connect_error",
+        ),
+        pytest.param(lambda: None, True, "no runner", id="no_runner_pending_in_memory"),
+        pytest.param(lambda: None, False, "no runner", id="no_runner_empty_pending"),
+    ],
+)
+async def test_runner_outage_keeps_acp_elicitation_pending_and_recovers(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    endpoint: str,
+    outage: Callable[[], Any],
+    had_pending_in_memory: bool,
+    expected_log_detail: str | None,
+) -> None:
+    """Runner disconnect or absence returns 503, keeps prompt pending, and recovers."""
+    agent = await create_test_agent(
+        client, f"test-acp-outage-{endpoint}-{int(had_pending_in_memory)}"
+    )
+    session_id = await _create_session(client, agent["id"])
+
+    scaffold = _StubScaffold()
+    ctx = TurnContext(
+        "resp_acp_outage",
+        asyncio.Queue(),
+        asyncio.Event(),
+        session_id=session_id,
+        on_acp_elicitation_settled=scaffold._record_settled_acp_elicitation,
+    )
+    scaffold._in_flight["resp_acp_outage"] = ctx
+    runner_client, harness_client, _recording = _build_runner_bridge(scaffold, session_id)
+
+    outage_client = outage()
+
+    async def _outage_get_runner_client(*_args: Any, **_kwargs: Any) -> Any:
+        return outage_client
+
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", _outage_get_runner_client)
+
+    eid = f"elicit_acp_outage_{endpoint}_{int(had_pending_in_memory)}"
+    elicit_task: asyncio.Task[ElicitationResult] | None = None
+    try:
+        elicit_task = asyncio.create_task(
+            ctx.elicit(
+                eid,
+                ElicitationRequestParams(mode="form", message="Confirm"),
+                hold_absolute=True,
+            )
+        )
+        await poll_until_async(
+            lambda: eid in ctx._pending_elicitations,
+            timeout_s=2.0,
+            interval_s=0.005,
+        )
+        if had_pending_in_memory:
+            _publish_acp_request(session_id, eid)
+
+        async with _collect_session_events(session_id) as collector:
+            with caplog.at_level(logging.WARNING):
+                resp = await _post_answer(
+                    client,
+                    session_id,
+                    eid,
+                    endpoint,
+                    action="accept",
+                    content={"answer": "yes"},
+                )
+            await collector.drain()
+
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "runner_unavailable"
+            assert any(
+                "Approval forward failed" in rec.getMessage()
+                and (
+                    expected_log_detail is None or expected_log_detail in rec.getMessage().lower()
+                )
+                for rec in caplog.records
+            )
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved" for ev in collector.events
+            )
+            if had_pending_in_memory:
+                assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
+            assert eid not in _harness_pre_resolved_elicitations
+            assert not elicit_task.done()
+
+            # Runner reconnects and replays the same elicit_acp_* request; answering now succeeds.
+            async def _live_get_runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+                return runner_client
+
+            monkeypatch.setattr(sessions_routes, "_get_runner_client", _live_get_runner_client)
+            _publish_acp_request(session_id, eid)
+
+            retry = await _post_answer(
+                client,
+                session_id,
+                eid,
+                endpoint,
+                action="accept",
+                content={"answer": "yes"},
+            )
+            assert retry.status_code == 202, retry.text
+            result = await asyncio.wait_for(elicit_task, timeout=2.0)
+            assert result == ElicitationResult(action="accept", content={"answer": "yes"})
+            await collector.drain()
+            resolved_events = [
+                ev
+                for ev in collector.events
+                if ev.get("type") == "response.elicitation_resolved"
+                and ev.get("elicitation_id") == eid
+            ]
+            assert len(resolved_events) == 1
+            assert resolved_events[0].get("action") == "accept"
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is None
+    finally:
+        pending_elicitations.resolve(session_id, eid)
+        _harness_pre_resolved_elicitations.pop(eid, None)
+        if elicit_task is not None and not elicit_task.done():
+            elicit_task.cancel()
+            await asyncio.gather(elicit_task, return_exceptions=True)
+        await runner_client.aclose()
+        await harness_client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("runner_status", "runner_body", "expected_status", "expected_code"),
+    [
+        pytest.param(
+            307,
+            {"detail": "temporary redirect"},
+            503,
+            "runner_unavailable",
+            id="307_redirect",
+        ),
+        pytest.param(503, {"error": "no_harness"}, 503, "runner_unavailable", id="503_no_harness"),
+        pytest.param(
+            502,
+            {"error": "harness_forward_failed"},
+            503,
+            "runner_unavailable",
+            id="502_forward_failed",
+        ),
+        pytest.param(
+            409,
+            {"error": "no_live_harness"},
+            503,
+            "runner_unavailable",
+            id="409_no_live_harness",
+        ),
+        pytest.param(
+            404,
+            {"error": {"code": "not_found", "message": "not found"}},
+            404,
+            "not_found",
+            id="404_not_found",
+        ),
+    ],
+)
+async def test_runner_non_2xx_keeps_acp_elicitation_pending(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    runner_status: int,
+    runner_body: dict[str, Any],
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    """Non-2xx runner responses abort without emitting response.elicitation_resolved."""
+    agent = await create_test_agent(client, f"test-acp-non2xx-{runner_status}")
+    session_id = await _create_session(client, agent["id"])
+    eid = f"elicit_acp_non2xx_{runner_status}"
+    stub_client = _StaticResponseRunnerClient(runner_status, runner_body)
+
+    async def _stub_get_runner_client(*_args: Any, **_kwargs: Any) -> Any:
+        return stub_client
+
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", _stub_get_runner_client)
+    _publish_acp_request(session_id, eid)
+
+    try:
+        async with _collect_session_events(session_id) as collector:
+            with caplog.at_level(logging.WARNING):
+                resp = await _post_answer(client, session_id, eid, "resolve_url", action="accept")
+            await collector.drain()
+
+            assert resp.status_code == expected_status, resp.text
+            assert resp.json()["error"]["code"] == expected_code
+            assert any("Approval forward failed" in rec.getMessage() for rec in caplog.records)
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved" for ev in collector.events
+            )
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
+            assert eid not in _harness_pre_resolved_elicitations
+    finally:
+        pending_elicitations.resolve(session_id, eid)
+        _harness_pre_resolved_elicitations.pop(eid, None)
+
+
+async def test_no_runner_on_wrong_replica_returns_wrong_replica(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Missing runner whose host lives on another replica returns 503 wrong_replica."""
+    agent = await create_test_agent(client, "test-acp-wrong-replica")
+    session_id = await _create_session(client, agent["id"])
+    remote_host_id = "a" * 32
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        session_id,
+        remote_host_id,
+        workspace="/tmp/other-replica-ws",
+    )
+    monkeypatch.setattr(
+        app.state.runner_router,
+        "host_is_on_another_replica",
+        lambda host_id: host_id == remote_host_id,
+    )
+
+    async def _missing_get_runner_client(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", _missing_get_runner_client)
+
+    eid = "elicit_acp_wrong_replica_01"
+    _publish_acp_request(session_id, eid)
+    try:
+        async with _collect_session_events(session_id) as collector:
+            with caplog.at_level(logging.WARNING):
+                resp = await _post_answer(client, session_id, eid, "resolve_url", action="accept")
+            await collector.drain()
+
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"]["code"] == "wrong_replica"
+            assert any("Approval forward failed" in rec.getMessage() for rec in caplog.records)
+            assert not any(
+                ev.get("type") == "response.elicitation_resolved" for ev in collector.events
+            )
+            assert pending_elicitations.lookup(eid, conversation_id=session_id) is not None
+            assert eid not in _harness_pre_resolved_elicitations
+    finally:
+        pending_elicitations.resolve(session_id, eid)
+        _harness_pre_resolved_elicitations.pop(eid, None)
