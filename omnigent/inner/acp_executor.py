@@ -124,6 +124,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
     TurnLiveness,
+    UsageUpdate,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -3732,7 +3733,11 @@ class AcpExecutor(Executor):
         elif update_type == _UPDATE_SESSION_INFO:
             events.append(TurnLiveness())
         elif update_type == _UPDATE_USAGE:
-            self._usage_tracker.observe_usage_update(update, self._ext_policy)
+            mid_turn_usage = self._usage_tracker.observe_usage_update(
+                update, self._ext_policy, active_model=self._active_model
+            )
+            if mid_turn_usage is not None:
+                events.append(UsageUpdate(usage=mid_turn_usage))
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             if not _acp_cfg.consume_noted(self, update):  # acp-ext: config-options
@@ -4265,6 +4270,7 @@ class AcpExecutor(Executor):
         fallback_abort_task: asyncio.Task[None] | None = None
 
         async def _run_abnormal_exit() -> None:
+            self._usage_tracker.commit_aborted_turn()
             await _stop_waiters()
             if fallback_abort_task is not None and not fallback_abort_task.done():
                 with contextlib.suppress(Exception):

@@ -5976,6 +5976,20 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class ResponseUsageEvent(_SSEEventBase):
+    """
+    Harness-internal marker: mid-turn cumulative usage snapshot for the active turn.
+
+    Emitted by the adapter from a :class:``~omnigent.inner.executor.UsageUpdate``
+    so the server relay can persist incremental token/cost deltas and publish
+    public ``session.usage`` updates during long turns. **Never** relayed to
+    external clients or included in :data:``ServerStreamEvent``.
+    """
+
+    type: Literal["response.usage"]
+    usage: Usage
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
@@ -5983,6 +5997,7 @@ HarnessStreamEvent = (
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
+    | ResponseUsageEvent
 )
 
 

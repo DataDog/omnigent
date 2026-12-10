@@ -64,6 +64,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
     TurnLiveness,
+    UsageUpdate,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
@@ -79,6 +80,7 @@ from omnigent.runtime.harnesses._scaffold import (
     PolicyVerdictPayload,
     SessionActionChild,
     TurnContext,
+    build_usage_from_dict,
 )
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
 from omnigent.runtime.prompt import dedupe_tool_output_images
@@ -94,6 +96,7 @@ from omnigent.server.schemas import (
     ReasoningStartedEvent,
     ReasoningSummaryTextDeltaEvent,
     ReasoningTextDeltaEvent,
+    ResponseUsageEvent,
 )
 
 _logger = logging.getLogger(__name__)
@@ -1960,6 +1963,14 @@ class ExecutorAdapter(HarnessApp):
             if terminal_scope is not None:
                 item[ACP_TOOL_CALL_SCOPE_METADATA_KEY] = terminal_scope
             ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))
+        elif isinstance(event, UsageUpdate):
+            if event.usage:
+                ctx.emit(
+                    ResponseUsageEvent(
+                        type="response.usage",
+                        usage=build_usage_from_dict(event.usage),
+                    )
+                )
         elif isinstance(event, TurnComplete):
             if event.response is not None:
                 pass

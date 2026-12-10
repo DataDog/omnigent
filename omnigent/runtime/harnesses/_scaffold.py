@@ -46,7 +46,7 @@ import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -3142,27 +3142,9 @@ class HarnessApp:
         # Convert the inner executor's usage dict to a ResponseObject
         # Usage instance so the harness client can read it from the
         # serialized response.completed SSE payload.
-        usage: Usage | None = None
-        if ctx.provider_usage is not None:
-            u = ctx.provider_usage
-            usage = Usage(
-                input_tokens=u.get("input_tokens") or 0,
-                output_tokens=u.get("output_tokens") or 0,
-                total_tokens=u.get("total_tokens") or 0,
-                context_tokens=u.get("context_tokens"),
-                context_window=u.get("context_window"),
-                # Carry the cache breakdown through to response.completed
-                # so the server-side cost path can price cache reads /
-                # writes at their own rates. Anthropic-style executors
-                # (e.g. claude-sdk) report these; others omit them (0).
-                cache_read_input_tokens=u.get("cache_read_input_tokens") or 0,
-                cache_creation_input_tokens=u.get("cache_creation_input_tokens") or 0,
-                # Harness-reported model for cost pricing (ResponseObject.model is the agent name).
-                model=u.get("model"),
-                # Authoritative per-turn cost reported by the harness (e.g. Copilot
-                # AI credits); preferred over the catalog estimate. None if absent.
-                cost_usd=u.get("cost_usd"),
-            )
+        usage: Usage | None = (
+            build_usage_from_dict(ctx.provider_usage) if ctx.provider_usage is not None else None
+        )
         response = ResponseObject(
             id=ctx.response_id,
             status=status_value,
@@ -3225,6 +3207,21 @@ class HarnessApp:
 
     def _record_settled_acp_elicitation(self, elicitation_id: str) -> None:
         _acp_elicit.record_settled(self._settled_acp_elicitations, elicitation_id)
+
+
+def build_usage_from_dict(usage: Mapping[str, Any]) -> Usage:
+    """Convert an inner executor usage dict into a typed :class:``Usage`` model."""
+    return Usage(
+        input_tokens=usage.get("input_tokens") or 0,
+        output_tokens=usage.get("output_tokens") or 0,
+        total_tokens=usage.get("total_tokens") or 0,
+        context_tokens=usage.get("context_tokens"),
+        context_window=usage.get("context_window"),
+        cache_read_input_tokens=usage.get("cache_read_input_tokens") or 0,
+        cache_creation_input_tokens=usage.get("cache_creation_input_tokens") or 0,
+        model=usage.get("model"),
+        cost_usd=usage.get("cost_usd"),
+    )
 
 
 def _format_sse_event(event: HarnessStreamEvent) -> bytes:
