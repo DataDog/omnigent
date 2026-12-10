@@ -461,15 +461,13 @@ class ExecutorAdapter(HarnessApp):
         ):
             return None
         assert self._session_report_subscriber_generation is not None
-        highest, acknowledged = await asyncio.to_thread(
-            journal.snapshot,
+        native_epoch = getattr(executor, "_native_epoch", None)
+        highest, acknowledged, journal_id, epoch_ordinal = await asyncio.to_thread(
+            journal.capabilities_snapshot,
+            native_epoch,
             subscriber_generation=self._session_report_subscriber_generation,
         )
         source_status = self._session_report_status_payload(self._session_report_status())
-        native_epoch = getattr(executor, "_native_epoch", None)
-        journal_id, epoch_ordinal = await asyncio.to_thread(
-            journal.identity_for_epoch, native_epoch
-        )
         features = list(SESSION_REPORT_FEATURES)
         # acp-ext: relay-feature
         if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
@@ -497,6 +495,23 @@ class ExecutorAdapter(HarnessApp):
 
     def _session_report_poll_state(self) -> tuple[bool, int]:  # acp-ext: idle-exemption
         return _acp_resume.session_report_poll_state(self)
+
+    def _session_report_source_failed(self) -> bool:
+        status = self._session_report_status()
+        return status is not None and status.state == "failed"
+
+    def _session_report_change_version(self, conversation_id: str) -> int | None:
+        journal = self._report_journal_for(conversation_id)
+        return None if journal is None else journal.change_version
+
+    async def _wait_for_session_report_change(
+        self, conversation_id: str, since_version: int | None, *, timeout: float
+    ) -> None:
+        journal = self._report_journal_for(conversation_id)
+        if journal is None or since_version is None:
+            await asyncio.sleep(timeout)
+            return
+        await journal.wait_for_change(since_version, timeout=timeout)
 
     async def read_session_reports(
         self,

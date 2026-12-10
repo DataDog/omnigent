@@ -1157,7 +1157,25 @@ class AcpExecutor(Executor):
             )
 
     async def _call_report_sink(self, operation: Callable[..., Any], *args: Any) -> Any:
-        """Run one synchronous journal mutation and fail closed if it fails."""
+        """Run a journal mutation, retrying transient busy errors before failing closed."""
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+        retry_delays = (0.1, 0.25)
+        for attempt, delay in enumerate(retry_delays):
+            try:
+                return await asyncio.to_thread(operation, *args)
+            except SessionReportJournalBusy:
+                logger.warning(
+                    "acp[%s] report journal busy (attempt %d/%d); retrying in %.2fs",
+                    self._config.name,
+                    attempt + 1,
+                    len(retry_delays) + 1,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            except Exception as exc:
+                self._fail_report_delivery(exc)
+                raise
         try:
             return await asyncio.to_thread(operation, *args)
         except Exception as exc:
@@ -1444,9 +1462,7 @@ class AcpExecutor(Executor):
                     and config_options_seq < self._observed_config_options_seq
                 ):
                     return ""
-                return self._append_standard_report_sync(
-                    identity, kind, operation, action_origin, latch_on_failure
-                )
+                return self._append_standard_report_sync(identity, kind, operation, action_origin)
 
         if latch_on_failure:
             return await self._call_report_sink(_locked)
@@ -1458,7 +1474,6 @@ class AcpExecutor(Executor):
         kind: str,
         operation: _AcpJsonObject,
         action_origin: tuple[str, str | None, str, str] | None,
-        latch_on_failure: bool,
     ) -> str:
         sink = self._session_report_sink
         if sink is None:
@@ -1497,17 +1512,14 @@ class AcpExecutor(Executor):
             kind=kind,
             data=data,
         )
-        if latch_on_failure:  # acp-ext: port
-            sink.append(report)
-        else:
-            from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
 
-            try:
-                sink.append(report)
-            except SessionReportJournalBusy:
-                if self._next_ingress_sequence == ingress_sequence + 1:
-                    self._next_ingress_sequence = ingress_sequence
-                raise
+        try:
+            sink.append(report)
+        except SessionReportJournalBusy:
+            if self._next_ingress_sequence == ingress_sequence + 1:
+                self._next_ingress_sequence = ingress_sequence
+            raise
         if (  # acp-ext: relay
             kind == "observation.patch"
             and isinstance(operation.get("observation"), dict)

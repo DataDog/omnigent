@@ -963,6 +963,9 @@ class AcpSessionReportSubscriber:
         await self._get_capabilities()
         if self._last_relay_activity_count > prev_relay_count:
             had_activity = True
+        if self._acknowledged + 1 in self._processed:
+            await self._ack_ready_prefix()
+            had_activity = True
         while True:
             epoch_before_get = self._native_epoch
             response = await self._harness_client.get(

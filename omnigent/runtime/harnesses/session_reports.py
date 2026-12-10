@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import hashlib
@@ -9,6 +10,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -32,7 +34,7 @@ from omnigent.process_logging import data_dir
 
 _SCHEMA_VERSION = 3
 _MAX_EPOCH_ORDINAL = 2**63 - 1
-_LOCK_TIMEOUT_S = 1.0
+_LOCK_TIMEOUT_S = 5.0
 _MAX_KIND_LENGTH = 128
 _MAX_SOURCE_ID_LENGTH = 256
 _MAX_NATIVE_EPOCH_LENGTH = 128
@@ -194,32 +196,93 @@ class SessionReportJournal(SessionReportSink):
         )
         self._closed = False
         self._committed_epoch: tuple[str, str, int] | None = None
+        self._cache_lock = threading.Lock()
+        self._cached_raw_bytes: bytes | None = None
+        self._cached_state: _JournalState | None = None
+        self._write_seq: int = 0
+        self._notify_lock = threading.Lock()
+        self._change_version: int = 0
+        self._change_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 
     @property
     def root_conversation_id(self) -> str:
         """Return the Omnigent root id under the report contract name."""
         return self.parent_session_id
 
+    @property
+    def change_version(self) -> int:
+        """Return the monotonic in-process mutation counter for wait wakeups."""
+        with self._notify_lock:
+            return self._change_version
+
+    async def wait_for_change(self, since_version: int, *, timeout: float) -> int:
+        """Wait until an in-process journal write advances ``change_version`` or *timeout*."""
+        if timeout <= 0:
+            return self.change_version
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        waiter = (loop, event)
+        with self._notify_lock:
+            if self._change_version != since_version or self._closed:
+                return self._change_version
+            self._change_waiters.add(waiter)
+        try:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), timeout=timeout)
+        finally:
+            with self._notify_lock:
+                self._change_waiters.discard(waiter)
+        return self.change_version
+
+    def _notify_change(self) -> None:
+        with self._notify_lock:
+            self._change_version += 1
+            waiters = tuple(self._change_waiters)
+        for loop, event in waiters:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+
+    def _invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._cached_raw_bytes = None
+            self._cached_state = None
+
+    def _store_cache(
+        self, raw_bytes: bytes, state: _JournalState, *, bump_write_seq: bool = False
+    ) -> None:
+        with self._cache_lock:
+            self._cached_raw_bytes = raw_bytes
+            self._cached_state = state
+            if bump_write_seq:
+                self._write_seq += 1
+
     def acquire_owner(self) -> None:
         """Create the journal or fence an earlier subscriber generation."""
         self._ensure_open()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_seq_before = self._write_seq
         try:
             with FileLock(str(self.path) + ".lock", timeout=_LOCK_TIMEOUT_S):
                 is_new = not self.path.exists()
-                state = self._read_or_create(allow_missing=True)
-                self._validate_scope(state)
-                self._validate_state(state)
+                state, raw_bytes, from_cache = self._read_or_create(allow_missing=True)
+                if not from_cache:
+                    self._validate_scope(state)
+                    self._validate_state(state)
+                    if raw_bytes is not None:
+                        self._store_cache(raw_bytes, state)
                 if is_new or state.subscriber_generation != self.subscriber_generation:
-                    state.subscriber_generation = self.subscriber_generation
+                    updated = state.model_copy(deep=True)
+                    updated.subscriber_generation = self.subscriber_generation
                     # A replacement must replay from the durable acknowledgment,
                     # not trust the previous subscriber's in-memory cursor.
-                    state.exposed_sequence = state.acknowledged_sequence
-                    self._write(state)
+                    updated.exposed_sequence = updated.acknowledged_sequence
+                    self._write(updated)
         except FileLockTimeout as exc:
             raise SessionReportJournalBusy("report journal is busy") from exc
         except OSError as exc:
             raise SessionReportJournalError("report journal ownership claim failed") from exc
+        if self._write_seq != write_seq_before:
+            self._notify_change()
 
     @property
     def journal_id(self) -> str:
@@ -248,6 +311,30 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalConflict("native epoch was not started")
             return state.journal_id, binding.epoch_ordinal
 
+    def capabilities_snapshot(
+        self,
+        native_epoch: str | None,
+        *,
+        subscriber_generation: str,
+    ) -> tuple[int, int, str, int | None]:
+        """Return ``(highest, acknowledged, journal_id, epoch_ordinal)`` under one lock."""
+        self._validate_generation(subscriber_generation)
+        if native_epoch is not None:
+            self._validate_native_epoch(native_epoch)
+        with self._locked(subscriber_generation=subscriber_generation) as state:
+            epoch_ordinal: int | None = None
+            if native_epoch is not None:
+                binding = state.native_epochs.get(native_epoch)
+                if binding is None:
+                    raise SessionReportJournalConflict("native epoch was not started")
+                epoch_ordinal = binding.epoch_ordinal
+            return (
+                state.next_sequence - 1,
+                state.acknowledged_sequence,
+                state.journal_id,
+                epoch_ordinal,
+            )
+
     def bound_epoch(self) -> tuple[str, str, str | None, int] | None:  # acp-ext: continuity
         """Return latest bound (epoch, session_id, context_generation, next_seq)."""
         if not self.path.exists():
@@ -272,7 +359,7 @@ class SessionReportJournal(SessionReportSink):
     def begin_native_epoch(self, native_epoch: str) -> None:
         """Persist a unique epoch ordinal before ACP session creation."""
         self._validate_native_epoch(native_epoch)
-        with self._locked() as state:
+        with self._locked(for_write=True) as state:
             if native_epoch in state.native_epochs:
                 raise SessionReportJournalConflict("native epoch has already been used")
             if len(state.native_epochs) >= self._max_native_epochs:
@@ -289,7 +376,7 @@ class SessionReportJournal(SessionReportSink):
         self._validate_native_epoch(native_epoch)
         if not native_session_id or len(native_session_id) > _MAX_NATIVE_SESSION_ID_LENGTH:
             raise ValueError("native_session_id must contain 1 to 512 characters")
-        with self._locked() as state:
+        with self._locked(for_write=True) as state:
             binding = state.native_epochs.get(native_epoch)
             if binding is None:
                 raise SessionReportJournalConflict("native epoch was not started")
@@ -309,7 +396,7 @@ class SessionReportJournal(SessionReportSink):
         if len(canonical_data) > _MAX_REPORT_DATA_BYTES:
             raise SessionReportJournalCapacity("report data exceeds the per-record limit")
         source_key = self._source_key(report.native_epoch, report.source_id)
-        with self._locked() as state:
+        with self._locked(for_write=True) as state:
             binding = state.native_epochs.get(report.native_epoch)
             if binding is None or binding.native_session_id is None:
                 raise SessionReportJournalConflict("report native epoch is not bound")
@@ -407,10 +494,12 @@ class SessionReportJournal(SessionReportSink):
             pending = [report for report in state.reports if report.sequence > cursor]
             batch = pending[:limit]
             if batch:
-                state.exposed_sequence = max(state.exposed_sequence, batch[-1].sequence)
+                updated = state.model_copy(deep=True)
+                updated.exposed_sequence = max(updated.exposed_sequence, batch[-1].sequence)
                 # The exposure frontier must survive a lost HTTP response so an
                 # acknowledgment cannot authorize records that were never read.
-                self._write(state)
+                self._write(updated)
+                state = updated
             return SessionReportPage(
                 records=tuple(self._record(report, state) for report in batch),
                 highest_sequence=state.next_sequence - 1,
@@ -422,7 +511,7 @@ class SessionReportJournal(SessionReportSink):
         """Persist a monotonic acknowledgment, then prune acknowledged payloads."""
         self._validate_sequence(through_sequence, "through_sequence")
         self._validate_generation(subscriber_generation)
-        with self._locked(subscriber_generation=subscriber_generation) as state:
+        with self._locked(subscriber_generation=subscriber_generation, for_write=True) as state:
             if through_sequence <= state.acknowledged_sequence:
                 # An earlier ACK may have been persisted even though the
                 # following prune write failed. A retry must finish that prune.
@@ -457,21 +546,32 @@ class SessionReportJournal(SessionReportSink):
     def close(self) -> None:
         """Disable this local instance without deleting durable reports."""
         self._closed = True
+        self._invalidate_cache()
+        self._notify_change()
 
     @contextlib.contextmanager
-    def _locked(self, *, subscriber_generation: str | None = None) -> Iterator[_JournalState]:
+    def _locked(
+        self,
+        *,
+        subscriber_generation: str | None = None,
+        for_write: bool = False,
+    ) -> Iterator[_JournalState]:
         self._ensure_open()
         if not self.path.exists():
             raise SessionReportJournalUnavailable("report journal has no explicit owner claim")
+        write_seq_before = self._write_seq
         try:
             with FileLock(str(self.path) + ".lock", timeout=_LOCK_TIMEOUT_S):
                 if not self.path.exists():
                     raise SessionReportJournalUnavailable(
                         "report journal has no explicit owner claim"
                     )
-                state = self._read_or_create()
-                self._validate_scope(state)
-                self._validate_state(state)
+                state, raw_bytes, from_cache = self._read_or_create()
+                if not from_cache:
+                    self._validate_scope(state)
+                    self._validate_state(state)
+                    if raw_bytes is not None:
+                        self._store_cache(raw_bytes, state)
                 self._require_owner(state, self.subscriber_generation)
                 if (
                     subscriber_generation is not None
@@ -480,32 +580,49 @@ class SessionReportJournal(SessionReportSink):
                     raise SessionReportJournalFenced(
                         "request subscriber generation does not match this journal owner"
                     )
-                yield state
+                yield state.model_copy(deep=True) if for_write else state
         except FileLockTimeout as exc:
             raise SessionReportJournalBusy("report journal is busy") from exc
         except OSError as exc:
             raise SessionReportJournalError("report journal lock failed") from exc
+        finally:
+            if self._write_seq != write_seq_before:
+                self._notify_change()
 
-    def _read_or_create(self, *, allow_missing: bool = False) -> _JournalState:
+    def _read_or_create(
+        self, *, allow_missing: bool = False
+    ) -> tuple[_JournalState, bytes | None, bool]:
         try:
             if self.path.stat().st_size > self._max_journal_bytes:
                 raise SessionReportJournalCapacity("report journal byte limit reached")
-            raw = self.path.read_text(encoding="utf-8")
+            raw_bytes = self.path.read_bytes()
         except FileNotFoundError as exc:
             if not allow_missing:
                 raise SessionReportJournalUnavailable(
                     "report journal has no explicit owner claim"
                 ) from exc
-            return _JournalState(
-                parent_session_id=self.parent_session_id,
-                server_identity_hash=self.server_identity_hash,
-                subscriber_generation=self.subscriber_generation,
-                journal_id=uuid.uuid4().hex,
-                next_epoch_ordinal=1,
+            return (
+                _JournalState(
+                    parent_session_id=self.parent_session_id,
+                    server_identity_hash=self.server_identity_hash,
+                    subscriber_generation=self.subscriber_generation,
+                    journal_id=uuid.uuid4().hex,
+                    next_epoch_ordinal=1,
+                ),
+                None,
+                False,
             )
         except OSError as exc:
             raise SessionReportJournalError("report journal could not be read") from exc
+        if len(raw_bytes) > self._max_journal_bytes:
+            raise SessionReportJournalCapacity("report journal byte limit reached")
+        with self._cache_lock:
+            cached_bytes = self._cached_raw_bytes
+            cached_state = self._cached_state
+        if cached_bytes is not None and cached_state is not None and raw_bytes == cached_bytes:
+            return cached_state, raw_bytes, True
         try:
+            raw = raw_bytes.decode("utf-8")
             value = json.loads(raw)
             schema_version = value.get("schema_version") if isinstance(value, dict) else None
             if (
@@ -518,7 +635,7 @@ class SessionReportJournal(SessionReportSink):
                     f"schema {_SCHEMA_VERSION}; "
                     "the existing journal was preserved and was not reinterpreted"
                 )
-            return _JournalState.model_validate(value)
+            return _JournalState.model_validate(value), raw_bytes, False
         except SessionReportJournalVersionMismatch:
             raise
         except (ValidationError, ValueError) as exc:
@@ -599,6 +716,7 @@ class SessionReportJournal(SessionReportSink):
         if report_order != sorted(report_order):
             raise SessionReportJournalCorrupt("stored reports are out of order")
         seen_sequences: set[int] = set()
+        ingress_by_epoch: dict[str, list[int]] = {}
         for source_key, seen in state.seen_sources.items():
             try:
                 self._validate_native_epoch(seen.native_epoch)
@@ -630,6 +748,7 @@ class SessionReportJournal(SessionReportSink):
             if seen.ingress_sequence >= binding.next_ingress_sequence:
                 raise SessionReportJournalCorrupt("native epoch ingress sequence is inconsistent")
             seen_sequences.add(seen.sequence)
+            ingress_by_epoch.setdefault(seen.native_epoch, []).append(seen.ingress_sequence)
         if sorted(seen_sequences) != list(range(1, state.next_sequence)):
             raise SessionReportJournalCorrupt("report sequence history is incomplete")
         pending_sequences = sorted(
@@ -662,11 +781,7 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalCorrupt("native-epoch context binding is invalid")
             if native_session.next_ingress_sequence > _MAX_INGRESS_SEQUENCE + 1:
                 raise SessionReportJournalCorrupt("native-epoch ingress sequence is invalid")
-            ingress_sequences = sorted(
-                seen.ingress_sequence
-                for seen in state.seen_sources.values()
-                if seen.native_epoch == epoch
-            )
+            ingress_sequences = sorted(ingress_by_epoch.get(epoch, ()))
             if ingress_sequences != list(range(1, len(ingress_sequences) + 1)) or (
                 native_session.next_ingress_sequence != len(ingress_sequences) + 1
             ):
@@ -713,7 +828,9 @@ class SessionReportJournal(SessionReportSink):
                     }
                     if exc.errno not in unsupported_directory_sync:
                         raise
+            self._store_cache(payload, state.model_copy(deep=True), bump_write_seq=True)
         except OSError as exc:
+            self._invalidate_cache()
             raise SessionReportJournalError("report journal write failed") from exc
         finally:
             if temporary:
