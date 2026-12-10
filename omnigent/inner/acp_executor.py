@@ -4474,11 +4474,12 @@ class AcpExecutor(Executor):
                             )
                             else None
                         )
-                        await _handle_abnormal_exit()
                         if cancel_reason == "agent_cancelled":
                             self._unsolicited_cancelled = True
                         self._cancel_grace_deadline = None
+                        # Emit finalized cancel usage before potentially slow cleanup.
                         yield TurnCancelled(reason=cancel_reason, usage=cancel_usage)
+                        await _handle_abnormal_exit()
                         return
                     usage = (
                         self._usage_with_active_model(result) if isinstance(result, dict) else None

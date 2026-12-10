@@ -4646,15 +4646,19 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
             self,
             *,
             trailing_chunks: tuple[str, ...] = (),
+            trailing_usage: dict[str, Any] | None = None,
             terminal_delay_s: float = 0.0,
             silent_after_interrupt: bool = False,
+            cleanup_delay_s: float = 0.0,
         ) -> None:
             self.mid_turn_emitted = asyncio.Event()
             self.interrupted = asyncio.Event()
             self.interrupt_calls = 0
             self._trailing_chunks = trailing_chunks
+            self._trailing_usage = trailing_usage
             self._terminal_delay_s = terminal_delay_s
             self._silent_after_interrupt = silent_after_interrupt
+            self._cleanup_delay_s = cleanup_delay_s
 
         async def run_turn(
             self,
@@ -4664,33 +4668,39 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
             config: ExecutorConfig | None = None,
         ) -> AsyncIterator[ExecutorEvent]:
             del messages, tools, system_prompt, config
-            yield UsageUpdate(
-                usage={
-                    "input_tokens": 100,
-                    "output_tokens": 50,
-                    "total_tokens": 150,
-                    "cost_usd": 0.10,
-                    "model": "claude-sonnet-4-6",
-                }
-            )
-            self.mid_turn_emitted.set()
-            await self.interrupted.wait()
-            if self._silent_after_interrupt:
-                await asyncio.Event().wait()
-            for chunk in self._trailing_chunks:
-                yield TextChunk(text=chunk)
-            if self._terminal_delay_s > 0:
-                await asyncio.sleep(self._terminal_delay_s)
-            yield TurnCancelled(
-                reason="user_cancelled",
-                usage={
-                    "input_tokens": 100,
-                    "output_tokens": 50,
-                    "total_tokens": 150,
-                    "cost_usd": 0.08,
-                    "model": "claude-sonnet-4-6",
-                },
-            )
+            try:
+                yield UsageUpdate(
+                    usage={
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "total_tokens": 150,
+                        "cost_usd": 0.10,
+                        "model": "claude-sonnet-4-6",
+                    }
+                )
+                self.mid_turn_emitted.set()
+                await self.interrupted.wait()
+                for chunk in self._trailing_chunks:
+                    yield TextChunk(text=chunk)
+                if self._trailing_usage is not None:
+                    yield UsageUpdate(usage=self._trailing_usage)
+                if self._silent_after_interrupt:
+                    await asyncio.Event().wait()
+                if self._terminal_delay_s > 0:
+                    await asyncio.sleep(self._terminal_delay_s)
+                yield TurnCancelled(
+                    reason="user_cancelled",
+                    usage={
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "total_tokens": 150,
+                        "cost_usd": 0.08,
+                        "model": "claude-sonnet-4-6",
+                    },
+                )
+            finally:
+                if self._cleanup_delay_s > 0:
+                    await asyncio.sleep(self._cleanup_delay_s)
 
         async def interrupt_session(self, session_key: str) -> None:
             del session_key
@@ -4706,13 +4716,16 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
     # 1. Real HTTP interrupt path: direct TurnCancelled, trailing non-terminal text chunk,
     # and a delayed reply past 0.5s (inside ACP_CANCEL_GRACE_SECONDS) all suppress output
     # and preserve $0.08 on response.cancelled.
-    for session_suffix, trailing, delay_s in (
-        ("direct", (), 0.0),
-        ("trailing_delayed", ("queued-after-stop",), 0.6),
+    for session_suffix, trailing, delay_s, cleanup_s in (
+        ("direct", (), 0.0, 0.0),
+        ("trailing_delayed", ("queued-after-stop",), 0.6, 0.0),
+        ("burst_80_slow_cleanup", tuple(f"chunk-{i}" for i in range(80)), 0.0, 2.0),
     ):
         conv_id = f"conv_stop_usage_{session_suffix}"
         cancel_executor = _InterruptUsageExecutor(
-            trailing_chunks=trailing, terminal_delay_s=delay_s
+            trailing_chunks=trailing,
+            terminal_delay_s=delay_s,
+            cleanup_delay_s=cleanup_s,
         )
         adapter = ExecutorAdapter(
             executor_factory=lambda ex=cancel_executor: ex,
@@ -4741,14 +4754,19 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
                 assert resp.status_code == 204
 
             stop_task = asyncio.create_task(_send_stop())
-            async with client.stream(
-                "POST",
-                f"/v1/sessions/{conv_id}/events",
-                json=_start_turn_body(),
-            ) as response:
-                async for ev in _stream_iter(response):
-                    events.append(ev)
+            async with asyncio.timeout(1.4):
+                async with client.stream(
+                    "POST",
+                    f"/v1/sessions/{conv_id}/events",
+                    json=_start_turn_body(),
+                ) as response:
+                    async for ev in _stream_iter(response):
+                        events.append(ev)
             await stop_task
+        for bg in list(adapter._bg_tasks):
+            bg.cancel()
+        if adapter._bg_tasks:
+            await asyncio.gather(*list(adapter._bg_tasks), return_exceptions=True)
 
         usage_events = [ev for ev in events if ev.event == "response.usage"]
         assert len(usage_events) == 1
@@ -4848,3 +4866,65 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
     assert silent_events[-1].event == "response.cancelled"
     assert silent_events[-1].data["response"]["status"] == "cancelled"
     assert silent_events[-1].data["response"].get("usage") is None
+    for bg in list(silent_adapter._bg_tasks):
+        bg.cancel()
+    if silent_adapter._bg_tasks:
+        await asyncio.gather(*list(silent_adapter._bg_tasks), return_exceptions=True)
+
+    # 4. Drained UsageUpdate after Stop followed by silent peer: no response.usage leaks,
+    # and response.cancelled carries the drained usage so accounting stays in sync.
+    drained_usage_executor = _InterruptUsageExecutor(
+        trailing_usage={
+            "input_tokens": 120,
+            "output_tokens": 60,
+            "total_tokens": 180,
+            "cost_usd": 0.14,
+            "model": "claude-sonnet-4-6",
+        },
+        silent_after_interrupt=True,
+    )
+    drained_adapter = ExecutorAdapter(
+        executor_factory=lambda: drained_usage_executor,
+        session_key="conv_stop_drained_usage",
+    )
+    drained_app = drained_adapter.build()
+    drained_app.state.conversation_id = "conv_stop_drained_usage"
+    drained_app.state.harness_auth_token = "stop-token"
+    drained_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=drained_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _send_drained_stop() -> None:
+            await asyncio.wait_for(drained_usage_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_drained_usage/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_send_drained_stop())
+        async with asyncio.timeout(1.4):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_drained_usage/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    drained_events.append(ev)
+        await stop_task
+
+    # Only the pre-Stop UsageUpdate ($0.10) was emitted mid-turn; post-Stop was suppressed.
+    drained_mid_usage = [ev for ev in drained_events if ev.event == "response.usage"]
+    assert len(drained_mid_usage) == 1
+    assert drained_mid_usage[0].data["usage"]["cost_usd"] == pytest.approx(0.10)
+    assert drained_events[-1].event == "response.cancelled"
+    assert drained_events[-1].data["response"]["status"] == "cancelled"
+    assert drained_events[-1].data["response"]["usage"]["cost_usd"] == pytest.approx(0.14)
+    assert drained_events[-1].data["response"]["usage"]["total_tokens"] == 180
+    for bg in list(drained_adapter._bg_tasks):
+        bg.cancel()
+    if drained_adapter._bg_tasks:
+        await asyncio.gather(*list(drained_adapter._bg_tasks), return_exceptions=True)

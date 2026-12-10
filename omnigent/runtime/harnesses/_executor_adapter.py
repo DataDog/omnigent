@@ -48,6 +48,7 @@ from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorUsage,
     InjectionDeliveryAmbiguous,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
@@ -121,8 +122,8 @@ _MCP_TOOL_NAME_PREFIX = "mcp__"
 _INTERRUPT_SLICE_S = 3.0
 # Stop-anchored drain aligned above ACP_CANCEL_GRACE_SECONDS (1.0s) so ACP
 # cancel replies arrive cleanly while silent peers exit promptly after Stop.
-_CANCEL_TERMINAL_DRAIN_MAX_EVENTS = 64
 _CANCEL_TERMINAL_DRAIN_TIMEOUT_S = 1.1
+_CANCEL_INTERRUPT_TIMEOUT_S = 0.2
 
 # Interrupting an executor abandoned by an abnormal exit usually fails because the
 # harness is already gone -- that absence is what abandoned it. Its socket refuses or
@@ -866,10 +867,17 @@ class ExecutorAdapter(HarnessApp):
                         record_cancellation(agent_span)
                         tctx.end_agent_span(agent_span, response=None)
                         agent_span = None
-                    # Mark clean_exit AFTER the interrupt completes: if it raises,
-                    # the finally's _safe_interrupt fallback still fires.
+                    # Bound fallback interrupt so response.cancelled stays within the
+                    # runner's 1.5s drain; timeout leaves clean_exit=False for reap.
                     if interrupt_executor:
-                        await executor.interrupt_session(self._session_key)
+                        try:
+                            await asyncio.wait_for(
+                                executor.interrupt_session(self._session_key),
+                                timeout=_CANCEL_INTERRUPT_TIMEOUT_S,
+                            )
+                        except TimeoutError:
+                            _turn_outcome = "cancelled"
+                            return
                     _turn_outcome = "cancelled"
                     clean_exit = True
 
@@ -882,32 +890,60 @@ class ExecutorAdapter(HarnessApp):
                 )
                 cancelled_mid_turn = False
                 terminal_received_on_cancel = False
+                defer_turn_iter_close = False
+                pending_cancel_next: asyncio.Task[ExecutorEvent] | None = None
 
                 async def _next_turn_event() -> ExecutorEvent:
                     return await anext(turn_iter)
+
+                def _schedule_turn_iter_cleanup(
+                    pending: asyncio.Task[ExecutorEvent] | None,
+                ) -> None:
+                    async def _close_in_background() -> None:
+                        if pending is not None and not pending.done():
+                            pending.cancel()
+                            with contextlib.suppress(BaseException):
+                                await pending
+                        elif pending is not None:
+                            with contextlib.suppress(BaseException):
+                                pending.result()
+                        if isinstance(turn_iter, AsyncGenerator):
+                            with contextlib.suppress(Exception):
+                                await turn_iter.aclose()
+
+                    cleanup = asyncio.create_task(_close_in_background())
+                    self._bg_tasks.add(cleanup)
+                    cleanup.add_done_callback(self._bg_tasks.discard)
 
                 async def _drain_after_cancel(
                     first_event: ExecutorEvent | None,
                     pending_next: asyncio.Task[ExecutorEvent] | None,
                 ) -> None:
                     nonlocal cancelled_mid_turn, terminal_received_on_cancel
+                    nonlocal defer_turn_iter_close, pending_cancel_next
                     cancelled_mid_turn = True
+                    defer_turn_iter_close = True
                     drain_deadline = time.monotonic() + _CANCEL_TERMINAL_DRAIN_TIMEOUT_S
+                    drained_usage: ExecutorUsage | None = None
 
                     def _consume(ev: ExecutorEvent) -> bool:
-                        nonlocal terminal_received_on_cancel
+                        nonlocal terminal_received_on_cancel, drained_usage
                         if isinstance(ev, (TurnCancelled, TurnComplete)):
                             terminal_received_on_cancel = True
                             if ev.usage is not None:
                                 ctx.provider_usage = ev.usage
+                            elif drained_usage is not None:
+                                ctx.provider_usage = drained_usage
                             return True
+                        if isinstance(ev, UsageUpdate) and ev.usage:
+                            drained_usage = ev.usage
+                            return False
                         return isinstance(ev, ExecutorError)
 
                     done = first_event is not None and _consume(first_event)
                     next_task = pending_next
-                    drained = 0
                     try:
-                        while not done and drained < _CANCEL_TERMINAL_DRAIN_MAX_EVENTS:
+                        while not done:
                             remaining = drain_deadline - time.monotonic()
                             if remaining <= 0:
                                 break
@@ -922,18 +958,16 @@ class ExecutorAdapter(HarnessApp):
                                 next_event = finished.result()
                             except (StopAsyncIteration, Exception):
                                 break
-                            drained += 1
                             done = _consume(next_event)
+                        if not terminal_received_on_cancel and drained_usage is not None:
+                            ctx.provider_usage = drained_usage
                     finally:
-                        if next_task is not None and not next_task.done():
-                            next_task.cancel()
-                            with contextlib.suppress(BaseException):
-                                await next_task
-                        elif next_task is not None:
-                            with contextlib.suppress(BaseException):
-                                next_task.result()
+                        # Hand any still-running anext() to background cleanup so slow
+                        # generator teardown never blocks response.cancelled emission.
+                        pending_cancel_next = next_task
 
                 async def _iter_until_cancel() -> AsyncGenerator[ExecutorEvent, None]:
+                    nonlocal pending_cancel_next
                     cancel_task = asyncio.create_task(ctx.cancelled.wait())
                     next_task: asyncio.Task[ExecutorEvent] | None = None
                     try:
@@ -969,16 +1003,21 @@ class ExecutorAdapter(HarnessApp):
                             cancel_task.cancel()
                             with contextlib.suppress(asyncio.CancelledError):
                                 await cancel_task
-                        if next_task is not None and not next_task.done():
-                            next_task.cancel()
-                            with contextlib.suppress(BaseException):
-                                await next_task
-                        elif next_task is not None:
-                            with contextlib.suppress(BaseException):
-                                next_task.result()
-                        if isinstance(turn_iter, AsyncGenerator):
-                            with contextlib.suppress(Exception):
-                                await turn_iter.aclose()
+                        pending = pending_cancel_next or next_task
+                        pending_cancel_next = None
+                        if defer_turn_iter_close:
+                            _schedule_turn_iter_cleanup(pending)
+                        else:
+                            if pending is not None and not pending.done():
+                                pending.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await pending
+                            elif pending is not None:
+                                with contextlib.suppress(BaseException):
+                                    pending.result()
+                            if isinstance(turn_iter, AsyncGenerator):
+                                with contextlib.suppress(Exception):
+                                    await turn_iter.aclose()
 
                 active_events = _iter_until_cancel()
                 async for event in active_events:
@@ -1058,6 +1097,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, TurnCancelled):
+                        defer_turn_iter_close = True
                         log_input_event(
                             _logger,
                             "native_input_execution_finished",
