@@ -1103,6 +1103,228 @@ async def test_relay_model_less_acp_usage_publishes_token_usage_and_explicit_win
         session_stream.close(session_id)
 
 
+@pytest.mark.asyncio
+async def test_relay_mid_turn_response_usage_persists_without_mlflow_and_reconciles_turn_end(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-turn response.usage persists tokens and USD cost live without MLflow catalog access."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+
+    def _forbid_mlflow_lookup(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("MLflow pricing catalog must not be fetched when cost_usd is present")
+
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        _forbid_mlflow_lookup,
+    )
+
+    sessions_module._runner_relay_tasks.clear()
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    session_id = conv.id
+
+    mid_turn_gate = asyncio.Event()
+    turn2_gate = asyncio.Event()
+    scripted_stages: list[tuple[asyncio.Event, list[dict[str, Any]]]] = [
+        (
+            asyncio.Event(),
+            [
+                {"type": "response.in_progress", "response": {"id": "resp_mid_1", "model": "acp"}},
+                {
+                    "type": "response.usage",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 100,
+                        "total_tokens": 600,
+                        "cost_usd": 0.02,
+                        "context_tokens": 600,
+                        "context_window": 200000,
+                    },
+                },
+                {
+                    "type": "response.usage",
+                    "usage": {
+                        "input_tokens": 1200,
+                        "output_tokens": 340,
+                        "total_tokens": 1540,
+                        "cost_usd": 0.05,
+                        "context_tokens": 1540,
+                        "context_window": 200000,
+                    },
+                },
+            ],
+        ),
+        (
+            mid_turn_gate,
+            [
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_mid_1",
+                        "model": "acp",
+                        "usage": {
+                            "input_tokens": 1300,
+                            "output_tokens": 400,
+                            "total_tokens": 1700,
+                            "cost_usd": 0.06,
+                            "context_tokens": 1700,
+                            "context_window": 200000,
+                        },
+                    },
+                },
+            ],
+        ),
+        (
+            turn2_gate,
+            [
+                {"type": "response.in_progress", "response": {"id": "resp_mid_2", "model": "acp"}},
+                {
+                    "type": "response.usage",
+                    "usage": {
+                        "input_tokens": 200,
+                        "output_tokens": 50,
+                        "total_tokens": 250,
+                        "cost_usd": 0.04,
+                        "model": "claude-sonnet-4-6",
+                        "context_tokens": 1950,
+                        "context_window": 200000,
+                    },
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_mid_2",
+                        "model": "acp",
+                        "usage": {
+                            "input_tokens": 200,
+                            "output_tokens": 50,
+                            "total_tokens": 250,
+                            "cost_usd": 0.04,
+                            "model": "claude-sonnet-4-6",
+                            "context_tokens": 1950,
+                            "context_window": 200000,
+                        },
+                    },
+                },
+            ],
+        ),
+    ]
+    start_gate = scripted_stages[0][0]
+
+    class _StagedStreamResponse:
+        async def __aenter__(self) -> _StagedStreamResponse:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            for gate, events in scripted_stages:
+                await gate.wait()
+                for ev in events:
+                    yield f"data: {json.dumps(ev)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    class _StagedRunnerClient:
+        def stream(self, *_args: Any, **_kwargs: Any) -> _StagedStreamResponse:
+            return _StagedStreamResponse()
+
+    collector = None
+    try:
+        handle = await sessions_module._ensure_runner_relay_ready(
+            session_id,
+            "runner_relay_mid_turn_usage",
+            _StagedRunnerClient(),  # type: ignore[arg-type]
+            conversation_store=store,
+        )
+        assert handle is not None
+        collector = await start_session_stream_collector(session_id)
+        start_gate.set()
+
+        # Collect the two mid-turn session.usage updates while Turn 1 is still active.
+        mid_usage_events: list[dict[str, Any]] = []
+        while len(mid_usage_events) < 2:
+            ev = await collector.next_event()
+            assert ev["type"] != "response.usage", "internal response.usage must not reach clients"
+            if ev["type"] == "session.usage":
+                mid_usage_events.append(ev)
+
+        assert mid_usage_events[0]["total_cost_usd"] == pytest.approx(0.02)
+        assert mid_usage_events[0]["token_usage"]["total_tokens"] == 600
+        assert mid_usage_events[1]["total_cost_usd"] == pytest.approx(0.05)
+        assert mid_usage_events[1]["token_usage"]["input_tokens"] == 1200
+        assert mid_usage_events[1]["token_usage"]["output_tokens"] == 340
+        assert mid_usage_events[1]["token_usage"]["total_tokens"] == 1540
+
+        # Persisted store reflects mid-turn usage BEFORE response.completed arrives.
+        mid_conv = store.get_conversation(session_id)
+        assert mid_conv is not None
+        assert mid_conv.session_usage is not None
+        assert mid_conv.session_usage["total_cost_usd"] == pytest.approx(0.05)
+        assert mid_conv.session_usage["total_tokens"] == 1540
+        assert mid_conv.labels.get("omnigent.last_context_tokens") == "1540"
+        assert mid_conv.labels.get("omnigent.last_context_window") == "200000"
+
+        # Release Turn 1 response.completed (final residual delta: +100/+60/+160, +$0.01).
+        mid_turn_gate.set()
+        turn1_usage: dict[str, Any] | None = None
+        for _ in range(20):
+            ev = await collector.next_event()
+            assert ev["type"] != "response.usage"
+            if ev["type"] == "session.usage":
+                turn1_usage = ev
+                break
+        assert turn1_usage is not None
+        assert turn1_usage["total_cost_usd"] == pytest.approx(0.06)
+        assert turn1_usage["token_usage"] == {
+            "input_tokens": 1300,
+            "output_tokens": 400,
+            "total_tokens": 1700,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "total_cost_usd": pytest.approx(0.06),
+        }
+
+        # Release Turn 2 (model-tagged, mid-turn == turn-end): zero double-counting.
+        turn2_gate.set()
+        turn2_usages: list[dict[str, Any]] = []
+        for _ in range(30):
+            ev = await collector.next_event()
+            assert ev["type"] != "response.usage"
+            if ev["type"] == "session.usage":
+                turn2_usages.append(ev)
+            if ev["type"] == "response.completed" and ev["response"]["id"] == "resp_mid_2":
+                break
+        assert len(turn2_usages) >= 2
+        assert turn2_usages[-1]["total_cost_usd"] == pytest.approx(0.10)
+        assert turn2_usages[-1]["token_usage"]["input_tokens"] == 1500
+        assert turn2_usages[-1]["token_usage"]["output_tokens"] == 450
+        assert turn2_usages[-1]["token_usage"]["total_tokens"] == 1950
+
+        final_conv = store.get_conversation(session_id)
+        assert final_conv is not None
+        assert final_conv.session_usage is not None
+        assert final_conv.session_usage["total_cost_usd"] == pytest.approx(0.10)
+        assert final_conv.session_usage["total_tokens"] == 1950
+        assert final_conv.reported_model == "claude-sonnet-4-6"
+    finally:
+        start_gate.set()
+        mid_turn_gate.set()
+        turn2_gate.set()
+        if collector is not None:
+            await collector.stop()
+        handle = sessions_module._runner_relay_tasks.get(session_id)
+        if handle is not None:
+            await asyncio.wait_for(handle.task, timeout=1.0)
+        sessions_module._runner_relay_tasks.clear()
+        session_stream.close(session_id)
+
+
 class _TunnelCloseStreamResponse:
     """
     Async context manager that raises ``ConnectionError`` mid-stream.

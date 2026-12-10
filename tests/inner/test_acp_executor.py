@@ -1281,6 +1281,123 @@ def test_result_usage_explicit_cost_overrides_and_advances_baseline() -> None:
     assert turn4["cost_usd"] == pytest.approx(0.07)
 
 
+def test_opted_acp_mid_turn_usage_update_emits_events_and_reconciles_across_turns() -> None:
+    """Opted sessions emit mid-turn UsageUpdate snapshots and reconcile turn-end/abort totals."""
+    from omnigent.inner.executor import UsageUpdate
+
+    # Non-opted session emits no UsageUpdate on usage_update.
+    plain = AcpExecutor(AcpAgentConfig(command="x"))
+    plain_events = plain._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 500,
+            "outputTokens": 100,
+            "totalTokens": 600,
+            "used": 600,
+            "size": 200000,
+            "cost": {"amount": 0.02, "currency": "USD"},
+        }
+    )
+    assert plain_events == []
+
+    # Opted session emits turn-so-far UsageUpdate snapshots for both top-level and nested shapes.
+    ex = _opted_acp_executor()
+    ex._active_model = "claude-sonnet-4-6"
+    ev1 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 500,
+            "outputTokens": 100,
+            "totalTokens": 600,
+            "cachedReadTokens": 200,
+            "used": 600,
+            "size": 200000,
+            "cost": {"amount": 0.02, "currency": "USD"},
+        }
+    )
+    assert len(ev1) == 1 and isinstance(ev1[0], UsageUpdate)
+    assert ev1[0].usage == {
+        "input_tokens": 500,
+        "output_tokens": 100,
+        "total_tokens": 600,
+        "cache_read_input_tokens": 200,
+        "cost_usd": pytest.approx(0.02),
+        "context_tokens": 600,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Nested usage mapping updates mid-turn cumulative totals.
+    ev2 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "usage": {"inputTokens": 1200, "outputTokens": 340, "totalTokens": 1540},
+            "used": 1540,
+            "size": 200000,
+            "cost": {"amount": 0.05, "currency": "USD"},
+        }
+    )
+    assert len(ev2) == 1 and isinstance(ev2[0], UsageUpdate)
+    assert ev2[0].usage["input_tokens"] == 1200
+    assert ev2[0].usage["output_tokens"] == 340
+    assert ev2[0].usage["total_tokens"] == 1540
+    assert ev2[0].usage["cost_usd"] == pytest.approx(0.05)
+
+    # Turn 1 completes with PromptResponse.usage -> full turn totals returned, baselines advanced.
+    turn1 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 1300,
+                "outputTokens": 400,
+                "totalTokens": 1700,
+                "costUsd": 0.06,
+            }
+        }
+    )
+    assert turn1 is not None
+    assert turn1["input_tokens"] == 1300
+    assert turn1["output_tokens"] == 400
+    assert turn1["total_tokens"] == 1700
+    assert turn1["cost_usd"] == pytest.approx(0.06)
+
+    # Turn 2 streams mid-turn cumulative totals then aborts -> baselines commit for Turn 3.
+    ev_abort = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 1800,
+            "outputTokens": 500,
+            "totalTokens": 2300,
+            "used": 2300,
+            "size": 200000,
+            "cost": {"amount": 0.09, "currency": "USD"},
+        }
+    )
+    assert len(ev_abort) == 1 and isinstance(ev_abort[0], UsageUpdate)
+    assert ev_abort[0].usage["input_tokens"] == 500
+    assert ev_abort[0].usage["output_tokens"] == 100
+    assert ev_abort[0].usage["total_tokens"] == 600
+    assert ev_abort[0].usage["cost_usd"] == pytest.approx(0.03)
+    ex._usage_tracker.commit_aborted_turn()
+
+    # Turn 3 cumulative usage_update only emits spend above Turn 2's committed baseline.
+    ev3 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 2000,
+            "outputTokens": 550,
+            "totalTokens": 2550,
+            "used": 2550,
+            "size": 200000,
+            "cost": {"amount": 0.11, "currency": "USD"},
+        }
+    )
+    assert len(ev3) == 1 and isinstance(ev3[0], UsageUpdate)
+    assert ev3[0].usage["input_tokens"] == 200
+    assert ev3[0].usage["output_tokens"] == 50
+    assert ev3[0].usage["total_tokens"] == 250
+    assert ev3[0].usage["cost_usd"] == pytest.approx(0.02)
+
+
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:
     """
     ``cachedReadTokens`` surfaces as its own ``cache_read_input_tokens``.

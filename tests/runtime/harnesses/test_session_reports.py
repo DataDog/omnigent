@@ -839,3 +839,251 @@ async def test_opted_acp_in_flight_orphan_resync_serves_detached_capabilities_fo
     with pytest.raises(asyncio.CancelledError):
         await turn1_task
     await adapter.on_shutdown()
+
+
+def test_journal_byte_exact_cache_invalidates_on_external_write_and_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Steady-state reads hit the byte-exact cache; external writes and tampering miss it."""
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalFenced
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    journal.append(_report(1))
+
+    validate_calls = 0
+    real_validate = journal._validate_state
+
+    def _counting_validate(state: Any) -> None:
+        nonlocal validate_calls
+        validate_calls += 1
+        real_validate(state)
+
+    monkeypatch.setattr(journal, "_validate_state", _counting_validate)
+
+    # Cached reads must skip JSON/Pydantic parsing and _validate_state.
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (1, 0)
+    highest, acked, jid, ordinal = journal.capabilities_snapshot(
+        _NATIVE_EPOCH, subscriber_generation=_SUBSCRIBER_GENERATION
+    )
+    assert (highest, acked, ordinal) == (1, 0, 1)
+    assert jid == journal.journal_id
+    assert validate_calls == 0
+
+    # A replacement owner writing on disk invalidates the old instance's cache and fences it.
+    replacement = _journal(tmp_path, generation="spawn-generation-two")
+    replacement.acquire_owner()
+    with pytest.raises(SessionReportJournalFenced):
+        journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert validate_calls == 1
+
+    # On-disk corruption is detected immediately on the replacement instance too.
+    replacement.path.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(SessionReportJournalCorrupt):
+        replacement.snapshot(subscriber_generation="spawn-generation-two")
+
+
+def test_journal_concurrent_append_get_ack_and_capabilities_under_load(tmp_path: Path) -> None:
+    """Concurrent append, get_after, ack, and capabilities_snapshot succeed without busy errors."""
+    import concurrent.futures
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    total_reports = 40
+    received: list[int] = []
+
+    def _writer() -> None:
+        for seq in range(1, total_reports + 1):
+            journal.append(_report(seq, operation={"observation": {"seq": seq}}))
+
+    def _reader_and_acker() -> None:
+        cursor = 0
+        while cursor < total_reports:
+            page = journal.get_after(
+                cursor, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10
+            )
+            if page.records:
+                for rec in page.records:
+                    received.append(rec.sequence)
+                cursor = page.records[-1].sequence
+                journal.ack(cursor, subscriber_generation=_SUBSCRIBER_GENERATION)
+
+    def _capabilities_poller() -> None:
+        for _ in range(40):
+            highest, acked, _, ordinal = journal.capabilities_snapshot(
+                _NATIVE_EPOCH, subscriber_generation=_SUBSCRIBER_GENERATION
+            )
+            assert ordinal == 1
+            assert acked <= highest
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(_writer),
+            pool.submit(_reader_and_acker),
+            pool.submit(_capabilities_poller),
+        ]
+        for fut in futures:
+            fut.result()
+
+    assert received == list(range(1, total_reports + 1))
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (
+        total_reports,
+        total_reports,
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_session_reports_wakes_on_append_and_retries_transient_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /reports wakes promptly on append and retries transient Busy within wait_ms."""
+    import time
+
+    import httpx
+
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: _InterruptibleAcpExecutor(
+            epoch=_NATIVE_EPOCH,
+            session_id=_ROOT_NATIVE_SESSION_ID,
+            block_until_cancelled=False,
+            standard_subagents=True,
+        ),
+        session_key=_PARENT_SESSION_ID,
+        session_report_protocol="acp-session-reports/3",
+        session_report_server_identity=_SERVER_IDENTITY,
+        session_report_subscriber_generation=_SUBSCRIBER_GENERATION,
+        session_report_root=tmp_path,
+    )
+    app = adapter.build()
+    app.state.harness_auth_token = "test-token"
+    app.state.conversation_id = _PARENT_SESSION_ID
+    await adapter.on_startup(_PARENT_SESSION_ID)
+    journal = adapter._session_report_journal
+    assert journal is not None
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://harness",
+        headers={"Authorization": "Bearer test-token"},
+    ) as client:
+        # 1. Event-driven wakeup on in-process append during a 3s long-poll.
+        async def _append_soon() -> None:
+            await asyncio.sleep(0.05)
+            await asyncio.to_thread(journal.append, _report(1))
+
+        start = time.monotonic()
+        writer_task = asyncio.create_task(_append_soon())
+        resp = await client.get(
+            f"/v1/sessions/{_PARENT_SESSION_ID}/reports",
+            params={
+                "after": 0,
+                "subscriber_generation": _SUBSCRIBER_GENERATION,
+                "wait_ms": 3000,
+            },
+        )
+        await writer_task
+        elapsed = time.monotonic() - start
+        assert resp.status_code == 200
+        assert [r["sequence"] for r in resp.json()["records"]] == [1]
+        assert elapsed < 0.8
+
+        # 2. Transient SessionReportJournalBusy retries inside wait_ms and succeeds.
+        journal.append(_report(2))
+        real_read = adapter.read_session_reports
+        attempts = 0
+
+        async def _flaky_read(*args: Any, **kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise SessionReportJournalBusy("lock held transiently")
+            return await real_read(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "read_session_reports", _flaky_read)
+        resp_retry = await client.get(
+            f"/v1/sessions/{_PARENT_SESSION_ID}/reports",
+            params={
+                "after": 1,
+                "subscriber_generation": _SUBSCRIBER_GENERATION,
+                "wait_ms": 1000,
+            },
+        )
+        assert resp_retry.status_code == 200
+        assert [r["sequence"] for r in resp_retry.json()["records"]] == [2]
+        assert attempts == 3
+
+        # 3. Persistent Busy with wait_ms=0 still returns HTTP 503 report_journal_busy.
+        async def _always_busy(*_args: Any, **_kwargs: Any) -> Any:
+            raise SessionReportJournalBusy("lock held")
+
+        monkeypatch.setattr(adapter, "read_session_reports", _always_busy)
+        resp_503 = await client.get(
+            f"/v1/sessions/{_PARENT_SESSION_ID}/reports",
+            params={
+                "after": 2,
+                "subscriber_generation": _SUBSCRIBER_GENERATION,
+                "wait_ms": 0,
+            },
+        )
+        assert resp_503.status_code == 503
+        assert resp_503.json() == {"error": "report_journal_busy"}
+
+    await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_acp_executor_call_report_sink_retries_transient_busy_without_skipping_sequence(
+    tmp_path: Path,
+) -> None:
+    """Transient SessionReportJournalBusy in _append_standard_report retries cleanly."""
+    from omnigent.inner.acp_standard_subagents import AcpSessionReportIdentity
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    attempts = 0
+    real_append = journal.append
+
+    def _flaky_append(report: SessionReport) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise SessionReportJournalBusy("transient lock contention")
+        return real_append(report)
+
+    journal.append = _flaky_append  # type: ignore[method-assign]
+
+    executor = AcpExecutor(AcpAgentConfig(command="true"))
+    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.set_session_report_sink(journal)
+    identity = AcpSessionReportIdentity(
+        server_identity=_SERVER_IDENTITY,
+        root_conversation_id=_PARENT_SESSION_ID,
+        native_epoch=_NATIVE_EPOCH,
+        context_generation=_CONTEXT_GENERATION,
+        root_native_session_id=_ROOT_NATIVE_SESSION_ID,
+        target_session_id=_ROOT_NATIVE_SESSION_ID,
+        parent_session_id=None,
+    )
+
+    source_id = await executor._append_standard_report(
+        identity, "observation.patch", {"observation": {"state": "running"}}
+    )
+    assert source_id
+    assert attempts == 3
+    assert executor._report_failure is None
+    page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert len(page.records) == 1
+    assert page.records[0].ingress_sequence == 1
