@@ -291,6 +291,7 @@ class ExecutorAdapter(HarnessApp):
         # Detached bounded background tasks (abnormal-exit _safe_interrupt). Strongly referenced
         # until completion; drained before recovery and on shutdown.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_turn_close: dict[int, asyncio.Task[None]] = {}
         self._abandoned_executor_cleanup: asyncio.Task[bool] | None = None
         # Consecutive orphaned-callback counter and reset guard for the Tier-1 SDK watchdog.
         self._orphan_callback_count = 0
@@ -881,6 +882,9 @@ class ExecutorAdapter(HarnessApp):
                     _turn_outcome = "cancelled"
                     clean_exit = True
 
+                prior_close = self._pending_turn_close.get(id(executor))
+                if prior_close is not None and not prior_close.done():
+                    await asyncio.shield(prior_close)
                 response_text: str | None = None
                 turn_iter = executor.run_turn(
                     messages=messages,
@@ -899,6 +903,8 @@ class ExecutorAdapter(HarnessApp):
                 def _schedule_turn_iter_cleanup(
                     pending: asyncio.Task[ExecutorEvent] | None,
                 ) -> None:
+                    executor_key = id(executor)
+
                     async def _close_in_background() -> None:
                         if pending is not None and not pending.done():
                             pending.cancel()
@@ -912,8 +918,15 @@ class ExecutorAdapter(HarnessApp):
                                 await turn_iter.aclose()
 
                     cleanup = asyncio.create_task(_close_in_background())
+                    self._pending_turn_close[executor_key] = cleanup
                     self._bg_tasks.add(cleanup)
-                    cleanup.add_done_callback(self._bg_tasks.discard)
+
+                    def _cleanup_done(task: asyncio.Task[None]) -> None:
+                        self._bg_tasks.discard(task)
+                        if self._pending_turn_close.get(executor_key) is task:
+                            self._pending_turn_close.pop(executor_key, None)
+
+                    cleanup.add_done_callback(_cleanup_done)
 
                 async def _drain_after_cancel(
                     first_event: ExecutorEvent | None,
@@ -2272,6 +2285,7 @@ class ExecutorAdapter(HarnessApp):
             if self._bg_tasks:
                 await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
                 self._bg_tasks.clear()
+            self._pending_turn_close.clear()
             if self._executor is not None:
                 status = self._executor.session_report_status()
                 if status is not None:

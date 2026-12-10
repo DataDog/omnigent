@@ -1724,10 +1724,29 @@ async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() 
 
     ex._send = _fake_send  # type: ignore[assignment]
 
-    turn1_events = [
-        ev async for ev in ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")
-    ]
+    # Gate abnormal-exit cleanup to prove TurnCancelled yields authoritative usage
+    # before slow cleanup runs.
+    cleanup_entered = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+    orig_answer_queued = ex._answer_queued_agent_requests
+
+    async def _gated_answer_queued() -> None:
+        cleanup_entered.set()
+        await cleanup_gate.wait()
+        await orig_answer_queued()
+
+    ex._answer_queued_agent_requests = _gated_answer_queued  # type: ignore[method-assign]
+
+    turn1_iter = ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")
+    turn1_events: list[Any] = []
+    while True:
+        ev = await asyncio.wait_for(anext(turn1_iter), timeout=2.0)
+        turn1_events.append(ev)
+        if isinstance(ev, TurnCancelled):
+            break
+
     assert isinstance(turn1_events[-1], TurnCancelled)
+    assert not cleanup_entered.is_set()
     turn1_usages = [ev.usage for ev in turn1_events if isinstance(ev, UsageUpdate)]
     assert len(turn1_usages) == 1
     assert turn1_usages[0]["total_tokens"] == 600
@@ -1736,6 +1755,15 @@ async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() 
     assert cancel_usage is not None
     assert cancel_usage["total_tokens"] == 850
     assert cancel_usage["cost_usd"] == pytest.approx(0.03)
+
+    async def _drain_turn1() -> list[Any]:
+        return [ev async for ev in turn1_iter]
+
+    drain_task = asyncio.create_task(_drain_turn1())
+    await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+    assert not drain_task.done()
+    cleanup_gate.set()
+    assert await asyncio.wait_for(drain_task, timeout=2.0) == []
 
     turn2_events = [
         ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")

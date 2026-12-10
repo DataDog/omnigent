@@ -4928,3 +4928,117 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
         bg.cancel()
     if drained_adapter._bg_tasks:
         await asyncio.gather(*list(drained_adapter._bg_tasks), return_exceptions=True)
+
+    # 5. Turn 2 awaits pending background iterator cleanup from canceled Turn 1 before
+    # invoking executor.run_turn() on the same executor.
+    t1_cleanup_started = asyncio.Event()
+    t1_cleanup_gate = asyncio.Event()
+    t1_cleanup_finished = asyncio.Event()
+    turn2_started = asyncio.Event()
+
+    class _GatedCleanupExecutor(_InterruptUsageExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.turn_count = 0
+            self.turn2_saw_t1_cleanup_finished = False
+
+        async def run_turn(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[Any],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ) -> AsyncIterator[ExecutorEvent]:
+            del messages, tools, system_prompt, config
+            self.turn_count += 1
+            if self.turn_count == 1:
+                try:
+                    yield UsageUpdate(
+                        usage={
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "total_tokens": 150,
+                            "cost_usd": 0.10,
+                            "model": "claude-sonnet-4-6",
+                        }
+                    )
+                    self.mid_turn_emitted.set()
+                    await self.interrupted.wait()
+                    yield TurnCancelled(
+                        reason="user_cancelled",
+                        usage={
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "total_tokens": 150,
+                            "cost_usd": 0.08,
+                            "model": "claude-sonnet-4-6",
+                        },
+                    )
+                finally:
+                    t1_cleanup_started.set()
+                    await t1_cleanup_gate.wait()
+                    t1_cleanup_finished.set()
+            else:
+                self.turn2_saw_t1_cleanup_finished = t1_cleanup_finished.is_set()
+                turn2_started.set()
+                yield TurnComplete(response="turn2 ok")
+
+    gated_executor = _GatedCleanupExecutor()
+    gated_adapter = ExecutorAdapter(
+        executor_factory=lambda: gated_executor,
+        session_key="conv_stop_serialized",
+    )
+    gated_app = gated_adapter.build()
+    gated_app.state.conversation_id = "conv_stop_serialized"
+    gated_app.state.harness_auth_token = "stop-token"
+    t1_events: list[_ParsedSSEEvent] = []
+    t2_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gated_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _stop_t1() -> None:
+            await asyncio.wait_for(gated_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_serialized/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_stop_t1())
+        async with asyncio.timeout(1.4):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_serialized/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    t1_events.append(ev)
+        await stop_task
+        # Turn 1 stream closed nonblocking while background cleanup is still gated.
+        await asyncio.wait_for(t1_cleanup_started.wait(), timeout=2.0)
+        assert t1_events[-1].event == "response.cancelled"
+        assert t1_events[-1].data["response"]["usage"]["cost_usd"] == pytest.approx(0.08)
+        assert not t1_cleanup_finished.is_set()
+
+        async def _run_turn2() -> None:
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_serialized/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    t2_events.append(ev)
+
+        t2_task = asyncio.create_task(_run_turn2())
+        await asyncio.sleep(0.05)
+        assert not turn2_started.is_set(), (
+            "Turn 2 must wait for Turn 1 background iterator cleanup before starting"
+        )
+        t1_cleanup_gate.set()
+        await asyncio.wait_for(t2_task, timeout=5.0)
+
+    assert gated_executor.turn2_saw_t1_cleanup_finished
+    assert t2_events[-1].event == "response.completed"
