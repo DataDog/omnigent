@@ -10489,6 +10489,28 @@ async def _relay_runner_stream_once(
                             ready.set()
                         continue
 
+                    _term_event_rid: str | None = None
+                    if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        _term_event_resp = event.get("response")
+                        _term_event_rid = (
+                            _term_event_resp.get("id")
+                            if isinstance(_term_event_resp, dict)
+                            and isinstance(_term_event_resp.get("id"), str)
+                            and _term_event_resp.get("id")
+                            else None
+                        )
+                        # Ignore replayed terminal frames for an already-finalized turn
+                        # ahead of all observers and terminal side effects (native-input
+                        # lifecycle, ACP failure metrics, text flush, output_item.done,
+                        # stop/fence state, usage, telemetry, cleanup, and publish).
+                        if _term_event_rid and _term_event_rid in _completed_usage_response_ids:
+                            continue
+                    _term_matches_active = (
+                        _term_event_rid is None
+                        or current_response_id is None
+                        or _term_event_rid == current_response_id
+                    )
+
                     _record_native_input_lifecycle(session_id, event)
                     _acp_ext_failures.observe(event)  # acp-ext: metrics
 
@@ -10510,27 +10532,6 @@ async def _relay_runner_stream_once(
                                 ),
                             )
                         continue
-
-                    _term_event_rid: str | None = None
-                    if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
-                        _term_event_resp = event.get("response")
-                        _term_event_rid = (
-                            _term_event_resp.get("id")
-                            if isinstance(_term_event_resp, dict)
-                            and isinstance(_term_event_resp.get("id"), str)
-                            and _term_event_resp.get("id")
-                            else None
-                        )
-                        # Ignore replayed terminal frames for an already-finalized turn
-                        # ahead of all terminal side effects (flush, output_item.done,
-                        # stop/fence state, usage, telemetry, cleanup, and publish).
-                        if _term_event_rid and _term_event_rid in _completed_usage_response_ids:
-                            continue
-                    _term_matches_active = (
-                        _term_event_rid is None
-                        or current_response_id is None
-                        or _term_event_rid == current_response_id
-                    )
 
                     if (evt_type in _TERMINAL_RESPONSE_EVENT_TYPES and _term_matches_active) or (
                         evt_type == "session.status" and event.get("status") == "running"

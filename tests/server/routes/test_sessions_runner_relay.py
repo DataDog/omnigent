@@ -1942,6 +1942,125 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
         session_stream.close(session_id)
 
 
+@pytest.mark.asyncio
+async def test_relay_replayed_failed_terminal_frame_increments_failure_counter_once(
+    db_uri: str,
+) -> None:
+    """Replaying a failed terminal frame after reconnect increments the failure counter once."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.acp_extension_metrics import (
+        TURN_FAILURES_COUNTER_NAME,
+        AcpExtensionMetricsRecorder,
+        reset_acp_extension_metrics_for_testing,
+        set_acp_extension_metrics_recorder_for_testing,
+    )
+    from omnigent.server.routes import sessions as sessions_module
+
+    class _Counter:
+        def __init__(self) -> None:
+            self.records: list[tuple[int, dict[str, Any]]] = []
+
+        def add(self, amount: int | float, attributes: Any = None) -> None:
+            self.records.append((int(amount), dict(attributes or {})))
+
+    class _Meter:
+        def __init__(self) -> None:
+            self.counters: dict[str, _Counter] = {}
+
+        def create_counter(self, name: str, unit: str = "", description: str = "") -> _Counter:
+            counter = _Counter()
+            self.counters[name] = counter
+            return counter
+
+    meter = _Meter()
+    set_acp_extension_metrics_recorder_for_testing(
+        AcpExtensionMetricsRecorder(meter)  # type: ignore[arg-type]
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(agent_id="55555555555555555555555555555555")
+    session_id = conv.id
+    sessions_module._runner_relay_tasks.clear()
+
+    failed_event = {
+        "type": "response.failed",
+        "response": {
+            "id": "resp_fail_replay_1",
+            "model": "acp",
+            "error": {
+                "code": "acp_extension_relay_failed",
+                "message": "simulated relay failure",
+            },
+        },
+    }
+
+    class _FailedReplayStream:
+        def __init__(self, attempt: int) -> None:
+            self._attempt = attempt
+
+        async def __aenter__(self) -> _FailedReplayStream:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            if self._attempt == 1:
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "response.in_progress",
+                            "response": {"id": "resp_fail_replay_1", "model": "acp"},
+                        }
+                    )
+                    + "\n\n"
+                )
+                yield f"data: {json.dumps(failed_event)}\n\n"
+                raise httpx.ReadError("simulated post-failure disconnect")
+            # Attempt 2 replays the already-finalized failed terminal frame.
+            yield f"data: {json.dumps(failed_event)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    class _FailedReplayRunnerClient:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def stream(self, *_args: Any, **_kwargs: Any) -> _FailedReplayStream:
+            self.attempts += 1
+            return _FailedReplayStream(self.attempts)
+
+    runner = _FailedReplayRunnerClient()
+    try:
+        await asyncio.wait_for(
+            sessions_module._relay_runner_stream(
+                session_id,
+                runner,  # type: ignore[arg-type]
+                store,
+                runner_id="runner_fail_replay",
+            ),
+            timeout=_TASK_TIMEOUT_S,
+        )
+        assert runner.attempts == 2
+        failure_counter = meter.counters[TURN_FAILURES_COUNTER_NAME]
+        matching = [
+            amount
+            for amount, attrs in failure_counter.records
+            if attrs.get("code") == "acp_extension_relay_failed"
+        ]
+        assert sum(matching) == 1
+    finally:
+        reset_acp_extension_metrics_for_testing()
+        sessions_module._runner_relay_tasks.clear()
+        sessions_module._session_status_cache.pop(session_id, None)
+        sessions_module._session_active_response_cache.pop(session_id, None)
+        session_stream.close(session_id)
+
+
 class _TunnelCloseStreamResponse:
     """
     Async context manager that raises ``ConnectionError`` mid-stream.
