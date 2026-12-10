@@ -25,7 +25,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -76,6 +76,8 @@ class HostDaemonRecord:
     # Launch-time routing binding; unlike workspace_id this is not a probe
     # result. None identifies a legacy record without an immutable snapshot.
     org_pin: str | None = None
+    # True when this daemon installed the HOST_DRAIN_SIGNAL (SIGUSR1) handler.
+    supports_drain_signal: bool = False
 
 
 def normalize_daemon_target(server_url: str | None, *, org_id: str | None = None) -> str:
@@ -401,6 +403,7 @@ def record_from_json(raw: Mapping[str, object]) -> HostDaemonRecord | None:
         config_sig=_text("config_sig"),
         workspace_id=_text("workspace_id"),
         org_pin=_text("org_pin"),
+        supports_drain_signal=raw.get("supports_drain_signal") is True,
     )
 
 
@@ -461,6 +464,104 @@ def pid_is_recorded_daemon(
     except Exception:  # noqa: BLE001 — unreadable creation time: alive-only
         return True
     return created <= record.started_at + DAEMON_PID_START_TOLERANCE_S
+
+
+_RUNNER_ENTRY_MODULE = "omnigent.runner._entry"
+_RUNNER_ZYGOTE_MODULE = "omnigent.runner._zygote"
+_HARNESS_RUNNER_MODULE = "omnigent.runtime.harnesses._runner"
+
+
+def _process_is_live(proc: object) -> bool:
+    """Return whether a psutil process handle is alive and not a zombie."""
+    import psutil
+
+    try:
+        return bool(proc.is_running()) and proc.status() != psutil.STATUS_ZOMBIE  # type: ignore[attr-defined]
+    except (psutil.Error, OSError):
+        return False
+
+
+def _process_cmdline(proc: object) -> list[str]:
+    """Return *proc*'s argv list, or empty when unreadable."""
+    import psutil
+
+    try:
+        return list(proc.cmdline())  # type: ignore[attr-defined]
+    except (psutil.Error, OSError):
+        return []
+
+
+def _is_zygote_forked_harness(proc: object) -> bool:
+    """Return ``True`` when *proc* is a zygote-forked harness rather than a runner.
+
+    Uses process cmdline and open log file descriptors (which reflect kernel
+    state after ``os.fork()`` without ``execve()``) rather than ``environ()``.
+    """
+    import psutil
+
+    cmdline = _process_cmdline(proc)
+    if _HARNESS_RUNNER_MODULE in cmdline:
+        return True
+    try:
+        open_files = proc.open_files()  # type: ignore[attr-defined]
+    except (psutil.Error, OSError, AttributeError):
+        return False
+    has_harness_log = False
+    has_runner_log = False
+    for entry in open_files:
+        raw_path = getattr(entry, "path", None)
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        parent_name = Path(raw_path).parent.name
+        if parent_name == "harness":
+            has_harness_log = True
+        elif parent_name == "runner":
+            has_runner_log = True
+    return has_harness_log and not has_runner_log
+
+
+def count_live_daemon_runners(daemon_pid: int) -> int:
+    """Count live runner subprocesses owned by *daemon_pid*.
+
+    Counts both direct ``omnigent.runner._entry`` children and runners forked
+    by the daemon's ``omnigent.runner._zygote`` forkserver, excluding the
+    zygote itself and any zygote-forked harness children.
+
+    :param daemon_pid: PID of the host daemon process.
+    :returns: Number of live runner processes (``0`` if unreachable or dead).
+    """
+    import psutil
+
+    if daemon_pid <= 0:
+        return 0
+    try:
+        daemon = psutil.Process(daemon_pid)
+        if not _process_is_live(daemon):
+            return 0
+        direct_children = daemon.children(recursive=False)
+    except (psutil.Error, OSError):
+        return 0
+
+    runner_count = 0
+    for child in direct_children:
+        if not _process_is_live(child):
+            continue
+        cmdline = _process_cmdline(child)
+        if _RUNNER_ENTRY_MODULE in cmdline:
+            runner_count += 1
+            continue
+        if _RUNNER_ZYGOTE_MODULE in cmdline:
+            try:
+                zygote_children = child.children(recursive=False)
+            except (psutil.Error, OSError):
+                continue
+            for forked in zygote_children:
+                if not _process_is_live(forked):
+                    continue
+                if _is_zygote_forked_harness(forked):
+                    continue
+                runner_count += 1
+    return runner_count
 
 
 def record_owner_is_live(record: HostDaemonRecord, *, base_dir: Path | None = None) -> bool:
@@ -538,6 +639,30 @@ def write_daemon_record(
     path.write_text(json.dumps(asdict(record), indent=2, sort_keys=True) + "\n")
     if update_legacy_pidfile:
         (root / "host.pid").write_text(f"{record.pid}\n{record.target}\n")
+
+
+def update_daemon_drain_signal_support(
+    target: str,
+    *,
+    supported: bool,
+    expected_pid: int | None = None,
+    base_dir: Path | None = None,
+) -> bool:
+    """Publish or clear ``supports_drain_signal`` on the owning daemon record.
+
+    Only updates the record when its recorded ``pid`` matches *expected_pid*
+    (defaults to ``os.getpid()``) so a stopping process never overwrites a
+    successor daemon's record.
+    """
+    owner_pid = os.getpid() if expected_pid is None else expected_pid
+    path = daemon_record_path(target, base_dir=base_dir)
+    record = read_daemon_record(path)
+    if record is None or record.pid != owner_pid:
+        return False
+    if record.supports_drain_signal == supported:
+        return False
+    write_daemon_record(replace(record, supports_drain_signal=supported), base_dir=base_dir)
+    return True
 
 
 def record_flock_is_held(record_path: Path) -> bool | None:

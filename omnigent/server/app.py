@@ -3006,9 +3006,12 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
+        error_payload: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.diagnostics is not None:
+            error_payload["diagnostics"] = exc.diagnostics
         return JSONResponse(
             status_code=exc.http_status,
-            content={"error": {"code": exc.code, "message": exc.message}},
+            content={"error": error_payload},
         )
 
     @app.exception_handler(RequestValidationError)

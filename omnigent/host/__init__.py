@@ -10,3 +10,8 @@ HOST_FATAL_EXIT_CODE = 78
 # Exit code a shell reports for a SIGTERM-killed process (128 + 15). A
 # supervisor treats it as a deliberate stop, not a crash.
 HOST_SIGTERM_EXIT_CODE = 143
+
+# Exit code for an active-runner / busy-host deferral (EX_TEMPFAIL from
+# sysexits.h). Updaters and automation treat it as a retryable busy state
+# instead of an error or a completed stop.
+HOST_BUSY_EXIT_CODE = 75

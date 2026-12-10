@@ -8,11 +8,13 @@ so a single instance is imported by reference across the package.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
 import time
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -365,6 +367,9 @@ _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: str = "omnigent.last_task_error_runner_id"
 
 
 _LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY: str = "omnigent.last_task_error_undelivered"
+
+
+_LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY: str = "omnigent.last_task_error_diagnostics"
 
 
 _LABEL_VALUE_MAX_LEN: int = LABEL_VALUE_MAX_LEN
@@ -1261,6 +1266,7 @@ __all__ = [
     "_LAST_CONTEXT_WINDOW_LABEL_KEY",
     "_LAST_TASK_ERROR_CAUSE_LABEL_KEY",
     "_LAST_TASK_ERROR_CODE_LABEL_KEY",
+    "_LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY",
     "_LAST_TASK_ERROR_MESSAGE_LABEL_KEY",
     "_LAST_TASK_ERROR_REMEDIATION_LABEL_KEY",
     "_LAST_TASK_ERROR_TITLE_LABEL_KEY",
@@ -1427,9 +1433,22 @@ def _project_last_task_error(
     error: dict[str, str],
     labels: Any,
 ) -> dict[str, Any]:
+    projected: dict[str, Any] = dict(error)
     if labels.get(_LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY) == "true":
-        return {**error, "undelivered": True}
-    return error
+        projected["undelivered"] = True
+    raw_diag = labels.get(_LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY)
+    if isinstance(raw_diag, str) and raw_diag:
+        try:
+            parsed = json.loads(raw_diag)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
+            sanitized = sanitize_acp_diagnostics_dict(parsed)
+            if sanitized is not None:
+                projected["diagnostics"] = sanitized
+    return projected
 
 
 async def _mark_undelivered_input(

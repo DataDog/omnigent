@@ -671,6 +671,9 @@ class ErrorData(BaseModel):
     cause: str | None = None
     remediation: str | None = None
     undelivered: bool | None = None
+    diagnostics: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("code", "message")
     @classmethod

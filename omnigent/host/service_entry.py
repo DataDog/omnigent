@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import time
 
 import click
 
 from omnigent.host import HOST_FATAL_EXIT_CODE
+from omnigent.host.crash_reporting import HOST_SIGTERM_FINISH_WORK_ENV_VAR
 
 # How often a service host waiting behind another daemon checks whether it still runs.
 _STANDBY_POLL_S = 60.0
@@ -45,6 +47,11 @@ def main() -> int:
     mode.add_argument("--server", help="Remote Omnigent server URL.")
     mode.add_argument("--local", action="store_true", help="Run a local Omnigent server.")
     args = parser.parse_args()
+
+    # Service managers (systemd/launchd) restart the host via SIGTERM during
+    # upgrades; default to letting active runners finish in-flight work unless
+    # the environment explicitly opts out.
+    os.environ.setdefault(HOST_SIGTERM_FINISH_WORK_ENV_VAR, "1")
 
     from omnigent.cli import cli
 

@@ -646,8 +646,16 @@ def raise_if_session_lost(resp: Any) -> None:
     """Raise fatal 503 ``OmnigentError`` when runner session init reports session lost."""
     if not is_session_lost_response(resp):
         return
+    from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
     payload = resp.json()
     detail = payload.get("detail") if isinstance(payload, Mapping) else None
+    raw_diagnostics = payload.get("diagnostics") if isinstance(payload, Mapping) else None
+    diagnostics = (
+        sanitize_acp_diagnostics_dict(raw_diagnostics)
+        if isinstance(raw_diagnostics, Mapping)
+        else None
+    )
     message = (
         detail
         if isinstance(detail, str) and detail.strip()
@@ -658,6 +666,7 @@ def raise_if_session_lost(resp: Any) -> None:
         code=ErrorCode.ACP_EXTENSION_SESSION_LOST,
         category=ErrorCategory.RUNNER,
         impact=ErrorImpact.BLOCKING,
+        diagnostics=diagnostics,
     )
 
 

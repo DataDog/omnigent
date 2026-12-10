@@ -1191,7 +1191,7 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
     return {"code": code, "message": message}
 
 
-def _harness_error_response_error(response: object) -> dict[str, str]:
+def _harness_error_response_error(response: object) -> dict[str, Any]:
     """
     Convert a non-streaming harness error response into a turn failure.
 
@@ -1219,7 +1219,15 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
             # A lifecycle condition the web UI explains; keep its code and text.
             return {"code": code, "message": detail or SESSION_AGENT_MISSING_MESSAGE}
         if code == "acp_extension_session_lost":  # acp-ext: session-settings
-            return {"code": code, "message": detail or code}
+            err: dict[str, Any] = {"code": code, "message": detail or code}
+            raw_diagnostics = payload.get("diagnostics")
+            if isinstance(raw_diagnostics, Mapping):
+                from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
+                sanitized = sanitize_acp_diagnostics_dict(raw_diagnostics)
+                if sanitized is not None:
+                    err["diagnostics"] = sanitized
+            return err
         if code and detail:
             return {"message": f"{code}: {detail}"}
         if detail:

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import signal
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1484,7 +1485,14 @@ async def test_resume_definitive_initialize_rejection_does_not_retry() -> None:
             sleep=_rec_sleep,
         )
     assert exc_info.value.code == "acp_extension_session_lost"
-    assert "Unsupported protocol version" in str(exc_info.value)
+    assert "ACP handshake failed before session/resume" in str(exc_info.value)
+    assert "Unsupported protocol version" not in str(exc_info.value)
+    assert exc_info.value.diagnostics == {
+        "phase": "pre_initialize",
+        "reason_category": "startup_failed",
+        "exit_code": 0,
+        "attempts": 1,
+    }
     assert exc_info.value.remediation is None
     assert start_calls == 1
     assert init_calls == 1
@@ -2396,5 +2404,457 @@ async def test_sink_eof_error_fails_with_delivery_failed_while_transport_eof_can
         acker.cancel()
         await asyncio.gather(acker, return_exceptions=True)
         journal.append = orig_append  # type: ignore[method-assign]
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_pre_initialize_auth_expired_exit_fast_fails_with_sanitized_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """Pre-initialize auth-expired exit fast-fails with structured non-secret diagnostics."""
+    import json as _json
+    import sys as _sys
+
+    from omnigent.runner.app import _normalize_turn_error, _response_failed_payload
+    from omnigent.runner.app_support import finalize_failed_turn
+    from omnigent.server.routes._sessions.common import (
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    )
+    from omnigent.server.routes._sessions.helpers import (
+        _error_item_from_sse,
+        _last_task_error_from_labels,
+        _serialize_error_diagnostics_label,
+    )
+
+    secret_bearer = "syntheticBearerSecret987654"
+    secret_cookie = "syntheticSessionCookieValue4321"
+    secret_query = "syntheticQueryToken5555"
+    secret_env = "syntheticEnvApiSecret7777"
+    script = tmp_path / "auth_expired_agent.py"
+    script.write_text(
+        "import sys\n"
+        f"sys.stderr.write('Authorization: Bearer {secret_bearer}\\n')\n"
+        f"sys.stderr.write('Cookie: session={secret_cookie}\\n')\n"
+        f"sys.stderr.write('https://auth.example.invalid/login?token={secret_query}\\n')\n"
+        f"sys.stderr.write('API_TOKEN={secret_env} Workspace token expired; please log in\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(1)\n"
+    )
+    cmd = f"{_sys.executable} {script}"
+
+    conv_id = "conv_pre_init_auth_expired"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-auth")
+
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.1, 0.25))
+    orig_factory = adapter._executor_factory
+
+    def _wrapped_factory() -> AcpExecutor:
+        ex = orig_factory()
+        ex._resume_sleep = _fake_sleep  # type: ignore[attr-defined]
+        return ex
+
+    adapter._executor_factory = _wrapped_factory
+    try:
+        with pytest.raises(InnerExecutorError) as exc_info:
+            await adapter.run_turn(_make_turn_request("resume turn"), _make_ctx(conv_id, "resp_2"))
+        err = exc_info.value
+        assert err.code == "acp_extension_session_lost"
+        assert err.remediation is None
+        # Deterministic pre-initialize auth_expired fast-fails without burning retries.
+        assert sleep_calls == []
+        assert isinstance(err.diagnostics, dict)
+        assert err.diagnostics == {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        }
+        assert "stderr_summary" not in err.diagnostics
+        assert "Workspace token expired" not in str(err)
+
+        # Propagate through ErrorDetail -> response.failed -> ErrorData -> last_task_error.
+        detail = adapter._build_error_detail(err)
+        assert detail.code == "acp_extension_session_lost"
+        assert detail.remediation is None
+        assert detail.diagnostics == err.diagnostics
+
+        detail_dict = detail.model_dump()
+        failed_event = _response_failed_payload(detail_dict, source="harness")
+        assert failed_event["response"]["error"]["diagnostics"] == err.diagnostics
+        finalized = finalize_failed_turn(conv_id, detail_dict, _normalize_turn_error, {}, {})
+        assert finalized["diagnostics"] == err.diagnostics
+
+        item = _error_item_from_sse(failed_event, response_id="resp_2")
+        assert item is not None
+        assert item.data.diagnostics == err.diagnostics
+
+        labels = {
+            _LAST_TASK_ERROR_CODE_LABEL_KEY: detail.code,
+            _LAST_TASK_ERROR_MESSAGE_LABEL_KEY: detail.message,
+            _LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY: _serialize_error_diagnostics_label(
+                detail.diagnostics
+            ),
+        }
+        projected = _last_task_error_from_labels(labels)
+        assert projected is not None
+        projected_diag = projected["diagnostics"]
+        assert isinstance(projected_diag, dict)
+        assert projected_diag == {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        }
+        assert "stderr_summary" not in projected_diag
+
+        serialized_all = _json.dumps(
+            {
+                "message": str(err),
+                "detail": detail_dict,
+                "failed_event": failed_event,
+                "error_data": item.data.model_dump(),
+                "last_task_error": projected,
+            }
+        )
+        for secret in (secret_bearer, secret_cookie, secret_query, secret_env):
+            assert secret not in serialized_all, f"leaked secret {secret} in ACP diagnostics"
+    finally:
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.asyncio
+async def test_pre_initialize_signal_exit_classifies_runner_lost(tmp_path: Path) -> None:
+    """Pre-initialize signal kill reports exit_signal and runner_lost (not auth_expired)."""
+    import sys as _sys
+
+    script = tmp_path / "killed_agent.py"
+    script.write_text(
+        "import os, signal, sys\n"
+        "sys.stderr.write('process killed unexpectedly\\n')\n"
+        "sys.stderr.flush()\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    cmd = f"{_sys.executable} {script}"
+
+    conv_id = "conv_pre_init_sigkill"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-sigkill")
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.0, 0.0))
+    orig_factory = adapter._executor_factory
+
+    def _wrapped_factory() -> AcpExecutor:
+        ex = orig_factory()
+        ex._resume_max_attempts = 2  # type: ignore[attr-defined]
+        return ex
+
+    adapter._executor_factory = _wrapped_factory
+    try:
+        with pytest.raises(InnerExecutorError) as exc_info:
+            await adapter.run_turn(_make_turn_request("resume turn"), _make_ctx(conv_id, "resp_2"))
+        err = exc_info.value
+        assert err.code == "acp_extension_session_lost"
+        assert err.remediation is None
+        assert isinstance(err.diagnostics, dict)
+        assert err.diagnostics["phase"] == "pre_initialize"
+        assert err.diagnostics["reason_category"] == "runner_lost"
+        assert err.diagnostics["exit_signal"] == "SIGKILL"
+        assert "exit_code" not in err.diagnostics
+        assert err.diagnostics["attempts"] == 2
+    finally:
+        for ex in created:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_start_pre_initialize_exit_sanitizes_stderr_and_attaches_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """Cold-start pre-initialize failure attaches sanitized diagnostics and scrubs secrets."""
+    import sys as _sys
+
+    secret = "sk-syntheticColdStartSecret9876543210"
+    script = tmp_path / "cold_start_auth_fail.py"
+    script.write_text(
+        "import sys\n"
+        f"sys.stderr.write('Authentication required: key={secret} token expired\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(1)\n"
+    )
+    cmd = f"{_sys.executable} {script}"
+
+    conv_id = "conv_cold_start_diag"
+    journal = _make_journal(tmp_path, conv_id)
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal)
+    try:
+        with pytest.raises(InnerExecutorError) as exc_info:
+            await adapter.run_turn(_make_turn_request("first turn"), _make_ctx(conv_id, "resp_1"))
+        err = exc_info.value
+        assert err.code == "acp_extension_session_lost"
+        assert err.remediation is None
+        assert secret not in str(err)
+        assert "Authentication required" not in str(err)
+        assert err.diagnostics == {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        }
+        assert "stderr_summary" not in err.diagnostics
+
+        detail = adapter._build_error_detail(err)
+        assert detail.code == "acp_extension_session_lost"
+        assert detail.remediation is None
+        assert detail.diagnostics == err.diagnostics
+        assert secret not in detail.message
+    finally:
+        for ex in created:
+            await ex.close()
+
+
+def test_runner_report_unavailable_session_lost_propagates_runner_lost_diagnostics() -> None:
+    """503 runner_report_unavailable_payload carries report_channel/runner_lost diagnostics."""
+    from fastapi.responses import JSONResponse
+
+    from omnigent.errors import OmnigentError
+    from omnigent.runner.app import _harness_error_response_error
+    from omnigent.server.acp_session_settings import raise_if_session_lost
+
+    opted_cache = {"s1": {"_omnigent_acp_extensions": ["com.example/demo@1"]}}
+    body = runner_report_unavailable_payload(
+        opted_cache, "s1", {}, "report subscriber channel closed"
+    )
+    assert body["diagnostics"] == {"phase": "report_channel", "reason_category": "runner_lost"}
+
+    harness_err = _harness_error_response_error(JSONResponse(status_code=503, content=body))
+    assert harness_err["diagnostics"] == {
+        "phase": "report_channel",
+        "reason_category": "runner_lost",
+    }
+
+    class _FakeResp:
+        status_code = 503
+
+        def json(self) -> dict[str, Any]:
+            return body
+
+    with pytest.raises(OmnigentError) as exc_info:
+        raise_if_session_lost(_FakeResp())
+    assert exc_info.value.code == "acp_extension_session_lost"
+    assert exc_info.value.diagnostics == {
+        "phase": "report_channel",
+        "reason_category": "runner_lost",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_report_unavailable_propagates_diagnostics_to_response_failed() -> None:
+    """Live-stream report failure propagates runner_lost diagnostics into response.failed."""
+    from omnigent.acp_extensions import ensure_stream_report_subscriber
+    from omnigent.runner.app import _response_failed_payload
+
+    class _FailingManager:
+        async def get_client(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("runner harness socket closed")
+
+    opted_cache = {"s1": {"_omnigent_acp_extensions": ["com.example/demo@1"]}}
+    client, err_dict = await ensure_stream_report_subscriber(
+        _FailingManager(),
+        lambda *_a, **_k: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        "s1",
+        "acp:demo",
+        {},
+        opted_cache,
+        {},
+        lambda exc, *, context: f"{context}: {exc}",
+        0.05,
+        delays=(0.0,),
+    )
+    assert client is None
+    assert err_dict is not None
+    assert err_dict["code"] == "acp_extension_session_lost"
+    assert err_dict["diagnostics"] == {
+        "phase": "report_channel",
+        "reason_category": "runner_lost",
+    }
+
+    failed_event = _response_failed_payload(err_dict, source="stream")
+    assert failed_event["response"]["error"]["code"] == "acp_extension_session_lost"
+    assert failed_event["response"]["error"]["diagnostics"] == {
+        "phase": "report_channel",
+        "reason_category": "runner_lost",
+    }
+
+
+@pytest.mark.asyncio
+async def test_last_task_error_diagnostics_persist_and_reload_via_store(tmp_path: Path) -> None:
+    """_persist_session_status_error_labels writes diagnostics to the store and reloads them."""
+    from omnigent.server.routes._sessions.helpers import (
+        _last_task_error_from_labels,
+        _persist_session_status_error_labels,
+    )
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'conv.db'}")
+    conv = store.create_conversation(title="acp diag persistence")
+    detail = ErrorDetail(
+        code="acp_extension_session_lost",
+        message="ACP session startup failed: auth expired",
+        remediation=None,
+        diagnostics={
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        },
+    )
+    await _persist_session_status_error_labels(conv.id, detail, store, require_durable=True)
+
+    reloaded = store.get_conversation(conv.id)
+    assert reloaded is not None
+    projected = _last_task_error_from_labels(reloaded.labels)
+    assert projected is not None
+    assert projected["code"] == "acp_extension_session_lost"
+    assert "remediation" not in projected
+    assert projected["diagnostics"] == detail.diagnostics
+
+    # Clearing error labels clears persisted diagnostics as well.
+    await _persist_session_status_error_labels(conv.id, None, store, require_durable=True)
+    cleared = store.get_conversation(conv.id)
+    assert cleared is not None
+    assert _last_task_error_from_labels(cleared.labels) is None
+
+
+@pytest.mark.asyncio
+async def test_drain_and_snapshot_acp_exit_propagates_caller_cancellation() -> None:
+    """Caller cancellation during stderr drain propagates CancelledError cleanly."""
+    from omnigent.inner.acp_resume import drain_and_snapshot_acp_exit
+
+    started = asyncio.Event()
+
+    async def _slow_stderr() -> None:
+        started.set()
+        await asyncio.sleep(10.0)
+
+    stderr_task = asyncio.create_task(_slow_stderr())
+    await started.wait()
+    fake_executor = SimpleNamespace(
+        _proc=SimpleNamespace(returncode=1),
+        _stderr_task=stderr_task,
+        _recent_stderr=[],
+    )
+    drain_task = asyncio.create_task(
+        drain_and_snapshot_acp_exit(fake_executor, drain_timeout_s=5.0)
+    )
+    await asyncio.sleep(0.01)
+    drain_task.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await drain_task
+    finally:
+        stderr_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await stderr_task
+
+
+@pytest.mark.asyncio
+async def test_pre_initialize_jsonrpc_error_does_not_leak_secret_from_initialize_reply(
+    tmp_path: Path,
+) -> None:
+    """An ACP initialize JSON-RPC error reply classifies internally without leaking its text."""
+    import json as _json
+    import sys as _sys
+
+    from omnigent.inner.acp_resume import ResumeTarget, start_and_resume_session
+    from omnigent.runner.app import _response_failed_payload
+    from omnigent.server.routes._sessions.helpers import _error_item_from_sse
+
+    secret = "syntheticInitErrorSecret9999"
+    script = tmp_path / "init_error_agent.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        reply = {\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': msg['id'],\n"
+        "            'error': {\n"
+        "                'code': -32000,\n"
+        f"                'message': 'Workspace token expired; Bearer {secret}',\n"
+        "            },\n"
+        "        }\n"
+        "        sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        break\n"
+    )
+    cmd = f"{_sys.executable} {script}"
+
+    conv_id = "conv_pre_init_rpc_error_secret"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-init-err")
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.01,))
+    direct_exec = adapter._executor_factory()
+    try:
+        with pytest.raises(AcpExtensionError) as direct_exc:
+            await start_and_resume_session(
+                direct_exec,
+                ResumeTarget(session_id="orig-sid-init-err"),
+                max_attempts=3,
+                backoff_seconds=(0.01,),
+            )
+        assert direct_exc.value.code == "acp_extension_session_lost"
+        assert direct_exc.value.remediation is None
+        assert secret not in str(direct_exc.value)
+        assert direct_exc.value.diagnostics is not None
+        assert direct_exc.value.diagnostics["phase"] == "pre_initialize"
+        assert direct_exc.value.diagnostics["reason_category"] == "auth_expired"
+        assert direct_exc.value.diagnostics["attempts"] == 1
+        assert secret not in _json.dumps(direct_exc.value.diagnostics)
+
+        with pytest.raises(InnerExecutorError) as err_info:
+            await adapter.run_turn(_make_turn_request("resume turn"), _make_ctx(conv_id, "resp_2"))
+        err = err_info.value
+        assert err.code == "acp_extension_session_lost"
+        assert err.remediation is None
+        assert err.diagnostics is not None
+        assert err.diagnostics["phase"] == "pre_initialize"
+        assert err.diagnostics["reason_category"] == "auth_expired"
+
+        detail = adapter._build_error_detail(err)
+        detail_dict = detail.model_dump()
+        failed_event = _response_failed_payload(detail_dict, source="harness")
+        item = _error_item_from_sse(failed_event, response_id="resp_2")
+        assert item is not None
+        assert item.data.diagnostics == err.diagnostics
+
+        for surface in (
+            str(direct_exc.value),
+            str(err),
+            _json.dumps(detail_dict),
+            _json.dumps(failed_event),
+            _json.dumps(item.data.model_dump()),
+        ):
+            assert secret not in surface
+    finally:
+        await direct_exec.close()
         for ex in created:
             await ex.close()
