@@ -170,7 +170,9 @@ def test_enable_systemd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert (
         'ExecStart="/opt/omnigent/bin/python" "-P" "-m" "omnigent.host.service_entry" "--local"'
     ) in unit
+    assert "KillMode=process" in unit
     assert "Restart=on-failure" in unit
+    assert "SuccessExitStatus=SIGUSR1" in unit
     assert "RestartPreventExitStatus=78 143" in unit
     assert calls == [
         ["systemctl", "--user", "daemon-reload"],
@@ -311,3 +313,36 @@ def test_service_entry_local_mode_does_not_wait(monkeypatch: pytest.MonkeyPatch)
 
     assert service_entry.main() == 0
     assert hosts == [["host", "--server", "", "--non-interactive"]]
+
+
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [
+        pytest.param(None, "1", id="defaults-on"),
+        pytest.param("0", "0", id="respects-explicit-opt-out"),
+    ],
+)
+def test_service_entry_defaults_sigterm_finish_work(
+    monkeypatch: pytest.MonkeyPatch, initial: str | None, expected: str
+) -> None:
+    """Service entry defaults OMNIGENT_HOST_SIGTERM_FINISH_WORK=1 without overriding 0."""
+    import os
+
+    from omnigent import cli as cli_module
+    from omnigent.host import crash_reporting, service_entry
+
+    env_var = crash_reporting.HOST_SIGTERM_FINISH_WORK_ENV_VAR
+    if initial is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, initial)
+    monkeypatch.setattr(sys, "argv", ["service-entry", "--local"])
+    observed: list[str | None] = []
+    monkeypatch.setattr(
+        cli_module.cli,
+        "main",
+        lambda **kwargs: observed.append(os.environ.get(env_var)),
+    )
+
+    assert service_entry.main() == 0
+    assert observed == [expected]

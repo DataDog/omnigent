@@ -69,12 +69,17 @@ from omnigent.config import (
 )
 from omnigent.configuration_commands import cloud as _configuration_cloud
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.host import HOST_BUSY_EXIT_CODE
+from omnigent.host.crash_reporting import HOST_DRAIN_SIGNAL
 from omnigent.host.daemon_lifecycle import (
     DAEMON_CONFIG_SIG_ENV_VAR,
     WORKSPACE_DISCOVERY_BUDGET_S,
 )
 from omnigent.host.daemon_lifecycle import (
     HostDaemonRecord as _HostDaemonRecord,
+)
+from omnigent.host.daemon_lifecycle import (
+    count_live_daemon_runners as _count_live_daemon_runners,
 )
 from omnigent.host.daemon_lifecycle import (
     daemon_record_path as _daemon_record_path_for,
@@ -3487,6 +3492,7 @@ def _foreground_daemon_record(
         resolved_server_url=server_url.rstrip("/") if mode == "local" else None,
         config_sig=server_config_signature(include_features=mode == "local"),
         org_pin=_host_databricks_org_pin(server_url) if mode == "server" else None,
+        supports_drain_signal=False,
     )
 
 
@@ -3918,6 +3924,7 @@ def _build_host_daemon_env(
         _RUNNER_ENV_ALLOWLIST_PREFIXES,
         RUNNER_ENV_PASSTHROUGH_ENV_VAR,
     )
+    from omnigent.host.crash_reporting import HOST_SIGTERM_FINISH_WORK_ENV_VAR
     from omnigent.host.identity import (
         HOST_ID_ENV_VAR,
         HOST_NAME_ENV_VAR,
@@ -3977,6 +3984,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_SIGTERM_FINISH_WORK_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -5879,32 +5887,107 @@ def _count_running_sessions(base_url: str) -> int:
     return 0
 
 
-def _wait_for_running_sessions(count_running: Callable[[], int], *, force_hint: str) -> None:
-    """Block until ``count_running`` reports no session mid-turn.
+_DRAIN_PROBE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_drain_probe_deadline", default=None
+)
+
+
+def _remaining_drain_timeout_s() -> float | None:
+    """Return remaining seconds for an active ``--drain-timeout`` probe, or ``None``."""
+    deadline = _DRAIN_PROBE_DEADLINE.get()
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def _run_drain_probe(
+    count_running: Callable[[], int],
+    *,
+    deadline: float | None,
+) -> int | None:
+    """Invoke *count_running* without overshooting *deadline*; return ``None`` on timeout."""
+    if deadline is None:
+        return count_running()
+    if deadline - time.monotonic() <= 0:
+        return None
+    result_box: list[int] = []
+    error_box: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result_box.append(count_running())
+        except BaseException as exc:  # noqa: BLE001
+            error_box.append(exc)
+
+    ctx = contextvars.copy_context()
+    worker = threading.Thread(target=ctx.run, args=(_target,), daemon=True)
+    worker.start()
+    remaining = deadline - time.monotonic()
+    worker.join(timeout=max(0.0, remaining))
+    if worker.is_alive() or time.monotonic() > deadline:
+        return None
+    if error_box:
+        raise error_box[0]
+    return result_box[0]
+
+
+def _wait_for_running_sessions(
+    count_running: Callable[[], int],
+    *,
+    force_hint: str,
+    timeout_s: float | None = None,
+    deadline: float | None = None,
+) -> bool:
+    """Block until ``count_running`` reports zero active work or *timeout_s* elapses.
 
     Polls every :data:`_UPGRADE_DRAIN_POLL_S` seconds and re-prints the count
     whenever it changes; ``Ctrl-C`` aborts the wait (and the caller) cleanly.
+    When *timeout_s* is set, the monotonic deadline starts before the first
+    probe and bounds every probe end-to-end.
 
-    :param count_running: Returns how many sessions are still running a turn.
+    :param count_running: Returns how many active sessions or runners remain.
     :param force_hint: How to skip the wait, e.g.
         ``"re-run with --force to stop them now"``.
+    :param timeout_s: Optional maximum seconds to wait; ``None`` waits until idle.
+    :returns: ``True`` once drained to zero, ``False`` if *timeout_s* elapsed while busy.
     """
-    count = count_running()
-    if count == 0:
-        return
-    click.echo(
-        f"Waiting for {count} running session(s) to finish — press Ctrl-C to "
-        f"abort, or {force_hint}."
+    resolved_deadline = (
+        deadline
+        if deadline is not None
+        else (None if timeout_s is None else time.monotonic() + max(0.0, timeout_s))
     )
-    last = count
-    while True:
-        time.sleep(_UPGRADE_DRAIN_POLL_S)
-        count = count_running()
+    token = _DRAIN_PROBE_DEADLINE.set(resolved_deadline)
+    try:
+        count = _run_drain_probe(count_running, deadline=resolved_deadline)
+        if count is None:
+            return False
         if count == 0:
-            return
-        if count != last:
-            click.echo(f"  {count} session(s) still running…")
-            last = count
+            return True
+        click.echo(
+            f"Waiting for {count} running session(s) to finish — press Ctrl-C to "
+            f"abort, or {force_hint}."
+        )
+        last = count
+        while True:
+            sleep_s = _UPGRADE_DRAIN_POLL_S
+            if resolved_deadline is not None:
+                remaining = resolved_deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                sleep_s = min(sleep_s, remaining)
+            time.sleep(sleep_s)
+            count = _run_drain_probe(count_running, deadline=resolved_deadline)
+            if count is None:
+                return False
+            if count == 0:
+                return True
+            if count != last:
+                click.echo(f"  {count} session(s) still running…")
+                last = count
+            if resolved_deadline is not None and time.monotonic() >= resolved_deadline:
+                return False
+    finally:
+        _DRAIN_PROBE_DEADLINE.reset(token)
 
 
 def _wait_for_local_sessions_to_drain() -> None:
@@ -5939,6 +6022,34 @@ def _count_running_daemon_sessions(record: _HostDaemonRecord) -> int:
     if result.error is not None:
         return 0
     return sum(1 for session in result.sessions if session.get("status") == "running")
+
+
+def _count_active_sessions(sessions: Sequence[_HostSessionRow]) -> int:
+    """Count root and sub-agent sessions in an active (running or waiting) state."""
+    return sum(1 for session in sessions if session.get("status") in _HOST_SESSION_ACTIVE_STATUSES)
+
+
+def _count_daemon_busy_work(record: _HostDaemonRecord) -> int:
+    """Count active work on *record* using server active sessions, with local fallback.
+
+    Queries both root and sub-agent sessions (matching ``_stop_daemon_sessions``)
+    and treats ``running`` and ``waiting`` states as active work. When the server
+    is reachable, its active session count is authoritative so idle warm runners
+    do not report the host as busy; falls back to live local runner subprocesses
+    only when server session status is unavailable.
+    """
+    if not _daemon_owner_is_live(record):
+        return 0
+    result = _sessions_for_daemon(record, include_sub_agents=True)
+    if result.error is None:
+        return _count_active_sessions(result.sessions)
+    active_runners = _count_live_daemon_runners(record.pid)
+    # Under a bounded drain deadline, an unconfirmed probe timeout must never
+    # report the host as idle.
+    remaining = _remaining_drain_timeout_s()
+    if remaining is not None and remaining <= 0:
+        return max(1, active_runners)
+    return active_runners
 
 
 def _drain_and_stop_local_server(*, force: bool) -> None:
@@ -10384,6 +10495,15 @@ def _fetch_session_pages(
     after: str | None = None
     sessions: list[_HostSessionRow] = []
     while True:
+        remaining = _remaining_drain_timeout_s()
+        if remaining is not None and remaining <= 0:
+            return _SessionPagesResult(
+                sessions=[],
+                error="drain timeout exceeded while listing sessions",
+            )
+        http_kwargs: dict[str, Any] = {}
+        if remaining is not None:
+            http_kwargs["timeout_s"] = min(10.0, remaining)
         page_result = _host_http_json(
             base_url=base_url,
             method="GET",
@@ -10393,6 +10513,7 @@ def _fetch_session_pages(
                 after=after,
                 kind=kind,
             ),
+            **http_kwargs,
         )
         page = _decode_sessions_page(page_result)
         if page.error is not None:
@@ -10625,6 +10746,9 @@ def _base_daemon_status_payload(record: _HostDaemonRecord) -> _HostPayload:
         "log_path": record.log_path,
         "host_id": host_id,
         "host_status": None,
+        "running_sessions": 0,
+        "active_runners": 0,
+        "busy": False,
         "sessions": [],
         "error": None,
     }
@@ -10674,7 +10798,7 @@ def _add_daemon_sessions(
     record: _HostDaemonRecord,
     *,
     connected_sessions_only: bool,
-) -> None:
+) -> _DaemonSessionsResult:
     """
     Add owned sessions and runner connectivity to a daemon payload.
 
@@ -10696,6 +10820,35 @@ def _add_daemon_sessions(
     payload["sessions"] = cast(_HostJsonValue, sessions)
     if sessions_result.error is not None and payload["error"] is None:
         payload["error"] = sessions_result.error
+    return sessions_result
+
+
+def _add_daemon_busy_status(
+    payload: _HostPayload,
+    record: _HostDaemonRecord,
+    *,
+    sessions_result: _DaemonSessionsResult | None = None,
+) -> None:
+    """Populate ``running_sessions``, ``active_runners``, and ``busy`` on *payload*."""
+    del sessions_result
+    if payload.get("process") != "online":
+        payload["running_sessions"] = 0
+        payload["active_runners"] = 0
+        payload["busy"] = False
+        return
+    active_runners = _count_live_daemon_runners(record.pid)
+    result = _sessions_for_daemon(record, include_sub_agents=True)
+    running_sessions: int | None
+    if result.error is not None:
+        running_sessions = None
+    else:
+        running_sessions = _count_active_sessions(result.sessions)
+    payload["running_sessions"] = running_sessions
+    payload["active_runners"] = active_runners
+    # Trust server active session count (running + waiting + active subagents)
+    # when reachable so idle warm runners do not hold the host busy; fall back
+    # to local runners only when unreachable.
+    payload["busy"] = running_sessions > 0 if running_sessions is not None else active_runners > 0
 
 
 def _daemon_status_payload(
@@ -10715,12 +10868,14 @@ def _daemon_status_payload(
     """
     payload = _base_daemon_status_payload(record)
     _add_daemon_host_status(payload)
+    sessions_result: _DaemonSessionsResult | None = None
     if include_sessions:
-        _add_daemon_sessions(
+        sessions_result = _add_daemon_sessions(
             payload,
             record,
             connected_sessions_only=connected_sessions_only,
         )
+    _add_daemon_busy_status(payload, record, sessions_result=sessions_result)
     return payload
 
 
@@ -11095,6 +11250,26 @@ def _echo_daemon_payloads(payloads: list[_HostPayload]) -> None:
         _add_host_payload_sessions_table(console, payload)
 
 
+def _validate_drain_timeout(
+    ctx: click.Context,
+    param: click.Parameter,
+    value: float | None,
+    *,
+    suggest_if_idle: bool = False,
+) -> float | None:
+    import math
+
+    del ctx, param
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        detail = (
+            "must be greater than 0; use --if-idle for an immediate busy check."
+            if suggest_if_idle
+            else "must be greater than 0."
+        )
+        raise click.BadParameter(detail)
+    return value
+
+
 @host.command("enable")
 @click.option("--server", default=None, help="Server target for the persistent service.")
 @click.option(
@@ -11102,6 +11277,13 @@ def _echo_daemon_payloads(payloads: list[_HostPayload]) -> None:
     is_flag=True,
     default=False,
     help="Do not launch browser sign-in while preparing the service.",
+)
+@click.option(
+    "--drain-timeout",
+    type=float,
+    default=None,
+    callback=_validate_drain_timeout,
+    help="Wait at most N seconds (> 0) for active sessions to finish before exiting 75.",
 )
 @click.option(
     "--force",
@@ -11114,6 +11296,7 @@ def host_enable(
     ctx: click.Context,
     server: str | None,
     non_interactive: bool,
+    drain_timeout: float | None,
     force: bool,
 ) -> None:
     """Install and start the host as a per-user system service.
@@ -11121,6 +11304,7 @@ def host_enable(
     :param ctx: Click context carrying group-level options.
     :param server: Optional server target; empty selects local mode.
     :param non_interactive: Fail instead of launching browser sign-in.
+    :param drain_timeout: Optional bounded wait in seconds before deferring with exit 75.
     :param force: Replace a running host without waiting for its running turns.
     """
     if server is None:
@@ -11139,10 +11323,23 @@ def host_enable(
     if record is not None:
         # Replacing the daemon kills its runners, so let running turns finish first.
         if not force and _daemon_owner_is_live(record):
-            _wait_for_running_sessions(
-                lambda: _count_running_daemon_sessions(record),
-                force_hint="re-run with --force to replace the host now",
+            counter = (
+                (lambda: _count_daemon_busy_work(record))
+                if drain_timeout is not None
+                else (lambda: _count_running_daemon_sessions(record))
             )
+            drained = _wait_for_running_sessions(
+                counter,
+                force_hint="re-run with --force to replace the host now",
+                timeout_s=drain_timeout,
+            )
+            if not drained:
+                click.echo(
+                    f"Host daemon pid={record.pid} still has active work after "
+                    f"{drain_timeout:g}s; deferring service replacement.",
+                    err=True,
+                )
+                raise SystemExit(HOST_BUSY_EXIT_CODE)
         _record_daemon_stop_requested(record, reason="host_enable", force=False)
         _terminate_daemon(record, force=False)
 
@@ -11185,6 +11382,12 @@ def host_disable() -> None:
 @click.option("--all", "all_targets", is_flag=True, help="Inspect all known daemon targets.")
 @click.option("--sessions", is_flag=True, help="Include session table.")
 @click.option("--json", "json_output", is_flag=True, help="Emit JSON.")
+@click.option(
+    "--busy-check",
+    is_flag=True,
+    default=False,
+    help="Exit with code 75 when any live daemon has running sessions or active runners.",
+)
 @click.pass_context
 def host_status(
     ctx: click.Context,
@@ -11192,6 +11395,7 @@ def host_status(
     all_targets: bool,
     sessions: bool,
     json_output: bool,
+    busy_check: bool,
 ) -> None:
     """
     Inspect host daemon, runner, and session status.
@@ -11202,6 +11406,7 @@ def host_status(
     :param all_targets: Whether to inspect every known daemon target.
     :param sessions: Whether to include the session table.
     :param json_output: Whether to emit machine-readable JSON.
+    :param busy_check: Exit with :data:`HOST_BUSY_EXIT_CODE` when any live daemon is busy.
     """
     if server is None:
         server = _host_group_option(ctx, "server")
@@ -11232,8 +11437,12 @@ def host_status(
         payloads = list(pool.map(_build, records))
     if json_output:
         click.echo(json.dumps({"daemons": payloads}, indent=2, sort_keys=True))
-        return
-    _echo_daemon_payloads(payloads)
+    else:
+        _echo_daemon_payloads(payloads)
+    if busy_check and any(
+        payload.get("process") == "online" and payload.get("busy") is True for payload in payloads
+    ):
+        raise SystemExit(HOST_BUSY_EXIT_CODE)
 
 
 def _stop_session_on_server(
@@ -11448,12 +11657,16 @@ def _record_daemon_stop_requested(record: _HostDaemonRecord, *, reason: str, for
     )
 
 
-def _terminate_daemon(record: _HostDaemonRecord, *, force: bool) -> str:
+def _terminate_daemon(
+    record: _HostDaemonRecord, *, force: bool, preserve_runners: bool = False
+) -> str:
     """
     Terminate one local daemon process.
 
     :param record: Daemon record whose process should terminate.
     :param force: Send SIGKILL after the SIGTERM grace period.
+    :param preserve_runners: Send :data:`HOST_DRAIN_SIGNAL` instead of ``SIGTERM``
+        so the daemon signals active runners to finish in-flight work.
     :returns: :data:`_STOP_TERMINATED` when a daemon we own was stopped (or had
         already exited), :data:`_STOP_DROPPED_STALE` when only a dead/recycled
         record was dropped, or :data:`_STOP_DROPPED_FOREIGN` when the record
@@ -11471,7 +11684,19 @@ def _terminate_daemon(record: _HostDaemonRecord, *, force: bool) -> str:
             )
         _delete_daemon_record(record)
         return _STOP_DROPPED_STALE
-    outcome = _signal_daemon_pid(record, signal.SIGTERM)
+    if preserve_runners:
+        if HOST_DRAIN_SIGNAL is None:
+            raise click.ClickException("--preserve-runners is not supported on this platform.")
+        if not record.supports_drain_signal:
+            raise click.ClickException(
+                f"Host daemon pid={record.pid} for {_host_display_url(record.target)!r} "
+                "does not advertise runner-preserving drain support; refusing "
+                "--preserve-runners without stopping it."
+            )
+        stop_signal = HOST_DRAIN_SIGNAL
+    else:
+        stop_signal = signal.SIGTERM
+    outcome = _signal_daemon_pid(record, stop_signal)
     if outcome == _SIGNAL_FOREIGN:
         _delete_daemon_record(record)
         return _STOP_DROPPED_FOREIGN
@@ -11513,6 +11738,25 @@ def _terminate_daemon(record: _HostDaemonRecord, *, force: bool) -> str:
     help="Terminate daemon processes without first stopping sessions.",
 )
 @click.option(
+    "--if-idle",
+    is_flag=True,
+    default=False,
+    help="Refuse to stop (exit 75) if active sessions or runners are present.",
+)
+@click.option(
+    "--drain-timeout",
+    type=float,
+    default=None,
+    callback=functools.partial(_validate_drain_timeout, suggest_if_idle=True),
+    help="Wait up to N seconds (> 0) for active sessions/runners to drain; exit 75 if still busy.",
+)
+@click.option(
+    "--preserve-runners",
+    is_flag=True,
+    default=False,
+    help="Signal daemons to let active runners finish work without canceling sessions.",
+)
+@click.option(
     "--force",
     is_flag=True,
     help="Skip session draining and use SIGKILL if needed.",
@@ -11523,6 +11767,9 @@ def host_stop(
     server: str | None,
     all_targets: bool,
     daemon_only: bool,
+    if_idle: bool,
+    drain_timeout: float | None,
+    preserve_runners: bool,
     force: bool,
 ) -> None:
     """
@@ -11533,21 +11780,109 @@ def host_stop(
         ``"https://example.databricksapps.com"``.
     :param all_targets: Whether to stop every known daemon target.
     :param daemon_only: Skip server-side session stop calls when ``True``.
+    :param if_idle: Refuse to stop with :data:`HOST_BUSY_EXIT_CODE` when busy.
+    :param drain_timeout: Wait up to *drain_timeout* seconds for work to finish, else exit 75.
+    :param preserve_runners: Signal daemons with :data:`HOST_DRAIN_SIGNAL`
+        without stopping sessions.
     :param force: Skip session draining and use SIGKILL if needed.
     """
+    if force and (if_idle or drain_timeout is not None):
+        raise click.UsageError("--force cannot be combined with --if-idle or --drain-timeout.")
     if server is None:
         server = _host_group_option(ctx, "server")
     records = _selected_daemon_records(server=server, all_targets=all_targets, default_all=False)
     if not records:
         click.echo("No matching host daemon found.")
         return
+    if preserve_runners:
+        if HOST_DRAIN_SIGNAL is None:
+            raise click.ClickException("--preserve-runners is not supported on this platform.")
+        unsupported = [
+            record
+            for record in records
+            if _daemon_owner_is_live(record) and not record.supports_drain_signal
+        ]
+        if unsupported:
+            first = unsupported[0]
+            raise click.ClickException(
+                f"Host daemon pid={first.pid} for {_host_display_url(first.target)!r} "
+                "does not advertise runner-preserving drain support; refusing "
+                "--preserve-runners without stopping it."
+            )
+    guarded_stop = if_idle or drain_timeout is not None
+    drain_deadline = None if drain_timeout is None else time.monotonic() + drain_timeout
+    if guarded_stop:
+        live_records = [record for record in records if _daemon_owner_is_live(record)]
+        if live_records:
+            if if_idle and drain_timeout is None:
+                busy_count = sum(_count_daemon_busy_work(record) for record in live_records)
+                if busy_count > 0:
+                    click.echo(
+                        f"Host daemon is busy ({busy_count} active session(s)/runner(s)); "
+                        "refusing to stop.",
+                        err=True,
+                    )
+                    raise SystemExit(HOST_BUSY_EXIT_CODE)
+            elif drain_timeout is not None:
+                drained = _wait_for_running_sessions(
+                    lambda: sum(_count_daemon_busy_work(record) for record in live_records),
+                    force_hint="re-run with --force to stop them now",
+                    timeout_s=drain_timeout,
+                    deadline=drain_deadline,
+                )
+                if not drained:
+                    click.echo(
+                        f"Host daemon still busy after {drain_timeout:g}s; deferring stop.",
+                        err=True,
+                    )
+                    raise SystemExit(HOST_BUSY_EXIT_CODE)
     stopped_local_daemon = False
+    deferred_busy = False
     for record in records:
+        if guarded_stop and _daemon_owner_is_live(record):
+            # Re-check each target immediately before signaling it under the
+            # same shared drain deadline so a newly started session or slow
+            # probe never kills active work.
+            probe_token = _DRAIN_PROBE_DEADLINE.set(drain_deadline)
+            try:
+                target_busy = _run_drain_probe(
+                    lambda rec=record: _count_daemon_busy_work(rec),
+                    deadline=drain_deadline,
+                )
+            finally:
+                _DRAIN_PROBE_DEADLINE.reset(probe_token)
+            if target_busy is None or target_busy > 0:
+                deferred_busy = True
+                target_label = _host_display_url(record.target)
+                if target_busy is None:
+                    click.echo(
+                        f"Host daemon {target_label} drain timeout exceeded during "
+                        "final busy check; deferring stop.",
+                        err=True,
+                    )
+                else:
+                    click.echo(
+                        f"Host daemon {target_label} became busy "
+                        f"({target_busy} active session(s)/runner(s)); deferring stop.",
+                        err=True,
+                    )
+                continue
         stopped = 0
-        if not daemon_only and not force:
+        if not daemon_only and not force and not preserve_runners and not guarded_stop:
             stopped = _stop_daemon_sessions(record)
-        _record_daemon_stop_requested(record, reason="host_stop", force=force)
-        outcome = _terminate_daemon(record, force=force)
+        use_drain_signal = preserve_runners or (
+            guarded_stop and record.supports_drain_signal and HOST_DRAIN_SIGNAL is not None
+        )
+        _record_daemon_stop_requested(
+            record,
+            reason="host_stop_preserve_runners" if use_drain_signal else "host_stop",
+            force=force,
+        )
+        outcome = (
+            _terminate_daemon(record, force=force, preserve_runners=True)
+            if use_drain_signal
+            else _terminate_daemon(record, force=force)
+        )
         target = _host_display_url(record.target)
         if outcome == _STOP_DROPPED_FOREIGN:
             click.echo(
@@ -11572,6 +11907,8 @@ def host_stop(
             "This stops hosting only — the local Omnigent server (web UI / history) "
             f"stays up. Run `{cli_invocation()} stop` to stop it too."
         )
+    if deferred_busy:
+        raise SystemExit(HOST_BUSY_EXIT_CODE)
 
 
 @host.command("stop-session")

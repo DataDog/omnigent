@@ -265,6 +265,13 @@ def finalize_failed_turn(
     result: dict[str, Any] = dict(normalize(error))
     if error.get("undelivered") is True:
         result["undelivered"] = True
+    raw_diagnostics = error.get("diagnostics")
+    if isinstance(raw_diagnostics, Mapping):
+        from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
+        sanitized = sanitize_acp_diagnostics_dict(raw_diagnostics)
+        if sanitized is not None:
+            result["diagnostics"] = sanitized
     return result
 
 

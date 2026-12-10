@@ -211,12 +211,14 @@ class InnerExecutorError(RuntimeError):
         title: str | None = None,
         remediation: str | None = None,
         undelivered: bool = False,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.title = title
         self.remediation = remediation
         self.undelivered = undelivered
+        self.diagnostics = diagnostics
 
 
 class ExecutorAdapter(HarnessApp):
@@ -666,7 +668,10 @@ class ExecutorAdapter(HarnessApp):
                 )
             except AcpExtensionError as exc:
                 raise InnerExecutorError(
-                    str(exc), code=exc.code, remediation=exc.remediation
+                    str(exc),
+                    code=exc.code,
+                    remediation=exc.remediation,
+                    diagnostics=exc.diagnostics,
                 ) from exc
         set_desired = getattr(
             executor, "set_desired_config_options", None
@@ -1183,15 +1188,16 @@ class ExecutorAdapter(HarnessApp):
                             ctx.provider_usage = event.usage
                         # Guard: empty message surfaces as "inner executor error: " with no detail.
                         detail = event.message or "no detail reported (see runner/harness logs)"
-                        if event.code or event.undelivered:
-                            # Delivery evidence must survive even when the executor
-                            # leaves classification to the generic error path.
+                        if event.code or event.undelivered or event.diagnostics:
+                            # Delivery and diagnostic metadata must survive even when
+                            # the executor leaves classification to the generic error path.
                             raise InnerExecutorError(
                                 detail if event.code else f"inner executor error: {detail}",
                                 code=event.code,
                                 title=event.title,
                                 remediation=event.remediation,
                                 undelivered=event.undelivered,
+                                diagnostics=event.diagnostics,
                             )
                         raise RuntimeError(f"inner executor error: {detail}")
                 if cancelled_mid_turn:
@@ -2274,15 +2280,19 @@ class ExecutorAdapter(HarnessApp):
         if isinstance(exception, InnerExecutorError):
             if not exception.code:
                 detail = self._build_error_detail(RuntimeError(str(exception)))
-                return detail.model_copy(
-                    update={"undelivered": True if exception.undelivered else None}
-                )
+                updates: dict[str, Any] = {
+                    "undelivered": True if exception.undelivered else None,
+                }
+                if exception.diagnostics is not None:
+                    updates["diagnostics"] = exception.diagnostics
+                return detail.model_copy(update=updates)
             return ErrorDetail(
                 code=exception.code,
                 message=str(exception),
                 title=exception.title,
                 remediation=exception.remediation,
                 undelivered=True if exception.undelivered else None,
+                diagnostics=exception.diagnostics,
             )
         if isinstance(exception, OmnigentError):
             return ErrorDetail(code=exception.code, message=str(exception))

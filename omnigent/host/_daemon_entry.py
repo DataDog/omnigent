@@ -120,6 +120,8 @@ def main() -> None:
             if workspace_id is not None and workspace_lock is None:
                 _drop_own_record(lifecycle_lock)
                 return
+        # Publish supports_drain_signal=False until run_host_process actually
+        # installs the HOST_DRAIN_SIGNAL handler.
         record = HostDaemonRecord(
             pid=os.getpid(),
             target=daemon_target,
@@ -131,6 +133,7 @@ def main() -> None:
             config_sig=os.environ.get(DAEMON_CONFIG_SIG_ENV_VAR),
             workspace_id=workspace_id,
             org_pin=os.environ.get(PINNED_DATABRICKS_ORG_ENV_VAR) if workspace_hosted else None,
+            supports_drain_signal=False,
         )
         write_daemon_record(record, update_legacy_pidfile=True)
 

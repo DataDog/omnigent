@@ -47,9 +47,16 @@ HostExitReason = Literal[
     "uncaught",
 ]
 
+# Dedicated signal telling a host daemon to preserve active runners (letting
+# them finish in-flight work via RUNNER_FINISH_WORK_SIGNAL) before exiting.
+HOST_DRAIN_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR1", None) if IS_POSIX else None
+# When truthy, SIGTERM also runs the runner finish-work callback before exiting
+# (enabled by default in service_entry for OS-managed service restarts).
+HOST_SIGTERM_FINISH_WORK_ENV_VAR = "OMNIGENT_HOST_SIGTERM_FINISH_WORK"
+
 # Signals a supervisor or terminal sends to stop the daemon. SIGINT stays with
 # asyncio, which turns it into the graceful KeyboardInterrupt path.
-_STOP_SIGNAL_NAMES = ("SIGTERM", "SIGHUP")
+_STOP_SIGNAL_NAMES = ("SIGTERM", "SIGHUP", "SIGUSR1")
 # Bound on draining the debug sink after a stop signal; ``host stop`` waits 5s.
 _SIGNAL_FLUSH_TIMEOUT_S = 2.0
 # Hard deadline for the signal exit path, in case logging itself wedges.
@@ -79,9 +86,12 @@ _signal_exit_started = threading.Event()
 _signal_exit_thread: threading.Thread | None = None
 # The stop signal that owns the exit, once one does.
 _owning_signal: int | None = None
-# Called before a SIGHUP exit so runners can finish in-flight work; see
-# set_hangup_callback().
+# Called before a runner-preserving exit (SIGHUP, HOST_DRAIN_SIGNAL, or
+# SIGTERM when finish-work-on-SIGTERM is enabled) so runners can finish
+# in-flight work; see set_hangup_callback() and set_finish_work_on_sigterm().
 _hangup_callback: Callable[[], None] | None = None
+_finish_work_on_sigterm = False
+_drain_signal_installed = False
 # Held while handlers are restored, and by the re-raise: the re-raise must never
 # land between restoring a previous handler and re-arming the default action.
 # Re-entrant because the start-failure fallback re-raises from the signal
@@ -283,6 +293,7 @@ def install_host_signal_handlers() -> Callable[[], None]:
     """
     if not IS_POSIX or threading.current_thread() is not threading.main_thread():
         return lambda: None
+    global _drain_signal_installed
     previous: dict[signal.Signals, object] = {}
     for name in _STOP_SIGNAL_NAMES:
         signum = getattr(signal, name, None)
@@ -295,13 +306,16 @@ def install_host_signal_handlers() -> Callable[[], None]:
             previous[signum] = signal.signal(signum, _on_stop_signal)
         except (OSError, ValueError):
             continue
+    _drain_signal_installed = HOST_DRAIN_SIGNAL is not None and HOST_DRAIN_SIGNAL in previous
 
     def _restore() -> None:
+        global _drain_signal_installed
         with _disposition_lock:
             if _signal_exit_started.is_set():
                 # A stop signal owns the exit and re-raises itself with its
                 # default action; putting a previous handler back would swallow it.
                 return
+            _drain_signal_installed = False
             for signum, handler in previous.items():
                 with contextlib.suppress(OSError, ValueError, TypeError):
                     signal.signal(signum, handler)  # type: ignore[arg-type]
@@ -311,13 +325,21 @@ def install_host_signal_handlers() -> Callable[[], None]:
             owning = _owning_signal
             if _signal_exit_started.is_set() and owning is not None:
                 with contextlib.suppress(OSError, ValueError):
-                    signal.signal(owning, signal.SIG_DFL)
+                    signal.signal(
+                        owning,
+                        signal.SIG_IGN if _is_drain_signal(owning) else signal.SIG_DFL,
+                    )
 
     return _restore
 
 
+def drain_signal_handler_installed() -> bool:
+    """Return ``True`` when this process actively handles :data:`HOST_DRAIN_SIGNAL`."""
+    return _drain_signal_installed
+
+
 def set_hangup_callback(callback: Callable[[], None] | None) -> None:
-    """Register what to run, non-blocking, before a SIGHUP ends the host.
+    """Register what to run, non-blocking, before a runner-preserving signal ends the host.
 
     :param callback: Called once from the signal-exit thread; ``None`` clears it.
     """
@@ -325,15 +347,38 @@ def set_hangup_callback(callback: Callable[[], None] | None) -> None:
     _hangup_callback = callback
 
 
+def set_finish_work_on_sigterm(enabled: bool) -> None:
+    """Control whether SIGTERM invokes the runner finish-work callback before exiting.
+
+    Defaults to ``False`` so explicit foreground/CLI stops keep immediate
+    termination semantics; service-managed hosts opt in so routine restarts
+    preserve active runners.
+
+    :param enabled: When ``True``, ``SIGTERM`` triggers the registered
+        finish-work callback just like ``SIGHUP`` / :data:`HOST_DRAIN_SIGNAL`.
+    """
+    global _finish_work_on_sigterm
+    _finish_work_on_sigterm = bool(enabled)
+
+
+def _should_run_finish_work_callback(signum: int) -> bool:
+    """Return whether *signum* should ask active runners to finish in-flight work."""
+    if signum == getattr(signal, "SIGHUP", None):
+        return True
+    if HOST_DRAIN_SIGNAL is not None and signum == HOST_DRAIN_SIGNAL:
+        return True
+    return _finish_work_on_sigterm and signum == getattr(signal, "SIGTERM", None)
+
+
 def _run_hangup_callback(signum: int, *, log_failures: bool = True) -> None:
-    """Run the hangup callback for SIGHUP only; never let it block the exit.
+    """Run the finish-work callback for eligible signals; never let it block the exit.
 
     *log_failures* must be ``False`` when called directly from a signal
     handler: logging there could deadlock on a lock the interrupted main
     thread already holds, with no watchdog to break it.
     """
     callback = _hangup_callback
-    if callback is None or signum != getattr(signal, "SIGHUP", None):
+    if callback is None or not _should_run_finish_work_callback(signum):
         return
     try:
         callback()
@@ -369,6 +414,18 @@ def await_signal_exit() -> None:
         thread.join()
 
 
+def _is_drain_signal(signum: int) -> bool:
+    """Return whether *signum* is the intentional runner-preserving drain signal."""
+    return HOST_DRAIN_SIGNAL is not None and signum == HOST_DRAIN_SIGNAL
+
+
+def _finish_signal_exit(signum: int) -> None:
+    """Exit cleanly (0) on intentional drain so supervisors do not restart, else die by signal."""
+    if _is_drain_signal(signum):
+        os._exit(0)
+    _die_by_signal(signum)
+
+
 def _on_stop_signal(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
     """Hand the stop off to a thread; signal handlers must stay minimal."""
     global _signal_exit_thread, _owning_signal
@@ -376,10 +433,16 @@ def _on_stop_signal(signum: int, frame: FrameType | None) -> None:  # noqa: ARG0
         return
     _owning_signal = signum
     _signal_exit_started.set()
-    # Restore the default action now (only the main thread may): the exit
-    # thread re-raises the signal, and a second signal kills immediately.
-    with contextlib.suppress(OSError, ValueError):
-        signal.signal(signum, signal.SIG_DFL)
+    if _is_drain_signal(signum):
+        # Ignore repeated drain signals while flushing so a second SIGUSR1
+        # cannot kill the host by default action before it exits cleanly (0).
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signum, signal.SIG_IGN)
+    else:
+        # Restore the default action now (only the main thread may): the exit
+        # thread re-raises the signal, and a second signal kills immediately.
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signum, signal.SIG_DFL)
     thread = threading.Thread(
         target=_exit_on_signal, args=(signum,), name="host-signal-exit", daemon=True
     )
@@ -387,19 +450,19 @@ def _on_stop_signal(signum: int, frame: FrameType | None) -> None:  # noqa: ARG0
         thread.start()
     except RuntimeError:
         # No thread available (exhaustion, interpreter shutdown): skip the report
-        # rather than risk logging from a signal handler, and still die by the
-        # signal. The non-blocking hangup callback still lets work finish.
+        # rather than risk logging from a signal handler, and still exit cleanly
+        # on drain or die by signal. The non-blocking callback still lets work finish.
         _run_hangup_callback(signum, log_failures=False)
-        _die_by_signal(signum)
+        _finish_signal_exit(signum)
         return
     _signal_exit_thread = thread
 
 
 def _exit_on_signal(signum: int) -> None:
-    """Report the exit, drain the debug sink, then die by *signum*."""
-    exit_code = 128 + signum
-    # If logging or a flush wedges, still die by the signal, not a plain exit.
-    watchdog = threading.Timer(_SIGNAL_EXIT_DEADLINE_S, _die_by_signal, args=(signum,))
+    """Report the exit, drain the debug sink, then exit 0 on drain or die by *signum*."""
+    exit_code = 0 if _is_drain_signal(signum) else 128 + signum
+    # If logging or a flush wedges, still terminate deterministically.
+    watchdog = threading.Timer(_SIGNAL_EXIT_DEADLINE_S, _finish_signal_exit, args=(signum,))
     watchdog.daemon = True
     try:
         watchdog.start()
@@ -407,7 +470,7 @@ def _exit_on_signal(signum: int) -> None:
         # No deadline without a watchdog: don't risk wedging in logging. The
         # non-blocking hangup callback still runs so a hangup finishes work.
         _run_hangup_callback(signum, log_failures=False)
-        _die_by_signal(signum)
+        _finish_signal_exit(signum)
     try:
         _run_hangup_callback(signum)
         report_host_exit("signal", exit_code=exit_code, signal=signal.Signals(signum).name)
@@ -418,7 +481,7 @@ def _exit_on_signal(signum: int) -> None:
         # Terminal mirrors write from a thread; give the exit row a moment to show.
         drain_terminal_output(_SIGNAL_TERMINAL_DRAIN_S)
     finally:
-        _die_by_signal(signum)
+        _finish_signal_exit(signum)
 
 
 def _die_by_signal(signum: int) -> None:

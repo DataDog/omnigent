@@ -219,6 +219,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
     _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
     _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY,
     _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
     _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
     _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
@@ -5644,6 +5645,9 @@ async def _persist_session_status_error_labels(
         }
     )
     updates[_LAST_TASK_ERROR_UNDELIVERED_LABEL_KEY] = "true" if error and error.undelivered else ""
+    updates[_LAST_TASK_ERROR_DIAGNOSTICS_LABEL_KEY] = (
+        _serialize_error_diagnostics_label(error.diagnostics) if error is not None else ""
+    )
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:
@@ -5654,6 +5658,19 @@ async def _persist_session_status_error_labels(
             session_id,
             extra={"session_id": session_id},
         )
+
+
+def _serialize_error_diagnostics_label(diagnostics: Mapping[str, Any] | None) -> str:
+    """Serialize allowlisted structured error diagnostics into JSON for label storage."""
+    if not isinstance(diagnostics, Mapping):
+        return ""
+    from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
+    sanitized = sanitize_acp_diagnostics_dict(diagnostics)
+    if sanitized is None:
+        return ""
+    encoded = json.dumps(sanitized, separators=(",", ":"), sort_keys=True)
+    return encoded if len(encoded) <= _LABEL_VALUE_MAX_LEN else ""
 
 
 def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, Any] | None:
@@ -9011,6 +9028,15 @@ def _optional_error_text(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+def _optional_error_diagnostics(value: object) -> dict[str, Any] | None:
+    """Return sanitized structured error diagnostics when *value* is a mapping."""
+    if not isinstance(value, Mapping):
+        return None
+    from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
+    return sanitize_acp_diagnostics_dict(value)
+
+
 def _error_item_from_sse(
     event: dict[str, Any],
     response_id: str | None = None,
@@ -9080,6 +9106,7 @@ def _error_item_from_sse(
             cause=_optional_error_text(raw_error.get("cause")),
             remediation=_optional_error_text(raw_error.get("remediation")),
             undelivered=True if raw_error.get("undelivered") is True else None,
+            diagnostics=_optional_error_diagnostics(raw_error.get("diagnostics")),
         ),
     )
 
