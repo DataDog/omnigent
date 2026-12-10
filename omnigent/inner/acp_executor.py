@@ -595,6 +595,7 @@ class AcpExecutor(Executor):
         # diagnosis; without it the turn error names only the stalled RPC.
         self._recent_stderr: deque[str] = deque(maxlen=_STDERR_RING_LINES)
         self._stderr_pem_label: str | None = None
+        self._stderr_in_sensitive_header: bool = False
         # Serializes stdin writes: run_turn (prompt / request replies) and the
         # adapter's interrupt_session() write from different tasks.
         self._write_lock = asyncio.Lock()
@@ -882,6 +883,7 @@ class AcpExecutor(Executor):
         self._authenticated = False
         self._auth_advertisement = {}
         self._stderr_pem_label = None
+        self._stderr_in_sensitive_header = False
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
@@ -985,6 +987,7 @@ class AcpExecutor(Executor):
         """
         from omnigent.inner.acp_diagnostics import (
             filter_pem_stderr_line,
+            filter_sensitive_header_continuation,
             sanitize_acp_diagnostic_text,
             strip_ansi_escapes,
         )
@@ -996,21 +999,34 @@ class AcpExecutor(Executor):
                 if not raw_line:
                     break
                 line = strip_ansi_escapes(raw_line.decode("utf-8", errors="replace")).rstrip()
-                if line:
-                    kept, self._stderr_pem_label = filter_pem_stderr_line(
-                        line, pem_label=self._stderr_pem_label
+                if not line:
+                    self._stderr_in_sensitive_header = False
+                    continue
+                if self._stderr_pem_label is None:
+                    header_kept, self._stderr_in_sensitive_header = (
+                        filter_sensitive_header_continuation(
+                            line, in_sensitive_header=self._stderr_in_sensitive_header
+                        )
                     )
-                    if kept is None:
+                    if header_kept is None:
                         continue
-                    # Redact the complete line before clipping, buffering, or logging
-                    # so long URLs or headers are never truncated before redaction.
-                    kept = sanitize_acp_diagnostic_text(kept, max_chars=0)
-                    if not kept:
-                        continue
-                    if len(kept) > _STDERR_LINE_LIMIT:
-                        kept = kept[:_STDERR_LINE_LIMIT] + "...[truncated]"
-                    self._recent_stderr.append(kept)
-                    logger.debug("acp[%s] stderr: %s", self._config.name, kept)
+                    line = header_kept
+                else:
+                    self._stderr_in_sensitive_header = False
+                kept, self._stderr_pem_label = filter_pem_stderr_line(
+                    line, pem_label=self._stderr_pem_label
+                )
+                if kept is None:
+                    continue
+                # Redact the complete line before clipping, buffering, or logging
+                # so long URLs or headers are never truncated before redaction.
+                kept = sanitize_acp_diagnostic_text(kept, max_chars=0)
+                if not kept:
+                    continue
+                if len(kept) > _STDERR_LINE_LIMIT:
+                    kept = kept[:_STDERR_LINE_LIMIT] + "...[truncated]"
+                self._recent_stderr.append(kept)
+                logger.debug("acp[%s] stderr: %s", self._config.name, kept)
         except asyncio.CancelledError:
             # Expected: close() cancels this reader task on teardown.
             pass

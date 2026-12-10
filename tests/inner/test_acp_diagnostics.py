@@ -355,6 +355,8 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     single_quoted_cookie_secret = "sid=syntheticSingleQuotedCookie98765"
     raw_cookie_pipe_marker = "syntheticRawCookiePipeMarker111"
     raw_set_cookie_pipe_marker = "syntheticRawSetCookiePipeMarker222"
+    folded_cookie_marker = "SYNTHETIC_FOLDED_COOKIE_MARKER"
+    folded_auth_marker = "SYNTHETIC_FOLDED_AUTH_MARKER"
     long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
     long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
     stderr_lines = [
@@ -366,6 +368,11 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
         f"headers={{'Cookie': '{single_quoted_cookie_secret}'}}",
         f'Cookie: sid="prefix|{raw_cookie_pipe_marker}"',
         f"Set-Cookie: sid=prefix|{raw_set_cookie_pipe_marker}",
+        "Cookie: sid=wrapped-prefix;",
+        f"\tprivate={folded_cookie_marker}",
+        "Authorization: Bearer wrapped-prefix",
+        f"  {folded_auth_marker}",
+        "auth expired: please log in",
         long_url_line,
     ]
 
@@ -394,7 +401,21 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
             single_quoted_cookie_secret,
             raw_cookie_pipe_marker,
             raw_set_cookie_pipe_marker,
+            folded_cookie_marker,
+            folded_auth_marker,
             "longUrlPassword_",
         ):
             assert secret not in rendered
         assert "[REDACTED]" in rendered
+        assert "auth expired: please log in" in rendered
+
+    # Multiline string redactor must also scrub folded sensitive header continuations.
+    folded_blob = (
+        f"Cookie: sid=wrapped-prefix;\n\tprivate={folded_cookie_marker}\n"
+        f"Authorization: Bearer wrapped-prefix\n  {folded_auth_marker}\n"
+        "auth expired: please log in"
+    )
+    cleaned_folded = sanitize_acp_diagnostic_text(folded_blob, max_chars=2000)
+    assert folded_cookie_marker not in cleaned_folded
+    assert folded_auth_marker not in cleaned_folded
+    assert "auth expired: please log in" in cleaned_folded

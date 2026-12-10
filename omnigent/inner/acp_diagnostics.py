@@ -62,6 +62,12 @@ _PEM_UNTERMINATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$", re.IGNO
 _PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 _CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
+_FOLDED_SENSITIVE_HEADER_RE = re.compile(
+    r"(?im)(\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\s*:[ \t]*)"
+    r"[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)+"
+)
+_SENSITIVE_HEADER_RE = re.compile(r"(?i)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\s*:")
+_HEADER_CONTINUATION_RE = re.compile(r"^[ \t]+\S")
 _AUTH_BASIC_HEADER_RE = re.compile(
     r"""(?i)((?:['"]?)\b(?:proxy-)?authorization(?:['"]?)\s*[:=]\s*(?:['"]?)basic\s+)[^\s,;\"'|}]+"""
 )
@@ -115,6 +121,7 @@ def sanitize_acp_diagnostic_text(
     cleaned = _PEM_BLOCK_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_UNTERMINATED_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_END_LINE_RE.sub(_REDACTED, cleaned)
+    cleaned = _FOLDED_SENSITIVE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _AUTH_BASIC_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _COOKIE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
@@ -153,6 +160,25 @@ def canonicalize_exit_signal(value: object) -> str | None:
             except ValueError:
                 return None
     return None
+
+
+def filter_sensitive_header_continuation(
+    line: str, *, in_sensitive_header: bool
+) -> tuple[str | None, bool]:
+    """Drop RFC-folded continuation lines after sensitive HTTP headers.
+
+    Expects *line* with ANSI escapes stripped and trailing line breaks removed
+    (preserving leading spaces/tabs). Blank or non-indented lines clear the
+    continuation state; sensitive headers (``Cookie``, ``Set-Cookie``,
+    ``Authorization``, ``Proxy-Authorization``) arm it for immediately
+    following space- or tab-indented lines.
+    """
+    if not line.strip():
+        return None, False
+    if in_sensitive_header and _HEADER_CONTINUATION_RE.match(line):
+        return None, True
+    starts_sensitive = _SENSITIVE_HEADER_RE.search(line) is not None
+    return line, starts_sensitive
 
 
 def filter_pem_stderr_line(line: str, *, pem_label: str | None) -> tuple[str | None, str | None]:
@@ -203,13 +229,21 @@ def sanitize_acp_stderr_lines(
     """Redact multiline PEM blocks across *lines* before slicing and sanitizing."""
     filtered: list[str] = []
     pem_label: str | None = None
+    in_sensitive_header = False
     for raw in lines:
         if not isinstance(raw, str):
             continue
-        plain = strip_ansi_escapes(raw)
+        plain = strip_ansi_escapes(raw).rstrip()
         if not plain.strip():
+            in_sensitive_header = False
             continue
         if pem_label is None:
+            header_kept, in_sensitive_header = filter_sensitive_header_continuation(
+                plain, in_sensitive_header=in_sensitive_header
+            )
+            if header_kept is None:
+                continue
+            plain = header_kept
             end_match = _PEM_END_RE.search(plain)
             begin_match = _PEM_BEGIN_RE.search(plain)
             if end_match is not None and (
