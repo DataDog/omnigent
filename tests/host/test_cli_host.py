@@ -3032,3 +3032,48 @@ def test_host_stop_drain_timeout_slow_final_check_exceeds_shared_deadline(
     assert res.exit_code == HOST_BUSY_EXIT_CODE, res.output
     assert elapsed < 1.5, f"slow final check took {elapsed:.2f}s"
     assert terminated == []
+
+
+def test_host_stop_drain_timeout_rejects_probe_result_received_after_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe result that arrives after the monotonic deadline defers with exit 75."""
+    from dataclasses import replace
+
+    from omnigent.host import HOST_BUSY_EXIT_CODE
+
+    target = "https://server.example.com"
+    record = replace(_record_for(target), supports_drain_signal=True)
+    monkeypatch.setattr("omnigent.cli._selected_daemon_records", lambda **kwargs: [record])
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda rec: True)
+    monkeypatch.setattr("omnigent.cli._record_daemon_stop_requested", lambda *a, **k: None)
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.cli._terminate_daemon",
+        lambda rec, *, force, preserve_runners=False: (
+            terminated.append(rec.target) or cli_module._STOP_TERMINATED
+        ),
+    )
+
+    # Simulated monotonic clock: first probe finishes before deadline (10.5),
+    # second (final) probe runs before deadline but clock advances to 10.6 before returning.
+    now = [10.0]
+    calls = 0
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _probe(rec: object) -> int:
+        nonlocal calls
+        del rec
+        calls += 1
+        if calls == 2:
+            now[0] = 10.6
+        return 0
+
+    monkeypatch.setattr("omnigent.cli.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("omnigent.cli._count_daemon_busy_work", _probe)
+    res = CliRunner().invoke(cli, ["host", "stop", "--server", target, "--drain-timeout", "0.5"])
+    assert res.exit_code == HOST_BUSY_EXIT_CODE, res.output
+    assert calls == 2
+    assert terminated == []

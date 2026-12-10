@@ -66,7 +66,8 @@ _AUTH_BASIC_HEADER_RE = re.compile(
     r"""(?i)((?:['"]?)\b(?:proxy-)?authorization(?:['"]?)\s*[:=]\s*(?:['"]?)basic\s+)[^\s,;\"'|}]+"""
 )
 _COOKIE_HEADER_RE = re.compile(
-    r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n|]+?(?=\s*(?:\||\r|\n|$))"
+    r"""(?i)((?:['"]?)\b(?:set-)?cookie\b(?:['"]?)\s*[:=]\s*)"""
+    r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n|]+?(?=\s*(?:\||\r|\n|$)))"""
 )
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:access_token|id_token|refresh_token|token|api[_-]?key|"

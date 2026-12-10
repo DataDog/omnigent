@@ -5906,26 +5906,23 @@ def _run_drain_probe(
     """Invoke *count_running* without overshooting *deadline*; return ``None`` on timeout."""
     if deadline is None:
         return count_running()
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if deadline - time.monotonic() <= 0:
         return None
-    wait_s = remaining
     result_box: list[int] = []
     error_box: list[BaseException] = []
-    done = threading.Event()
 
     def _target() -> None:
         try:
             result_box.append(count_running())
         except BaseException as exc:  # noqa: BLE001
             error_box.append(exc)
-        finally:
-            done.set()
 
     ctx = contextvars.copy_context()
     worker = threading.Thread(target=ctx.run, args=(_target,), daemon=True)
     worker.start()
-    if not done.wait(timeout=wait_s):
+    remaining = deadline - time.monotonic()
+    worker.join(timeout=max(0.0, remaining))
+    if worker.is_alive() or time.monotonic() > deadline:
         return None
     if error_box:
         raise error_box[0]

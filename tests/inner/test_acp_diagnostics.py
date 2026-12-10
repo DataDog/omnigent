@@ -350,12 +350,18 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     quoted_secret_1 = "cXVvdGVkLXVzZXI6cXVvdGVkLXBhc3M="
     quoted_secret_2 = "ZG91YmxlLXF1b3RlZC1zZWNyZXQ="
     quoted_proxy_secret = "cHJveHktcXVvdGVkLXNlY3JldA=="
+    quoted_cookie_secret = "sid=syntheticCookieSecretValue12345"
+    quoted_set_cookie_secret = "session=syntheticSetCookieSecretValue67890; HttpOnly"
+    single_quoted_cookie_secret = "sid=syntheticSingleQuotedCookie98765"
     long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
     long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
     stderr_lines = [
         f"headers={{'Authorization': Basic {quoted_secret_1}}}",
         f'headers={{"Authorization": "Basic {quoted_secret_2}"}}',
         f"headers={{'Proxy-Authorization': 'Basic {quoted_proxy_secret}'}}",
+        f'headers={{"Cookie": "{quoted_cookie_secret}", '
+        f'"Set-Cookie": "{quoted_set_cookie_secret}"}}',
+        f"headers={{'Cookie': '{single_quoted_cookie_secret}'}}",
         long_url_line,
     ]
 
@@ -379,6 +385,9 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
             quoted_secret_1,
             quoted_secret_2,
             quoted_proxy_secret,
+            quoted_cookie_secret,
+            quoted_set_cookie_secret,
+            single_quoted_cookie_secret,
             "longUrlPassword_",
         ):
             assert secret not in rendered
