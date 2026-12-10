@@ -876,6 +876,11 @@ class ExecutorAdapter(HarnessApp):
                     config=config,
                 ):
                     if ctx.cancelled.is_set():
+                        if isinstance(event, (TurnCancelled, TurnComplete)):
+                            if event.usage is not None:
+                                ctx.provider_usage = event.usage
+                            await _finish_cancelled(interrupt_executor=False)
+                            return
                         await _finish_cancelled(interrupt_executor=self._current_ctx is ctx)
                         return
                     # --- Tracing: emit spans per event ---

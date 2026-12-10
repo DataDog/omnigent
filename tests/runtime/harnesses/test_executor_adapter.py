@@ -4621,3 +4621,156 @@ async def test_acp_silent_turn_still_reaped_by_idle_watchdog(
     assert ctx._reset_idle_watchdog is None
     ctx.note_liveness()
     assert event_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> None:
+    """User Stop sets ctx.cancelled before TurnCancelled; response.cancelled keeps usage."""
+    from omnigent.inner.executor import (
+        Executor,
+        ExecutorConfig,
+        ExecutorEvent,
+        TurnCancelled,
+        TurnComplete,
+        UsageUpdate,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import CreateResponseRequest
+
+    class _InterruptUsageExecutor(Executor):
+        def __init__(self) -> None:
+            self.mid_turn_emitted = asyncio.Event()
+            self.interrupted = asyncio.Event()
+            self.interrupt_calls = 0
+
+        async def run_turn(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[Any],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ) -> AsyncIterator[ExecutorEvent]:
+            del messages, tools, system_prompt, config
+            yield UsageUpdate(
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150,
+                    "cost_usd": 0.10,
+                    "model": "claude-sonnet-4-6",
+                }
+            )
+            self.mid_turn_emitted.set()
+            await self.interrupted.wait()
+            yield TurnCancelled(
+                reason="user_cancelled",
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150,
+                    "cost_usd": 0.08,
+                    "model": "claude-sonnet-4-6",
+                },
+            )
+
+        async def interrupt_session(self, session_key: str) -> None:
+            del session_key
+            self.interrupt_calls += 1
+            self.interrupted.set()
+
+        async def close_session(self, session_key: str) -> None:
+            del session_key
+
+        async def close(self) -> None:
+            return None
+
+    # 1. Real HTTP interrupt path: POST interrupt sets ctx.cancelled before TurnCancelled.
+    cancel_executor = _InterruptUsageExecutor()
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: cancel_executor,
+        session_key="conv_stop_usage",
+    )
+    app = adapter.build()
+    app.state.conversation_id = "conv_stop_usage"
+    app.state.harness_auth_token = "stop-token"
+    events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _send_stop() -> None:
+            await asyncio.wait_for(cancel_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_usage/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_send_stop())
+        async with client.stream(
+            "POST",
+            "/v1/sessions/conv_stop_usage/events",
+            json=_start_turn_body(),
+        ) as response:
+            async for ev in _stream_iter(response):
+                events.append(ev)
+        await stop_task
+
+    usage_events = [ev for ev in events if ev.event == "response.usage"]
+    assert len(usage_events) == 1
+    assert usage_events[0].data["usage"]["cost_usd"] == pytest.approx(0.10)
+    assert events[-1].event == "response.cancelled"
+    terminal_resp = events[-1].data["response"]
+    assert terminal_resp["status"] == "cancelled"
+    assert terminal_resp["usage"]["cost_usd"] == pytest.approx(0.08)
+    assert terminal_resp["usage"]["total_tokens"] == 150
+    assert cancel_executor.interrupt_calls == 1
+
+    # 2. Late TurnComplete arriving after ctx.cancelled is set preserves usage without
+    # reopening normal output emission.
+    late_ctx = TurnContext(
+        response_id="resp_late_cancel",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+
+    class _LateCompleteExecutor(_InterruptUsageExecutor):
+        async def run_turn(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[Any],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ) -> AsyncIterator[ExecutorEvent]:
+            del messages, tools, system_prompt, config
+            late_ctx.cancelled.set()
+            yield TurnComplete(
+                response="should not emit",
+                usage={
+                    "input_tokens": 80,
+                    "output_tokens": 20,
+                    "total_tokens": 100,
+                    "cost_usd": 0.08,
+                    "model": "claude-sonnet-4-6",
+                },
+            )
+
+    late_executor = _LateCompleteExecutor()
+    late_adapter = ExecutorAdapter(
+        executor_factory=lambda: late_executor,
+        session_key="conv_late_complete_usage",
+    )
+    await late_adapter.run_turn(
+        CreateResponseRequest(
+            model="claude-sonnet-4-6",
+            input=[{"type": "message", "role": "user", "content": "hi"}],
+        ),
+        late_ctx,
+    )
+    assert late_ctx.provider_usage is not None
+    assert late_ctx.provider_usage["cost_usd"] == pytest.approx(0.08)
+    assert late_ctx.provider_usage["total_tokens"] == 100
+    assert late_ctx._event_queue.empty()
+    assert late_executor.interrupt_calls == 0
