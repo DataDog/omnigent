@@ -71,8 +71,8 @@ _FOLDED_SENSITIVE_HEADER_RE = re.compile(
 )
 _SENSITIVE_HEADER_RE = re.compile(rf"(?i){_SENSITIVE_HEADER_PREFIX}")
 _SENSITIVE_HEADER_VALUE_RE = re.compile(
-    rf"""(?i)({_SENSITIVE_HEADER_PREFIX}\s*)"""
-    r"""(?!\[REDACTED\](?:\s*(?:\||\r|\n|$|[,;}"'])))"""
+    rf"""(?i)({_SENSITIVE_HEADER_PREFIX}[ \t]*)"""
+    r"""(?![ \t]*\[REDACTED\](?:\s|$|[,;|}"']))"""
     r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)"""
 )
 _QUERY_SECRET_RE = re.compile(
@@ -80,10 +80,15 @@ _QUERY_SECRET_RE = re.compile(
     r"client_secret|secret|password|passwd|auth|signature|sig|session|session_id|"
     r"credential|bearer|key|code)=)[^&\s\"'<>#]+"
 )
-_ENV_SECRET_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|"
+_ENV_SECRET_KEY_PREFIX = (
+    r"\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|"
     r"PRIVATE_KEY|AUTH|COOKIE|SESSION_KEY|CREDENTIAL)[A-Z0-9_]*=)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_ENV_SECRET_RE = re.compile(
+    rf"""(?i){_ENV_SECRET_KEY_PREFIX}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
+)
+_OPEN_QUOTED_ENV_SECRET_RE = re.compile(
+    rf"""(?i){_ENV_SECRET_KEY_PREFIX}(["'])(?:\\.|(?!\2)[^\\\r\n])*$"""
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -132,20 +137,15 @@ def sanitize_acp_diagnostic_text(
         return ""
     if "\n" in text or "\r" in text:
         filtered: list[str] = []
-        pem_label: str | None = None
-        in_sensitive_header = False
+        state = AcpStderrFilterState()
         for raw_line in text.splitlines():
-            kept, pem_label, in_sensitive_header = process_acp_stderr_line(
-                raw_line,
-                kept_lines=filtered,
-                pem_label=pem_label,
-                in_sensitive_header=in_sensitive_header,
-            )
+            kept = process_acp_stderr_line(raw_line, kept_lines=filtered, state=state)
             if kept is not None:
                 filtered.append(kept)
         cleaned = " ".join(
             piece for line in filtered if (piece := _sanitize_acp_single_line(line))
         )
+        cleaned = _sanitize_acp_single_line(cleaned)
     else:
         cleaned = _sanitize_acp_single_line(text)
     if max_chars > 0 and len(cleaned) > max_chars:
@@ -242,53 +242,114 @@ def filter_pem_stderr_line(line: str, *, pem_label: str | None) -> tuple[str | N
     return out, active_label
 
 
+@dataclass
+class AcpStderrFilterState:
+    """Streaming line-filter state for PEM blocks, folded headers, and multiline secrets."""
+
+    pem_label: str | None = None
+    in_sensitive_header: bool = False
+    open_secret_quote: str | None = None
+
+    def reset(self) -> None:
+        """Clear all streaming filter state (e.g. on subprocess restart)."""
+        self.pem_label = None
+        self.in_sensitive_header = False
+        self.open_secret_quote = None
+
+
+def looks_like_pem_body_line(line: str) -> bool:
+    """Return whether *line* looks like a base64 PEM body line (possibly clipped)."""
+    return bool(_PEM_BODY_LINE_RE.fullmatch(line.strip().removesuffix("...[truncated]")))
+
+
+def _filter_multiline_quoted_secret(line: str, *, state: AcpStderrFilterState) -> str | None:
+    """Scrub multiline quoted env-secret assignments (e.g. ``ACCESS_TOKEN=\"\nval\n\"``)."""
+    if state.open_secret_quote is not None:
+        close_match = re.search(rf"(?<!\\){re.escape(state.open_secret_quote)}", line)
+        if close_match is None:
+            return None
+        state.open_secret_quote = None
+        trailing = line[close_match.end() :].lstrip()
+        if not trailing:
+            return None
+        line = trailing
+    open_match = _OPEN_QUOTED_ENV_SECRET_RE.search(line)
+    if open_match is not None:
+        state.open_secret_quote = open_match.group(2)
+        line = line[: open_match.start()] + open_match.group(1) + _REDACTED
+    return line
+
+
 def process_acp_stderr_line(
     raw_line: str,
     *,
     kept_lines: list[str] | deque[str],
-    pem_label: str | None,
-    in_sensitive_header: bool,
-) -> tuple[str | None, str | None, bool]:
-    """Filter one stderr line for folded sensitive headers, PEM blocks, and stray footers.
+    state: AcpStderrFilterState,
+    pending_debug: list[str] | None = None,
+) -> str | None:
+    """Filter one stderr line for folded headers, PEM blocks, stray footers, and secrets.
 
     Shared by the live stderr reader, multiline ``sanitize_acp_diagnostic_text``,
     and ``sanitize_acp_stderr_lines`` so all three enforce identical redaction.
     When a stray ``-----END <LABEL>-----`` appears without an active ``BEGIN``,
-    retroactively pops preceding PEM-body-like lines from *kept_lines*.
+    retroactively pops preceding PEM-body-like lines from *kept_lines* (and
+    clears *pending_debug* so popped lines are never debug-logged).
     """
     plain = strip_ansi_escapes(raw_line).rstrip("\r\n")
+    if state.open_secret_quote is not None:
+        if not plain:
+            return None
+        remainder = _filter_multiline_quoted_secret(plain, state=state)
+        if remainder is None:
+            return None
+        plain = remainder
     if not plain:
-        return None, pem_label, False
-    if pem_label is None:
-        header_kept, in_sensitive_header = filter_sensitive_header_continuation(
-            plain, in_sensitive_header=in_sensitive_header
+        state.in_sensitive_header = False
+        return None
+    if state.pem_label is None:
+        header_kept, state.in_sensitive_header = filter_sensitive_header_continuation(
+            plain, in_sensitive_header=state.in_sensitive_header
         )
         if header_kept is None:
-            return None, None, in_sensitive_header
+            return None
         plain = header_kept
         end_match = _PEM_END_RE.search(plain)
         begin_match = _PEM_BEGIN_RE.search(plain)
         if end_match is not None and (
             begin_match is None or end_match.start() < begin_match.start()
         ):
-            while kept_lines and _PEM_BODY_LINE_RE.fullmatch(
-                kept_lines[-1].strip().removesuffix("...[truncated]")
-            ):
+            while kept_lines and looks_like_pem_body_line(kept_lines[-1]):
                 kept_lines.pop()
+            if pending_debug is not None:
+                pending_debug.clear()
             suffix = plain[end_match.end() :].strip()
             kept_suffix, next_pem_label = (
                 filter_pem_stderr_line(suffix, pem_label=None) if suffix else (None, None)
             )
-            out = f"{_REDACTED} {kept_suffix}" if kept_suffix else _REDACTED
-            return out, next_pem_label, False
+            state.pem_label = next_pem_label
+            state.in_sensitive_header = (
+                next_pem_label is None
+                and kept_suffix is not None
+                and _SENSITIVE_HEADER_RE.search(kept_suffix) is not None
+            )
+            if kept_suffix is not None:
+                kept_suffix = _filter_multiline_quoted_secret(kept_suffix, state=state)
+            return f"{_REDACTED} {kept_suffix}" if kept_suffix else _REDACTED
     else:
-        in_sensitive_header = False
+        state.in_sensitive_header = False
         if not plain.strip():
-            return None, pem_label, False
-    kept, next_pem_label = filter_pem_stderr_line(plain, pem_label=pem_label)
+            return None
+    was_in_pem = state.pem_label is not None
+    kept, next_pem_label = filter_pem_stderr_line(plain, pem_label=state.pem_label)
+    state.pem_label = next_pem_label
     if kept is None or not kept.strip():
-        return None, next_pem_label, in_sensitive_header
-    return kept, next_pem_label, in_sensitive_header
+        return None
+    if was_in_pem and next_pem_label is None:
+        state.in_sensitive_header = _SENSITIVE_HEADER_RE.search(kept) is not None
+    kept = _filter_multiline_quoted_secret(kept, state=state)
+    if kept is None or not kept.strip():
+        return None
+    return kept
 
 
 def sanitize_acp_stderr_lines(
@@ -299,17 +360,11 @@ def sanitize_acp_stderr_lines(
 ) -> str | None:
     """Redact multiline PEM blocks and folded headers across *lines* before sanitizing."""
     filtered: list[str] = []
-    pem_label: str | None = None
-    in_sensitive_header = False
+    state = AcpStderrFilterState()
     for raw in lines:
         if not isinstance(raw, str):
             continue
-        kept, pem_label, in_sensitive_header = process_acp_stderr_line(
-            raw,
-            kept_lines=filtered,
-            pem_label=pem_label,
-            in_sensitive_header=in_sensitive_header,
-        )
+        kept = process_acp_stderr_line(raw, kept_lines=filtered, state=state)
         if kept is not None:
             filtered.append(kept)
 

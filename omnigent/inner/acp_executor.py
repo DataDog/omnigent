@@ -594,8 +594,9 @@ class AcpExecutor(Executor):
         # stderr ("no API key", "unknown flag"), and that text is the whole
         # diagnosis; without it the turn error names only the stalled RPC.
         self._recent_stderr: deque[str] = deque(maxlen=_STDERR_RING_LINES)
-        self._stderr_pem_label: str | None = None
-        self._stderr_in_sensitive_header: bool = False
+        from omnigent.inner.acp_diagnostics import AcpStderrFilterState
+
+        self._stderr_filter_state = AcpStderrFilterState()
         # Serializes stdin writes: run_turn (prompt / request replies) and the
         # adapter's interrupt_session() write from different tasks.
         self._write_lock = asyncio.Lock()
@@ -882,8 +883,7 @@ class AcpExecutor(Executor):
         self._resume_supported = False  # acp-ext: continuity
         self._authenticated = False
         self._auth_advertisement = {}
-        self._stderr_pem_label = None
-        self._stderr_in_sensitive_header = False
+        self._stderr_filter_state.reset()
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
@@ -986,24 +986,31 @@ class AcpExecutor(Executor):
         can quote what the agent said before it gave up.
         """
         from omnigent.inner.acp_diagnostics import (
+            looks_like_pem_body_line,
             process_acp_stderr_line,
             sanitize_acp_diagnostic_text,
         )
 
         assert self._proc and self._proc.stderr
+        pending_pem_debug: list[str] = []
+
+        def _flush_pending_pem_debug() -> None:
+            for pending in pending_pem_debug:
+                logger.debug("acp[%s] stderr: %s", self._config.name, pending)
+            pending_pem_debug.clear()
+
         try:
             while True:
                 raw_line = await self._proc.stderr.readline()
                 if not raw_line:
+                    _flush_pending_pem_debug()
                     break
                 decoded = raw_line.decode("utf-8", errors="replace")
-                kept, self._stderr_pem_label, self._stderr_in_sensitive_header = (
-                    process_acp_stderr_line(
-                        decoded,
-                        kept_lines=self._recent_stderr,
-                        pem_label=self._stderr_pem_label,
-                        in_sensitive_header=self._stderr_in_sensitive_header,
-                    )
+                kept = process_acp_stderr_line(
+                    decoded,
+                    kept_lines=self._recent_stderr,
+                    state=self._stderr_filter_state,
+                    pending_debug=pending_pem_debug,
                 )
                 if kept is None:
                     continue
@@ -1015,7 +1022,13 @@ class AcpExecutor(Executor):
                 if len(kept) > _STDERR_LINE_LIMIT:
                     kept = kept[:_STDERR_LINE_LIMIT] + "...[truncated]"
                 self._recent_stderr.append(kept)
-                logger.debug("acp[%s] stderr: %s", self._config.name, kept)
+                if looks_like_pem_body_line(kept):
+                    # Hold PEM-body candidates until a non-PEM line or EOF so a
+                    # stray END footer can drop them before they ever reach logs.
+                    pending_pem_debug.append(kept)
+                else:
+                    _flush_pending_pem_debug()
+                    logger.debug("acp[%s] stderr: %s", self._config.name, kept)
         except asyncio.CancelledError:
             # Expected: close() cancels this reader task on teardown.
             pass

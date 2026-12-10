@@ -451,9 +451,12 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
 
 
 @pytest.mark.asyncio
-async def test_stray_pem_end_strips_preceding_body_lines_without_begin() -> None:
-    """A stray PEM END marker strips short base64 body lines across all three paths."""
+async def test_stray_pem_end_strips_preceding_body_lines_without_begin(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stray PEM END marker strips short base64 body lines across all paths and debug logs."""
     import asyncio
+    import logging
 
     from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 
@@ -483,21 +486,85 @@ async def test_stray_pem_end_strips_preceding_body_lines_without_begin() -> None
     assert "context before key" in cleaned_text
     assert "auth failed: token expired" in cleaned_text
 
-    # 3. Live AcpExecutor._read_stderr -> _recent_stderr, _startup_error_message, exit summary.
+    # 3. Live AcpExecutor._read_stderr -> buffer, debug logs, startup error, exit summary.
     reader = asyncio.StreamReader()
     for line in lines:
         reader.feed_data((line + "\n").encode("utf-8"))
     reader.feed_eof()
     executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
     executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
-    await executor._read_stderr()
+    with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_executor"):
+        await executor._read_stderr()
 
     buffered = "\n".join(executor._recent_stderr)
+    debug_logged = "\n".join(rec.getMessage() for rec in caplog.records)
     startup_msg = executor._startup_error_message(EOFError("eof"))
     _, _, live_summary = snapshot_acp_process_exit(executor._proc, executor._recent_stderr)
     assert live_summary is not None
-    for rendered in (buffered, startup_msg, live_summary):
+    for rendered in (buffered, debug_logged, startup_msg, live_summary):
         assert stray_body_1 not in rendered
         assert stray_body_2 not in rendered
         assert "context before key" in rendered
         assert "auth failed: token expired" in rendered
+
+
+@pytest.mark.asyncio
+async def test_pem_end_suffix_sensitive_header_and_multiline_quoted_secret(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """PEM END suffixes arm header folds and multiline quoted secrets redact everywhere."""
+    import asyncio
+    import logging
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    pem_body = "MIIEvAIBADANBg=="
+    digest_marker = "digest-val"
+    stray_digest_marker = "stray-digest-val"
+    short_env_marker = "myval"
+    lines = [
+        "-----BEGIN PRIVATE KEY-----",
+        pem_body,
+        "-----END PRIVATE KEY----- Authorization: Digest",
+        f'\tresponse="{digest_marker}"',
+        "-----END CERTIFICATE----- Authorization: Digest",
+        f'  response="{stray_digest_marker}"',
+        'ACCESS_TOKEN="',
+        short_env_marker,
+        '"',
+        "auth failed: please log in",
+    ]
+
+    # 1. Multiline sanitize_acp_diagnostic_text path.
+    cleaned_text = sanitize_acp_diagnostic_text("\n".join(lines), max_chars=2000)
+    # 2. Line-sequence snapshot_acp_process_exit path.
+    _, _, snapshot_summary = snapshot_acp_process_exit(SimpleNamespace(returncode=1), lines)
+    assert snapshot_summary is not None
+
+    # 3. Live AcpExecutor._read_stderr path (buffer, debug logs, startup error, exit summary).
+    reader = asyncio.StreamReader()
+    for line in lines:
+        reader.feed_data((line + "\n").encode("utf-8"))
+    reader.feed_eof()
+    executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
+    executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
+    with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_executor"):
+        await executor._read_stderr()
+
+    buffered = "\n".join(executor._recent_stderr)
+    debug_logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    startup_msg = executor._startup_error_message(EOFError("eof"))
+    _, _, live_summary = snapshot_acp_process_exit(executor._proc, executor._recent_stderr)
+    assert live_summary is not None
+
+    for rendered in (
+        cleaned_text,
+        snapshot_summary,
+        buffered,
+        debug_logged,
+        startup_msg,
+        live_summary,
+    ):
+        for secret in (pem_body, digest_marker, stray_digest_marker, short_env_marker):
+            assert secret not in rendered
+        assert "auth failed: please log in" in rendered
