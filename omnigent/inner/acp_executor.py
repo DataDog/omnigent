@@ -998,7 +998,9 @@ class AcpExecutor(Executor):
                 raw_line = await self._proc.stderr.readline()
                 if not raw_line:
                     break
-                line = strip_ansi_escapes(raw_line.decode("utf-8", errors="replace")).rstrip()
+                line = strip_ansi_escapes(raw_line.decode("utf-8", errors="replace")).rstrip(
+                    "\r\n"
+                )
                 if not line:
                     self._stderr_in_sensitive_header = False
                     continue

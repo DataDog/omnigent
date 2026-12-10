@@ -67,12 +67,8 @@ _FOLDED_SENSITIVE_HEADER_RE = re.compile(
     r"[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)+"
 )
 _SENSITIVE_HEADER_RE = re.compile(r"(?i)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\s*:")
-_HEADER_CONTINUATION_RE = re.compile(r"^[ \t]+\S")
-_AUTH_BASIC_HEADER_RE = re.compile(
-    r"""(?i)((?:['"]?)\b(?:proxy-)?authorization(?:['"]?)\s*[:=]\s*(?:['"]?)basic\s+)[^\s,;\"'|}]+"""
-)
-_COOKIE_HEADER_RE = re.compile(
-    r"""(?i)((?:['"]?)\b(?:set-)?cookie\b(?:['"]?)\s*[:=]\s*)"""
+_SENSITIVE_HEADER_VALUE_RE = re.compile(
+    r"""(?i)((?:['"]?)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\b(?:['"]?)\s*[:=]\s*)"""
     r"""(?!\[REDACTED\](?:\s*(?:\||\r|\n|$|[,;}"'])))"""
     r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)"""
 )
@@ -122,8 +118,7 @@ def sanitize_acp_diagnostic_text(
     cleaned = _PEM_UNTERMINATED_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_END_LINE_RE.sub(_REDACTED, cleaned)
     cleaned = _FOLDED_SENSITIVE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
-    cleaned = _AUTH_BASIC_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
-    cleaned = _COOKIE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
+    cleaned = _SENSITIVE_HEADER_VALUE_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _ENV_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = redact_log_text(cleaned, include_whitespace_credentials=True)
@@ -167,16 +162,18 @@ def filter_sensitive_header_continuation(
 ) -> tuple[str | None, bool]:
     """Drop RFC-folded continuation lines after sensitive HTTP headers.
 
-    Expects *line* with ANSI escapes stripped and trailing line breaks removed
-    (preserving leading spaces/tabs). Blank or non-indented lines clear the
-    continuation state; sensitive headers (``Cookie``, ``Set-Cookie``,
-    ``Authorization``, ``Proxy-Authorization``) arm it for immediately
-    following space- or tab-indented lines.
+    Expects *line* with ANSI escapes stripped and only ``\\r\\n`` removed
+    (preserving leading and whitespace-only spaces/tabs). A truly empty line
+    (``""``) or a non-indented line clears the fold state; any line starting
+    with space or tab (even whitespace-only) keeps the fold state active and
+    is dropped while *in_sensitive_header* is ``True``.
     """
+    if not line:
+        return None, False
+    if in_sensitive_header and line[0] in (" ", "\t"):
+        return None, True
     if not line.strip():
         return None, False
-    if in_sensitive_header and _HEADER_CONTINUATION_RE.match(line):
-        return None, True
     starts_sensitive = _SENSITIVE_HEADER_RE.search(line) is not None
     return line, starts_sensitive
 
@@ -233,8 +230,8 @@ def sanitize_acp_stderr_lines(
     for raw in lines:
         if not isinstance(raw, str):
             continue
-        plain = strip_ansi_escapes(raw).rstrip()
-        if not plain.strip():
+        plain = strip_ansi_escapes(raw).rstrip("\r\n")
+        if not plain:
             in_sensitive_header = False
             continue
         if pem_label is None:
@@ -244,6 +241,8 @@ def sanitize_acp_stderr_lines(
             if header_kept is None:
                 continue
             plain = header_kept
+        elif not plain.strip():
+            continue
             end_match = _PEM_END_RE.search(plain)
             begin_match = _PEM_BEGIN_RE.search(plain)
             if end_match is not None and (

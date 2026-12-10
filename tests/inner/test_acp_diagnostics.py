@@ -356,13 +356,19 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     raw_cookie_pipe_marker = "syntheticRawCookiePipeMarker111"
     raw_set_cookie_pipe_marker = "syntheticRawSetCookiePipeMarker222"
     folded_cookie_marker = "SYNTHETIC_FOLDED_COOKIE_MARKER"
+    folded_ws_cookie_marker = "SYNTHETIC_CRLF_WS_FOLDED_MARKER"
     folded_auth_marker = "SYNTHETIC_FOLDED_AUTH_MARKER"
+    digest_response_secret = "syntheticDigestResponseHash99999"
+    aws_sig_secret = "syntheticAws4SignatureValue88888"
     long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
     long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
     stderr_lines = [
         f"headers={{'Authorization': Basic {quoted_secret_1}}}",
         f'headers={{"Authorization": "Basic {quoted_secret_2}"}}',
         f"headers={{'Proxy-Authorization': 'Basic {quoted_proxy_secret}'}}",
+        f'Authorization: Digest username="alice", realm="api", '
+        f'response="{digest_response_secret}"',
+        f"Authorization: AWS4-HMAC-SHA256 Credential=demo/20260101, Signature={aws_sig_secret}",
         f'headers={{"Cookie": "{quoted_cookie_secret}", '
         f'"Set-Cookie": "{quoted_set_cookie_secret}"}}',
         f"headers={{'Cookie': '{single_quoted_cookie_secret}'}}",
@@ -370,6 +376,9 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
         f"Set-Cookie: sid=prefix|{raw_set_cookie_pipe_marker}",
         "Cookie: sid=wrapped-prefix;",
         f"\tprivate={folded_cookie_marker}",
+        "Cookie: sid=crlf-prefix;\r",
+        "   \r",
+        f"\tprivate={folded_ws_cookie_marker}\r",
         "Authorization: Bearer wrapped-prefix",
         f"  {folded_auth_marker}",
         "auth expired: please log in",
@@ -402,20 +411,25 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
             raw_cookie_pipe_marker,
             raw_set_cookie_pipe_marker,
             folded_cookie_marker,
+            folded_ws_cookie_marker,
             folded_auth_marker,
+            digest_response_secret,
+            aws_sig_secret,
             "longUrlPassword_",
         ):
             assert secret not in rendered
         assert "[REDACTED]" in rendered
         assert "auth expired: please log in" in rendered
 
-    # Multiline string redactor must also scrub folded sensitive header continuations.
+    # Multiline string redactor must scrub CRLF whitespace-only folds and any auth scheme.
     folded_blob = (
-        f"Cookie: sid=wrapped-prefix;\n\tprivate={folded_cookie_marker}\n"
-        f"Authorization: Bearer wrapped-prefix\n  {folded_auth_marker}\n"
+        f"Cookie: sid=wrapped-prefix;\r\n   \r\n\tprivate={folded_ws_cookie_marker}\r\n"
+        f'Authorization: Digest username="alice", response="{digest_response_secret}"\r\n'
+        f"  {folded_auth_marker}\r\n"
         "auth expired: please log in"
     )
     cleaned_folded = sanitize_acp_diagnostic_text(folded_blob, max_chars=2000)
-    assert folded_cookie_marker not in cleaned_folded
+    assert folded_ws_cookie_marker not in cleaned_folded
+    assert digest_response_secret not in cleaned_folded
     assert folded_auth_marker not in cleaned_folded
     assert "auth expired: please log in" in cleaned_folded
