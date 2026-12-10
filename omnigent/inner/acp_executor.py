@@ -986,10 +986,8 @@ class AcpExecutor(Executor):
         can quote what the agent said before it gave up.
         """
         from omnigent.inner.acp_diagnostics import (
-            filter_pem_stderr_line,
-            filter_sensitive_header_continuation,
+            process_acp_stderr_line,
             sanitize_acp_diagnostic_text,
-            strip_ansi_escapes,
         )
 
         assert self._proc and self._proc.stderr
@@ -998,25 +996,14 @@ class AcpExecutor(Executor):
                 raw_line = await self._proc.stderr.readline()
                 if not raw_line:
                     break
-                line = strip_ansi_escapes(raw_line.decode("utf-8", errors="replace")).rstrip(
-                    "\r\n"
-                )
-                if not line:
-                    self._stderr_in_sensitive_header = False
-                    continue
-                if self._stderr_pem_label is None:
-                    header_kept, self._stderr_in_sensitive_header = (
-                        filter_sensitive_header_continuation(
-                            line, in_sensitive_header=self._stderr_in_sensitive_header
-                        )
+                decoded = raw_line.decode("utf-8", errors="replace")
+                kept, self._stderr_pem_label, self._stderr_in_sensitive_header = (
+                    process_acp_stderr_line(
+                        decoded,
+                        kept_lines=self._recent_stderr,
+                        pem_label=self._stderr_pem_label,
+                        in_sensitive_header=self._stderr_in_sensitive_header,
                     )
-                    if header_kept is None:
-                        continue
-                    line = header_kept
-                else:
-                    self._stderr_in_sensitive_header = False
-                kept, self._stderr_pem_label = filter_pem_stderr_line(
-                    line, pem_label=self._stderr_pem_label
                 )
                 if kept is None:
                     continue

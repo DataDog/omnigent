@@ -358,8 +358,8 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     folded_cookie_marker = "SYNTHETIC_FOLDED_COOKIE_MARKER"
     folded_ws_cookie_marker = "SYNTHETIC_CRLF_WS_FOLDED_MARKER"
     folded_auth_marker = "SYNTHETIC_FOLDED_AUTH_MARKER"
-    digest_response_secret = "syntheticDigestResponseHash99999"
-    quoted_folded_digest_secret = "syntheticQuotedFoldedDigest77777"
+    digest_response_secret = "digest-val"
+    quoted_folded_digest_secret = "quoted-digest-val"
     aws_sig_secret = "syntheticAws4SignatureValue88888"
     long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
     long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
@@ -450,10 +450,16 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     assert "auth expired: please log in" in cleaned_quoted_folded
 
 
-def test_stray_pem_end_strips_preceding_body_lines_without_begin() -> None:
-    """A stray PEM END marker with no opening BEGIN strips preceding key body lines."""
-    stray_body_1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKStrayBodyLineOne123456"
-    stray_body_2 = "ZZZStrayPemBodyLineTwo0123456789ABCDEFGH1234567890ABCDEF"
+@pytest.mark.asyncio
+async def test_stray_pem_end_strips_preceding_body_lines_without_begin() -> None:
+    """A stray PEM END marker strips short base64 body lines across all three paths."""
+    import asyncio
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    # Short base64 markers that survive generic opaque-token redaction on their own.
+    stray_body_1 = "MIIEvAIBADANBg=="
+    stray_body_2 = "YWJjZGVmZ2hpam=="
     lines = [
         "context before key",
         stray_body_1,
@@ -461,9 +467,37 @@ def test_stray_pem_end_strips_preceding_body_lines_without_begin() -> None:
         "-----END PRIVATE KEY-----",
         "auth failed: token expired",
     ]
+
+    # 1. Line-sequence snapshot_acp_process_exit path.
     _, _, summary = snapshot_acp_process_exit(SimpleNamespace(returncode=1), lines)
     assert summary is not None
     assert stray_body_1 not in summary
     assert stray_body_2 not in summary
     assert "context before key" in summary
     assert "auth failed: token expired" in summary
+
+    # 2. Multiline sanitize_acp_diagnostic_text path.
+    cleaned_text = sanitize_acp_diagnostic_text("\n".join(lines), max_chars=2000)
+    assert stray_body_1 not in cleaned_text
+    assert stray_body_2 not in cleaned_text
+    assert "context before key" in cleaned_text
+    assert "auth failed: token expired" in cleaned_text
+
+    # 3. Live AcpExecutor._read_stderr -> _recent_stderr, _startup_error_message, exit summary.
+    reader = asyncio.StreamReader()
+    for line in lines:
+        reader.feed_data((line + "\n").encode("utf-8"))
+    reader.feed_eof()
+    executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
+    executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
+    await executor._read_stderr()
+
+    buffered = "\n".join(executor._recent_stderr)
+    startup_msg = executor._startup_error_message(EOFError("eof"))
+    _, _, live_summary = snapshot_acp_process_exit(executor._proc, executor._recent_stderr)
+    assert live_summary is not None
+    for rendered in (buffered, startup_msg, live_summary):
+        assert stray_body_1 not in rendered
+        assert stray_body_2 not in rendered
+        assert "context before key" in rendered
+        assert "auth failed: token expired" in rendered

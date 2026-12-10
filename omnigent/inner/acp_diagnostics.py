@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import signal
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -60,7 +61,7 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----", re.IGNORECASE)
 _PEM_END_RE = re.compile(r"-----END ([A-Z0-9 ]+)-----", re.IGNORECASE)
 _PEM_UNTERMINATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$", re.IGNORECASE)
 _PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
-_PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
+_PEM_BODY_LINE_RE = re.compile(r"^(?:[A-Za-z0-9+/=_-]{16,}|[A-Za-z0-9+/]{4,}={1,2})$")
 _CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
 _SENSITIVE_HEADER_PREFIX = (
     r"""(?:['"]?)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\b(?:['"]?)\s*[:=]"""
@@ -107,14 +108,8 @@ def strip_ansi_escapes(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text) if text else ""
 
 
-def sanitize_acp_diagnostic_text(
-    text: str,
-    *,
-    max_chars: int = DEFAULT_DIAGNOSTIC_MAX_CHARS,
-) -> str:
-    """Scrub credentials, cookies, PEM blocks, and ANSI escapes from diagnostic text."""
-    if not text:
-        return ""
+def _sanitize_acp_single_line(text: str) -> str:
+    """Scrub credentials, sensitive headers, and inline PEM markers from one line."""
     cleaned = strip_ansi_escapes(text)
     cleaned = _PEM_BLOCK_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_UNTERMINATED_RE.sub(_REDACTED, cleaned)
@@ -124,7 +119,35 @@ def sanitize_acp_diagnostic_text(
     cleaned = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _ENV_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = redact_log_text(cleaned, include_whitespace_credentials=True)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def sanitize_acp_diagnostic_text(
+    text: str,
+    *,
+    max_chars: int = DEFAULT_DIAGNOSTIC_MAX_CHARS,
+) -> str:
+    """Scrub credentials, cookies, PEM blocks, and ANSI escapes from diagnostic text."""
+    if not text:
+        return ""
+    if "\n" in text or "\r" in text:
+        filtered: list[str] = []
+        pem_label: str | None = None
+        in_sensitive_header = False
+        for raw_line in text.splitlines():
+            kept, pem_label, in_sensitive_header = process_acp_stderr_line(
+                raw_line,
+                kept_lines=filtered,
+                pem_label=pem_label,
+                in_sensitive_header=in_sensitive_header,
+            )
+            if kept is not None:
+                filtered.append(kept)
+        cleaned = " ".join(
+            piece for line in filtered if (piece := _sanitize_acp_single_line(line))
+        )
+    else:
+        cleaned = _sanitize_acp_single_line(text)
     if max_chars > 0 and len(cleaned) > max_chars:
         if max_chars <= 3:
             return cleaned[:max_chars]
@@ -219,49 +242,75 @@ def filter_pem_stderr_line(line: str, *, pem_label: str | None) -> tuple[str | N
     return out, active_label
 
 
+def process_acp_stderr_line(
+    raw_line: str,
+    *,
+    kept_lines: list[str] | deque[str],
+    pem_label: str | None,
+    in_sensitive_header: bool,
+) -> tuple[str | None, str | None, bool]:
+    """Filter one stderr line for folded sensitive headers, PEM blocks, and stray footers.
+
+    Shared by the live stderr reader, multiline ``sanitize_acp_diagnostic_text``,
+    and ``sanitize_acp_stderr_lines`` so all three enforce identical redaction.
+    When a stray ``-----END <LABEL>-----`` appears without an active ``BEGIN``,
+    retroactively pops preceding PEM-body-like lines from *kept_lines*.
+    """
+    plain = strip_ansi_escapes(raw_line).rstrip("\r\n")
+    if not plain:
+        return None, pem_label, False
+    if pem_label is None:
+        header_kept, in_sensitive_header = filter_sensitive_header_continuation(
+            plain, in_sensitive_header=in_sensitive_header
+        )
+        if header_kept is None:
+            return None, None, in_sensitive_header
+        plain = header_kept
+        end_match = _PEM_END_RE.search(plain)
+        begin_match = _PEM_BEGIN_RE.search(plain)
+        if end_match is not None and (
+            begin_match is None or end_match.start() < begin_match.start()
+        ):
+            while kept_lines and _PEM_BODY_LINE_RE.fullmatch(
+                kept_lines[-1].strip().removesuffix("...[truncated]")
+            ):
+                kept_lines.pop()
+            suffix = plain[end_match.end() :].strip()
+            kept_suffix, next_pem_label = (
+                filter_pem_stderr_line(suffix, pem_label=None) if suffix else (None, None)
+            )
+            out = f"{_REDACTED} {kept_suffix}" if kept_suffix else _REDACTED
+            return out, next_pem_label, False
+    else:
+        in_sensitive_header = False
+        if not plain.strip():
+            return None, pem_label, False
+    kept, next_pem_label = filter_pem_stderr_line(plain, pem_label=pem_label)
+    if kept is None or not kept.strip():
+        return None, next_pem_label, in_sensitive_header
+    return kept, next_pem_label, in_sensitive_header
+
+
 def sanitize_acp_stderr_lines(
     lines: Iterable[str],
     *,
     max_lines: int = _STDERR_SUMMARY_LINES,
     max_chars: int = DEFAULT_DIAGNOSTIC_MAX_CHARS,
 ) -> str | None:
-    """Redact multiline PEM blocks across *lines* before slicing and sanitizing."""
+    """Redact multiline PEM blocks and folded headers across *lines* before sanitizing."""
     filtered: list[str] = []
     pem_label: str | None = None
     in_sensitive_header = False
     for raw in lines:
         if not isinstance(raw, str):
             continue
-        plain = strip_ansi_escapes(raw).rstrip("\r\n")
-        if not plain:
-            in_sensitive_header = False
-            continue
-        if pem_label is None:
-            header_kept, in_sensitive_header = filter_sensitive_header_continuation(
-                plain, in_sensitive_header=in_sensitive_header
-            )
-            if header_kept is None:
-                continue
-            plain = header_kept
-            end_match = _PEM_END_RE.search(plain)
-            begin_match = _PEM_BEGIN_RE.search(plain)
-            if end_match is not None and (
-                begin_match is None or end_match.start() < begin_match.start()
-            ):
-                # Handle a stray END marker whose BEGIN header was already dropped:
-                # strip preceding base64-like body lines, then inspect any suffix.
-                while filtered and _PEM_BODY_LINE_RE.fullmatch(filtered[-1].strip()):
-                    filtered.pop()
-                suffix = plain[end_match.end() :].strip()
-                kept_suffix, pem_label = (
-                    filter_pem_stderr_line(suffix, pem_label=None) if suffix else (None, None)
-                )
-                filtered.append(f"{_REDACTED} {kept_suffix}" if kept_suffix else _REDACTED)
-                continue
-        elif not plain.strip():
-            continue
-        kept, pem_label = filter_pem_stderr_line(plain, pem_label=pem_label)
-        if kept is not None and kept.strip():
+        kept, pem_label, in_sensitive_header = process_acp_stderr_line(
+            raw,
+            kept_lines=filtered,
+            pem_label=pem_label,
+            in_sensitive_header=in_sensitive_header,
+        )
+        if kept is not None:
             filtered.append(kept)
 
     sanitized_lines = [
