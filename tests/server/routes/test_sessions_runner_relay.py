@@ -1752,7 +1752,7 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
                 for ev in (
                     {
                         "type": "response.in_progress",
-                        "response": {"id": "resp_t1", "model": "acp"},
+                        "response": {"id": "resp_t1", "model": "model-t1"},
                     },
                     {
                         "type": "response.usage",
@@ -1765,10 +1765,14 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
                         },
                     },
                     {
+                        "type": "response.output_text.delta",
+                        "delta": "Turn 1 answer",
+                    },
+                    {
                         "type": "response.completed",
                         "response": {
                             "id": "resp_t1",
-                            "model": "acp",
+                            "model": "model-t1",
                             "usage": {
                                 "input_tokens": 30,
                                 "output_tokens": 10,
@@ -1779,7 +1783,7 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
                     },
                     {
                         "type": "response.in_progress",
-                        "response": {"id": "resp_t2", "model": "acp"},
+                        "response": {"id": "resp_t2", "model": "model-t2"},
                     },
                     {
                         "type": "response.usage",
@@ -1794,11 +1798,20 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
                 ):
                     yield f"data: {json.dumps(ev)}\n\n"
                 raise httpx.ReadError("simulated mid-turn-2 disconnect")
-            # Attempt 2 replays Turn 1 completion and usage before finishing Turn 2.
+            # Attempt 2 streams a Turn 2 text prefix, replays Turn 1 completion and usage,
+            # then streams Turn 2 suffix and finishes Turn 2.
             for ev in (
                 {
                     "type": "response.in_progress",
-                    "response": {"id": "resp_t1", "model": "acp"},
+                    "response": {"id": "resp_t2", "model": "model-t2"},
+                },
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "Turn 2 prefix ",
+                },
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_t1", "model": "model-t1"},
                 },
                 {
                     "type": "response.usage",
@@ -1814,7 +1827,7 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
                     "type": "response.completed",
                     "response": {
                         "id": "resp_t1",
-                        "model": "acp",
+                        "model": "model-t1",
                         "usage": {
                             "input_tokens": 30,
                             "output_tokens": 10,
@@ -1824,10 +1837,14 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
                     },
                 },
                 {
+                    "type": "response.output_text.delta",
+                    "delta": "and suffix.",
+                },
+                {
                     "type": "response.completed",
                     "response": {
                         "id": "resp_t2",
-                        "model": "acp",
+                        "model": "model-t2",
                         "usage": {
                             "input_tokens": 30,
                             "output_tokens": 10,
@@ -1863,19 +1880,44 @@ async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_
         )
         assert runner.attempts == 2
 
-        usage_events: list[dict[str, Any]] = []
+        all_events: list[dict[str, Any]] = []
         while True:
             try:
                 ev = await asyncio.wait_for(collector.next_event(), timeout=0.2)
             except TimeoutError:
                 break
-            if ev["type"] == "session.usage":
-                usage_events.append(ev)
+            all_events.append(ev)
+        usage_events = [ev for ev in all_events if ev["type"] == "session.usage"]
         assert len(usage_events) == 4
         assert usage_events[-1]["token_usage"]["input_tokens"] == 60
         assert usage_events[-1]["token_usage"]["output_tokens"] == 20
         assert usage_events[-1]["token_usage"]["total_tokens"] == 80
         assert usage_events[-1]["total_cost_usd"] == pytest.approx(0.08)
+
+        # The replayed Turn 1 completion must not flush Turn 2 text or emit output_item.done.
+        output_done_events = [ev for ev in all_events if ev["type"] == "response.output_item.done"]
+        assert len(output_done_events) == 2
+        suffix_idx = next(
+            i
+            for i, ev in enumerate(all_events)
+            if ev["type"] == "response.output_text.delta" and ev.get("delta") == "and suffix."
+        )
+        t2_done_idx = [
+            i for i, ev in enumerate(all_events) if ev["type"] == "response.output_item.done"
+        ][-1]
+        assert t2_done_idx > suffix_idx
+
+        # Turn 2 persists as a single joined message under Turn 2's model.
+        persisted = store.list_items(session_id).data
+        t2_messages = [
+            item for item in persisted if item.response_id == "resp_t2" and item.type == "message"
+        ]
+        assert len(t2_messages) == 1
+        t2_data = t2_messages[0].data
+        assert getattr(t2_data, "agent", None) == "model-t2"
+        assert getattr(t2_data, "content", None) == [
+            {"type": "output_text", "text": "Turn 2 prefix and suffix."}
+        ]
 
         app = FastAPI()
         app.include_router(

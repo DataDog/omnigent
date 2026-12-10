@@ -10511,7 +10511,28 @@ async def _relay_runner_stream_once(
                             )
                         continue
 
-                    if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES or (
+                    _term_event_rid: str | None = None
+                    if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        _term_event_resp = event.get("response")
+                        _term_event_rid = (
+                            _term_event_resp.get("id")
+                            if isinstance(_term_event_resp, dict)
+                            and isinstance(_term_event_resp.get("id"), str)
+                            and _term_event_resp.get("id")
+                            else None
+                        )
+                        # Ignore replayed terminal frames for an already-finalized turn
+                        # ahead of all terminal side effects (flush, output_item.done,
+                        # stop/fence state, usage, telemetry, cleanup, and publish).
+                        if _term_event_rid and _term_event_rid in _completed_usage_response_ids:
+                            continue
+                    _term_matches_active = (
+                        _term_event_rid is None
+                        or current_response_id is None
+                        or _term_event_rid == current_response_id
+                    )
+
+                    if (evt_type in _TERMINAL_RESPONSE_EVENT_TYPES and _term_matches_active) or (
                         evt_type == "session.status" and event.get("status") == "running"
                     ):
                         relay = _runner_relay_tasks.get(session_id)
@@ -10552,7 +10573,7 @@ async def _relay_runner_stream_once(
                     if session_id in _interrupt_fenced_sessions:
                         if evt_type == "session.status" and event.get("status") == "running":
                             _interrupt_fenced_sessions.discard(session_id)
-                        elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES and _term_matches_active:
                             # Terminal proves the stopped turn is over (completed =
                             # the stop lost the race); process it normally.
                             _interrupt_fenced_sessions.discard(session_id)
@@ -10699,13 +10720,17 @@ async def _relay_runner_stream_once(
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
+                        resp_obj = event.get("response", {})
+                        _rid = resp_obj.get("id") if isinstance(resp_obj, dict) else None
+                        if (
+                            isinstance(_rid, str)
+                            and _rid
+                            and _rid in _completed_usage_response_ids
+                        ):
+                            continue
                         _turn_start_s = time.monotonic()
                         pending_subagent_return_id = None
-                        resp_obj = event.get("response", {})
-                        _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
-                            if _rid in _completed_usage_response_ids:
-                                continue
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
@@ -10844,7 +10869,8 @@ async def _relay_runner_stream_once(
                     # NB: fenced deltas never reached text_acc (the fence's
                     # continue precedes accumulation), so a post-Stop flush
                     # carries pre-stop narration only.
-                    if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                    if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES and _term_matches_active:
+                        _flush_rid = _term_event_rid or current_response_id
                         _resp_obj = event.get("response")
                         _resp_model = (
                             _resp_obj.get("model") if isinstance(_resp_obj, dict) else None
@@ -10872,7 +10898,7 @@ async def _relay_runner_stream_once(
                             conversation_store,
                             session_id,
                             text_acc,
-                            current_response_id,
+                            _flush_rid,
                             _final_model,
                             deny_reason=_deny_reason,
                             # Gate any remaining text before persistence.
@@ -10885,7 +10911,7 @@ async def _relay_runner_stream_once(
                         # still persists the sentinel, not the denied text.
                         if _deny_reason is not None and text_acc:
                             _llm_response_denied_turns[session_id] = _deny_reason
-                        pending_subagent_return_id = current_response_id
+                        pending_subagent_return_id = _flush_rid
                         pending_subagent_return_status = {
                             "response.failed": "failed",
                             "response.cancelled": "cancelled",
@@ -10899,7 +10925,7 @@ async def _relay_runner_stream_once(
                         await _settle_undelivered_native_input(
                             conversation_store,
                             session_id,
-                            current_response_id,
+                            _term_event_rid or current_response_id,
                             event.get("input_stable_id"),
                             reason_code=_native_input_reason_code(event),
                             pending_id=event.get("pending_id"),
@@ -10907,7 +10933,7 @@ async def _relay_runner_stream_once(
                         )
                     error_item = _error_item_from_sse(
                         event,
-                        response_id=current_response_id,
+                        response_id=_term_event_rid or current_response_id,
                     )
                     if error_item is not None:
                         await _relay_persist_error_once(
@@ -11028,17 +11054,6 @@ async def _relay_runner_stream_once(
                     # event["context"]["usage"]["total_cost_usd"].
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _terminal_response = event.get("response")
-                        _term_event_rid = (
-                            _terminal_response.get("id")
-                            if isinstance(_terminal_response, dict)
-                            and isinstance(_terminal_response.get("id"), str)
-                            and _terminal_response.get("id")
-                            else None
-                        )
-                        # Ignore replayed terminal frames for an already-finalized turn
-                        # before any usage, telemetry, or active-turn cleanup runs.
-                        if _term_event_rid and _term_event_rid in _completed_usage_response_ids:
-                            continue
                         if isinstance(_terminal_response, dict):
                             await _persist_relay_reported_model(
                                 _terminal_response,
@@ -11048,9 +11063,10 @@ async def _relay_runner_stream_once(
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
                         _latency_ms: float | None = None
-                        if _turn_start_s is not None:
-                            _latency_ms = (time.monotonic() - _turn_start_s) * 1000
-                        _turn_start_s = None
+                        if _term_matches_active:
+                            if _turn_start_s is not None:
+                                _latency_ms = (time.monotonic() - _turn_start_s) * 1000
+                            _turn_start_s = None
                         _response = event.get("response")
                         _resp_usage = (
                             _response.get("usage") or {} if isinstance(_response, dict) else {}
