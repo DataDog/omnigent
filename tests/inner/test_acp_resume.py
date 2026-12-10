@@ -1485,7 +1485,14 @@ async def test_resume_definitive_initialize_rejection_does_not_retry() -> None:
             sleep=_rec_sleep,
         )
     assert exc_info.value.code == "acp_extension_session_lost"
-    assert "Unsupported protocol version" in str(exc_info.value)
+    assert "ACP handshake failed before session/resume" in str(exc_info.value)
+    assert "Unsupported protocol version" not in str(exc_info.value)
+    assert exc_info.value.diagnostics == {
+        "phase": "pre_initialize",
+        "reason_category": "startup_failed",
+        "exit_code": 0,
+        "attempts": 1,
+    }
     assert exc_info.value.remediation is None
     assert start_calls == 1
     assert init_calls == 1
@@ -2764,3 +2771,90 @@ async def test_drain_and_snapshot_acp_exit_propagates_caller_cancellation() -> N
         stderr_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await stderr_task
+
+
+@pytest.mark.asyncio
+async def test_pre_initialize_jsonrpc_error_does_not_leak_secret_from_initialize_reply(
+    tmp_path: Path,
+) -> None:
+    """An ACP initialize JSON-RPC error reply classifies internally without leaking its text."""
+    import json as _json
+    import sys as _sys
+
+    from omnigent.inner.acp_resume import ResumeTarget, start_and_resume_session
+    from omnigent.runner.app import _response_failed_payload
+    from omnigent.server.routes._sessions.helpers import _error_item_from_sse
+
+    secret = "syntheticInitErrorSecret9999"
+    script = tmp_path / "init_error_agent.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        reply = {\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': msg['id'],\n"
+        "            'error': {\n"
+        "                'code': -32000,\n"
+        f"                'message': 'Workspace token expired; Bearer {secret}',\n"
+        "            },\n"
+        "        }\n"
+        "        sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        break\n"
+    )
+    cmd = f"{_sys.executable} {script}"
+
+    conv_id = "conv_pre_init_rpc_error_secret"
+    journal = _make_journal(tmp_path, conv_id)
+    journal.begin_native_epoch("ep-1")
+    journal.bind_native_session("ep-1", "orig-sid-init-err")
+
+    adapter, created = _make_adapter(tmp_path, cmd, conv_id, journal, resume_backoff=(0.01,))
+    direct_exec = adapter._executor_factory()
+    try:
+        with pytest.raises(AcpExtensionError) as direct_exc:
+            await start_and_resume_session(
+                direct_exec,
+                ResumeTarget(session_id="orig-sid-init-err"),
+                max_attempts=3,
+                backoff_seconds=(0.01,),
+            )
+        assert direct_exc.value.code == "acp_extension_session_lost"
+        assert direct_exc.value.remediation is None
+        assert secret not in str(direct_exc.value)
+        assert direct_exc.value.diagnostics is not None
+        assert direct_exc.value.diagnostics["phase"] == "pre_initialize"
+        assert direct_exc.value.diagnostics["reason_category"] == "auth_expired"
+        assert direct_exc.value.diagnostics["attempts"] == 1
+        assert secret not in _json.dumps(direct_exc.value.diagnostics)
+
+        with pytest.raises(InnerExecutorError) as err_info:
+            await adapter.run_turn(_make_turn_request("resume turn"), _make_ctx(conv_id, "resp_2"))
+        err = err_info.value
+        assert err.code == "acp_extension_session_lost"
+        assert err.remediation is None
+        assert err.diagnostics is not None
+        assert err.diagnostics["phase"] == "pre_initialize"
+        assert err.diagnostics["reason_category"] == "auth_expired"
+
+        detail = adapter._build_error_detail(err)
+        detail_dict = detail.model_dump()
+        failed_event = _response_failed_payload(detail_dict, source="harness")
+        item = _error_item_from_sse(failed_event, response_id="resp_2")
+        assert item is not None
+        assert item.data.diagnostics == err.diagnostics
+
+        for surface in (
+            str(direct_exc.value),
+            str(err),
+            _json.dumps(detail_dict),
+            _json.dumps(failed_event),
+            _json.dumps(item.data.model_dump()),
+        ):
+            assert secret not in surface
+    finally:
+        await direct_exec.close()
+        for ex in created:
+            await ex.close()

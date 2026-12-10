@@ -3077,3 +3077,37 @@ def test_host_stop_drain_timeout_rejects_probe_result_received_after_deadline(
     assert res.exit_code == HOST_BUSY_EXIT_CODE, res.output
     assert calls == 2
     assert terminated == []
+
+
+def test_host_enable_forwards_sigterm_finish_work_override_to_remote_service_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remote host enable forwards OMNIGENT_HOST_SIGTERM_FINISH_WORK=0 into service config."""
+    import subprocess
+
+    from omnigent.host import service as host_service
+    from omnigent.host.crash_reporting import HOST_SIGTERM_FINISH_WORK_ENV_VAR
+
+    target = "https://server.example.com"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv(HOST_SIGTERM_FINISH_WORK_ENV_VAR, "0")
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: target)
+    monkeypatch.setattr("omnigent.cli._ensure_databricks_server_auth", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", lambda t: None)
+    monkeypatch.setattr(host_service.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        host_service.subprocess,
+        "run",
+        lambda args, **kw: subprocess.CompletedProcess(args, 0, "", ""),
+    )
+    monkeypatch.setattr(host_service, "_record_service", lambda installed: None)
+
+    result = CliRunner().invoke(cli, ["host", "enable", "--server", target])
+
+    assert result.exit_code == 0, result.output
+    service_path = tmp_path / "config/systemd/user/omnigent-host.service"
+    rendered = service_path.read_text(encoding="utf-8")
+    assert f'Environment="{HOST_SIGTERM_FINISH_WORK_ENV_VAR}=0"' in rendered

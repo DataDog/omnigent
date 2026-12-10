@@ -1029,10 +1029,7 @@ async def start_and_resume_session(
             summary = format_acp_exit_summary(diagnostics)
             await _cleanup_failed_resume_attempt(executor)
             raise session_lost_error(
-                _with_harness_log_hint(
-                    f"ACP handshake failed before session/resume: "
-                    f"{describe_exception(exc)} ({summary})"
-                ),
+                _with_harness_log_hint(f"ACP handshake failed before session/resume ({summary})"),
                 attempted_resume=True,
                 diagnostics=diagnostics,
             ) from exc
