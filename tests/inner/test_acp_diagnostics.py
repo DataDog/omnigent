@@ -288,3 +288,50 @@ async def test_unterminated_and_ansi_decorated_pem_blocks_are_redacted() -> None
     assert body_1 not in buffered
     assert body_2 not in buffered
     assert "Session expired: please log in" in buffered
+
+
+@pytest.mark.asyncio
+async def test_mismatched_pem_footer_same_line_begin_and_basic_auth_redaction() -> None:
+    """Mismatched PEM footers, same-line END+BEGIN, and Basic auth never leak."""
+    import asyncio
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKMismatchedFooterSecretBody"
+    second_body = "ZZZSecondPemBlockSecretLine0123456789ABCDEFGH1234567890"
+    basic_secret = "c3ludGhldGljLXVzZXI6c3ludGhldGljLXBhc3M="
+    proxy_basic_secret = "cHJveHktdXNlcjpwcm94eS1wYXNz"
+    stderr_lines = [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END CERTIFICATE-----",
+        key_body,
+        "-----END PRIVATE KEY----- -----BEGIN RSA PRIVATE KEY-----",
+        second_body,
+        "-----END RSA PRIVATE KEY-----",
+        f"Authorization: Basic {basic_secret}",
+        f"proxy-authorization: basic {proxy_basic_secret}",
+        "auth handshake failed: please log in",
+    ]
+
+    # 1. Single-string sanitize_acp_diagnostic_text boundary.
+    single = sanitize_acp_diagnostic_text("\n".join(stderr_lines), max_chars=2000)
+    for secret in (key_body, second_body, basic_secret, proxy_basic_secret):
+        assert secret not in single
+    assert "auth handshake failed: please log in" in single
+
+    # 2. Live AcpExecutor._read_stderr -> _startup_error_message + snapshot boundary.
+    reader = asyncio.StreamReader()
+    for line in stderr_lines:
+        reader.feed_data((line + "\n").encode("utf-8"))
+    reader.feed_eof()
+    executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
+    executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
+    await executor._read_stderr()
+
+    startup_msg = executor._startup_error_message(EOFError("eof"))
+    _, _, summary = snapshot_acp_process_exit(executor._proc, executor._recent_stderr)
+    assert summary is not None
+    for rendered in (startup_msg, summary):
+        for secret in (key_body, second_body, basic_secret, proxy_basic_secret):
+            assert secret not in rendered
+        assert "auth handshake failed: please log in" in rendered

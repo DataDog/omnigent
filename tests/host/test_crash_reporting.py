@@ -896,3 +896,45 @@ def test_sigterm_invokes_finish_work_callback_when_opted_in(tmp_path: Path) -> N
 
     assert proc.returncode == -signal.SIGTERM
     assert marker.exists(), "finish-work callback did not run on opted-in SIGTERM"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_host_drain_signal_ignores_repeated_signal_during_slow_flush(tmp_path: Path) -> None:
+    """A second HOST_DRAIN_SIGNAL while draining still exits 0 and runs callback once."""
+    assert cr.HOST_DRAIN_SIGNAL is not None
+    rows_path = tmp_path / "rows.jsonl"
+    started = tmp_path / "drain_started"
+    count_path = tmp_path / "drain_count"
+    proc = _run_child(
+        f"""
+        def _slow_finish():
+            with open({str(count_path)!r}, "a") as fh:
+                fh.write("1\\n")
+            open({str(started)!r}, "w").close()
+            time.sleep(0.3)
+
+        cr.set_hangup_callback(_slow_finish)
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        rows_path,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(cr.HOST_DRAIN_SIGNAL)
+        deadline = time.monotonic() + 5.0
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert started.exists(), "first drain signal did not start callback"
+        # Send a second drain signal while the first is still sleeping/flushing.
+        proc.send_signal(cr.HOST_DRAIN_SIGNAL)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert proc.returncode == 0
+    assert count_path.read_text().splitlines() == ["1"]

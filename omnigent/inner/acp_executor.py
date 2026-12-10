@@ -594,7 +594,7 @@ class AcpExecutor(Executor):
         # stderr ("no API key", "unknown flag"), and that text is the whole
         # diagnosis; without it the turn error names only the stalled RPC.
         self._recent_stderr: deque[str] = deque(maxlen=_STDERR_RING_LINES)
-        self._stderr_in_pem_block: bool = False
+        self._stderr_pem_label: str | None = None
         # Serializes stdin writes: run_turn (prompt / request replies) and the
         # adapter's interrupt_session() write from different tasks.
         self._write_lock = asyncio.Lock()
@@ -881,7 +881,7 @@ class AcpExecutor(Executor):
         self._resume_supported = False  # acp-ext: continuity
         self._authenticated = False
         self._auth_advertisement = {}
-        self._stderr_in_pem_block = False
+        self._stderr_pem_label = None
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
@@ -996,8 +996,8 @@ class AcpExecutor(Executor):
                     break
                 line = strip_ansi_escapes(raw_line.decode("utf-8", errors="replace")).rstrip()
                 if line:
-                    kept, self._stderr_in_pem_block = filter_pem_stderr_line(
-                        line, in_pem_block=self._stderr_in_pem_block
+                    kept, self._stderr_pem_label = filter_pem_stderr_line(
+                        line, pem_label=self._stderr_pem_label
                     )
                     if kept is None:
                         continue

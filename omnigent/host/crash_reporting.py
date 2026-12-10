@@ -325,7 +325,10 @@ def install_host_signal_handlers() -> Callable[[], None]:
             owning = _owning_signal
             if _signal_exit_started.is_set() and owning is not None:
                 with contextlib.suppress(OSError, ValueError):
-                    signal.signal(owning, signal.SIG_DFL)
+                    signal.signal(
+                        owning,
+                        signal.SIG_IGN if _is_drain_signal(owning) else signal.SIG_DFL,
+                    )
 
     return _restore
 
@@ -430,10 +433,16 @@ def _on_stop_signal(signum: int, frame: FrameType | None) -> None:  # noqa: ARG0
         return
     _owning_signal = signum
     _signal_exit_started.set()
-    # Restore the default action now (only the main thread may): the exit
-    # thread re-raises the signal, and a second signal kills immediately.
-    with contextlib.suppress(OSError, ValueError):
-        signal.signal(signum, signal.SIG_DFL)
+    if _is_drain_signal(signum):
+        # Ignore repeated drain signals while flushing so a second SIGUSR1
+        # cannot kill the host by default action before it exits cleanly (0).
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signum, signal.SIG_IGN)
+    else:
+        # Restore the default action now (only the main thread may): the exit
+        # thread re-raises the signal, and a second signal kills immediately.
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signum, signal.SIG_DFL)
     thread = threading.Thread(
         target=_exit_on_signal, args=(signum,), name="host-signal-exit", daemon=True
     )

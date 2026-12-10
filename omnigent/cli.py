@@ -11829,19 +11829,35 @@ def host_stop(
                         err=True,
                     )
                     raise SystemExit(HOST_BUSY_EXIT_CODE)
+    guarded_stop = if_idle or drain_timeout is not None
+    if guarded_stop:
+        # Re-check busy status right before signaling so a session started
+        # after the initial check/drain is never canceled or killed.
+        final_live = [record for record in records if _daemon_owner_is_live(record)]
+        final_busy = sum(_count_daemon_busy_work(record) for record in final_live)
+        if final_busy > 0:
+            click.echo(
+                f"Host daemon became busy ({final_busy} active session(s)/runner(s)); "
+                "deferring stop.",
+                err=True,
+            )
+            raise SystemExit(HOST_BUSY_EXIT_CODE)
     stopped_local_daemon = False
     for record in records:
         stopped = 0
-        if not daemon_only and not force and not preserve_runners:
+        if not daemon_only and not force and not preserve_runners and not guarded_stop:
             stopped = _stop_daemon_sessions(record)
+        use_drain_signal = preserve_runners or (
+            guarded_stop and record.supports_drain_signal and HOST_DRAIN_SIGNAL is not None
+        )
         _record_daemon_stop_requested(
             record,
-            reason="host_stop_preserve_runners" if preserve_runners else "host_stop",
+            reason="host_stop_preserve_runners" if use_drain_signal else "host_stop",
             force=force,
         )
         outcome = (
             _terminate_daemon(record, force=force, preserve_runners=True)
-            if preserve_runners
+            if use_drain_signal
             else _terminate_daemon(record, force=force)
         )
         target = _host_display_url(record.target)

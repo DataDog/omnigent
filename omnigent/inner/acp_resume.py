@@ -757,8 +757,8 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> bool:
     recent_stderr = getattr(executor, "_recent_stderr", None)
     if hasattr(recent_stderr, "clear"):
         recent_stderr.clear()
-    if hasattr(executor, "_stderr_in_pem_block"):
-        executor._stderr_in_pem_block = False
+    if hasattr(executor, "_stderr_pem_label"):
+        executor._stderr_pem_label = None
     return exited
 
 

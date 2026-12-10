@@ -2670,8 +2670,8 @@ def test_host_stop_if_idle_drain_timeout_and_preserve_runners(
     assert res_timeout.exit_code == HOST_BUSY_EXIT_CODE, res_timeout.output
     assert terminated == []
 
-    # 3. --drain-timeout stops once active work drains to 0.
-    remaining = [1, 0]
+    # 3. --drain-timeout stops without canceling sessions and uses drain signal when supported.
+    remaining = [1, 0, 0]
     monkeypatch.setattr(
         "omnigent.cli._count_daemon_busy_work",
         lambda rec: remaining.pop(0) if len(remaining) > 1 else remaining[0],
@@ -2680,8 +2680,8 @@ def test_host_stop_if_idle_drain_timeout_and_preserve_runners(
         cli, ["host", "stop", "--server", target, "--drain-timeout", "5"]
     )
     assert res_drained.exit_code == 0, res_drained.output
-    assert terminated == [(target, False)]
-    assert stopped_sessions == [target]
+    assert terminated == [(target, HOST_DRAIN_SIGNAL is not None)]
+    assert stopped_sessions == []
 
     # 4. --preserve-runners skips canceling sessions and requests runner-preserving stop.
     terminated.clear()
@@ -2896,3 +2896,54 @@ def test_host_stop_daemon_only_if_idle_counts_waiting_parent_and_running_subagen
     )
     assert res_idle.exit_code == 0, res_idle.output
     assert terminated == [target]
+
+
+@pytest.mark.parametrize("flag_args", [["--if-idle"], ["--drain-timeout", "0.2"]])
+def test_host_stop_guarded_does_not_cancel_newly_started_session(
+    monkeypatch: pytest.MonkeyPatch,
+    flag_args: list[str],
+) -> None:
+    """Guarded stop defers (exit 75) without canceling if work starts after initial check."""
+    from dataclasses import replace
+
+    from omnigent.host import HOST_BUSY_EXIT_CODE
+
+    target = "https://server.example.com"
+    record = replace(_record_for(target), supports_drain_signal=True)
+    monkeypatch.setattr("omnigent.cli._selected_daemon_records", lambda **kwargs: [record])
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda rec: True)
+    monkeypatch.setattr("omnigent.cli._record_daemon_stop_requested", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._count_live_daemon_runners", lambda pid: 0)
+    stopped_sessions: list[str] = []
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.cli._stop_daemon_sessions",
+        lambda rec: stopped_sessions.append(rec.target) or 1,
+    )
+    monkeypatch.setattr(
+        "omnigent.cli._terminate_daemon",
+        lambda rec, *, force, preserve_runners=False: (
+            terminated.append(rec.target) or cli_module._STOP_TERMINATED
+        ),
+    )
+
+    # First listing is empty, second listing reveals a newly started running session.
+    pages = [
+        [],
+        [{"id": "conv_raced", "status": "running"}],
+    ]
+    monkeypatch.setattr(
+        "omnigent.cli._sessions_for_daemon",
+        lambda rec, *, connected_only=False, include_sub_agents=False: (
+            cli_module._DaemonSessionsResult(
+                base_url=target,
+                sessions=pages.pop(0) if len(pages) > 1 else pages[0],
+                error=None,
+            )
+        ),
+    )
+
+    res = CliRunner().invoke(cli, ["host", "stop", "--server", target, *flag_args])
+    assert res.exit_code == HOST_BUSY_EXIT_CODE, res.output
+    assert stopped_sessions == []
+    assert terminated == []

@@ -53,15 +53,16 @@ _VALID_REASON_CATEGORIES: dict[str, AcpReasonCategory] = {
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----",
+    r"-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----",
     re.IGNORECASE,
 )
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----", re.IGNORECASE)
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]+-----", re.IGNORECASE)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----", re.IGNORECASE)
+_PEM_END_RE = re.compile(r"-----END ([A-Z0-9 ]+)-----", re.IGNORECASE)
 _PEM_UNTERMINATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$", re.IGNORECASE)
 _PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 _CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
+_AUTH_BASIC_HEADER_RE = re.compile(r"(?i)(\b(?:proxy-)?authorization\s*:\s*basic\s+)[^\s,;\"'|]+")
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n|]+?(?=\s*(?:\||\r|\n|$))"
 )
@@ -110,6 +111,7 @@ def sanitize_acp_diagnostic_text(
     cleaned = _PEM_BLOCK_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_UNTERMINATED_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_END_LINE_RE.sub(_REDACTED, cleaned)
+    cleaned = _AUTH_BASIC_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _COOKIE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _ENV_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
@@ -149,31 +151,43 @@ def canonicalize_exit_signal(value: object) -> str | None:
     return None
 
 
-def filter_pem_stderr_line(line: str, *, in_pem_block: bool) -> tuple[str | None, bool]:
-    """Filter one stderr line while tracking multiline PEM blocks.
+def filter_pem_stderr_line(line: str, *, pem_label: str | None) -> tuple[str | None, str | None]:
+    """Filter one stderr line while tracking multiline PEM blocks by label.
 
     Strips ANSI escapes before checking markers so colored ``BEGIN``/``END``
-    lines cannot bypass PEM state tracking. Returns ``(kept_line_or_none,
-    next_in_pem_block)``; PEM body lines are dropped so secrets never enter
-    ring buffers even if the ``BEGIN`` header later scrolls out.
+    lines cannot bypass PEM state tracking, only closes an active PEM block on
+    a matching ``END <LABEL>`` marker, and handles another ``BEGIN`` starting
+    on the same line after an ``END`` marker. Returns ``(kept_line_or_none,
+    next_pem_label)``; PEM body lines are dropped so secrets never enter ring
+    buffers even if the ``BEGIN`` header later scrolls out.
     """
-    plain = strip_ansi_escapes(line)
-    if in_pem_block:
-        end_match = _PEM_END_RE.search(plain)
-        if end_match is None:
-            return None, True
-        suffix = plain[end_match.end() :].strip()
-        return (suffix or None), False
-    if _PEM_BEGIN_RE.search(plain):
-        redacted = _PEM_BLOCK_RE.sub(_REDACTED, plain)
-        if _PEM_BEGIN_RE.search(redacted):
-            begin_match = _PEM_BEGIN_RE.search(redacted)
-            assert begin_match is not None
-            prefix = redacted[: begin_match.start()].rstrip()
-            out = f"{prefix} {_REDACTED}" if prefix else _REDACTED
-            return out, True
-        return redacted, False
-    return plain, False
+    remaining = strip_ansi_escapes(line)
+    active_label = pem_label.upper() if pem_label else None
+    chunks: list[str] = []
+    while remaining:
+        if active_label is not None:
+            end_pattern = re.compile(rf"-----END {re.escape(active_label)}-----", re.IGNORECASE)
+            end_match = end_pattern.search(remaining)
+            if end_match is None:
+                break
+            active_label = None
+            remaining = remaining[end_match.end() :].lstrip()
+            continue
+        begin_match = _PEM_BEGIN_RE.search(remaining)
+        if begin_match is None:
+            tail = remaining.strip()
+            if tail:
+                chunks.append(tail)
+            break
+        prefix = remaining[: begin_match.start()].rstrip()
+        if prefix:
+            chunks.append(prefix)
+        if not chunks or chunks[-1] != _REDACTED:
+            chunks.append(_REDACTED)
+        active_label = begin_match.group(1).upper()
+        remaining = remaining[begin_match.end() :]
+    out = " ".join(chunks).strip() or None
+    return out, active_label
 
 
 def sanitize_acp_stderr_lines(
@@ -184,24 +198,30 @@ def sanitize_acp_stderr_lines(
 ) -> str | None:
     """Redact multiline PEM blocks across *lines* before slicing and sanitizing."""
     filtered: list[str] = []
-    in_pem = False
+    pem_label: str | None = None
     for raw in lines:
         if not isinstance(raw, str):
             continue
         plain = strip_ansi_escapes(raw)
         if not plain.strip():
             continue
-        if not in_pem and _PEM_END_RE.search(plain):
-            # Handle a stray END marker whose BEGIN header was already dropped:
-            # strip any immediately preceding base64-like body lines.
-            while filtered and _PEM_BODY_LINE_RE.fullmatch(filtered[-1].strip()):
-                filtered.pop()
+        if pem_label is None:
             end_match = _PEM_END_RE.search(plain)
-            assert end_match is not None
-            suffix = plain[end_match.end() :].strip()
-            filtered.append(f"{_REDACTED} {suffix}" if suffix else _REDACTED)
-            continue
-        kept, in_pem = filter_pem_stderr_line(plain, in_pem_block=in_pem)
+            begin_match = _PEM_BEGIN_RE.search(plain)
+            if end_match is not None and (
+                begin_match is None or end_match.start() < begin_match.start()
+            ):
+                # Handle a stray END marker whose BEGIN header was already dropped:
+                # strip preceding base64-like body lines, then inspect any suffix.
+                while filtered and _PEM_BODY_LINE_RE.fullmatch(filtered[-1].strip()):
+                    filtered.pop()
+                suffix = plain[end_match.end() :].strip()
+                kept_suffix, pem_label = (
+                    filter_pem_stderr_line(suffix, pem_label=None) if suffix else (None, None)
+                )
+                filtered.append(f"{_REDACTED} {kept_suffix}" if kept_suffix else _REDACTED)
+                continue
+        kept, pem_label = filter_pem_stderr_line(plain, pem_label=pem_label)
         if kept is not None and kept.strip():
             filtered.append(kept)
 
