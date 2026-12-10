@@ -1588,8 +1588,10 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
                 },
             },
         },
-        # Turn 2: streamed authoritative cost $0.05 followed by lower terminal $0.04
-        # (must reconcile session total_cost_usd down to $0.09 without catalog fallback).
+        # Turn 2: streamed authoritative cost $0.05 on claude-sonnet-4-6 followed by
+        # lower terminal $0.04 tagged with a different model (claude-haiku-4-5).
+        # Downward reconciliation must adjust claude-sonnet-4-6 (where the provisional
+        # cost was charged), flat total_cost_usd, and the owner daily cost to $0.09.
         {"type": "response.in_progress", "response": {"id": "resp_edge_2", "model": "acp"}},
         {
             "type": "response.usage",
@@ -1612,11 +1614,21 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
                     "output_tokens": 10,
                     "total_tokens": 60,
                     "cost_usd": 0.04,
-                    "model": "claude-sonnet-4-6",
+                    "model": "claude-haiku-4-5",
                 },
             },
         },
     ]
+
+    from omnigent.db.utils import now_epoch
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.routes._sessions.helpers import _utc_day
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    owner_email = "alice@example.com"
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user(owner_email)
+    perm_store.grant(owner_email, session_id, LEVEL_OWNER)
 
     class _EdgeStream:
         async def __aenter__(self) -> _EdgeStream:
@@ -1665,6 +1677,7 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
         assert usage_events[-1]["usage_by_model"]["claude-sonnet-4-6"][
             "total_cost_usd"
         ] == pytest.approx(0.09)
+        assert "claude-haiku-4-5" not in usage_events[-1]["usage_by_model"]
 
         app = FastAPI()
         app.include_router(
@@ -1680,11 +1693,204 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
             assert snap["usage_by_model"]["claude-sonnet-4-6"]["total_cost_usd"] == pytest.approx(
                 0.09
             )
+            assert "claude-haiku-4-5" not in snap["usage_by_model"]
             assert snap["token_usage"]["input_tokens"] == 150
             assert snap["token_usage"]["output_tokens"] == 30
             assert snap["token_usage"]["total_tokens"] == 180
             assert snap["token_usage"]["cache_read_input_tokens"] == 400
             assert snap["token_usage"]["cache_creation_input_tokens"] == 50
+
+        today_utc = _utc_day(now_epoch())
+        assert store.get_daily_cost(owner_email, today_utc) == pytest.approx(0.09)
+    finally:
+        if collector is not None:
+            await collector.stop()
+        sessions_module._runner_relay_tasks.clear()
+        sessions_module._session_status_cache.pop(session_id, None)
+        sessions_module._session_active_response_cache.pop(session_id, None)
+        session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
+async def test_relay_replayed_turn1_completion_after_turn2_start_preserves_both_turns(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replaying Turn 1 completion after Turn 2 starts must not finalize or drop Turn 2."""
+    from fastapi import FastAPI
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(agent_id="44444444444444444444444444444444")
+    session_id = conv.id
+    sessions_module._runner_relay_tasks.clear()
+
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda *_args, **_kwargs: None,
+    )
+
+    class _TwoTurnReplayStream:
+        def __init__(self, attempt: int) -> None:
+            self._attempt = attempt
+
+        async def __aenter__(self) -> _TwoTurnReplayStream:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            if self._attempt == 1:
+                for ev in (
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": "resp_t1", "model": "acp"},
+                    },
+                    {
+                        "type": "response.usage",
+                        "response_id": "resp_t1",
+                        "usage": {
+                            "input_tokens": 15,
+                            "output_tokens": 5,
+                            "total_tokens": 20,
+                            "cost_usd": 0.02,
+                        },
+                    },
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_t1",
+                            "model": "acp",
+                            "usage": {
+                                "input_tokens": 30,
+                                "output_tokens": 10,
+                                "total_tokens": 40,
+                                "cost_usd": 0.04,
+                            },
+                        },
+                    },
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": "resp_t2", "model": "acp"},
+                    },
+                    {
+                        "type": "response.usage",
+                        "response_id": "resp_t2",
+                        "usage": {
+                            "input_tokens": 15,
+                            "output_tokens": 5,
+                            "total_tokens": 20,
+                            "cost_usd": 0.02,
+                        },
+                    },
+                ):
+                    yield f"data: {json.dumps(ev)}\n\n"
+                raise httpx.ReadError("simulated mid-turn-2 disconnect")
+            # Attempt 2 replays Turn 1 completion and usage before finishing Turn 2.
+            for ev in (
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_t1", "model": "acp"},
+                },
+                {
+                    "type": "response.usage",
+                    "response_id": "resp_t1",
+                    "usage": {
+                        "input_tokens": 15,
+                        "output_tokens": 5,
+                        "total_tokens": 20,
+                        "cost_usd": 0.02,
+                    },
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_t1",
+                        "model": "acp",
+                        "usage": {
+                            "input_tokens": 30,
+                            "output_tokens": 10,
+                            "total_tokens": 40,
+                            "cost_usd": 0.04,
+                        },
+                    },
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_t2",
+                        "model": "acp",
+                        "usage": {
+                            "input_tokens": 30,
+                            "output_tokens": 10,
+                            "total_tokens": 40,
+                            "cost_usd": 0.04,
+                        },
+                    },
+                },
+            ):
+                yield f"data: {json.dumps(ev)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    class _TwoTurnReplayRunnerClient:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def stream(self, *_args: Any, **_kwargs: Any) -> _TwoTurnReplayStream:
+            self.attempts += 1
+            return _TwoTurnReplayStream(self.attempts)
+
+    runner = _TwoTurnReplayRunnerClient()
+    collector = None
+    try:
+        collector = await start_session_stream_collector(session_id)
+        await asyncio.wait_for(
+            sessions_module._relay_runner_stream(
+                session_id,
+                runner,  # type: ignore[arg-type]
+                store,
+                runner_id="runner_two_turn_replay",
+            ),
+            timeout=_TASK_TIMEOUT_S,
+        )
+        assert runner.attempts == 2
+
+        usage_events: list[dict[str, Any]] = []
+        while True:
+            try:
+                ev = await asyncio.wait_for(collector.next_event(), timeout=0.2)
+            except TimeoutError:
+                break
+            if ev["type"] == "session.usage":
+                usage_events.append(ev)
+        assert len(usage_events) == 4
+        assert usage_events[-1]["token_usage"]["input_tokens"] == 60
+        assert usage_events[-1]["token_usage"]["output_tokens"] == 20
+        assert usage_events[-1]["token_usage"]["total_tokens"] == 80
+        assert usage_events[-1]["total_cost_usd"] == pytest.approx(0.08)
+
+        app = FastAPI()
+        app.include_router(
+            sessions_module.create_sessions_router(store, SqlAlchemyAgentStore(db_uri)),
+            prefix="/v1",
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as api_client:
+            snap = (await api_client.get(f"/v1/sessions/{session_id}")).json()
+            assert snap["token_usage"]["input_tokens"] == 60
+            assert snap["token_usage"]["output_tokens"] == 20
+            assert snap["token_usage"]["total_tokens"] == 80
+            assert snap["total_cost_usd"] == pytest.approx(0.08)
     finally:
         if collector is not None:
             await collector.stop()

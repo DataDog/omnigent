@@ -1794,7 +1794,14 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:
+    def add_daily_cost(
+        self,
+        user_id: str,
+        day_utc: str,
+        delta_usd: float,
+        *,
+        allow_reconciliation: bool = False,
+    ) -> None:
         """
         Atomically add *delta_usd* to a user's spend for one UTC day.
 

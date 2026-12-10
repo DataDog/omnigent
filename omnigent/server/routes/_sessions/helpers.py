@@ -2349,7 +2349,7 @@ def _record_daily_cost(
     conv: Conversation | None,
     delta_usd: float,
     conversation_store: ConversationStore,
-) -> None:
+) -> tuple[str, str | None, str, float] | None:
     """
     Add a turn's LLM cost to the session owner's daily rollup.
 
@@ -2367,21 +2367,49 @@ def _record_daily_cost(
     :param delta_usd: The turn's cost in USD; ``<= 0`` is a no-op.
     :param conversation_store: Store for the owner lookup and the
         daily-cost UPSERT.
+    :returns: ``(user_id, generation, day_utc, delta_usd)`` when charged,
+        or ``None`` when no charge occurred.
     """
     if conv is None or delta_usd <= 0:
-        return
+        return None
     owner = conversation_store.get_session_owner_authority(conv.id)
     if owner is None and conv.root_conversation_id != conv.id:
         # Sub-agent: no direct owner grant — fall back to the root session's
         # owner so sub-agent spend is attributed rather than silently dropped.
         owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
     if owner is None:
-        return
+        return None
     from omnigent.db.account_authority import target_account_scope
     from omnigent.db.utils import now_epoch
 
+    day_utc = _utc_day(now_epoch())
     with target_account_scope(owner.user_id, owner.generation):
-        conversation_store.add_daily_cost(owner.user_id, _utc_day(now_epoch()), delta_usd)
+        conversation_store.add_daily_cost(owner.user_id, day_utc, delta_usd)
+    return (owner.user_id, owner.generation, day_utc, delta_usd)
+
+
+def _reconcile_daily_cost(
+    charges: list[tuple[str, str | None, str, float]],
+    adjustment_usd: float,
+    conversation_store: ConversationStore,
+) -> None:
+    """Reconcile previously recorded provisional daily charges downward on turn end."""
+    if not charges or adjustment_usd >= 0:
+        return
+    from omnigent.db.account_authority import target_account_scope
+
+    remaining = -float(adjustment_usd)
+    for idx in range(len(charges) - 1, -1, -1):
+        if remaining <= 0:
+            break
+        user_id, generation, day_utc, charged = charges[idx]
+        if charged <= 0:
+            continue
+        refund = min(charged, remaining)
+        with target_account_scope(user_id, generation):
+            conversation_store.add_daily_cost(user_id, day_utc, -refund, allow_reconciliation=True)
+        charges[idx] = (user_id, generation, day_utc, charged - refund)
+        remaining -= refund
 
 
 def _priced_cost_for_display(usage: dict[str, Any]) -> float | None:
