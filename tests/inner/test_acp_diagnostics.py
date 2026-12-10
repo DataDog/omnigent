@@ -353,6 +353,8 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     quoted_cookie_secret = "sid=syntheticCookieSecretValue12345"
     quoted_set_cookie_secret = "session=syntheticSetCookieSecretValue67890; HttpOnly"
     single_quoted_cookie_secret = "sid=syntheticSingleQuotedCookie98765"
+    raw_cookie_pipe_marker = "syntheticRawCookiePipeMarker111"
+    raw_set_cookie_pipe_marker = "syntheticRawSetCookiePipeMarker222"
     long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
     long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
     stderr_lines = [
@@ -362,6 +364,8 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
         f'headers={{"Cookie": "{quoted_cookie_secret}", '
         f'"Set-Cookie": "{quoted_set_cookie_secret}"}}',
         f"headers={{'Cookie': '{single_quoted_cookie_secret}'}}",
+        f'Cookie: sid="prefix|{raw_cookie_pipe_marker}"',
+        f"Set-Cookie: sid=prefix|{raw_set_cookie_pipe_marker}",
         long_url_line,
     ]
 
@@ -388,6 +392,8 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
             quoted_cookie_secret,
             quoted_set_cookie_secret,
             single_quoted_cookie_secret,
+            raw_cookie_pipe_marker,
+            raw_set_cookie_pipe_marker,
             "longUrlPassword_",
         ):
             assert secret not in rendered
