@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,7 @@ from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorUsage,
     InjectionDeliveryAmbiguous,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
@@ -64,6 +65,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
     TurnLiveness,
+    UsageUpdate,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
@@ -79,6 +81,7 @@ from omnigent.runtime.harnesses._scaffold import (
     PolicyVerdictPayload,
     SessionActionChild,
     TurnContext,
+    build_usage_from_dict,
 )
 from omnigent.runtime.harnesses.session_reports import SessionReportJournal
 from omnigent.runtime.prompt import dedupe_tool_output_images
@@ -94,6 +97,7 @@ from omnigent.server.schemas import (
     ReasoningStartedEvent,
     ReasoningSummaryTextDeltaEvent,
     ReasoningTextDeltaEvent,
+    ResponseUsageEvent,
 )
 
 _logger = logging.getLogger(__name__)
@@ -116,6 +120,10 @@ _MCP_TOOL_NAME_PREFIX = "mcp__"
 # _INTERRUPT_SLICE_S must exceed _PiRpcSession.close()'s inner 2.0s process.wait() so the
 # slice never fires first and inject a CancelledError that bypasses the SIGKILL fallback.
 _INTERRUPT_SLICE_S = 3.0
+# Stop-anchored drain aligned above ACP_CANCEL_GRACE_SECONDS (1.0s) so ACP
+# cancel replies arrive cleanly while silent peers exit promptly after Stop.
+_CANCEL_TERMINAL_DRAIN_TIMEOUT_S = 1.1
+_CANCEL_INTERRUPT_TIMEOUT_S = 0.2
 
 # Interrupting an executor abandoned by an abnormal exit usually fails because the
 # harness is already gone -- that absence is what abandoned it. Its socket refuses or
@@ -283,6 +291,8 @@ class ExecutorAdapter(HarnessApp):
         # Detached bounded background tasks (abnormal-exit _safe_interrupt). Strongly referenced
         # until completion; drained before recovery and on shutdown.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_turn_close: dict[int, asyncio.Task[None]] = {}
+        self._interrupted_response_id: str | None = None
         self._abandoned_executor_cleanup: asyncio.Task[bool] | None = None
         # Consecutive orphaned-callback counter and reset guard for the Tier-1 SDK watchdog.
         self._orphan_callback_count = 0
@@ -461,15 +471,13 @@ class ExecutorAdapter(HarnessApp):
         ):
             return None
         assert self._session_report_subscriber_generation is not None
-        highest, acknowledged = await asyncio.to_thread(
-            journal.snapshot,
+        native_epoch = getattr(executor, "_native_epoch", None)
+        highest, acknowledged, journal_id, epoch_ordinal = await asyncio.to_thread(
+            journal.capabilities_snapshot,
+            native_epoch,
             subscriber_generation=self._session_report_subscriber_generation,
         )
         source_status = self._session_report_status_payload(self._session_report_status())
-        native_epoch = getattr(executor, "_native_epoch", None)
-        journal_id, epoch_ordinal = await asyncio.to_thread(
-            journal.identity_for_epoch, native_epoch
-        )
         features = list(SESSION_REPORT_FEATURES)
         # acp-ext: relay-feature
         if getattr(getattr(executor, "_config", None), "acp_extensions", ()):
@@ -498,6 +506,23 @@ class ExecutorAdapter(HarnessApp):
     def _session_report_poll_state(self) -> tuple[bool, int]:  # acp-ext: idle-exemption
         return _acp_resume.session_report_poll_state(self)
 
+    def _session_report_source_failed(self) -> bool:
+        status = self._session_report_status()
+        return status is not None and status.state == "failed"
+
+    def _session_report_change_version(self, conversation_id: str) -> int | None:
+        journal = self._report_journal_for(conversation_id)
+        return None if journal is None else journal.change_version
+
+    async def _wait_for_session_report_change(
+        self, conversation_id: str, since_version: int | None, *, timeout: float
+    ) -> None:
+        journal = self._report_journal_for(conversation_id)
+        if journal is None or since_version is None:
+            await asyncio.sleep(timeout)
+            return
+        await journal.wait_for_change(since_version, timeout=timeout)
+
     async def read_session_reports(
         self,
         conversation_id: str,
@@ -505,6 +530,7 @@ class ExecutorAdapter(HarnessApp):
         after_sequence: int,
         subscriber_generation: str,
         limit: int,
+        lock_timeout_s: float | None = None,
     ) -> SessionReportPage | None:
         """Read one persisted report page for the bound conversation."""
         journal = self._report_journal_for(conversation_id)
@@ -515,6 +541,7 @@ class ExecutorAdapter(HarnessApp):
             after_sequence,
             subscriber_generation=subscriber_generation,
             limit=limit,
+            lock_timeout_s=lock_timeout_s,
         )
         return SessionReportPage(
             records=page.records,
@@ -800,6 +827,7 @@ class ExecutorAdapter(HarnessApp):
             self._watch_injections(ctx, executor),
             name=f"executor-adapter-injection-watch:{ctx.response_id}",
         )
+        active_events: AsyncGenerator[ExecutorEvent, None] | None = None
         try:
             trace_cm: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
             if tctx:
@@ -841,23 +869,199 @@ class ExecutorAdapter(HarnessApp):
                         record_cancellation(agent_span)
                         tctx.end_agent_span(agent_span, response=None)
                         agent_span = None
-                    # Mark clean_exit AFTER the interrupt completes: if it raises,
-                    # the finally's _safe_interrupt fallback still fires.
+                    # Bound fallback interrupt so response.cancelled stays within the
+                    # runner's 1.5s drain; timeout leaves clean_exit=False for reap.
                     if interrupt_executor:
-                        await executor.interrupt_session(self._session_key)
+                        try:
+                            await asyncio.wait_for(
+                                executor.interrupt_session(self._session_key),
+                                timeout=_CANCEL_INTERRUPT_TIMEOUT_S,
+                            )
+                        except TimeoutError:
+                            _turn_outcome = "cancelled"
+                            return
                     _turn_outcome = "cancelled"
                     clean_exit = True
 
+                prior_close = self._pending_turn_close.get(id(executor))
+                if (
+                    prior_close is not None
+                    and not prior_close.done()
+                    and not ctx.cancelled.is_set()
+                ):
+                    cancel_wait = asyncio.create_task(ctx.cancelled.wait())
+                    try:
+                        await asyncio.wait(
+                            {prior_close, cancel_wait},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not cancel_wait.done():
+                            cancel_wait.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await cancel_wait
+                if ctx.cancelled.is_set():
+                    await _finish_cancelled(interrupt_executor=False)
+                    return
                 response_text: str | None = None
-                async for event in executor.run_turn(
+                turn_iter = executor.run_turn(
                     messages=messages,
                     tools=tools,
                     system_prompt=system_prompt,
                     config=config,
-                ):
-                    if ctx.cancelled.is_set():
-                        await _finish_cancelled(interrupt_executor=self._current_ctx is ctx)
-                        return
+                )
+                cancelled_mid_turn = False
+                terminal_received_on_cancel = False
+                defer_turn_iter_close = False
+                pending_cancel_next: asyncio.Task[ExecutorEvent] | None = None
+
+                async def _next_turn_event() -> ExecutorEvent:
+                    return await anext(turn_iter)
+
+                def _schedule_turn_iter_cleanup(
+                    pending: asyncio.Task[ExecutorEvent] | None,
+                ) -> None:
+                    executor_key = id(executor)
+
+                    async def _close_in_background() -> None:
+                        if pending is not None and not pending.done():
+                            pending.cancel()
+                            with contextlib.suppress(BaseException):
+                                await pending
+                        elif pending is not None:
+                            with contextlib.suppress(BaseException):
+                                pending.result()
+                        if isinstance(turn_iter, AsyncGenerator):
+                            with contextlib.suppress(Exception):
+                                await turn_iter.aclose()
+
+                    cleanup = asyncio.create_task(_close_in_background())
+                    self._pending_turn_close[executor_key] = cleanup
+                    self._bg_tasks.add(cleanup)
+
+                    def _cleanup_done(task: asyncio.Task[None]) -> None:
+                        self._bg_tasks.discard(task)
+                        if self._pending_turn_close.get(executor_key) is task:
+                            self._pending_turn_close.pop(executor_key, None)
+
+                    cleanup.add_done_callback(_cleanup_done)
+
+                async def _drain_after_cancel(
+                    first_event: ExecutorEvent | None,
+                    pending_next: asyncio.Task[ExecutorEvent] | None,
+                ) -> None:
+                    nonlocal cancelled_mid_turn, terminal_received_on_cancel
+                    nonlocal defer_turn_iter_close, pending_cancel_next
+                    cancelled_mid_turn = True
+                    defer_turn_iter_close = True
+                    drain_deadline = time.monotonic() + _CANCEL_TERMINAL_DRAIN_TIMEOUT_S
+                    drained_usage: ExecutorUsage | None = None
+
+                    def _consume(ev: ExecutorEvent) -> bool:
+                        nonlocal terminal_received_on_cancel, drained_usage
+                        if isinstance(ev, (TurnCancelled, TurnComplete)):
+                            terminal_received_on_cancel = True
+                            if ev.usage is not None:
+                                ctx.provider_usage = ev.usage
+                            elif drained_usage is not None:
+                                ctx.provider_usage = drained_usage
+                            return True
+                        if isinstance(ev, UsageUpdate) and ev.usage:
+                            drained_usage = ev.usage
+                            return False
+                        return isinstance(ev, ExecutorError)
+
+                    loop = asyncio.get_running_loop()
+                    done = first_event is not None and _consume(first_event)
+                    next_task = pending_next
+                    try:
+                        while not done:
+                            remaining = drain_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            if next_task is None:
+                                next_task = asyncio.Task(
+                                    _next_turn_event(), loop=loop, eager_start=True
+                                )
+                            if not next_task.done():
+                                wait_done, _ = await asyncio.wait({next_task}, timeout=remaining)
+                                if not wait_done:
+                                    break
+                            finished = next_task
+                            next_task = None
+                            try:
+                                next_event = finished.result()
+                            except (StopAsyncIteration, Exception):
+                                break
+                            done = _consume(next_event)
+                        if not terminal_received_on_cancel and drained_usage is not None:
+                            ctx.provider_usage = drained_usage
+                    finally:
+                        # Hand any still-running anext() to background cleanup so slow
+                        # generator teardown never blocks response.cancelled emission.
+                        pending_cancel_next = next_task
+
+                async def _iter_until_cancel() -> AsyncGenerator[ExecutorEvent, None]:
+                    nonlocal pending_cancel_next
+                    loop = asyncio.get_running_loop()
+                    cancel_task = asyncio.create_task(ctx.cancelled.wait())
+                    next_task: asyncio.Task[ExecutorEvent] | None = None
+                    try:
+                        while True:
+                            if ctx.cancelled.is_set():
+                                await _drain_after_cancel(None, None)
+                                return
+                            # Start anext() eagerly so already-queued events drain in
+                            # the current event-loop turn without yielding to parallel
+                            # tool callbacks before _translate_event records call_ids.
+                            next_task = asyncio.Task(
+                                _next_turn_event(), loop=loop, eager_start=True
+                            )
+                            if not next_task.done():
+                                wait_done, _ = await asyncio.wait(
+                                    {next_task, cancel_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if next_task not in wait_done:
+                                    # Keep the in-flight anext() running while anchoring one
+                                    # Stop deadline for trailing updates and terminal usage.
+                                    pending = next_task
+                                    next_task = None
+                                    await _drain_after_cancel(None, pending)
+                                    return
+                            finished = next_task
+                            next_task = None
+                            try:
+                                ev = finished.result()
+                            except StopAsyncIteration:
+                                return
+                            if ctx.cancelled.is_set():
+                                await _drain_after_cancel(ev, None)
+                                return
+                            yield ev
+                    finally:
+                        if not cancel_task.done():
+                            cancel_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await cancel_task
+                        pending = pending_cancel_next or next_task
+                        pending_cancel_next = None
+                        if defer_turn_iter_close:
+                            _schedule_turn_iter_cleanup(pending)
+                        else:
+                            if pending is not None and not pending.done():
+                                pending.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await pending
+                            elif pending is not None:
+                                with contextlib.suppress(BaseException):
+                                    pending.result()
+                            if isinstance(turn_iter, AsyncGenerator):
+                                with contextlib.suppress(Exception):
+                                    await turn_iter.aclose()
+
+                active_events = _iter_until_cancel()
+                async for event in active_events:
                     # --- Tracing: emit spans per event ---
                     if tctx is not None:
                         if isinstance(event, ToolCallRequest):
@@ -934,6 +1138,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, TurnCancelled):
+                        defer_turn_iter_close = True
                         log_input_event(
                             _logger,
                             "native_input_execution_finished",
@@ -989,6 +1194,15 @@ class ExecutorAdapter(HarnessApp):
                                 undelivered=event.undelivered,
                             )
                         raise RuntimeError(f"inner executor error: {detail}")
+                if cancelled_mid_turn:
+                    already_interrupted = self._interrupted_response_id == ctx.response_id
+                    await _finish_cancelled(
+                        interrupt_executor=(
+                            self._current_ctx is ctx
+                            and not (already_interrupted and terminal_received_on_cancel)
+                        )
+                    )
+                    return
                 log_input_event(
                     _logger,
                     "native_input_execution_finished",
@@ -1041,6 +1255,9 @@ class ExecutorAdapter(HarnessApp):
                 agent_span = None
             raise
         finally:
+            if active_events is not None:
+                with contextlib.suppress(Exception):
+                    await active_events.aclose()
             clear_action_origin = getattr(executor, "clear_session_action_origin", None)
             if callable(clear_action_origin):
                 clear_action_origin(action_origin_token)
@@ -1113,6 +1330,8 @@ class ExecutorAdapter(HarnessApp):
         Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
         generation stops even when the run loop is blocked awaiting the first token.
         """
+        if self._current_ctx is not None:
+            self._interrupted_response_id = self._current_ctx.response_id
         return await _acp_elicit.interrupt_adapter_session(self, super()._handle_interrupt_event)
 
     async def _prepare_turn_retry(self) -> bool:
@@ -1945,10 +2164,23 @@ class ExecutorAdapter(HarnessApp):
             if terminal_scope is not None:
                 item[ACP_TOOL_CALL_SCOPE_METADATA_KEY] = terminal_scope
             ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))
+        elif isinstance(event, UsageUpdate):
+            if event.usage:
+                ctx.emit(
+                    ResponseUsageEvent(
+                        type="response.usage",
+                        usage=build_usage_from_dict(event.usage),
+                        response_id=ctx.response_id,
+                    )
+                )
         elif isinstance(event, TurnComplete):
             if event.response is not None:
                 pass
             # Capture provider-reported usage for the response.completed payload.
+            if event.usage is not None:
+                ctx.provider_usage = event.usage
+        elif isinstance(event, TurnCancelled):
+            # Capture authoritative usage for the response.cancelled payload.
             if event.usage is not None:
                 ctx.provider_usage = event.usage
         elif isinstance(event, CompactionStarted):
@@ -2085,6 +2317,7 @@ class ExecutorAdapter(HarnessApp):
             if self._bg_tasks:
                 await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
                 self._bg_tasks.clear()
+            self._pending_turn_close.clear()
             if self._executor is not None:
                 status = self._executor.session_report_status()
                 if status is not None:

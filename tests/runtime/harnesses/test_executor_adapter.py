@@ -4621,3 +4621,496 @@ async def test_acp_silent_turn_still_reaped_by_idle_watchdog(
     assert ctx._reset_idle_watchdog is None
     ctx.note_liveness()
     assert event_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User Stop anchors one grace deadline, preserves usage, and bounds silent peers."""
+    from omnigent.inner.executor import (
+        Executor,
+        ExecutorConfig,
+        ExecutorEvent,
+        TextChunk,
+        TurnCancelled,
+        TurnComplete,
+        UsageUpdate,
+    )
+    from omnigent.runtime.harnesses import _executor_adapter
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import CreateResponseRequest
+
+    class _InterruptUsageExecutor(Executor):
+        def __init__(
+            self,
+            *,
+            trailing_chunks: tuple[str, ...] = (),
+            trailing_usage: dict[str, Any] | None = None,
+            terminal_delay_s: float = 0.0,
+            silent_after_interrupt: bool = False,
+            cleanup_delay_s: float = 0.0,
+        ) -> None:
+            self.mid_turn_emitted = asyncio.Event()
+            self.interrupted = asyncio.Event()
+            self.interrupt_calls = 0
+            self._trailing_chunks = trailing_chunks
+            self._trailing_usage = trailing_usage
+            self._terminal_delay_s = terminal_delay_s
+            self._silent_after_interrupt = silent_after_interrupt
+            self._cleanup_delay_s = cleanup_delay_s
+
+        async def run_turn(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[Any],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ) -> AsyncIterator[ExecutorEvent]:
+            del messages, tools, system_prompt, config
+            try:
+                yield UsageUpdate(
+                    usage={
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "total_tokens": 150,
+                        "cost_usd": 0.10,
+                        "model": "claude-sonnet-4-6",
+                    }
+                )
+                self.mid_turn_emitted.set()
+                await self.interrupted.wait()
+                for chunk in self._trailing_chunks:
+                    yield TextChunk(text=chunk)
+                if self._trailing_usage is not None:
+                    yield UsageUpdate(usage=self._trailing_usage)
+                if self._silent_after_interrupt:
+                    await asyncio.Event().wait()
+                if self._terminal_delay_s > 0:
+                    await asyncio.sleep(self._terminal_delay_s)
+                yield TurnCancelled(
+                    reason="user_cancelled",
+                    usage={
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "total_tokens": 150,
+                        "cost_usd": 0.08,
+                        "model": "claude-sonnet-4-6",
+                    },
+                )
+            finally:
+                if self._cleanup_delay_s > 0:
+                    await asyncio.sleep(self._cleanup_delay_s)
+
+        async def interrupt_session(self, session_key: str) -> None:
+            del session_key
+            self.interrupt_calls += 1
+            self.interrupted.set()
+
+        async def close_session(self, session_key: str) -> None:
+            del session_key
+
+        async def close(self) -> None:
+            return None
+
+    # 1. Real HTTP interrupt path: direct TurnCancelled, trailing non-terminal text chunk,
+    # and a delayed reply past 0.5s (inside ACP_CANCEL_GRACE_SECONDS) all suppress output
+    # and preserve $0.08 on response.cancelled.
+    for session_suffix, trailing, delay_s, cleanup_s in (
+        ("direct", (), 0.0, 0.0),
+        ("trailing_delayed", ("queued-after-stop",), 0.6, 0.0),
+        ("burst_80_slow_cleanup", tuple(f"chunk-{i}" for i in range(80)), 0.0, 2.0),
+    ):
+        conv_id = f"conv_stop_usage_{session_suffix}"
+        cancel_executor = _InterruptUsageExecutor(
+            trailing_chunks=trailing,
+            terminal_delay_s=delay_s,
+            cleanup_delay_s=cleanup_s,
+        )
+        adapter = ExecutorAdapter(
+            executor_factory=lambda ex=cancel_executor: ex,
+            session_key=conv_id,
+        )
+        app = adapter.build()
+        app.state.conversation_id = conv_id
+        app.state.harness_auth_token = "stop-token"
+        events: list[_ParsedSSEEvent] = []
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://harness",
+            headers={"Authorization": "Bearer stop-token"},
+        ) as client:
+
+            async def _send_stop(
+                _client: httpx.AsyncClient = client,
+                _ex: _InterruptUsageExecutor = cancel_executor,
+                _conv_id: str = conv_id,
+            ) -> None:
+                await asyncio.wait_for(_ex.mid_turn_emitted.wait(), timeout=5.0)
+                resp = await _client.post(
+                    f"/v1/sessions/{_conv_id}/events",
+                    json={"type": "interrupt"},
+                )
+                assert resp.status_code == 204
+
+            stop_task = asyncio.create_task(_send_stop())
+            async with asyncio.timeout(1.4):
+                async with client.stream(
+                    "POST",
+                    f"/v1/sessions/{conv_id}/events",
+                    json=_start_turn_body(),
+                ) as response:
+                    async for ev in _stream_iter(response):
+                        events.append(ev)
+            await stop_task
+        for bg in list(adapter._bg_tasks):
+            bg.cancel()
+        if adapter._bg_tasks:
+            await asyncio.gather(*list(adapter._bg_tasks), return_exceptions=True)
+
+        usage_events = [ev for ev in events if ev.event == "response.usage"]
+        assert len(usage_events) == 1
+        assert usage_events[0].data["usage"]["cost_usd"] == pytest.approx(0.10)
+        assert not any(ev.event == "response.output_text.delta" for ev in events)
+        assert events[-1].event == "response.cancelled"
+        terminal_resp = events[-1].data["response"]
+        assert terminal_resp["status"] == "cancelled"
+        assert terminal_resp["usage"]["cost_usd"] == pytest.approx(0.08)
+        assert terminal_resp["usage"]["total_tokens"] == 150
+        assert cancel_executor.interrupt_calls == 1
+
+    # 2. Late TurnComplete arriving after ctx.cancelled is set preserves usage without
+    # reopening normal output emission.
+    late_ctx = TurnContext(
+        response_id="resp_late_cancel",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+
+    class _LateCompleteExecutor(_InterruptUsageExecutor):
+        async def run_turn(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[Any],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ) -> AsyncIterator[ExecutorEvent]:
+            del messages, tools, system_prompt, config
+            late_ctx.cancelled.set()
+            yield TurnComplete(
+                response="should not emit",
+                usage={
+                    "input_tokens": 80,
+                    "output_tokens": 20,
+                    "total_tokens": 100,
+                    "cost_usd": 0.08,
+                    "model": "claude-sonnet-4-6",
+                },
+            )
+
+    late_executor = _LateCompleteExecutor()
+    late_adapter = ExecutorAdapter(
+        executor_factory=lambda: late_executor,
+        session_key="conv_late_complete_usage",
+    )
+    await late_adapter.run_turn(
+        CreateResponseRequest(
+            model="claude-sonnet-4-6",
+            input=[{"type": "message", "role": "user", "content": "hi"}],
+        ),
+        late_ctx,
+    )
+    assert late_ctx.provider_usage is not None
+    assert late_ctx.provider_usage["cost_usd"] == pytest.approx(0.08)
+    assert late_ctx.provider_usage["total_tokens"] == 100
+    assert late_ctx._event_queue.empty()
+    assert late_executor.interrupt_calls == 1
+
+    # 3. Silent peer after Stop: no trailing update and no terminal reply -> stream exits
+    # cleanly with response.cancelled once the Stop-anchored deadline expires.
+    monkeypatch.setattr(_executor_adapter, "_CANCEL_TERMINAL_DRAIN_TIMEOUT_S", 0.15)
+    silent_executor = _InterruptUsageExecutor(silent_after_interrupt=True)
+    silent_adapter = ExecutorAdapter(
+        executor_factory=lambda: silent_executor,
+        session_key="conv_stop_silent",
+    )
+    silent_app = silent_adapter.build()
+    silent_app.state.conversation_id = "conv_stop_silent"
+    silent_app.state.harness_auth_token = "stop-token"
+    silent_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=silent_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _send_silent_stop() -> None:
+            await asyncio.wait_for(silent_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_silent/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_send_silent_stop())
+        async with asyncio.timeout(2.0):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_silent/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    silent_events.append(ev)
+        await stop_task
+
+    assert silent_events[-1].event == "response.cancelled"
+    assert silent_events[-1].data["response"]["status"] == "cancelled"
+    assert silent_events[-1].data["response"].get("usage") is None
+    for bg in list(silent_adapter._bg_tasks):
+        bg.cancel()
+    if silent_adapter._bg_tasks:
+        await asyncio.gather(*list(silent_adapter._bg_tasks), return_exceptions=True)
+
+    # 4. Drained UsageUpdate after Stop followed by silent peer: no response.usage leaks,
+    # and response.cancelled carries the drained usage so accounting stays in sync.
+    drained_usage_executor = _InterruptUsageExecutor(
+        trailing_usage={
+            "input_tokens": 120,
+            "output_tokens": 60,
+            "total_tokens": 180,
+            "cost_usd": 0.14,
+            "model": "claude-sonnet-4-6",
+        },
+        silent_after_interrupt=True,
+    )
+    drained_adapter = ExecutorAdapter(
+        executor_factory=lambda: drained_usage_executor,
+        session_key="conv_stop_drained_usage",
+    )
+    drained_app = drained_adapter.build()
+    drained_app.state.conversation_id = "conv_stop_drained_usage"
+    drained_app.state.harness_auth_token = "stop-token"
+    drained_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=drained_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _send_drained_stop() -> None:
+            await asyncio.wait_for(drained_usage_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_drained_usage/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_send_drained_stop())
+        async with asyncio.timeout(1.4):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_drained_usage/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    drained_events.append(ev)
+        await stop_task
+
+    # Only the pre-Stop UsageUpdate ($0.10) was emitted mid-turn; post-Stop was suppressed.
+    drained_mid_usage = [ev for ev in drained_events if ev.event == "response.usage"]
+    assert len(drained_mid_usage) == 1
+    assert drained_mid_usage[0].data["usage"]["cost_usd"] == pytest.approx(0.10)
+    assert drained_events[-1].event == "response.cancelled"
+    assert drained_events[-1].data["response"]["status"] == "cancelled"
+    assert drained_events[-1].data["response"]["usage"]["cost_usd"] == pytest.approx(0.14)
+    assert drained_events[-1].data["response"]["usage"]["total_tokens"] == 180
+    for bg in list(drained_adapter._bg_tasks):
+        bg.cancel()
+    if drained_adapter._bg_tasks:
+        await asyncio.gather(*list(drained_adapter._bg_tasks), return_exceptions=True)
+
+    # 5. Turn 2 awaits pending background iterator cleanup from canceled Turn 1 before
+    # invoking executor.run_turn() on the same executor.
+    t1_cleanup_started = asyncio.Event()
+    t1_cleanup_gate = asyncio.Event()
+    t1_cleanup_finished = asyncio.Event()
+    turn2_started = asyncio.Event()
+
+    class _GatedCleanupExecutor(_InterruptUsageExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.turn_count = 0
+            self.turn2_saw_t1_cleanup_finished = False
+
+        async def run_turn(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[Any],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ) -> AsyncIterator[ExecutorEvent]:
+            del messages, tools, system_prompt, config
+            self.turn_count += 1
+            if self.turn_count == 1:
+                try:
+                    yield UsageUpdate(
+                        usage={
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "total_tokens": 150,
+                            "cost_usd": 0.10,
+                            "model": "claude-sonnet-4-6",
+                        }
+                    )
+                    self.mid_turn_emitted.set()
+                    await self.interrupted.wait()
+                    yield TurnCancelled(
+                        reason="user_cancelled",
+                        usage={
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "total_tokens": 150,
+                            "cost_usd": 0.08,
+                            "model": "claude-sonnet-4-6",
+                        },
+                    )
+                finally:
+                    t1_cleanup_started.set()
+                    await t1_cleanup_gate.wait()
+                    t1_cleanup_finished.set()
+            else:
+                self.turn2_saw_t1_cleanup_finished = t1_cleanup_finished.is_set()
+                turn2_started.set()
+                yield TurnComplete(response="turn2 ok")
+
+    gated_executor = _GatedCleanupExecutor()
+    gated_adapter = ExecutorAdapter(
+        executor_factory=lambda: gated_executor,
+        session_key="conv_stop_serialized",
+    )
+    gated_app = gated_adapter.build()
+    gated_app.state.conversation_id = "conv_stop_serialized"
+    gated_app.state.harness_auth_token = "stop-token"
+    t1_events: list[_ParsedSSEEvent] = []
+    t2_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gated_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _stop_t1() -> None:
+            await asyncio.wait_for(gated_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_serialized/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_stop_t1())
+        async with asyncio.timeout(1.4):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_serialized/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    t1_events.append(ev)
+        await stop_task
+        # Turn 1 stream closed nonblocking while background cleanup is still gated.
+        await asyncio.wait_for(t1_cleanup_started.wait(), timeout=2.0)
+        assert t1_events[-1].event == "response.cancelled"
+        assert t1_events[-1].data["response"]["usage"]["cost_usd"] == pytest.approx(0.08)
+        assert not t1_cleanup_finished.is_set()
+
+        async def _run_turn2() -> None:
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_serialized/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    t2_events.append(ev)
+
+        t2_task = asyncio.create_task(_run_turn2())
+        await asyncio.sleep(0.05)
+        assert not turn2_started.is_set(), (
+            "Turn 2 must wait for Turn 1 background iterator cleanup before starting"
+        )
+        t1_cleanup_gate.set()
+        await asyncio.wait_for(t2_task, timeout=5.0)
+
+    assert gated_executor.turn2_saw_t1_cleanup_finished
+    assert t2_events[-1].event == "response.completed"
+
+    # 6. Stopping Turn 2 while Turn 1 background cleanup is still gated closes Turn 2
+    # immediately with response.cancelled and never calls executor.run_turn() for Turn 2.
+    t1_cleanup_started.clear()
+    t1_cleanup_gate.clear()
+    t1_cleanup_finished.clear()
+    turn2_started.clear()
+    gated_executor2 = _GatedCleanupExecutor()
+    gated_adapter2 = ExecutorAdapter(
+        executor_factory=lambda: gated_executor2,
+        session_key="conv_stop_while_waiting",
+    )
+    gated_app2 = gated_adapter2.build()
+    gated_app2.state.conversation_id = "conv_stop_while_waiting"
+    gated_app2.state.harness_auth_token = "stop-token"
+    t2_cancelled_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gated_app2),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _stop_first() -> None:
+            await asyncio.wait_for(gated_executor2.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_while_waiting/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_first = asyncio.create_task(_stop_first())
+        async with asyncio.timeout(1.4):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_while_waiting/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for _ in _stream_iter(response):
+                    pass
+        await stop_first
+        await asyncio.wait_for(t1_cleanup_started.wait(), timeout=2.0)
+
+        async def _run_t2_until_stopped() -> None:
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_while_waiting/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    t2_cancelled_events.append(ev)
+
+        t2_wait_task = asyncio.create_task(_run_t2_until_stopped())
+        # Wait until Turn 2 is registered in-flight and parked on prior_close.
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not gated_adapter2._in_flight and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        assert gated_adapter2._in_flight
+        stop_resp = await client.post(
+            "/v1/sessions/conv_stop_while_waiting/events",
+            json={"type": "interrupt"},
+        )
+        assert stop_resp.status_code == 204
+        # Turn 2 closes immediately while Turn 1 cleanup gate is still held.
+        await asyncio.wait_for(t2_wait_task, timeout=1.4)
+        assert not t1_cleanup_finished.is_set()
+        assert t2_cancelled_events[-1].event == "response.cancelled"
+
+        t1_cleanup_gate.set()
+        await asyncio.wait_for(t1_cleanup_finished.wait(), timeout=2.0)
+
+    assert gated_executor2.turn_count == 1
+    assert not turn2_started.is_set()

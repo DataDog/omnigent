@@ -46,7 +46,7 @@ import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -1401,6 +1401,20 @@ class HarnessApp:
         """Return ``(executor_retired, relay_activity_count)`` for report long-poll wakeups."""
         return False, 0
 
+    def _session_report_source_failed(self) -> bool:
+        """Return True when the in-process report producer has latched a terminal failure."""
+        return False
+
+    def _session_report_change_version(self, conversation_id: str) -> int | None:
+        """Return the journal's in-process change counter, or ``None`` if unavailable."""
+        return None
+
+    async def _wait_for_session_report_change(
+        self, conversation_id: str, since_version: int | None, *, timeout: float
+    ) -> None:
+        """Wait for an in-process report change up to *timeout* seconds."""
+        await asyncio.sleep(timeout)
+
     async def read_session_reports(
         self,
         conversation_id: str,
@@ -1408,6 +1422,7 @@ class HarnessApp:
         after_sequence: int,
         subscriber_generation: str,
         limit: int,
+        lock_timeout_s: float | None = None,
     ) -> SessionReportPage | None:
         """Read a durable report page, or ``None`` when the channel is unsupported."""
         return None
@@ -2092,15 +2107,33 @@ class HarnessApp:
             after_relay_activity if after_relay_activity is not None else initial_relay_count
         )
         relay_count = initial_relay_count
-        deadline = asyncio.get_running_loop().time() + wait_ms / 1000
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_ms / 1000
+        # Fallback disk re-check interval for cross-process writes; in-process
+        # writes wake immediately via _wait_for_session_report_change.
+        disk_recheck_s = 1.0
+        busy_retry_s = 0.05
+        state_poll_s = 0.1
+        page = None
         while True:
+            remaining_for_lock = max(0.0, deadline - loop.time()) if wait_ms > 0 else None
             try:
+                change_version = self._session_report_change_version(conversation_id)
                 page = await self.read_session_reports(
                     conversation_id,
                     after_sequence=after,
                     subscriber_generation=subscriber_generation,
                     limit=limit,
+                    lock_timeout_s=remaining_for_lock,
                 )
+            except SessionReportJournalBusy as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    if page is not None:
+                        break
+                    return _session_report_failure(exc)
+                await asyncio.sleep(min(busy_retry_s, remaining))
+                continue
             except (SessionReportJournalError, ValueError) as exc:
                 return _session_report_failure(exc)
             if page is None:
@@ -2109,15 +2142,40 @@ class HarnessApp:
                     status_code=status.HTTP_404_NOT_FOUND,
                 )
             retired, relay_count = self._session_report_poll_state()  # acp-ext: idle-exemption
+            now = loop.time()
             if (
                 page.records
                 or (page.source_status is not None and page.source_status.state == "failed")
                 or retired
                 or relay_count > baseline_relay_count
-                or asyncio.get_running_loop().time() >= deadline
+                or now >= deadline
             ):
                 break
-            await asyncio.sleep(min(0.1, max(0.0, deadline - asyncio.get_running_loop().time())))
+            if change_version is None:
+                await asyncio.sleep(min(state_poll_s, max(0.0, deadline - now)))
+                continue
+            next_disk_check = min(deadline, now + disk_recheck_s)
+            should_break = False
+            while True:
+                now = loop.time()
+                # Re-read disk once when next_disk_check or deadline expires so
+                # appends from a separate journal instance are returned in this poll.
+                if now >= next_disk_check or now >= deadline:
+                    break
+                wait_slice = min(state_poll_s, next_disk_check - now)
+                await self._wait_for_session_report_change(
+                    conversation_id, change_version, timeout=wait_slice
+                )
+                if self._session_report_change_version(conversation_id) != change_version:
+                    break
+                if self._session_report_source_failed():
+                    break
+                retired, relay_count = self._session_report_poll_state()  # acp-ext: idle-exemption
+                if retired or relay_count > baseline_relay_count:
+                    should_break = True
+                    break
+            if should_break:
+                break
         return JSONResponse(
             {
                 "protocol": "acp-session-reports",
@@ -3088,27 +3146,9 @@ class HarnessApp:
         # Convert the inner executor's usage dict to a ResponseObject
         # Usage instance so the harness client can read it from the
         # serialized response.completed SSE payload.
-        usage: Usage | None = None
-        if ctx.provider_usage is not None:
-            u = ctx.provider_usage
-            usage = Usage(
-                input_tokens=u.get("input_tokens") or 0,
-                output_tokens=u.get("output_tokens") or 0,
-                total_tokens=u.get("total_tokens") or 0,
-                context_tokens=u.get("context_tokens"),
-                context_window=u.get("context_window"),
-                # Carry the cache breakdown through to response.completed
-                # so the server-side cost path can price cache reads /
-                # writes at their own rates. Anthropic-style executors
-                # (e.g. claude-sdk) report these; others omit them (0).
-                cache_read_input_tokens=u.get("cache_read_input_tokens") or 0,
-                cache_creation_input_tokens=u.get("cache_creation_input_tokens") or 0,
-                # Harness-reported model for cost pricing (ResponseObject.model is the agent name).
-                model=u.get("model"),
-                # Authoritative per-turn cost reported by the harness (e.g. Copilot
-                # AI credits); preferred over the catalog estimate. None if absent.
-                cost_usd=u.get("cost_usd"),
-            )
+        usage: Usage | None = (
+            build_usage_from_dict(ctx.provider_usage) if ctx.provider_usage is not None else None
+        )
         response = ResponseObject(
             id=ctx.response_id,
             status=status_value,
@@ -3171,6 +3211,21 @@ class HarnessApp:
 
     def _record_settled_acp_elicitation(self, elicitation_id: str) -> None:
         _acp_elicit.record_settled(self._settled_acp_elicitations, elicitation_id)
+
+
+def build_usage_from_dict(usage: Mapping[str, Any]) -> Usage:
+    """Convert an inner executor usage dict into a typed :class:``Usage`` model."""
+    return Usage(
+        input_tokens=usage.get("input_tokens") or 0,
+        output_tokens=usage.get("output_tokens") or 0,
+        total_tokens=usage.get("total_tokens") or 0,
+        context_tokens=usage.get("context_tokens"),
+        context_window=usage.get("context_window"),
+        cache_read_input_tokens=usage.get("cache_read_input_tokens") or 0,
+        cache_creation_input_tokens=usage.get("cache_creation_input_tokens") or 0,
+        model=usage.get("model"),
+        cost_usd=usage.get("cost_usd"),
+    )
 
 
 def _format_sse_event(event: HarnessStreamEvent) -> bytes:

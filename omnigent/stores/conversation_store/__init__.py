@@ -433,7 +433,22 @@ def _is_addable_usage_increment(value: Any) -> bool:
     return math.isfinite(value) and value >= 0
 
 
-def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) -> None:
+def _is_reconcilable_cost_delta(key: str, value: Any) -> bool:
+    return (
+        key == "total_cost_usd"
+        and not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value < 0
+    )
+
+
+def apply_session_usage_delta(
+    current: dict[str, Any],
+    delta: dict[str, Any],
+    *,
+    allow_cost_reconciliation: bool = False,
+) -> None:
     """
     Apply a usage *delta* to *current* in place (add semantics, nested-aware).
 
@@ -445,10 +460,15 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
     Negative and non-finite increments are dropped (see
     :func:`_is_addable_usage_increment`): they can only come from a forged
     runner usage frame and would corrupt the cumulative totals the relay
-    cost-budget gate enforces on.
+    cost-budget gate enforces on. When *allow_cost_reconciliation* is ``True``
+    (server-side turn-end reconciliation of a lower authoritative cost), a
+    finite negative ``total_cost_usd`` adjustment is applied and clamped at
+    ``0.0`` while token counters remain strictly non-negative.
 
     :param current: Existing ``session_usage`` dict (mutated in place).
     :param delta: Increments to apply (same layout as ``session_usage``).
+    :param allow_cost_reconciliation: Allow a downward ``total_cost_usd``
+        adjustment when reconciling authoritative turn-end cost.
     """
     for key, value in delta.items():
         if key == "by_model":
@@ -456,11 +476,22 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
             for model_id, model_delta in value.items():
                 bucket = by_model.setdefault(model_id, {})
                 for sub_key, sub_value in model_delta.items():
-                    if not _is_addable_usage_increment(sub_value):
-                        continue
-                    bucket[sub_key] = bucket.get(sub_key, 0) + sub_value
+                    if _is_addable_usage_increment(sub_value):
+                        bucket[sub_key] = bucket.get(sub_key, 0) + sub_value
+                    elif (
+                        allow_cost_reconciliation
+                        and _is_reconcilable_cost_delta(sub_key, sub_value)
+                        and sub_key in bucket
+                    ):
+                        bucket[sub_key] = max(0.0, float(bucket[sub_key]) + float(sub_value))
         elif _is_addable_usage_increment(value):
             current[key] = current.get(key, 0) + value
+        elif (
+            allow_cost_reconciliation
+            and _is_reconcilable_cost_delta(key, value)
+            and key in current
+        ):
+            current[key] = max(0.0, float(current[key]) + float(value))
 
 
 @dataclass(frozen=True)
@@ -1728,6 +1759,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         delta: dict[str, Any],
+        *,
+        allow_cost_reconciliation: bool = False,
     ) -> dict[str, Any]:
         """
         Atomically apply a usage delta to a conversation's ``session_usage``.
@@ -1761,7 +1794,14 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:
+    def add_daily_cost(
+        self,
+        user_id: str,
+        day_utc: str,
+        delta_usd: float,
+        *,
+        allow_reconciliation: bool = False,
+    ) -> None:
         """
         Atomically add *delta_usd* to a user's spend for one UTC day.
 
