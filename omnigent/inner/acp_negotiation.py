@@ -25,10 +25,16 @@ class AcpExtensionError(RuntimeError):
         code: str,
         message: str,
         remediation: str | None = None,
+        diagnostics: Mapping[str, Any] | None = None,
     ) -> None:
+        from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
+
         super().__init__(message)
         self.code = code
         self.remediation = remediation
+        self.diagnostics: dict[str, Any] | None = (
+            sanitize_acp_diagnostics_dict(diagnostics) if diagnostics is not None else None
+        )
 
 
 @dataclass(frozen=True)

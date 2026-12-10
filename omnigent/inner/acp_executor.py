@@ -947,21 +947,22 @@ class AcpExecutor(Executor):
             return binary, rest
 
     def _startup_error_message(self, exc: BaseException) -> str:
-        """Describe a handshake failure, quoting the agent's own stderr.
+        """Describe a handshake failure, quoting sanitized trailing agent stderr.
 
         Builds on :func:`describe_exception` (which keeps a bare
-        ``TimeoutError`` from rendering blank), then appends what the agent
-        printed — that text ("no API key", "unknown flag") is usually the actual
-        diagnosis — and the log file so the full traceback is findable.
+        ``TimeoutError`` from rendering blank), then appends sanitized stderr
+        text and the log file path so the full traceback is findable without
+        leaking credentials.
         """
-        detail = describe_exception(exc)
+        from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostic_text
+
+        raw_detail = describe_exception(exc)
+        detail = sanitize_acp_diagnostic_text(raw_detail, max_chars=600) or raw_detail
         if self._recent_stderr:
-            tail = " | ".join(list(self._recent_stderr)[-_STDERR_QUOTED_LINES:])
-            # Cap here too, not just per line in the reader: this string ends up
-            # in a UI toast, and the ring can hold several long lines.
-            if len(tail) > _STDERR_QUOTED_LIMIT:
-                tail = tail[:_STDERR_QUOTED_LIMIT] + "...[truncated]"
-            detail = f"{detail}; {self._config.name} stderr: {tail}"
+            raw_tail = " | ".join(list(self._recent_stderr)[-_STDERR_QUOTED_LINES:])
+            tail = sanitize_acp_diagnostic_text(raw_tail, max_chars=_STDERR_QUOTED_LIMIT)
+            if tail:
+                detail = f"{detail}; {self._config.name} stderr: {tail}"
         log_path = current_process_log_path()
         if log_path is not None:
             detail = f"{detail} (harness log: {display_log_path(log_path)})"
@@ -4038,16 +4039,22 @@ class AcpExecutor(Executor):
             if self._pre_prompt_cancel is pre_prompt_cancel:
                 self._pre_prompt_cancel = None
 
+        from omnigent.inner.acp_diagnostics import (
+            AcpDiagnosticPhase,
+            AcpExitDiagnostics,
+            classify_acp_exit_reason,
+        )
         from omnigent.inner.acp_negotiation import AcpExtensionError  # acp-ext: negotiation
+        from omnigent.inner.acp_resume import (  # acp-ext: continuity
+            drain_and_snapshot_acp_exit,
+            resolve_executor_resume_target,
+            start_and_resume_session,
+        )
 
         self._pre_prompt_cancel = pre_prompt_cancel
+        startup_phase: AcpDiagnosticPhase = "pre_initialize"
         try:
             await self._await_abnormal_exit_tasks()
-            from omnigent.inner.acp_resume import (  # acp-ext: continuity
-                resolve_executor_resume_target,
-                start_and_resume_session,
-            )
-
             resume_target = await resolve_executor_resume_target(self)
             if resume_target is not None:
                 session_id = await start_and_resume_session(self, resume_target)
@@ -4055,16 +4062,43 @@ class AcpExecutor(Executor):
                 if self._proc is None or self._proc.returncode is not None:
                     await self._start_process()
                 await self._ensure_initialized()
+                startup_phase = "session_new"
                 session_id = await self._ensure_session()
         except AcpExtensionError as exc:  # acp-ext: negotiation
             _clear_pre_prompt()
             yield ExecutorError(
-                message=str(exc), code=exc.code, remediation=exc.remediation, retryable=False
+                message=str(exc),
+                code=exc.code,
+                remediation=exc.remediation,
+                diagnostics=exc.diagnostics,
+                retryable=False,
             )
             return
         except Exception as exc:  # noqa: BLE001
             _clear_pre_prompt()
-            yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
+            exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+                self, wait_briefly=isinstance(exc, EOFError)
+            )
+            reason_category = classify_acp_exit_reason(
+                phase=startup_phase,
+                exc=exc,
+                stderr_summary=stderr_summary,
+                exit_code=exit_code,
+                exit_signal=exit_signal,
+            )
+            diagnostics = AcpExitDiagnostics(
+                phase=startup_phase,
+                reason_category=reason_category,
+                exit_code=exit_code,
+                exit_signal=exit_signal,
+                attempts=1,
+                stderr_summary=stderr_summary,
+            ).to_dict()
+            yield ExecutorError(
+                message=self._startup_error_message(exc),
+                diagnostics=diagnostics,
+                retryable=False,
+            )
             return
         finally:
             _clear_pre_prompt()

@@ -1084,7 +1084,7 @@ def runner_report_unavailable_payload(
     session_id: str,
     body: Mapping[str, Any],
     detail: str,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Return fatal ``acp_extension_session_lost`` for opted sessions, else unavailable."""
     if _has_opted_acp_extensions(cache, session_id, body):
         return {
@@ -1093,6 +1093,10 @@ def runner_report_unavailable_payload(
                 "ACP extension session recovery/resume was attempted, but the "
                 f"session report channel could not be restored: {detail}"
             ),
+            "diagnostics": {
+                "phase": "report_channel",
+                "reason_category": "runner_lost",
+            },
         }
     return {"error": "acp_session_reports_unavailable", "detail": detail}
 

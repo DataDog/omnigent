@@ -513,6 +513,7 @@ class OmnigentError(Exception):
         category: ErrorCategory | None = None,
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -538,6 +539,7 @@ class OmnigentError(Exception):
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase
+        self.diagnostics = diagnostics
 
     @property
     def http_status(self) -> int:
