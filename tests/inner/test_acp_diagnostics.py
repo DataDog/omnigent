@@ -335,3 +335,51 @@ async def test_mismatched_pem_footer_same_line_begin_and_basic_auth_redaction() 
         for secret in (key_body, second_body, basic_secret, proxy_basic_secret):
             assert secret not in rendered
         assert "auth handshake failed: please log in" in rendered
+
+
+@pytest.mark.asyncio
+async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Quoted Basic headers and long URLs redact completely before clipping or debug logging."""
+    import asyncio
+    import logging
+
+    from omnigent.inner.acp_executor import _STDERR_LINE_LIMIT, AcpAgentConfig, AcpExecutor
+
+    quoted_secret_1 = "cXVvdGVkLXVzZXI6cXVvdGVkLXBhc3M="
+    quoted_secret_2 = "ZG91YmxlLXF1b3RlZC1zZWNyZXQ="
+    quoted_proxy_secret = "cHJveHktcXVvdGVkLXNlY3JldA=="
+    long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
+    long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
+    stderr_lines = [
+        f"headers={{'Authorization': Basic {quoted_secret_1}}}",
+        f'headers={{"Authorization": "Basic {quoted_secret_2}"}}',
+        f"headers={{'Proxy-Authorization': 'Basic {quoted_proxy_secret}'}}",
+        long_url_line,
+    ]
+
+    reader = asyncio.StreamReader()
+    for line in stderr_lines:
+        reader.feed_data((line + "\n").encode("utf-8"))
+    reader.feed_eof()
+
+    executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
+    executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
+    with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_executor"):
+        await executor._read_stderr()
+
+    buffered = "\n".join(executor._recent_stderr)
+    debug_logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    startup_msg = executor._startup_error_message(EOFError("eof"))
+    _, _, summary = snapshot_acp_process_exit(executor._proc, executor._recent_stderr)
+    assert summary is not None
+    for rendered in (buffered, debug_logged, startup_msg, summary):
+        for secret in (
+            quoted_secret_1,
+            quoted_secret_2,
+            quoted_proxy_secret,
+            "longUrlPassword_",
+        ):
+            assert secret not in rendered
+        assert "[REDACTED]" in rendered

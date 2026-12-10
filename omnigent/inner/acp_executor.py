@@ -985,6 +985,7 @@ class AcpExecutor(Executor):
         """
         from omnigent.inner.acp_diagnostics import (
             filter_pem_stderr_line,
+            sanitize_acp_diagnostic_text,
             strip_ansi_escapes,
         )
 
@@ -1000,6 +1001,11 @@ class AcpExecutor(Executor):
                         line, pem_label=self._stderr_pem_label
                     )
                     if kept is None:
+                        continue
+                    # Redact the complete line before clipping, buffering, or logging
+                    # so long URLs or headers are never truncated before redaction.
+                    kept = sanitize_acp_diagnostic_text(kept, max_chars=0)
+                    if not kept:
                         continue
                     if len(kept) > _STDERR_LINE_LIMIT:
                         kept = kept[:_STDERR_LINE_LIMIT] + "...[truncated]"

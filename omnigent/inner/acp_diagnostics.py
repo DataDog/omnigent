@@ -62,7 +62,9 @@ _PEM_UNTERMINATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$", re.IGNO
 _PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 _CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
-_AUTH_BASIC_HEADER_RE = re.compile(r"(?i)(\b(?:proxy-)?authorization\s*:\s*basic\s+)[^\s,;\"'|]+")
+_AUTH_BASIC_HEADER_RE = re.compile(
+    r"""(?i)((?:['"]?)\b(?:proxy-)?authorization(?:['"]?)\s*[:=]\s*(?:['"]?)basic\s+)[^\s,;\"'|}]+"""
+)
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n|]+?(?=\s*(?:\||\r|\n|$))"
 )

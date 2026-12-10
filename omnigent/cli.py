@@ -5937,6 +5937,7 @@ def _wait_for_running_sessions(
     *,
     force_hint: str,
     timeout_s: float | None = None,
+    deadline: float | None = None,
 ) -> bool:
     """Block until ``count_running`` reports zero active work or *timeout_s* elapses.
 
@@ -5951,10 +5952,14 @@ def _wait_for_running_sessions(
     :param timeout_s: Optional maximum seconds to wait; ``None`` waits until idle.
     :returns: ``True`` once drained to zero, ``False`` if *timeout_s* elapsed while busy.
     """
-    deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
-    token = _DRAIN_PROBE_DEADLINE.set(deadline)
+    resolved_deadline = (
+        deadline
+        if deadline is not None
+        else (None if timeout_s is None else time.monotonic() + max(0.0, timeout_s))
+    )
+    token = _DRAIN_PROBE_DEADLINE.set(resolved_deadline)
     try:
-        count = _run_drain_probe(count_running, deadline=deadline)
+        count = _run_drain_probe(count_running, deadline=resolved_deadline)
         if count is None:
             return False
         if count == 0:
@@ -5966,13 +5971,13 @@ def _wait_for_running_sessions(
         last = count
         while True:
             sleep_s = _UPGRADE_DRAIN_POLL_S
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
+            if resolved_deadline is not None:
+                remaining = resolved_deadline - time.monotonic()
                 if remaining <= 0:
                     return False
                 sleep_s = min(sleep_s, remaining)
             time.sleep(sleep_s)
-            count = _run_drain_probe(count_running, deadline=deadline)
+            count = _run_drain_probe(count_running, deadline=resolved_deadline)
             if count is None:
                 return False
             if count == 0:
@@ -5980,7 +5985,7 @@ def _wait_for_running_sessions(
             if count != last:
                 click.echo(f"  {count} session(s) still running…")
                 last = count
-            if deadline is not None and time.monotonic() >= deadline:
+            if resolved_deadline is not None and time.monotonic() >= resolved_deadline:
                 return False
     finally:
         _DRAIN_PROBE_DEADLINE.reset(token)
@@ -11805,7 +11810,9 @@ def host_stop(
                 "does not advertise runner-preserving drain support; refusing "
                 "--preserve-runners without stopping it."
             )
-    if if_idle or drain_timeout is not None:
+    guarded_stop = if_idle or drain_timeout is not None
+    drain_deadline = None if drain_timeout is None else time.monotonic() + drain_timeout
+    if guarded_stop:
         live_records = [record for record in records if _daemon_owner_is_live(record)]
         if live_records:
             if if_idle and drain_timeout is None:
@@ -11822,6 +11829,7 @@ def host_stop(
                     lambda: sum(_count_daemon_busy_work(record) for record in live_records),
                     force_hint="re-run with --force to stop them now",
                     timeout_s=drain_timeout,
+                    deadline=drain_deadline,
                 )
                 if not drained:
                     click.echo(
@@ -11829,21 +11837,37 @@ def host_stop(
                         err=True,
                     )
                     raise SystemExit(HOST_BUSY_EXIT_CODE)
-    guarded_stop = if_idle or drain_timeout is not None
-    if guarded_stop:
-        # Re-check busy status right before signaling so a session started
-        # after the initial check/drain is never canceled or killed.
-        final_live = [record for record in records if _daemon_owner_is_live(record)]
-        final_busy = sum(_count_daemon_busy_work(record) for record in final_live)
-        if final_busy > 0:
-            click.echo(
-                f"Host daemon became busy ({final_busy} active session(s)/runner(s)); "
-                "deferring stop.",
-                err=True,
-            )
-            raise SystemExit(HOST_BUSY_EXIT_CODE)
     stopped_local_daemon = False
+    deferred_busy = False
     for record in records:
+        if guarded_stop and _daemon_owner_is_live(record):
+            # Re-check each target immediately before signaling it under the
+            # same shared drain deadline so a newly started session or slow
+            # probe never kills active work.
+            probe_token = _DRAIN_PROBE_DEADLINE.set(drain_deadline)
+            try:
+                target_busy = _run_drain_probe(
+                    lambda rec=record: _count_daemon_busy_work(rec),
+                    deadline=drain_deadline,
+                )
+            finally:
+                _DRAIN_PROBE_DEADLINE.reset(probe_token)
+            if target_busy is None or target_busy > 0:
+                deferred_busy = True
+                target_label = _host_display_url(record.target)
+                if target_busy is None:
+                    click.echo(
+                        f"Host daemon {target_label} drain timeout exceeded during "
+                        "final busy check; deferring stop.",
+                        err=True,
+                    )
+                else:
+                    click.echo(
+                        f"Host daemon {target_label} became busy "
+                        f"({target_busy} active session(s)/runner(s)); deferring stop.",
+                        err=True,
+                    )
+                continue
         stopped = 0
         if not daemon_only and not force and not preserve_runners and not guarded_stop:
             stopped = _stop_daemon_sessions(record)
@@ -11884,6 +11908,8 @@ def host_stop(
             "This stops hosting only — the local Omnigent server (web UI / history) "
             f"stays up. Run `{cli_invocation()} stop` to stop it too."
         )
+    if deferred_busy:
+        raise SystemExit(HOST_BUSY_EXIT_CODE)
 
 
 @host.command("stop-session")
