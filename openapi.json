@@ -2642,6 +2642,18 @@
             "title": "Code",
             "type": "string"
           },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostics"
+          },
           "level": {
             "anyOf": [
               {
@@ -2737,6 +2749,18 @@
             "description": "Error code string, e.g. `\"server_error\"`, `\"invalid_input\"`.",
             "title": "Code",
             "type": "string"
+          },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostics"
           },
           "message": {
             "description": "Human-readable error description. Always populated; older clients render this verbatim.",
@@ -8200,6 +8224,18 @@
             ],
             "description": "Identity of the human author; omitted for agent, tool, and system items.",
             "title": "Created By"
+          },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostics"
           },
           "id": {
             "description": "Store-assigned item ID, e.g. `\"msg_abc123\"`.",
