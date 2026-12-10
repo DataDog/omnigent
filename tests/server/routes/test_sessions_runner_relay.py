@@ -2061,6 +2061,199 @@ async def test_relay_replayed_failed_terminal_frame_increments_failure_counter_o
         session_stream.close(session_id)
 
 
+@pytest.mark.asyncio
+async def test_relay_cancelled_turn_reconciles_downward_cost_before_next_turn(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Canceled Turn 1 ($0.10 partial -> $0.08 final) + Turn 2 (+$0.03) persists $0.11."""
+    from fastapi import FastAPI
+
+    from omnigent.db.utils import now_epoch
+    from omnigent.runtime import session_stream
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions.helpers import _utc_day
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    owner_user = "alice@example.com"
+    conv = store.create_conversation(agent_id="66666666666666666666666666666666")
+    session_id = conv.id
+    perm_store.ensure_user(owner_user)
+    perm_store.grant(owner_user, session_id, LEVEL_OWNER)
+    sessions_module._runner_relay_tasks.clear()
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda *_args, **_kwargs: None,
+    )
+
+    turn1_cancelled_gate = asyncio.Event()
+    continue_turn2 = asyncio.Event()
+
+    class _CancelReconcileStream:
+        async def __aenter__(self) -> _CancelReconcileStream:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            # Turn 1: streams partial $0.10, then cancels with authoritative $0.08.
+            for ev in (
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_cancel_1", "model": "claude-sonnet-4-6"},
+                },
+                {
+                    "type": "response.usage",
+                    "response_id": "resp_cancel_1",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "total_tokens": 150,
+                        "cost_usd": 0.10,
+                        "model": "claude-sonnet-4-6",
+                    },
+                },
+                {
+                    "type": "response.cancelled",
+                    "response": {
+                        "id": "resp_cancel_1",
+                        "status": "cancelled",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "total_tokens": 150,
+                            "cost_usd": 0.08,
+                            "model": "claude-sonnet-4-6",
+                        },
+                    },
+                },
+            ):
+                yield f"data: {json.dumps(ev)}\n\n"
+            turn1_cancelled_gate.set()
+            await continue_turn2.wait()
+            # Turn 2: cumulative $0.11 yields +$0.03 above the rebased $0.08 baseline.
+            for ev in (
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_turn_2", "model": "claude-sonnet-4-6"},
+                },
+                {
+                    "type": "response.usage",
+                    "response_id": "resp_turn_2",
+                    "usage": {
+                        "input_tokens": 40,
+                        "output_tokens": 20,
+                        "total_tokens": 60,
+                        "cost_usd": 0.03,
+                        "model": "claude-sonnet-4-6",
+                    },
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_turn_2",
+                        "status": "completed",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 40,
+                            "output_tokens": 20,
+                            "total_tokens": 60,
+                            "cost_usd": 0.03,
+                            "model": "claude-sonnet-4-6",
+                        },
+                    },
+                },
+            ):
+                yield f"data: {json.dumps(ev)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    class _CancelReconcileClient:
+        def stream(self, *_args: Any, **_kwargs: Any) -> _CancelReconcileStream:
+            return _CancelReconcileStream()
+
+    collector = None
+    relay_task = None
+    try:
+        collector = await start_session_stream_collector(session_id)
+        relay_task = asyncio.create_task(
+            sessions_module._relay_runner_stream(
+                session_id,
+                _CancelReconcileClient(),  # type: ignore[arg-type]
+                store,
+                runner_id="runner_cancel_reconcile",
+            )
+        )
+        await asyncio.wait_for(turn1_cancelled_gate.wait(), timeout=_TASK_TIMEOUT_S)
+        # Wait for the Turn 1 downward-reconciled session.usage SSE ($0.08).
+        t1_usage_events: list[dict[str, Any]] = []
+        while len(t1_usage_events) < 2:
+            ev = await asyncio.wait_for(collector.next_event(), timeout=_TASK_TIMEOUT_S)
+            if ev["type"] == "session.usage":
+                t1_usage_events.append(ev)
+        assert t1_usage_events[0]["total_cost_usd"] == pytest.approx(0.10)
+        assert t1_usage_events[1]["total_cost_usd"] == pytest.approx(0.08)
+
+        app = FastAPI()
+        app.include_router(
+            sessions_module.create_sessions_router(store, SqlAlchemyAgentStore(db_uri)),
+            prefix="/v1",
+        )
+        today = _utc_day(now_epoch())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as api_client:
+            snap_after_cancel = (await api_client.get(f"/v1/sessions/{session_id}")).json()
+            assert snap_after_cancel["total_cost_usd"] == pytest.approx(0.08)
+            assert store.get_daily_cost(owner_user, today) == pytest.approx(0.08)
+
+            continue_turn2.set()
+            await asyncio.wait_for(relay_task, timeout=_TASK_TIMEOUT_S)
+
+            t2_usage_events: list[dict[str, Any]] = []
+            while True:
+                try:
+                    ev = await asyncio.wait_for(collector.next_event(), timeout=0.2)
+                except TimeoutError:
+                    break
+                if ev["type"] == "session.usage":
+                    t2_usage_events.append(ev)
+            assert t2_usage_events
+            assert t2_usage_events[-1]["total_cost_usd"] == pytest.approx(0.11)
+
+            snap_final = (await api_client.get(f"/v1/sessions/{session_id}")).json()
+            assert snap_final["total_cost_usd"] == pytest.approx(0.11)
+            assert snap_final["token_usage"]["input_tokens"] == 140
+            assert snap_final["token_usage"]["output_tokens"] == 70
+            assert snap_final["token_usage"]["total_tokens"] == 210
+            assert snap_final["usage_by_model"]["claude-sonnet-4-6"][
+                "total_cost_usd"
+            ] == pytest.approx(0.11)
+            assert store.get_daily_cost(owner_user, today) == pytest.approx(0.11)
+    finally:
+        continue_turn2.set()
+        if relay_task is not None and not relay_task.done():
+            relay_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await relay_task
+        if collector is not None:
+            await collector.stop()
+        sessions_module._runner_relay_tasks.clear()
+        sessions_module._session_status_cache.pop(session_id, None)
+        sessions_module._session_active_response_cache.pop(session_id, None)
+        session_stream.close(session_id)
+
+
 class _TunnelCloseStreamResponse:
     """
     Async context manager that raises ``ConnectionError`` mid-stream.

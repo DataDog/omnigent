@@ -11072,7 +11072,10 @@ async def _relay_runner_stream_once(
                         _resp_usage = (
                             _response.get("usage") or {} if isinstance(_response, dict) else {}
                         )
-                        if evt_type == "response.completed":
+                        if evt_type == "response.completed" or (
+                            evt_type in ("response.cancelled", "response.incomplete")
+                            and _resp_usage
+                        ):
                             _resp_rid = (
                                 _response.get("id")
                                 if isinstance(_response, dict)
@@ -11102,7 +11105,7 @@ async def _relay_runner_stream_once(
                                 session_id=session_id,
                                 conversation_store=conversation_store,
                                 mid_turn_usage=_turn_mid_usage,
-                                publish_when_unchanged=True,
+                                publish_when_unchanged=evt_type == "response.completed",
                                 is_terminal=True,
                             )
                         _turn_in = _resp_usage.get("input_tokens")

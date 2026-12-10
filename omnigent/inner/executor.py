@@ -432,6 +432,7 @@ class TurnCancelled(ExecutorEvent):
 
     reason: str = "user_cancelled"
     phase: str = "model"
+    usage: ExecutorUsage | None = None
 
 
 @dataclass

@@ -1729,11 +1729,13 @@ async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() 
     ]
     assert isinstance(turn1_events[-1], TurnCancelled)
     turn1_usages = [ev.usage for ev in turn1_events if isinstance(ev, UsageUpdate)]
-    assert len(turn1_usages) == 2
+    assert len(turn1_usages) == 1
     assert turn1_usages[0]["total_tokens"] == 600
     assert turn1_usages[0]["cost_usd"] == pytest.approx(0.02)
-    assert turn1_usages[1]["total_tokens"] == 850
-    assert turn1_usages[1]["cost_usd"] == pytest.approx(0.03)
+    cancel_usage = turn1_events[-1].usage
+    assert cancel_usage is not None
+    assert cancel_usage["total_tokens"] == 850
+    assert cancel_usage["cost_usd"] == pytest.approx(0.03)
 
     turn2_events = [
         ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")
@@ -1746,8 +1748,8 @@ async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() 
     assert len(complete) == 1 and complete[0].usage is not None
     assert complete[0].usage["total_tokens"] == 250
     assert complete[0].usage["cost_usd"] == pytest.approx(0.02)
-    assert turn1_usages[-1]["total_tokens"] + complete[0].usage["total_tokens"] == 1100
-    assert turn1_usages[-1]["cost_usd"] + complete[0].usage["cost_usd"] == pytest.approx(0.05)
+    assert cancel_usage["total_tokens"] + complete[0].usage["total_tokens"] == 1100
+    assert cancel_usage["cost_usd"] + complete[0].usage["cost_usd"] == pytest.approx(0.05)
 
 
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:

@@ -1980,6 +1980,10 @@ class ExecutorAdapter(HarnessApp):
             # Capture provider-reported usage for the response.completed payload.
             if event.usage is not None:
                 ctx.provider_usage = event.usage
+        elif isinstance(event, TurnCancelled):
+            # Capture authoritative usage for the response.cancelled payload.
+            if event.usage is not None:
+                ctx.provider_usage = event.usage
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

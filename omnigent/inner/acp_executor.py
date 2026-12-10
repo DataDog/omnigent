@@ -4465,7 +4465,6 @@ class AcpExecutor(Executor):
                         client_cancel_active=self._cancel_grace_deadline is not None,
                     )
                     if cancel_reason is not None:
-                        last_emitted = self._usage_tracker.last_emitted_mid_turn
                         cancel_usage = (
                             self._usage_with_active_model(result)
                             if (
@@ -4476,12 +4475,10 @@ class AcpExecutor(Executor):
                             else None
                         )
                         await _handle_abnormal_exit()
-                        if cancel_usage is not None and cancel_usage != last_emitted:
-                            yield UsageUpdate(usage=cancel_usage)
                         if cancel_reason == "agent_cancelled":
                             self._unsolicited_cancelled = True
                         self._cancel_grace_deadline = None
-                        yield TurnCancelled(reason=cancel_reason)
+                        yield TurnCancelled(reason=cancel_reason, usage=cancel_usage)
                         return
                     usage = (
                         self._usage_with_active_model(result) if isinstance(result, dict) else None
