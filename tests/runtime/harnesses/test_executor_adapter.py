@@ -4624,8 +4624,10 @@ async def test_acp_silent_turn_still_reaped_by_idle_watchdog(
 
 
 @pytest.mark.asyncio
-async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> None:
-    """User Stop sets ctx.cancelled before TurnCancelled; response.cancelled keeps usage."""
+async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User Stop anchors one grace deadline, preserves usage, and bounds silent peers."""
     from omnigent.inner.executor import (
         Executor,
         ExecutorConfig,
@@ -4635,15 +4637,24 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
         TurnComplete,
         UsageUpdate,
     )
+    from omnigent.runtime.harnesses import _executor_adapter
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.server.schemas import CreateResponseRequest
 
     class _InterruptUsageExecutor(Executor):
-        def __init__(self, *, trailing_chunks: tuple[str, ...] = ()) -> None:
+        def __init__(
+            self,
+            *,
+            trailing_chunks: tuple[str, ...] = (),
+            terminal_delay_s: float = 0.0,
+            silent_after_interrupt: bool = False,
+        ) -> None:
             self.mid_turn_emitted = asyncio.Event()
             self.interrupted = asyncio.Event()
             self.interrupt_calls = 0
             self._trailing_chunks = trailing_chunks
+            self._terminal_delay_s = terminal_delay_s
+            self._silent_after_interrupt = silent_after_interrupt
 
         async def run_turn(
             self,
@@ -4664,8 +4675,12 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
             )
             self.mid_turn_emitted.set()
             await self.interrupted.wait()
+            if self._silent_after_interrupt:
+                await asyncio.Event().wait()
             for chunk in self._trailing_chunks:
                 yield TextChunk(text=chunk)
+            if self._terminal_delay_s > 0:
+                await asyncio.sleep(self._terminal_delay_s)
             yield TurnCancelled(
                 reason="user_cancelled",
                 usage={
@@ -4688,11 +4703,17 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
         async def close(self) -> None:
             return None
 
-    # 1. Real HTTP interrupt path: both direct TurnCancelled and trailing non-terminal
-    # text chunks queued between Stop and TurnCancelled suppress output and keep $0.08.
-    for session_suffix, trailing in (("direct", ()), ("trailing", ("queued-after-stop",))):
+    # 1. Real HTTP interrupt path: direct TurnCancelled, trailing non-terminal text chunk,
+    # and a delayed reply past 0.5s (inside ACP_CANCEL_GRACE_SECONDS) all suppress output
+    # and preserve $0.08 on response.cancelled.
+    for session_suffix, trailing, delay_s in (
+        ("direct", (), 0.0),
+        ("trailing_delayed", ("queued-after-stop",), 0.6),
+    ):
         conv_id = f"conv_stop_usage_{session_suffix}"
-        cancel_executor = _InterruptUsageExecutor(trailing_chunks=trailing)
+        cancel_executor = _InterruptUsageExecutor(
+            trailing_chunks=trailing, terminal_delay_s=delay_s
+        )
         adapter = ExecutorAdapter(
             executor_factory=lambda ex=cancel_executor: ex,
             session_key=conv_id,
@@ -4786,3 +4807,44 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
     assert late_ctx.provider_usage["total_tokens"] == 100
     assert late_ctx._event_queue.empty()
     assert late_executor.interrupt_calls == 0
+
+    # 3. Silent peer after Stop: no trailing update and no terminal reply -> stream exits
+    # cleanly with response.cancelled once the Stop-anchored deadline expires.
+    monkeypatch.setattr(_executor_adapter, "_CANCEL_TERMINAL_DRAIN_TIMEOUT_S", 0.15)
+    silent_executor = _InterruptUsageExecutor(silent_after_interrupt=True)
+    silent_adapter = ExecutorAdapter(
+        executor_factory=lambda: silent_executor,
+        session_key="conv_stop_silent",
+    )
+    silent_app = silent_adapter.build()
+    silent_app.state.conversation_id = "conv_stop_silent"
+    silent_app.state.harness_auth_token = "stop-token"
+    silent_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=silent_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _send_silent_stop() -> None:
+            await asyncio.wait_for(silent_executor.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_silent/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_task = asyncio.create_task(_send_silent_stop())
+        async with asyncio.timeout(2.0):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_silent/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    silent_events.append(ev)
+        await stop_task
+
+    assert silent_events[-1].event == "response.cancelled"
+    assert silent_events[-1].data["response"]["status"] == "cancelled"
+    assert silent_events[-1].data["response"].get("usage") is None

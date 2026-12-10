@@ -119,9 +119,10 @@ _MCP_TOOL_NAME_PREFIX = "mcp__"
 # _INTERRUPT_SLICE_S must exceed _PiRpcSession.close()'s inner 2.0s process.wait() so the
 # slice never fires first and inject a CancelledError that bypasses the SIGKILL fallback.
 _INTERRUPT_SLICE_S = 3.0
-# Bounded drain for trailing queued updates after Stop before TurnCancelled arrives.
+# Stop-anchored drain aligned above ACP_CANCEL_GRACE_SECONDS (1.0s) so ACP
+# cancel replies arrive cleanly while silent peers exit promptly after Stop.
 _CANCEL_TERMINAL_DRAIN_MAX_EVENTS = 64
-_CANCEL_TERMINAL_DRAIN_TIMEOUT_S = 0.5
+_CANCEL_TERMINAL_DRAIN_TIMEOUT_S = 1.1
 
 # Interrupting an executor abandoned by an abnormal exit usually fails because the
 # harness is already gone -- that absence is what abandoned it. Its socket refuses or
@@ -823,6 +824,7 @@ class ExecutorAdapter(HarnessApp):
             self._watch_injections(ctx, executor),
             name=f"executor-adapter-injection-watch:{ctx.response_id}",
         )
+        active_events: AsyncGenerator[ExecutorEvent, None] | None = None
         try:
             trace_cm: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
             if tctx:
@@ -878,38 +880,108 @@ class ExecutorAdapter(HarnessApp):
                     system_prompt=system_prompt,
                     config=config,
                 )
-                async for event in turn_iter:
-                    if ctx.cancelled.is_set():
-                        terminal_received = isinstance(event, (TurnCancelled, TurnComplete))
-                        if isinstance(event, (TurnCancelled, TurnComplete)):
-                            if event.usage is not None:
-                                ctx.provider_usage = event.usage
-                        elif not isinstance(event, ExecutorError):
-                            drain_deadline = time.monotonic() + _CANCEL_TERMINAL_DRAIN_TIMEOUT_S
-                            for _ in range(_CANCEL_TERMINAL_DRAIN_MAX_EVENTS):
-                                remaining = drain_deadline - time.monotonic()
-                                if remaining <= 0:
-                                    break
+                cancelled_mid_turn = False
+                terminal_received_on_cancel = False
+
+                async def _next_turn_event() -> ExecutorEvent:
+                    return await anext(turn_iter)
+
+                async def _drain_after_cancel(
+                    first_event: ExecutorEvent | None,
+                    pending_next: asyncio.Task[ExecutorEvent] | None,
+                ) -> None:
+                    nonlocal cancelled_mid_turn, terminal_received_on_cancel
+                    cancelled_mid_turn = True
+                    drain_deadline = time.monotonic() + _CANCEL_TERMINAL_DRAIN_TIMEOUT_S
+
+                    def _consume(ev: ExecutorEvent) -> bool:
+                        nonlocal terminal_received_on_cancel
+                        if isinstance(ev, (TurnCancelled, TurnComplete)):
+                            terminal_received_on_cancel = True
+                            if ev.usage is not None:
+                                ctx.provider_usage = ev.usage
+                            return True
+                        return isinstance(ev, ExecutorError)
+
+                    done = first_event is not None and _consume(first_event)
+                    next_task = pending_next
+                    drained = 0
+                    try:
+                        while not done and drained < _CANCEL_TERMINAL_DRAIN_MAX_EVENTS:
+                            remaining = drain_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            if next_task is None:
+                                next_task = asyncio.create_task(_next_turn_event())
+                            wait_done, _ = await asyncio.wait({next_task}, timeout=remaining)
+                            if not wait_done:
+                                break
+                            finished = next_task
+                            next_task = None
+                            try:
+                                next_event = finished.result()
+                            except (StopAsyncIteration, Exception):
+                                break
+                            drained += 1
+                            done = _consume(next_event)
+                    finally:
+                        if next_task is not None and not next_task.done():
+                            next_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await next_task
+                        elif next_task is not None:
+                            with contextlib.suppress(BaseException):
+                                next_task.result()
+
+                async def _iter_until_cancel() -> AsyncGenerator[ExecutorEvent, None]:
+                    cancel_task = asyncio.create_task(ctx.cancelled.wait())
+                    next_task: asyncio.Task[ExecutorEvent] | None = None
+                    try:
+                        while True:
+                            if ctx.cancelled.is_set():
+                                await _drain_after_cancel(None, None)
+                                return
+                            next_task = asyncio.create_task(_next_turn_event())
+                            wait_done, _ = await asyncio.wait(
+                                {next_task, cancel_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if next_task in wait_done:
+                                finished = next_task
+                                next_task = None
                                 try:
-                                    next_event = await asyncio.wait_for(
-                                        anext(turn_iter), timeout=remaining
-                                    )
-                                except (StopAsyncIteration, TimeoutError):
-                                    break
-                                if isinstance(next_event, (TurnCancelled, TurnComplete)):
-                                    terminal_received = True
-                                    if next_event.usage is not None:
-                                        ctx.provider_usage = next_event.usage
-                                    break
-                                if isinstance(next_event, ExecutorError):
-                                    break
+                                    ev = finished.result()
+                                except StopAsyncIteration:
+                                    return
+                                if ctx.cancelled.is_set():
+                                    await _drain_after_cancel(ev, None)
+                                    return
+                                yield ev
+                            else:
+                                # Keep the in-flight anext() running while anchoring one
+                                # Stop deadline for trailing updates and terminal usage.
+                                pending = next_task
+                                next_task = None
+                                await _drain_after_cancel(None, pending)
+                                return
+                    finally:
+                        if not cancel_task.done():
+                            cancel_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await cancel_task
+                        if next_task is not None and not next_task.done():
+                            next_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await next_task
+                        elif next_task is not None:
+                            with contextlib.suppress(BaseException):
+                                next_task.result()
                         if isinstance(turn_iter, AsyncGenerator):
                             with contextlib.suppress(Exception):
                                 await turn_iter.aclose()
-                        await _finish_cancelled(
-                            interrupt_executor=(not terminal_received and self._current_ctx is ctx)
-                        )
-                        return
+
+                active_events = _iter_until_cancel()
+                async for event in active_events:
                     # --- Tracing: emit spans per event ---
                     if tctx is not None:
                         if isinstance(event, ToolCallRequest):
@@ -1041,6 +1113,13 @@ class ExecutorAdapter(HarnessApp):
                                 undelivered=event.undelivered,
                             )
                         raise RuntimeError(f"inner executor error: {detail}")
+                if cancelled_mid_turn:
+                    await _finish_cancelled(
+                        interrupt_executor=(
+                            not terminal_received_on_cancel and self._current_ctx is ctx
+                        )
+                    )
+                    return
                 log_input_event(
                     _logger,
                     "native_input_execution_finished",
@@ -1093,6 +1172,9 @@ class ExecutorAdapter(HarnessApp):
                 agent_span = None
             raise
         finally:
+            if active_events is not None:
+                with contextlib.suppress(Exception):
+                    await active_events.aclose()
             clear_action_origin = getattr(executor, "clear_session_action_origin", None)
             if callable(clear_action_origin):
                 clear_action_origin(action_origin_token)
