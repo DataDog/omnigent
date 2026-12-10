@@ -359,6 +359,7 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     folded_ws_cookie_marker = "SYNTHETIC_CRLF_WS_FOLDED_MARKER"
     folded_auth_marker = "SYNTHETIC_FOLDED_AUTH_MARKER"
     digest_response_secret = "syntheticDigestResponseHash99999"
+    quoted_folded_digest_secret = "syntheticQuotedFoldedDigest77777"
     aws_sig_secret = "syntheticAws4SignatureValue88888"
     long_password = "longUrlPassword_" + ("x" * (_STDERR_LINE_LIMIT + 40))
     long_url_line = f"redirect https://synthetic-user:{long_password}@auth.example.invalid/login"
@@ -381,6 +382,9 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
         f"\tprivate={folded_ws_cookie_marker}\r",
         "Authorization: Bearer wrapped-prefix",
         f"  {folded_auth_marker}",
+        '"Authorization": "Digest username="alice",\r',
+        "   \r",
+        f'\tresponse="{quoted_folded_digest_secret}"\r',
         "auth expired: please log in",
         long_url_line,
     ]
@@ -414,6 +418,7 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
             folded_ws_cookie_marker,
             folded_auth_marker,
             digest_response_secret,
+            quoted_folded_digest_secret,
             aws_sig_secret,
             "longUrlPassword_",
         ):
@@ -433,3 +438,32 @@ async def test_quoted_basic_headers_and_long_url_redacted_before_clip_and_debug_
     assert digest_response_secret not in cleaned_folded
     assert folded_auth_marker not in cleaned_folded
     assert "auth expired: please log in" in cleaned_folded
+
+    quoted_folded_blob = (
+        '"Authorization": "Digest username="alice",\r\n'
+        "   \r\n"
+        f'\tresponse="{quoted_folded_digest_secret}"\r\n'
+        "auth expired: please log in"
+    )
+    cleaned_quoted_folded = sanitize_acp_diagnostic_text(quoted_folded_blob, max_chars=2000)
+    assert quoted_folded_digest_secret not in cleaned_quoted_folded
+    assert "auth expired: please log in" in cleaned_quoted_folded
+
+
+def test_stray_pem_end_strips_preceding_body_lines_without_begin() -> None:
+    """A stray PEM END marker with no opening BEGIN strips preceding key body lines."""
+    stray_body_1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKStrayBodyLineOne123456"
+    stray_body_2 = "ZZZStrayPemBodyLineTwo0123456789ABCDEFGH1234567890ABCDEF"
+    lines = [
+        "context before key",
+        stray_body_1,
+        stray_body_2,
+        "-----END PRIVATE KEY-----",
+        "auth failed: token expired",
+    ]
+    _, _, summary = snapshot_acp_process_exit(SimpleNamespace(returncode=1), lines)
+    assert summary is not None
+    assert stray_body_1 not in summary
+    assert stray_body_2 not in summary
+    assert "context before key" in summary
+    assert "auth failed: token expired" in summary

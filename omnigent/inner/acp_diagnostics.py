@@ -62,13 +62,15 @@ _PEM_UNTERMINATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$", re.IGNO
 _PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 _CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
-_FOLDED_SENSITIVE_HEADER_RE = re.compile(
-    r"(?im)(\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\s*:[ \t]*)"
-    r"[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)+"
+_SENSITIVE_HEADER_PREFIX = (
+    r"""(?:['"]?)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\b(?:['"]?)\s*[:=]"""
 )
-_SENSITIVE_HEADER_RE = re.compile(r"(?i)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\s*:")
+_FOLDED_SENSITIVE_HEADER_RE = re.compile(
+    rf"(?im)({_SENSITIVE_HEADER_PREFIX}[ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)+"
+)
+_SENSITIVE_HEADER_RE = re.compile(rf"(?i){_SENSITIVE_HEADER_PREFIX}")
 _SENSITIVE_HEADER_VALUE_RE = re.compile(
-    r"""(?i)((?:['"]?)\b(?:(?:set-)?cookie|(?:proxy-)?authorization)\b(?:['"]?)\s*[:=]\s*)"""
+    rf"""(?i)({_SENSITIVE_HEADER_PREFIX}\s*)"""
     r"""(?!\[REDACTED\](?:\s*(?:\||\r|\n|$|[,;}"'])))"""
     r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)"""
 )
@@ -241,8 +243,6 @@ def sanitize_acp_stderr_lines(
             if header_kept is None:
                 continue
             plain = header_kept
-        elif not plain.strip():
-            continue
             end_match = _PEM_END_RE.search(plain)
             begin_match = _PEM_BEGIN_RE.search(plain)
             if end_match is not None and (
@@ -258,6 +258,8 @@ def sanitize_acp_stderr_lines(
                 )
                 filtered.append(f"{_REDACTED} {kept_suffix}" if kept_suffix else _REDACTED)
                 continue
+        elif not plain.strip():
+            continue
         kept, pem_label = filter_pem_stderr_line(plain, pem_label=pem_label)
         if kept is not None and kept.strip():
             filtered.append(kept)
