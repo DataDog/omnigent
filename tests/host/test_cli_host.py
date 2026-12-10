@@ -2493,3 +2493,222 @@ def test_background_host_web_ui_open_preference(
 
     assert result.exit_code == 0, result.output
     assert opened == [(url, expected_desktop) for url in expected_opened]
+
+
+def test_count_live_daemon_runners_filters_zygote_and_harnesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local runner counting includes direct and zygote runners, excluding zygote/harnesses."""
+    import psutil as _psutil
+
+    from omnigent.host.daemon_lifecycle import count_live_daemon_runners
+
+    class _FakeProc:
+        def __init__(
+            self,
+            *,
+            cmdline: list[str],
+            status: str = _psutil.STATUS_RUNNING,
+            children: list[_FakeProc] | None = None,
+            env: dict[str, str] | None = None,
+        ) -> None:
+            self._cmdline = cmdline
+            self._status = status
+            self._children = children or []
+            self._env = env or {}
+
+        def is_running(self) -> bool:
+            return True
+
+        def status(self) -> str:
+            return self._status
+
+        def cmdline(self) -> list[str]:
+            return list(self._cmdline)
+
+        def children(self, recursive: bool = False) -> list[_FakeProc]:
+            del recursive
+            return list(self._children)
+
+        def environ(self) -> dict[str, str]:
+            return dict(self._env)
+
+    zygote = _FakeProc(
+        cmdline=["python", "-P", "-m", "omnigent.runner._zygote"],
+        children=[
+            _FakeProc(
+                cmdline=["python", "-P", "-m", "omnigent.runner._zygote"],
+                env={},
+            ),
+            _FakeProc(
+                cmdline=["python", "-P", "-m", "omnigent.runner._zygote"],
+                env={"OMNIGENT_HARNESS_ZYGOTE_FORKED": "1"},
+            ),
+            _FakeProc(
+                cmdline=["python", "-P", "-m", "omnigent.runner._zygote"],
+                status=_psutil.STATUS_ZOMBIE,
+            ),
+        ],
+    )
+    direct_runner = _FakeProc(
+        cmdline=["python", "-P", "-m", "omnigent.runner._entry"],
+    )
+    unrelated_child = _FakeProc(cmdline=["sleep", "60"])
+    daemon = _FakeProc(
+        cmdline=["python", "-m", "omnigent", "host"],
+        children=[zygote, direct_runner, unrelated_child],
+    )
+    monkeypatch.setattr(_psutil, "Process", lambda pid: daemon)
+
+    assert count_live_daemon_runners(4242) == 2
+
+
+@pytest.mark.parametrize(
+    ("sessions_error", "running_count", "local_runners", "expected_exit", "expected_busy"),
+    [
+        pytest.param(None, 0, 0, 0, False, id="idle"),
+        pytest.param(None, 2, 0, 75, True, id="busy-from-server"),
+        pytest.param("unreachable", 0, 1, 75, True, id="busy-from-local-runner-fallback"),
+        pytest.param("unreachable", 0, 0, 0, False, id="unreachable-and-no-runners"),
+    ],
+)
+def test_host_status_busy_check_and_json_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    sessions_error: str | None,
+    running_count: int,
+    local_runners: int,
+    expected_exit: int,
+    expected_busy: bool,
+) -> None:
+    """``host status --busy-check`` reports running_sessions/active_runners/busy and exit 75."""
+    target = "https://server.example.com"
+    record = _record_for(target)
+    monkeypatch.setattr("omnigent.cli._selected_daemon_records", lambda **kwargs: [record])
+    monkeypatch.setattr("omnigent.cli._pid_is_recorded_daemon", lambda rec: True)
+    monkeypatch.setattr(
+        "omnigent.cli._add_daemon_host_status",
+        lambda payload: payload.__setitem__("host_status", "online"),
+    )
+    monkeypatch.setattr("omnigent.cli._count_live_daemon_runners", lambda pid: local_runners)
+    sessions = [{"id": f"conv_{idx}", "status": "running"} for idx in range(running_count)]
+    monkeypatch.setattr(
+        "omnigent.cli._sessions_for_daemon",
+        lambda rec, *, connected_only=False: cli_module._DaemonSessionsResult(
+            base_url=target,
+            sessions=[] if sessions_error else sessions,
+            error=sessions_error,
+        ),
+    )
+
+    result = CliRunner().invoke(cli, ["host", "status", "--json", "--busy-check"])
+
+    assert result.exit_code == expected_exit, result.output
+    payload = json.loads(result.output)
+    (daemon_payload,) = payload["daemons"]
+    assert daemon_payload["active_runners"] == local_runners
+    assert daemon_payload["running_sessions"] == (None if sessions_error else running_count)
+    assert daemon_payload["busy"] is expected_busy
+
+
+def test_host_stop_if_idle_drain_timeout_and_preserve_runners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``host stop`` supports --if-idle, --drain-timeout, and --preserve-runners."""
+    from omnigent.host import HOST_BUSY_EXIT_CODE
+    from omnigent.host.crash_reporting import HOST_DRAIN_SIGNAL
+
+    target = "https://server.example.com"
+    record = _record_for(target)
+    monkeypatch.setattr("omnigent.cli._selected_daemon_records", lambda **kwargs: [record])
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda rec: True)
+    monkeypatch.setattr("omnigent.cli._UPGRADE_DRAIN_POLL_S", 0.0)
+    monkeypatch.setattr("omnigent.cli._record_daemon_stop_requested", lambda *a, **k: None)
+
+    real_terminate_daemon = cli_module._terminate_daemon
+    terminated: list[tuple[str, bool]] = []
+    stopped_sessions: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.cli._stop_daemon_sessions",
+        lambda rec: stopped_sessions.append(rec.target) or 1,
+    )
+    monkeypatch.setattr(
+        "omnigent.cli._terminate_daemon",
+        lambda rec, *, force, preserve_runners=False: (
+            terminated.append((rec.target, preserve_runners)) or cli_module._STOP_TERMINATED
+        ),
+    )
+
+    # 1. --if-idle refuses while busy (exit 75) and never terminates the daemon.
+    monkeypatch.setattr("omnigent.cli._count_daemon_busy_work", lambda rec: 2)
+    res_busy = CliRunner().invoke(cli, ["host", "stop", "--server", target, "--if-idle"])
+    assert res_busy.exit_code == HOST_BUSY_EXIT_CODE, res_busy.output
+    assert terminated == []
+
+    # 2. --drain-timeout 0 defers when still busy (exit 75).
+    res_timeout = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--drain-timeout", "0"]
+    )
+    assert res_timeout.exit_code == HOST_BUSY_EXIT_CODE, res_timeout.output
+    assert terminated == []
+
+    # 3. --drain-timeout stops once active work drains to 0.
+    remaining = [1, 0]
+    monkeypatch.setattr(
+        "omnigent.cli._count_daemon_busy_work",
+        lambda rec: remaining.pop(0) if len(remaining) > 1 else remaining[0],
+    )
+    res_drained = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--drain-timeout", "5"]
+    )
+    assert res_drained.exit_code == 0, res_drained.output
+    assert terminated == [(target, False)]
+    assert stopped_sessions == [target]
+
+    # 4. --preserve-runners skips canceling sessions and requests runner-preserving stop.
+    terminated.clear()
+    stopped_sessions.clear()
+    res_preserve = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--preserve-runners"]
+    )
+    assert res_preserve.exit_code == 0, res_preserve.output
+    assert stopped_sessions == []
+    assert terminated == [(target, True)]
+
+    # 5. _terminate_daemon(preserve_runners=True) sends HOST_DRAIN_SIGNAL (SIGUSR1).
+    if HOST_DRAIN_SIGNAL is not None:
+        sent: list[int] = []
+        monkeypatch.setattr("omnigent.cli._pid_is_recorded_daemon", lambda rec: True)
+        monkeypatch.setattr("omnigent.cli._delete_daemon_record", lambda rec: None)
+        monkeypatch.setattr(
+            "omnigent.cli._signal_daemon_pid",
+            lambda rec, sig: sent.append(int(sig)) or cli_module._SIGNAL_GONE,
+        )
+        outcome = real_terminate_daemon(record, force=False, preserve_runners=True)
+        assert outcome == cli_module._STOP_TERMINATED
+        assert sent == [int(HOST_DRAIN_SIGNAL)]
+
+
+def test_host_enable_drain_timeout_defers_when_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``host enable --drain-timeout 0`` exits 75 without terminating a busy daemon."""
+    from omnigent.host import HOST_BUSY_EXIT_CODE
+
+    target = "https://server.example.com"
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: target)
+    monkeypatch.setattr("omnigent.cli._ensure_databricks_server_auth", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", _record_for)
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda rec: True)
+    monkeypatch.setattr("omnigent.cli._count_daemon_busy_work", lambda rec: 1)
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.cli._terminate_daemon",
+        lambda rec, *, force: terminated.append(rec.target) or cli_module._STOP_TERMINATED,
+    )
+
+    result = CliRunner().invoke(
+        cli, ["host", "enable", "--server", target, "--drain-timeout", "0"]
+    )
+
+    assert result.exit_code == HOST_BUSY_EXIT_CODE, result.output
+    assert terminated == []

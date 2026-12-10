@@ -4077,7 +4077,7 @@ class AcpExecutor(Executor):
         except Exception as exc:  # noqa: BLE001
             _clear_pre_prompt()
             exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
-                self, wait_briefly=isinstance(exc, EOFError)
+                self, wait_briefly=isinstance(exc, EOFError | OSError)
             )
             reason_category = classify_acp_exit_reason(
                 phase=startup_phase,

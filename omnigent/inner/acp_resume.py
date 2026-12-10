@@ -113,7 +113,7 @@ async def drain_and_snapshot_acp_exit(
             with contextlib.suppress(Exception):
                 wait_res = wait_fn()
                 if inspect.isawaitable(wait_res):
-                    await asyncio.wait_for(wait_res, timeout=min(0.1, drain_timeout_s))
+                    await asyncio.wait_for(wait_res, timeout=min(0.2, drain_timeout_s))
     if proc is not None and getattr(proc, "returncode", None) is not None:
         stderr_task = getattr(executor, "_stderr_task", None)
         if isinstance(stderr_task, asyncio.Task) and not stderr_task.done():
@@ -743,6 +743,9 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> bool:
     executor._authenticated = False
     executor._auth_advertisement = {}
     executor._report_failure = None
+    recent_stderr = getattr(executor, "_recent_stderr", None)
+    if hasattr(recent_stderr, "clear"):
+        recent_stderr.clear()
     return exited
 
 
@@ -927,7 +930,7 @@ async def start_and_resume_session(
             raise
         except _TRANSIENT_RESUME_ERRORS as exc:
             exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
-                executor, wait_briefly=isinstance(exc, EOFError)
+                executor, wait_briefly=not isinstance(exc, TimeoutError)
             )
             reason_category = classify_acp_exit_reason(
                 phase=phase,

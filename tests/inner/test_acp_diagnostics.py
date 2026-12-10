@@ -1,0 +1,141 @@
+"""Unit tests for sanitized, structured ACP startup/resume exit diagnostics."""
+
+from __future__ import annotations
+
+import signal
+from types import SimpleNamespace
+
+import pytest
+
+from omnigent.inner.acp_diagnostics import (
+    AcpExitDiagnostics,
+    classify_acp_exit_reason,
+    sanitize_acp_diagnostic_text,
+    sanitize_acp_diagnostics_dict,
+    snapshot_acp_process_exit,
+)
+
+
+def test_sanitize_acp_diagnostic_text_scrubs_secrets_and_preserves_context() -> None:
+    """Every secret shape is redacted while non-secret diagnostic text stays readable."""
+    jwt = (
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    raw_secrets = [
+        "sk-syntheticSecretKey9876543210",
+        "dapi0123456789abcdef012345",
+        "ghp_0123456789abcdef0123456789",
+        "xoxb-111111-222222-secretTokenValue",
+        "synthetic-bearer-token-value",
+        "synthetic-cookie-val-999",
+        "synthetic-query-token-888",
+        "synthetic-url-password",
+        "synthetic-env-secret-777",
+        "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY",
+        jwt,
+    ]
+    noisy = (
+        "\x1b[31mError: workspace token expired; please log in\x1b[0m\n"
+        "Authorization: Bearer synthetic-bearer-token-value\n"
+        f"jwt={jwt}\n"
+        "Cookie: __Host-session=synthetic-cookie-val-999; path=/\n"
+        "url=https://synthetic-user:synthetic-url-password@auth.example.invalid/cb?token=synthetic-query-token-888&next=/home\n"
+        "WORKSPACE_AUTH_TOKEN=synthetic-env-secret-777\n"
+        "keys sk-syntheticSecretKey9876543210 dapi0123456789abcdef012345\n"
+        "more ghp_0123456789abcdef0123456789 xoxb-111111-222222-secretTokenValue\n"
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY\n"
+        "-----END PRIVATE KEY-----"
+    )
+
+    cleaned = sanitize_acp_diagnostic_text(noisy, max_chars=2000)
+
+    assert "workspace token expired; please log in" in cleaned
+    assert "auth.example.invalid/cb" in cleaned
+    assert "[REDACTED]" in cleaned
+    assert "\x1b[" not in cleaned
+    for secret in raw_secrets:
+        assert secret not in cleaned, f"secret leaked into sanitized diagnostics: {secret}"
+
+
+def test_snapshot_acp_process_exit_captures_exit_code_signal_and_sanitized_stderr() -> None:
+    proc_code = SimpleNamespace(returncode=2)
+    exit_code, exit_sig, stderr = snapshot_acp_process_exit(
+        proc_code,
+        ["Authorization: Bearer topsecretvalue123", "Session expired: please log in"],
+    )
+    assert exit_code == 2
+    assert exit_sig is None
+    assert stderr is not None
+    assert "Session expired: please log in" in stderr
+    assert "topsecretvalue123" not in stderr
+
+    proc_sig = SimpleNamespace(returncode=-int(signal.SIGKILL))
+    sig_code, sig_name, sig_stderr = snapshot_acp_process_exit(proc_sig, [])
+    assert sig_code is None
+    assert sig_name == "SIGKILL"
+    assert sig_stderr is None
+
+
+@pytest.mark.parametrize(
+    ("phase", "exc", "stderr", "exit_signal", "expected"),
+    [
+        (
+            "pre_initialize",
+            EOFError("eof"),
+            "Token expired; please log in again",
+            None,
+            "auth_expired",
+        ),
+        (
+            "pre_initialize",
+            EOFError("eof"),
+            "HTTP 401 Unauthorized (invalid_grant)",
+            None,
+            "auth_expired",
+        ),
+        ("pre_initialize", TimeoutError("timed out"), None, None, "timeout"),
+        ("pre_initialize", EOFError("eof"), "terminated", "SIGKILL", "runner_lost"),
+        ("pre_initialize", EOFError("eof"), "missing config file", None, "startup_failed"),
+        ("report_channel", None, None, None, "runner_lost"),
+        ("session_resume", EOFError("eof"), None, None, "runner_lost"),
+    ],
+)
+def test_classify_acp_exit_reason_matrix(
+    phase: str,
+    exc: BaseException | None,
+    stderr: str | None,
+    exit_signal: str | None,
+    expected: str,
+) -> None:
+    actual = classify_acp_exit_reason(
+        phase=phase,  # type: ignore[arg-type]
+        exc=exc,
+        stderr_summary=stderr,
+        exit_signal=exit_signal,
+    )
+    assert actual == expected
+
+
+def test_sanitize_acp_diagnostics_dict_drops_unknown_fields_and_redacts() -> None:
+    cleaned = sanitize_acp_diagnostics_dict(
+        {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+            "stderr_summary": "Cookie: sid=leakedCookie123\nToken expired",
+            "raw_env": {"SECRET_KEY": "must-not-survive"},
+        }
+    )
+    assert cleaned is not None
+    assert "raw_env" not in cleaned
+    assert "leakedCookie123" not in str(cleaned)
+    assert cleaned["phase"] == "pre_initialize"
+    assert cleaned["reason_category"] == "auth_expired"
+    assert cleaned["exit_code"] == 1
+    assert cleaned["attempts"] == 1
+    d = AcpExitDiagnostics(
+        phase="pre_initialize", reason_category="startup_failed", exit_code=1
+    ).to_dict()
+    assert d == {"phase": "pre_initialize", "reason_category": "startup_failed", "exit_code": 1}

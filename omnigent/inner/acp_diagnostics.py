@@ -57,7 +57,9 @@ _PEM_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 _PEM_LINE_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*", re.IGNORECASE)
-_COOKIE_HEADER_RE = re.compile(r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n]+")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n|]+?(?=\s*(?:\||\r|\n|$))"
+)
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:access_token|id_token|refresh_token|token|api[_-]?key|"
     r"client_secret|secret|password|passwd|auth|signature|sig|session|session_id|"
@@ -135,12 +137,22 @@ def snapshot_acp_process_exit(
 
     stderr_summary: str | None = None
     if recent_stderr is not None:
-        lines = [line for line in recent_stderr if isinstance(line, str) and line.strip()]
-        if lines:
-            joined = " | ".join(lines[-_STDERR_SUMMARY_LINES:])
-            sanitized = sanitize_acp_diagnostic_text(joined, max_chars=max_chars)
-            if sanitized:
-                stderr_summary = sanitized
+        sanitized_lines = [
+            cleaned
+            for line in list(recent_stderr)[-_STDERR_SUMMARY_LINES:]
+            if isinstance(line, str)
+            and line.strip()
+            and (cleaned := sanitize_acp_diagnostic_text(line, max_chars=max_chars))
+        ]
+        if sanitized_lines:
+            joined = " | ".join(sanitized_lines)
+            if max_chars > 0 and len(joined) > max_chars:
+                joined = (
+                    joined[: max_chars - 3].rstrip() + "..."
+                    if max_chars > 3
+                    else joined[:max_chars]
+                )
+            stderr_summary = joined
     return exit_code, exit_signal, stderr_summary
 
 

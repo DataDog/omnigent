@@ -778,3 +778,66 @@ def test_failing_hangup_callback_does_not_block_the_exit(monkeypatch: pytest.Mon
     logged.clear()
     cr._run_hangup_callback(signal.SIGHUP, log_failures=False)  # must not raise
     assert logged == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_host_drain_signal_invokes_finish_work_callback(tmp_path: Path) -> None:
+    """HOST_DRAIN_SIGNAL (SIGUSR1) triggers runner finish-work and dies by SIGUSR1."""
+    assert cr.HOST_DRAIN_SIGNAL is not None
+    rows_path = tmp_path / "rows.jsonl"
+    marker = tmp_path / "drained"
+    proc = _run_child(
+        f"""
+        cr.set_hangup_callback(lambda: open({str(marker)!r}, "w").close())
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        rows_path,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(cr.HOST_DRAIN_SIGNAL)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert proc.returncode == -cr.HOST_DRAIN_SIGNAL
+    assert marker.exists(), "finish-work callback did not run on HOST_DRAIN_SIGNAL"
+    (row,) = _exit_rows(rows_path)
+    attrs = row["attributes"]
+    assert isinstance(attrs, dict)
+    assert attrs["reason"] == "signal"
+    assert attrs["signal"] == cr.HOST_DRAIN_SIGNAL.name
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_sigterm_invokes_finish_work_callback_when_opted_in(tmp_path: Path) -> None:
+    """SIGTERM preserves active runners when finish-work-on-SIGTERM is enabled."""
+    rows_path = tmp_path / "rows.jsonl"
+    marker = tmp_path / "sigterm_finish_work"
+    proc = _run_child(
+        f"""
+        cr.set_finish_work_on_sigterm(True)
+        cr.set_hangup_callback(lambda: open({str(marker)!r}, "w").close())
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        rows_path,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert proc.returncode == -signal.SIGTERM
+    assert marker.exists(), "finish-work callback did not run on opted-in SIGTERM"
