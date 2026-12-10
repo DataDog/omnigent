@@ -6490,6 +6490,9 @@ def _serve_host_until_exit(
         interactive_shells=interactive_shells,
         server_still_ours=server_still_ours,
     )
+    crash_reporting.set_finish_work_on_sigterm(
+        env_truthy(os.environ.get(crash_reporting.HOST_SIGTERM_FINISH_WORK_ENV_VAR))
+    )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:
         asyncio.run(host.run())
@@ -6508,7 +6511,8 @@ def _serve_host_until_exit(
         )
         raise SystemExit(HOST_FATAL_EXIT_CODE) from exc
     finally:
-        # Serving is over: drop the callback so a hangup during the exit-drain
+        # Serving is over: drop the callback so a signal during the exit-drain
         # window cannot signal runners through a torn-down host.
         crash_reporting.set_hangup_callback(None)
+        crash_reporting.set_finish_work_on_sigterm(False)
     return host.lifecycle_lost

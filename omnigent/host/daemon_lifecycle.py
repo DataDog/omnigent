@@ -463,6 +463,86 @@ def pid_is_recorded_daemon(
     return created <= record.started_at + DAEMON_PID_START_TOLERANCE_S
 
 
+_RUNNER_ENTRY_MODULE = "omnigent.runner._entry"
+_RUNNER_ZYGOTE_MODULE = "omnigent.runner._zygote"
+_ZYGOTE_HARNESS_FORKED_ENV_VAR = "OMNIGENT_HARNESS_ZYGOTE_FORKED"
+
+
+def _process_is_live(proc: object) -> bool:
+    """Return whether a psutil process handle is alive and not a zombie."""
+    import psutil
+
+    try:
+        return bool(proc.is_running()) and proc.status() != psutil.STATUS_ZOMBIE  # type: ignore[attr-defined]
+    except (psutil.Error, OSError):
+        return False
+
+
+def _process_cmdline(proc: object) -> list[str]:
+    """Return *proc*'s argv list, or empty when unreadable."""
+    import psutil
+
+    try:
+        return list(proc.cmdline())  # type: ignore[attr-defined]
+    except (psutil.Error, OSError):
+        return []
+
+
+def _is_zygote_forked_harness(proc: object) -> bool:
+    """Return ``True`` when *proc* is a zygote-forked harness rather than a runner."""
+    import psutil
+
+    try:
+        env = proc.environ()  # type: ignore[attr-defined]
+    except (psutil.Error, OSError, AttributeError):
+        return False
+    return env.get(_ZYGOTE_HARNESS_FORKED_ENV_VAR) == "1"
+
+
+def count_live_daemon_runners(daemon_pid: int) -> int:
+    """Count live runner subprocesses owned by *daemon_pid*.
+
+    Counts both direct ``omnigent.runner._entry`` children and runners forked
+    by the daemon's ``omnigent.runner._zygote`` forkserver, excluding the
+    zygote itself and any zygote-forked harness children.
+
+    :param daemon_pid: PID of the host daemon process.
+    :returns: Number of live runner processes (``0`` if unreachable or dead).
+    """
+    import psutil
+
+    if daemon_pid <= 0:
+        return 0
+    try:
+        daemon = psutil.Process(daemon_pid)
+        if not _process_is_live(daemon):
+            return 0
+        direct_children = daemon.children(recursive=False)
+    except (psutil.Error, OSError):
+        return 0
+
+    runner_count = 0
+    for child in direct_children:
+        if not _process_is_live(child):
+            continue
+        cmdline = _process_cmdline(child)
+        if _RUNNER_ENTRY_MODULE in cmdline:
+            runner_count += 1
+            continue
+        if _RUNNER_ZYGOTE_MODULE in cmdline:
+            try:
+                zygote_children = child.children(recursive=False)
+            except (psutil.Error, OSError):
+                continue
+            for forked in zygote_children:
+                if not _process_is_live(forked):
+                    continue
+                if _is_zygote_forked_harness(forked):
+                    continue
+                runner_count += 1
+    return runner_count
+
+
 def record_owner_is_live(record: HostDaemonRecord, *, base_dir: Path | None = None) -> bool:
     """Whether the daemon that wrote *record* is still alive.
 
