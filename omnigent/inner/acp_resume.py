@@ -27,11 +27,12 @@ from omnigent.inner.acp_diagnostics import (
     AcpDiagnosticPhase,
     AcpExitDiagnostics,
     classify_acp_exit_reason,
-    sanitize_acp_diagnostic_text,
+    format_acp_exit_summary,
     snapshot_acp_process_exit,
 )
 from omnigent.inner.acp_negotiation import AcpExtensionError, journal_extension_negotiation
 from omnigent.inner.executor import describe_exception
+from omnigent.process_logging import current_process_log_path, display_log_path
 
 _logger = logging.getLogger(__name__)
 
@@ -83,14 +84,12 @@ def session_lost_error(
     diagnostics: Mapping[str, Any] | None = None,
 ) -> AcpExtensionError:
     """Build the single fatal ``acp_extension_session_lost`` error with no continue hint."""
-    safe_reason = sanitize_acp_diagnostic_text(reason, max_chars=600) or reason
     if attempted_resume:
         message = (
-            "ACP extension session could not be resumed "
-            f"(session/resume was attempted): {safe_reason}"
+            f"ACP extension session could not be resumed (session/resume was attempted): {reason}"
         )
     else:
-        message = f"ACP extension session ended and cannot be resumed: {safe_reason}"
+        message = f"ACP extension session ended and cannot be resumed: {reason}"
     return AcpExtensionError(
         "acp_extension_session_lost",
         message,
@@ -99,12 +98,19 @@ def session_lost_error(
     )
 
 
+def _with_harness_log_hint(message: str) -> str:
+    log_path = current_process_log_path()
+    if log_path is not None:
+        return f"{message} (harness log: {display_log_path(log_path)})"
+    return message
+
+
 async def drain_and_snapshot_acp_exit(
     executor: Any,
     *,
     wait_briefly: bool = False,
     drain_timeout_s: float = 0.2,
-) -> tuple[int | None, str | None, str | None]:
+) -> tuple[int | None, str | None, tuple[str, ...]]:
     """Drain recent stderr briefly on process exit and capture exit metadata before cleanup."""
     proc = getattr(executor, "_proc", None)
     if proc is not None and getattr(proc, "returncode", None) is None and wait_briefly:
@@ -757,8 +763,7 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> bool:
     recent_stderr = getattr(executor, "_recent_stderr", None)
     if hasattr(recent_stderr, "clear"):
         recent_stderr.clear()
-    if hasattr(executor, "_stderr_filter_state"):
-        executor._stderr_filter_state.reset()
+
     return exited
 
 
@@ -943,7 +948,7 @@ async def start_and_resume_session(
             raise
         except _TRANSIENT_RESUME_ERRORS as exc:
             try:
-                exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+                exit_code, exit_signal, stderr_lines = await drain_and_snapshot_acp_exit(
                     executor, wait_briefly=not isinstance(exc, TimeoutError)
                 )
             except asyncio.CancelledError:
@@ -952,7 +957,7 @@ async def start_and_resume_session(
             reason_category = classify_acp_exit_reason(
                 phase=phase,
                 exc=exc,
-                stderr_summary=stderr_summary,
+                stderr_lines=stderr_lines,
                 exit_code=exit_code,
                 exit_signal=exit_signal,
             )
@@ -962,21 +967,22 @@ async def start_and_resume_session(
                 exit_code=exit_code,
                 exit_signal=exit_signal,
                 attempts=attempt + 1,
-                stderr_summary=stderr_summary,
             ).to_dict()
+            summary = format_acp_exit_summary(diagnostics)
             exited = await _cleanup_failed_resume_attempt(executor)
             if phase == "pre_initialize" and reason_category == "auth_expired":
-                detail = stderr_summary or sanitize_acp_diagnostic_text(describe_exception(exc))
                 raise session_lost_error(
-                    f"ACP agent exited before initialize (auth expired): {detail}",
+                    _with_harness_log_hint(f"ACP agent exited before initialize ({summary})"),
                     attempted_resume=True,
                     diagnostics=diagnostics,
                 ) from exc
             if attempt + 1 < attempts:
                 if not exited:
                     raise session_lost_error(
-                        "prior ACP subprocess exit could not be confirmed before retry: "
-                        f"{describe_exception(exc)}",
+                        _with_harness_log_hint(
+                            "prior ACP subprocess exit could not be confirmed "
+                            f"before retry ({summary})"
+                        ),
                         attempted_resume=True,
                         diagnostics=diagnostics,
                     ) from exc
@@ -987,23 +993,20 @@ async def start_and_resume_session(
                     executor._config.name,
                     attempt + 1,
                     attempts,
-                    describe_exception(exc),
+                    summary,
                     delay,
                 )
                 if delay > 0:
                     await sleep_fn(delay)
                 continue
-            reason = f"resume failed after {attempts} attempt(s): {describe_exception(exc)}"
-            if stderr_summary and stderr_summary not in reason:
-                reason = f"{reason}; stderr: {stderr_summary}"
             raise session_lost_error(
-                reason,
+                _with_harness_log_hint(f"resume failed after {attempts} attempt(s) ({summary})"),
                 attempted_resume=True,
                 diagnostics=diagnostics,
             ) from exc
         except Exception as exc:
             try:
-                exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+                exit_code, exit_signal, stderr_lines = await drain_and_snapshot_acp_exit(
                     executor, wait_briefly=False
                 )
             except asyncio.CancelledError:
@@ -1012,7 +1015,7 @@ async def start_and_resume_session(
             reason_category = classify_acp_exit_reason(
                 phase=phase,
                 exc=exc,
-                stderr_summary=stderr_summary,
+                stderr_lines=stderr_lines,
                 exit_code=exit_code,
                 exit_signal=exit_signal,
             )
@@ -1022,14 +1025,14 @@ async def start_and_resume_session(
                 exit_code=exit_code,
                 exit_signal=exit_signal,
                 attempts=attempt + 1,
-                stderr_summary=stderr_summary,
             ).to_dict()
+            summary = format_acp_exit_summary(diagnostics)
             await _cleanup_failed_resume_attempt(executor)
-            reason = f"ACP handshake failed before session/resume: {describe_exception(exc)}"
-            if stderr_summary and stderr_summary not in reason:
-                reason = f"{reason}; stderr: {stderr_summary}"
             raise session_lost_error(
-                reason,
+                _with_harness_log_hint(
+                    f"ACP handshake failed before session/resume: "
+                    f"{describe_exception(exc)} ({summary})"
+                ),
                 attempted_resume=True,
                 diagnostics=diagnostics,
             ) from exc
@@ -1173,25 +1176,28 @@ async def start_and_resume_session(
         await _cleanup_failed_resume_attempt(executor)
         raise
     except Exception as exc:
-        exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+        exit_code, exit_signal, stderr_lines = await drain_and_snapshot_acp_exit(
             executor, wait_briefly=False
         )
         reason_category = classify_acp_exit_reason(
             phase="session_resume",
             exc=exc,
-            stderr_summary=stderr_summary,
+            stderr_lines=stderr_lines,
             exit_code=exit_code,
             exit_signal=exit_signal,
         )
+        diagnostics = AcpExitDiagnostics(
+            phase="session_resume",
+            reason_category=reason_category,
+            exit_code=exit_code,
+            exit_signal=exit_signal,
+        ).to_dict()
         await _cleanup_failed_resume_attempt(executor)
         raise session_lost_error(
-            f"post-resume initialization failed: {describe_exception(exc)}",
+            _with_harness_log_hint(
+                f"post-resume initialization failed: {describe_exception(exc)} "
+                f"({format_acp_exit_summary(diagnostics)})"
+            ),
             attempted_resume=True,
-            diagnostics=AcpExitDiagnostics(
-                phase="session_resume",
-                reason_category=reason_category,
-                exit_code=exit_code,
-                exit_signal=exit_signal,
-                stderr_summary=stderr_summary,
-            ).to_dict(),
+            diagnostics=diagnostics,
         ) from exc

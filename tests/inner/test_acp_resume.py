@@ -2466,11 +2466,14 @@ async def test_pre_initialize_auth_expired_exit_fast_fails_with_sanitized_diagno
         # Deterministic pre-initialize auth_expired fast-fails without burning retries.
         assert sleep_calls == []
         assert isinstance(err.diagnostics, dict)
-        assert err.diagnostics["phase"] == "pre_initialize"
-        assert err.diagnostics["reason_category"] == "auth_expired"
-        assert err.diagnostics["exit_code"] == 1
-        assert err.diagnostics["attempts"] == 1
-        assert "token expired" in str(err.diagnostics.get("stderr_summary", "")).lower()
+        assert err.diagnostics == {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        }
+        assert "stderr_summary" not in err.diagnostics
+        assert "Workspace token expired" not in str(err)
 
         # Propagate through ErrorDetail -> response.failed -> ErrorData -> last_task_error.
         detail = adapter._build_error_detail(err)
@@ -2499,11 +2502,13 @@ async def test_pre_initialize_auth_expired_exit_fast_fails_with_sanitized_diagno
         assert projected is not None
         projected_diag = projected["diagnostics"]
         assert isinstance(projected_diag, dict)
-        assert projected_diag["phase"] == "pre_initialize"
-        assert projected_diag["reason_category"] == "auth_expired"
-        assert projected_diag["exit_code"] == 1
-        assert projected_diag["attempts"] == 1
-        assert isinstance(projected_diag.get("stderr_summary"), str)
+        assert projected_diag == {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        }
+        assert "stderr_summary" not in projected_diag
 
         serialized_all = _json.dumps(
             {
@@ -2594,11 +2599,14 @@ async def test_cold_start_pre_initialize_exit_sanitizes_stderr_and_attaches_diag
         assert err.code == "acp_extension_session_lost"
         assert err.remediation is None
         assert secret not in str(err)
-        assert isinstance(err.diagnostics, dict)
-        assert err.diagnostics["phase"] == "pre_initialize"
-        assert err.diagnostics["reason_category"] == "auth_expired"
-        assert err.diagnostics["exit_code"] == 1
-        assert secret not in str(err.diagnostics)
+        assert "Authentication required" not in str(err)
+        assert err.diagnostics == {
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+        }
+        assert "stderr_summary" not in err.diagnostics
 
         detail = adapter._build_error_detail(err)
         assert detail.code == "acp_extension_session_lost"
@@ -2707,7 +2715,6 @@ async def test_last_task_error_diagnostics_persist_and_reload_via_store(tmp_path
             "reason_category": "auth_expired",
             "exit_code": 1,
             "attempts": 1,
-            "stderr_summary": "token expired; please log in",
         },
     )
     await _persist_session_status_error_labels(conv.id, detail, store, require_durable=True)

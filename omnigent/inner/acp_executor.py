@@ -594,9 +594,7 @@ class AcpExecutor(Executor):
         # stderr ("no API key", "unknown flag"), and that text is the whole
         # diagnosis; without it the turn error names only the stalled RPC.
         self._recent_stderr: deque[str] = deque(maxlen=_STDERR_RING_LINES)
-        from omnigent.inner.acp_diagnostics import AcpStderrFilterState
 
-        self._stderr_filter_state = AcpStderrFilterState()
         # Serializes stdin writes: run_turn (prompt / request replies) and the
         # adapter's interrupt_session() write from different tasks.
         self._write_lock = asyncio.Lock()
@@ -883,7 +881,6 @@ class AcpExecutor(Executor):
         self._resume_supported = False  # acp-ext: continuity
         self._authenticated = False
         self._auth_advertisement = {}
-        self._stderr_filter_state.reset()
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
@@ -950,28 +947,32 @@ class AcpExecutor(Executor):
             )
             return binary, rest
 
-    def _startup_error_message(self, exc: BaseException) -> str:
-        """Describe a handshake failure, quoting sanitized trailing agent stderr.
+    def _startup_error_message(
+        self,
+        exc: BaseException,
+        *,
+        include_stderr: bool = True,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> str:
+        """Describe a handshake failure without quoting raw stderr on session_lost.
 
-        Builds on :func:`describe_exception` (which keeps a bare
-        ``TimeoutError`` from rendering blank), then appends sanitized stderr
-        text and the log file path so the full traceback is findable without
-        leaking credentials.
+        When *include_stderr* is ``False`` (used for pre-initialize
+        ``acp_extension_session_lost`` errors), omits raw stderr completely and
+        reports only the safe structured summary plus the harness log path.
         """
-        from omnigent.inner.acp_diagnostics import (
-            sanitize_acp_diagnostic_text,
-            sanitize_acp_stderr_lines,
-        )
+        if not include_stderr:
+            from omnigent.inner.acp_diagnostics import format_acp_exit_summary
 
-        raw_detail = describe_exception(exc)
-        detail = sanitize_acp_diagnostic_text(raw_detail, max_chars=600) or raw_detail
-        if self._recent_stderr:
-            tail = sanitize_acp_stderr_lines(
-                self._recent_stderr,
-                max_lines=_STDERR_QUOTED_LINES,
-                max_chars=_STDERR_QUOTED_LIMIT,
-            )
-            if tail:
+            summary = format_acp_exit_summary(diagnostics)
+            detail = f"ACP agent {self._config.name} exited before initialize ({summary})"
+        else:
+            detail = describe_exception(exc)
+            if self._recent_stderr:
+                tail = " | ".join(list(self._recent_stderr)[-_STDERR_QUOTED_LINES:])
+                # Cap here too, not just per line in the reader: this string ends up
+                # in a UI toast, and the ring can hold several long lines.
+                if len(tail) > _STDERR_QUOTED_LIMIT:
+                    tail = tail[:_STDERR_QUOTED_LIMIT] + "...[truncated]"
                 detail = f"{detail}; {self._config.name} stderr: {tail}"
         log_path = current_process_log_path()
         if log_path is not None:
@@ -979,56 +980,30 @@ class AcpExecutor(Executor):
         return detail
 
     async def _read_stderr(self) -> None:
-        """Continuously drain the agent's stderr, logging each line at debug.
+        """Continuously drain the agent's stderr, buffering trailing lines in memory.
 
         Prevents a chatty CLI from filling the OS pipe buffer (~64 KiB) and
-        stalling the turn. Also retains the trailing lines so a startup failure
-        can quote what the agent said before it gave up.
+        stalling the turn. Retains bounded trailing lines in memory for internal
+        failure classification and debug-logs lines through ``redact_log_text``.
         """
-        from omnigent.inner.acp_diagnostics import (
-            looks_like_pem_body_line,
-            process_acp_stderr_line,
-            sanitize_acp_diagnostic_text,
-        )
+        from omnigent.process_logging import redact_log_text
 
         assert self._proc and self._proc.stderr
-        pending_pem_debug: list[str] = []
-
-        def _flush_pending_pem_debug() -> None:
-            for pending in pending_pem_debug:
-                logger.debug("acp[%s] stderr: %s", self._config.name, pending)
-            pending_pem_debug.clear()
-
         try:
             while True:
                 raw_line = await self._proc.stderr.readline()
                 if not raw_line:
-                    _flush_pending_pem_debug()
                     break
-                decoded = raw_line.decode("utf-8", errors="replace")
-                kept = process_acp_stderr_line(
-                    decoded,
-                    kept_lines=self._recent_stderr,
-                    state=self._stderr_filter_state,
-                    pending_debug=pending_pem_debug,
-                )
-                if kept is None:
-                    continue
-                # Redact the complete line before clipping, buffering, or logging
-                # so long URLs or headers are never truncated before redaction.
-                kept = sanitize_acp_diagnostic_text(kept, max_chars=0)
-                if not kept:
-                    continue
-                if len(kept) > _STDERR_LINE_LIMIT:
-                    kept = kept[:_STDERR_LINE_LIMIT] + "...[truncated]"
-                self._recent_stderr.append(kept)
-                if looks_like_pem_body_line(kept):
-                    # Hold PEM-body candidates until a non-PEM line or EOF so a
-                    # stray END footer can drop them before they ever reach logs.
-                    pending_pem_debug.append(kept)
-                else:
-                    _flush_pending_pem_debug()
-                    logger.debug("acp[%s] stderr: %s", self._config.name, kept)
+                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    if len(line) > _STDERR_LINE_LIMIT:
+                        line = line[:_STDERR_LINE_LIMIT] + "...[truncated]"
+                    self._recent_stderr.append(line)
+                    logger.debug(
+                        "acp[%s] stderr: %s",
+                        self._config.name,
+                        redact_log_text(line, include_whitespace_credentials=True),
+                    )
         except asyncio.CancelledError:
             # Expected: close() cancels this reader task on teardown.
             pass
@@ -4118,13 +4093,13 @@ class AcpExecutor(Executor):
             return
         except Exception as exc:  # noqa: BLE001
             _clear_pre_prompt()
-            exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+            exit_code, exit_signal, stderr_lines = await drain_and_snapshot_acp_exit(
                 self, wait_briefly=isinstance(exc, EOFError | OSError)
             )
             reason_category = classify_acp_exit_reason(
                 phase=startup_phase,
                 exc=exc,
-                stderr_summary=stderr_summary,
+                stderr_lines=stderr_lines,
                 exit_code=exit_code,
                 exit_signal=exit_signal,
             )
@@ -4134,12 +4109,13 @@ class AcpExecutor(Executor):
                 exit_code=exit_code,
                 exit_signal=exit_signal,
                 attempts=1,
-                stderr_summary=stderr_summary,
             ).to_dict()
             is_opted = bool(self._ext_policy and self._ext_policy.grants)
             if is_opted and startup_phase == "pre_initialize":
                 yield ExecutorError(
-                    message=self._startup_error_message(exc),
+                    message=self._startup_error_message(
+                        exc, include_stderr=False, diagnostics=diagnostics
+                    ),
                     code="acp_extension_session_lost",
                     remediation=None,
                     diagnostics=diagnostics,

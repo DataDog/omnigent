@@ -5633,7 +5633,7 @@ async def _persist_session_status_error_labels(
 
 
 def _serialize_error_diagnostics_label(diagnostics: Mapping[str, Any] | None) -> str:
-    """Serialize sanitized error diagnostics into bounded JSON for label storage."""
+    """Serialize allowlisted structured error diagnostics into JSON for label storage."""
     if not isinstance(diagnostics, Mapping):
         return ""
     from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostics_dict
@@ -5642,23 +5642,6 @@ def _serialize_error_diagnostics_label(diagnostics: Mapping[str, Any] | None) ->
     if sanitized is None:
         return ""
     encoded = json.dumps(sanitized, separators=(",", ":"), sort_keys=True)
-    if len(encoded) <= _LABEL_VALUE_MAX_LEN:
-        return encoded
-    # Shrink stderr_summary first so structured phase/reason fields remain valid JSON.
-    trimmed = dict(sanitized)
-    summary = trimmed.get("stderr_summary")
-    if isinstance(summary, str):
-        excess = len(encoded) - _LABEL_VALUE_MAX_LEN + 8
-        keep = len(summary) - excess
-        if keep > 16:
-            trimmed["stderr_summary"] = summary[: keep - 3].rstrip() + "..."
-        else:
-            trimmed.pop("stderr_summary", None)
-        encoded = json.dumps(trimmed, separators=(",", ":"), sort_keys=True)
-        if len(encoded) <= _LABEL_VALUE_MAX_LEN:
-            return encoded
-    trimmed.pop("stderr_summary", None)
-    encoded = json.dumps(trimmed, separators=(",", ":"), sort_keys=True)
     return encoded if len(encoded) <= _LABEL_VALUE_MAX_LEN else ""
 
 
