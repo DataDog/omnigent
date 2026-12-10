@@ -178,6 +178,18 @@ def test_exit_signal_only_accepts_canonical_signals() -> None:
     )
     assert numeric is not None and numeric["exit_signal"] == "SIGKILL"
 
+    # Non-ASCII digits and overlong digit strings must safely return None, never raise.
+    for malformed in ("²", "9" * 5000, "0", "999"):
+        parsed = sanitize_acp_diagnostics_dict(
+            {
+                "phase": "pre_initialize",
+                "reason_category": "runner_lost",
+                "exit_signal": malformed,
+            }
+        )
+        assert parsed is not None
+        assert "exit_signal" not in parsed
+
 
 @pytest.mark.asyncio
 async def test_multiline_pem_redacted_even_when_begin_scrolls_past_ring_buffer() -> None:
@@ -231,3 +243,48 @@ async def test_multiline_pem_redacted_even_when_begin_scrolls_past_ring_buffer()
     assert pem_body_secret not in startup_msg
     assert pem_body_tail not in startup_msg
     assert "token expired" in startup_msg
+
+
+@pytest.mark.asyncio
+async def test_unterminated_and_ansi_decorated_pem_blocks_are_redacted() -> None:
+    """Unterminated PEM blocks and ANSI-colored PEM markers never leak key material."""
+    import asyncio
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    body_1 = "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYUnterminatedSecretLine1"
+    body_2 = "ZZZUnterminatedPemSecretChunk0123456789ABCDEFGH1234567890"
+    unterminated = (
+        f"prefix context: auth failed\n-----BEGIN PRIVATE KEY-----\n{body_1}\n{body_2}\n"
+    )
+    cleaned = sanitize_acp_diagnostic_text(unterminated, max_chars=2000)
+    assert "prefix context: auth failed" in cleaned
+    assert body_1 not in cleaned
+    assert body_2 not in cleaned
+    assert "[REDACTED]" in cleaned
+
+    # ANSI-colored PEM markers must still engage PEM block state tracking.
+    ansi_lines = [
+        "\x1b[31m-----BEGIN PRIVATE KEY-----\x1b[0m",
+        body_1,
+        body_2,
+        "\x1b[31m-----END PRIVATE KEY-----\x1b[0m",
+        "\x1b[33mSession expired: please log in\x1b[0m",
+    ]
+    _, _, summary = snapshot_acp_process_exit(SimpleNamespace(returncode=1), ansi_lines)
+    assert summary is not None
+    assert body_1 not in summary
+    assert body_2 not in summary
+    assert "Session expired: please log in" in summary
+
+    reader = asyncio.StreamReader()
+    for line in ansi_lines:
+        reader.feed_data((line + "\n").encode("utf-8"))
+    reader.feed_eof()
+    executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
+    executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
+    await executor._read_stderr()
+    buffered = "\n".join(executor._recent_stderr)
+    assert body_1 not in buffered
+    assert body_2 not in buffered
+    assert "Session expired: please log in" in buffered

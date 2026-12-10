@@ -782,7 +782,7 @@ def test_failing_hangup_callback_does_not_block_the_exit(monkeypatch: pytest.Mon
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_host_drain_signal_invokes_finish_work_callback(tmp_path: Path) -> None:
-    """HOST_DRAIN_SIGNAL (SIGUSR1) triggers runner finish-work and dies by SIGUSR1."""
+    """HOST_DRAIN_SIGNAL (SIGUSR1) runs finish-work and exits 0 so supervisors do not restart."""
     assert cr.HOST_DRAIN_SIGNAL is not None
     rows_path = tmp_path / "rows.jsonl"
     marker = tmp_path / "drained"
@@ -805,13 +805,68 @@ def test_host_drain_signal_invokes_finish_work_callback(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.kill()
 
-    assert proc.returncode == -cr.HOST_DRAIN_SIGNAL
+    assert proc.returncode == 0
     assert marker.exists(), "finish-work callback did not run on HOST_DRAIN_SIGNAL"
     (row,) = _exit_rows(rows_path)
     attrs = row["attributes"]
     assert isinstance(attrs, dict)
     assert attrs["reason"] == "signal"
     assert attrs["signal"] == cr.HOST_DRAIN_SIGNAL.name
+    assert attrs["exit_code"] == "0"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_sig_ign_drain_signal_leaves_capability_false(tmp_path: Path) -> None:
+    """Inherited SIG_IGN for HOST_DRAIN_SIGNAL leaves drain capability unpublished."""
+    from omnigent.host.daemon_lifecycle import (
+        HostDaemonRecord,
+        daemon_record_path,
+        read_daemon_record,
+        update_daemon_drain_signal_support,
+        write_daemon_record,
+    )
+
+    assert cr.HOST_DRAIN_SIGNAL is not None
+    target = "https://drain-cap.example.com"
+    record = HostDaemonRecord(
+        pid=os.getpid(),
+        target=target,
+        mode="server",
+        server_url=target,
+        log_path=None,
+        started_at=1,
+        supports_drain_signal=False,
+    )
+    write_daemon_record(record, base_dir=tmp_path)
+
+    previous = signal.signal(cr.HOST_DRAIN_SIGNAL, signal.SIG_IGN)
+    try:
+        restore = cr.install_host_signal_handlers()
+        try:
+            assert cr.drain_signal_handler_installed() is False
+            if cr.drain_signal_handler_installed():
+                update_daemon_drain_signal_support(target, supported=True, base_dir=tmp_path)
+            reloaded = read_daemon_record(daemon_record_path(target, base_dir=tmp_path))
+            assert reloaded is not None
+            assert reloaded.supports_drain_signal is False
+        finally:
+            restore()
+    finally:
+        signal.signal(cr.HOST_DRAIN_SIGNAL, previous)
+
+    # When HOST_DRAIN_SIGNAL is not ignored, install publishes True and restore clears it.
+    restore_ok = cr.install_host_signal_handlers()
+    try:
+        assert cr.drain_signal_handler_installed() is True
+        assert update_daemon_drain_signal_support(target, supported=True, base_dir=tmp_path)
+        published = read_daemon_record(daemon_record_path(target, base_dir=tmp_path))
+        assert published is not None and published.supports_drain_signal is True
+    finally:
+        update_daemon_drain_signal_support(target, supported=False, base_dir=tmp_path)
+        restore_ok()
+    assert cr.drain_signal_handler_installed() is False
+    cleared = read_daemon_record(daemon_record_path(target, base_dir=tmp_path))
+    assert cleared is not None and cleared.supports_drain_signal is False
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")

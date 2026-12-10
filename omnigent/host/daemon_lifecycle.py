@@ -25,7 +25,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -639,6 +639,30 @@ def write_daemon_record(
     path.write_text(json.dumps(asdict(record), indent=2, sort_keys=True) + "\n")
     if update_legacy_pidfile:
         (root / "host.pid").write_text(f"{record.pid}\n{record.target}\n")
+
+
+def update_daemon_drain_signal_support(
+    target: str,
+    *,
+    supported: bool,
+    expected_pid: int | None = None,
+    base_dir: Path | None = None,
+) -> bool:
+    """Publish or clear ``supports_drain_signal`` on the owning daemon record.
+
+    Only updates the record when its recorded ``pid`` matches *expected_pid*
+    (defaults to ``os.getpid()``) so a stopping process never overwrites a
+    successor daemon's record.
+    """
+    owner_pid = os.getpid() if expected_pid is None else expected_pid
+    path = daemon_record_path(target, base_dir=base_dir)
+    record = read_daemon_record(path)
+    if record is None or record.pid != owner_pid:
+        return False
+    if record.supports_drain_signal == supported:
+        return False
+    write_daemon_record(replace(record, supports_drain_signal=supported), base_dir=base_dir)
+    return True
 
 
 def record_flock_is_held(record_path: Path) -> bool | None:

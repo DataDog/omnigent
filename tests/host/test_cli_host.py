@@ -2599,10 +2599,12 @@ def test_host_status_busy_check_and_json_fields(
     sessions = [{"id": f"conv_{idx}", "status": "running"} for idx in range(running_count)]
     monkeypatch.setattr(
         "omnigent.cli._sessions_for_daemon",
-        lambda rec, *, connected_only=False: cli_module._DaemonSessionsResult(
-            base_url=target,
-            sessions=[] if sessions_error else sessions,
-            error=sessions_error,
+        lambda rec, *, connected_only=False, include_sub_agents=False: (
+            cli_module._DaemonSessionsResult(
+                base_url=target,
+                sessions=[] if sessions_error else sessions,
+                error=sessions_error,
+            )
         ),
     )
 
@@ -2652,9 +2654,18 @@ def test_host_stop_if_idle_drain_timeout_and_preserve_runners(
     assert res_busy.exit_code == HOST_BUSY_EXIT_CODE, res_busy.output
     assert terminated == []
 
-    # 2. --drain-timeout 0 defers when still busy (exit 75).
-    res_timeout = CliRunner().invoke(
+    # 2a. --drain-timeout <= 0 is rejected with a clear BadParameter pointing to --if-idle.
+    res_zero = CliRunner().invoke(
         cli, ["host", "stop", "--server", target, "--drain-timeout", "0"]
+    )
+    assert res_zero.exit_code == 2
+    assert "greater than 0" in res_zero.output
+    assert "--if-idle" in res_zero.output
+    assert terminated == []
+
+    # 2b. --drain-timeout > 0 defers when still busy at deadline (exit 75).
+    res_timeout = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--drain-timeout", "0.05"]
     )
     assert res_timeout.exit_code == HOST_BUSY_EXIT_CODE, res_timeout.output
     assert terminated == []
@@ -2714,8 +2725,15 @@ def test_host_enable_drain_timeout_defers_when_busy(
         lambda rec, *, force: terminated.append(rec.target) or cli_module._STOP_TERMINATED,
     )
 
-    result = CliRunner().invoke(
+    res_zero = CliRunner().invoke(
         cli, ["host", "enable", "--server", target, "--drain-timeout", "0"]
+    )
+    assert res_zero.exit_code == 2
+    assert "greater than 0" in res_zero.output
+    assert terminated == []
+
+    result = CliRunner().invoke(
+        cli, ["host", "enable", "--server", target, "--drain-timeout", "0.05"]
     )
 
     assert result.exit_code == HOST_BUSY_EXIT_CODE, result.output
@@ -2787,3 +2805,94 @@ def test_host_stop_drain_timeout_enforces_end_to_end_deadline_on_slow_probe(
     assert res.exit_code == HOST_BUSY_EXIT_CODE, res.output
     assert elapsed < 1.5, f"--drain-timeout 0.15 took {elapsed:.2f}s"
     assert terminated == []
+
+
+def test_host_stop_daemon_only_if_idle_counts_waiting_parent_and_running_subagent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Busy check counts waiting parents and running sub-agents, not idle warm runners."""
+    from omnigent.host import HOST_BUSY_EXIT_CODE
+
+    target = "https://server.example.com"
+    record = _record_for(target)
+    monkeypatch.setattr("omnigent.cli._selected_daemon_records", lambda **kwargs: [record])
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda rec: True)
+    monkeypatch.setattr("omnigent.cli._record_daemon_stop_requested", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._count_live_daemon_runners", lambda pid: 2)
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.cli._terminate_daemon",
+        lambda rec, *, force: terminated.append(rec.target) or cli_module._STOP_TERMINATED,
+    )
+
+    # Waiting parent + running child sub-agent must mark the host busy (exit 75).
+    seen_sub_agent_flags: list[bool] = []
+    monkeypatch.setattr(
+        "omnigent.cli._sessions_for_daemon",
+        lambda rec, *, connected_only=False, include_sub_agents=False: (
+            seen_sub_agent_flags.append(include_sub_agents)
+            or cli_module._DaemonSessionsResult(
+                base_url=target,
+                sessions=[
+                    {"id": "parent_1", "status": "waiting"},
+                    *(
+                        [{"id": "child_1", "parent_session_id": "parent_1", "status": "running"}]
+                        if include_sub_agents
+                        else []
+                    ),
+                ],
+                error=None,
+            )
+        ),
+    )
+    res_busy = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--daemon-only", "--if-idle"]
+    )
+    assert res_busy.exit_code == HOST_BUSY_EXIT_CODE, res_busy.output
+    assert "2 active session(s)/runner(s)" in res_busy.output
+    assert seen_sub_agent_flags == [True]
+    assert terminated == []
+
+    # Idle parent + running child sub-agent must also mark the host busy (exit 75).
+    monkeypatch.setattr(
+        "omnigent.cli._sessions_for_daemon",
+        lambda rec, *, connected_only=False, include_sub_agents=False: (
+            cli_module._DaemonSessionsResult(
+                base_url=target,
+                sessions=[
+                    {"id": "parent_1", "status": "idle"},
+                    *(
+                        [{"id": "child_1", "parent_session_id": "parent_1", "status": "running"}]
+                        if include_sub_agents
+                        else []
+                    ),
+                ],
+                error=None,
+            )
+        ),
+    )
+    res_child_busy = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--daemon-only", "--if-idle"]
+    )
+    assert res_child_busy.exit_code == HOST_BUSY_EXIT_CODE, res_child_busy.output
+    assert terminated == []
+
+    # Idle parent + idle child with warm local runners must be treated as idle (exit 0).
+    monkeypatch.setattr(
+        "omnigent.cli._sessions_for_daemon",
+        lambda rec, *, connected_only=False, include_sub_agents=False: (
+            cli_module._DaemonSessionsResult(
+                base_url=target,
+                sessions=[
+                    {"id": "parent_1", "status": "idle"},
+                    {"id": "child_1", "parent_session_id": "parent_1", "status": "idle"},
+                ],
+                error=None,
+            )
+        ),
+    )
+    res_idle = CliRunner().invoke(
+        cli, ["host", "stop", "--server", target, "--daemon-only", "--if-idle"]
+    )
+    assert res_idle.exit_code == 0, res_idle.output
+    assert terminated == [target]

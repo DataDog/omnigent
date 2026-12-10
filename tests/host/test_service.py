@@ -172,6 +172,7 @@ def test_enable_systemd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
     ) in unit
     assert "KillMode=process" in unit
     assert "Restart=on-failure" in unit
+    assert "SuccessExitStatus=SIGUSR1" in unit
     assert "RestartPreventExitStatus=78 143" in unit
     assert calls == [
         ["systemctl", "--user", "daemon-reload"],

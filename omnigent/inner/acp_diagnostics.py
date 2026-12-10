@@ -58,7 +58,7 @@ _PEM_BLOCK_RE = re.compile(
 )
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]+-----", re.IGNORECASE)
-_PEM_LINE_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*", re.IGNORECASE)
+_PEM_UNTERMINATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$", re.IGNORECASE)
 _PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 _CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
@@ -93,6 +93,11 @@ _AUTH_EXPIRED_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+def strip_ansi_escapes(text: str) -> str:
+    """Remove ANSI CSI/OSC escape sequences from *text*."""
+    return _ANSI_ESCAPE_RE.sub("", text) if text else ""
+
+
 def sanitize_acp_diagnostic_text(
     text: str,
     *,
@@ -101,9 +106,9 @@ def sanitize_acp_diagnostic_text(
     """Scrub credentials, cookies, PEM blocks, and ANSI escapes from diagnostic text."""
     if not text:
         return ""
-    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = strip_ansi_escapes(text)
     cleaned = _PEM_BLOCK_RE.sub(_REDACTED, cleaned)
-    cleaned = _PEM_LINE_RE.sub(_REDACTED, cleaned)
+    cleaned = _PEM_UNTERMINATED_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_END_LINE_RE.sub(_REDACTED, cleaned)
     cleaned = _COOKIE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
@@ -134,31 +139,33 @@ def canonicalize_exit_signal(value: object) -> str | None:
             return None
         if cleaned in _CANONICAL_SIGNALS:
             return _CANONICAL_SIGNALS[cleaned]
-        if cleaned.isdigit():
-            num = int(cleaned)
-            if num > 0:
-                try:
+        if cleaned.isascii() and cleaned.isdigit() and len(cleaned) <= 3:
+            try:
+                num = int(cleaned)
+                if num > 0:
                     return signal.Signals(num).name
-                except ValueError:
-                    return None
+            except ValueError:
+                return None
     return None
 
 
 def filter_pem_stderr_line(line: str, *, in_pem_block: bool) -> tuple[str | None, bool]:
     """Filter one stderr line while tracking multiline PEM blocks.
 
-    Returns ``(line_to_keep_or_none, next_in_pem_block)``. PEM body lines are
-    dropped completely so secrets are never retained in ring buffers even if
-    the ``BEGIN`` header later scrolls out.
+    Strips ANSI escapes before checking markers so colored ``BEGIN``/``END``
+    lines cannot bypass PEM state tracking. Returns ``(kept_line_or_none,
+    next_in_pem_block)``; PEM body lines are dropped so secrets never enter
+    ring buffers even if the ``BEGIN`` header later scrolls out.
     """
+    plain = strip_ansi_escapes(line)
     if in_pem_block:
-        end_match = _PEM_END_RE.search(line)
+        end_match = _PEM_END_RE.search(plain)
         if end_match is None:
             return None, True
-        suffix = line[end_match.end() :].strip()
+        suffix = plain[end_match.end() :].strip()
         return (suffix or None), False
-    if _PEM_BEGIN_RE.search(line):
-        redacted = _PEM_BLOCK_RE.sub(_REDACTED, line)
+    if _PEM_BEGIN_RE.search(plain):
+        redacted = _PEM_BLOCK_RE.sub(_REDACTED, plain)
         if _PEM_BEGIN_RE.search(redacted):
             begin_match = _PEM_BEGIN_RE.search(redacted)
             assert begin_match is not None
@@ -166,7 +173,7 @@ def filter_pem_stderr_line(line: str, *, in_pem_block: bool) -> tuple[str | None
             out = f"{prefix} {_REDACTED}" if prefix else _REDACTED
             return out, True
         return redacted, False
-    return line, False
+    return plain, False
 
 
 def sanitize_acp_stderr_lines(
@@ -179,19 +186,22 @@ def sanitize_acp_stderr_lines(
     filtered: list[str] = []
     in_pem = False
     for raw in lines:
-        if not isinstance(raw, str) or not raw.strip():
+        if not isinstance(raw, str):
             continue
-        if not in_pem and _PEM_END_RE.search(raw):
+        plain = strip_ansi_escapes(raw)
+        if not plain.strip():
+            continue
+        if not in_pem and _PEM_END_RE.search(plain):
             # Handle a stray END marker whose BEGIN header was already dropped:
             # strip any immediately preceding base64-like body lines.
             while filtered and _PEM_BODY_LINE_RE.fullmatch(filtered[-1].strip()):
                 filtered.pop()
-            end_match = _PEM_END_RE.search(raw)
+            end_match = _PEM_END_RE.search(plain)
             assert end_match is not None
-            suffix = raw[end_match.end() :].strip()
+            suffix = plain[end_match.end() :].strip()
             filtered.append(f"{_REDACTED} {suffix}" if suffix else _REDACTED)
             continue
-        kept, in_pem = filter_pem_stderr_line(raw, in_pem_block=in_pem)
+        kept, in_pem = filter_pem_stderr_line(plain, in_pem_block=in_pem)
         if kept is not None and kept.strip():
             filtered.append(kept)
 

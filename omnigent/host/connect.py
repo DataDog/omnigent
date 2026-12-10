@@ -6332,7 +6332,23 @@ def run_host_process(
         crash_reporting.set_host_exit_context(daemon_target=daemon_target)
         # Installed before any startup work, so a stop signal during e.g. the git
         # credential setup is still reported and drained.
-        restore_signal_handlers = crash_reporting.install_host_signal_handlers()
+        raw_restore_signal_handlers = crash_reporting.install_host_signal_handlers()
+        drain_capability_published = False
+        if daemon_target is not None and crash_reporting.drain_signal_handler_installed():
+            from omnigent.host.daemon_lifecycle import update_daemon_drain_signal_support
+
+            with contextlib.suppress(OSError):
+                drain_capability_published = update_daemon_drain_signal_support(
+                    daemon_target, supported=True
+                )
+
+        def restore_signal_handlers() -> None:
+            if drain_capability_published and daemon_target is not None:
+                from omnigent.host.daemon_lifecycle import update_daemon_drain_signal_support
+
+                with contextlib.suppress(OSError):
+                    update_daemon_drain_signal_support(daemon_target, supported=False)
+            raw_restore_signal_handlers()
     except BaseException:
         restore_terminal_stdio()
         raise

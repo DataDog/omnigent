@@ -983,7 +983,10 @@ class AcpExecutor(Executor):
         stalling the turn. Also retains the trailing lines so a startup failure
         can quote what the agent said before it gave up.
         """
-        from omnigent.inner.acp_diagnostics import filter_pem_stderr_line
+        from omnigent.inner.acp_diagnostics import (
+            filter_pem_stderr_line,
+            strip_ansi_escapes,
+        )
 
         assert self._proc and self._proc.stderr
         try:
@@ -991,7 +994,7 @@ class AcpExecutor(Executor):
                 raw_line = await self._proc.stderr.readline()
                 if not raw_line:
                     break
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                line = strip_ansi_escapes(raw_line.decode("utf-8", errors="replace")).rstrip()
                 if line:
                     kept, self._stderr_in_pem_block = filter_pem_stderr_line(
                         line, in_pem_block=self._stderr_in_pem_block

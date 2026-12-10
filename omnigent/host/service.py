@@ -135,6 +135,7 @@ def _systemd_unit(
         *env_lines,
         "ExecStart=" + " ".join(_systemd_quote(part, escape_dollar=True) for part in command),
         "Restart=on-failure",
+        "SuccessExitStatus=SIGUSR1",
         "RestartPreventExitStatus=78 143",
         "RestartSec=10s",
         "",
