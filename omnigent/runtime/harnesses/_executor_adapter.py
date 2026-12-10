@@ -292,6 +292,7 @@ class ExecutorAdapter(HarnessApp):
         # until completion; drained before recovery and on shutdown.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._pending_turn_close: dict[int, asyncio.Task[None]] = {}
+        self._interrupted_response_id: str | None = None
         self._abandoned_executor_cleanup: asyncio.Task[bool] | None = None
         # Consecutive orphaned-callback counter and reset guard for the Tier-1 SDK watchdog.
         self._orphan_callback_count = 0
@@ -970,6 +971,7 @@ class ExecutorAdapter(HarnessApp):
                             return False
                         return isinstance(ev, ExecutorError)
 
+                    loop = asyncio.get_running_loop()
                     done = first_event is not None and _consume(first_event)
                     next_task = pending_next
                     try:
@@ -978,10 +980,13 @@ class ExecutorAdapter(HarnessApp):
                             if remaining <= 0:
                                 break
                             if next_task is None:
-                                next_task = asyncio.create_task(_next_turn_event())
-                            wait_done, _ = await asyncio.wait({next_task}, timeout=remaining)
-                            if not wait_done:
-                                break
+                                next_task = asyncio.Task(
+                                    _next_turn_event(), loop=loop, eager_start=True
+                                )
+                            if not next_task.done():
+                                wait_done, _ = await asyncio.wait({next_task}, timeout=remaining)
+                                if not wait_done:
+                                    break
                             finished = next_task
                             next_task = None
                             try:
@@ -998,6 +1003,7 @@ class ExecutorAdapter(HarnessApp):
 
                 async def _iter_until_cancel() -> AsyncGenerator[ExecutorEvent, None]:
                     nonlocal pending_cancel_next
+                    loop = asyncio.get_running_loop()
                     cancel_task = asyncio.create_task(ctx.cancelled.wait())
                     next_task: asyncio.Task[ExecutorEvent] | None = None
                     try:
@@ -1005,29 +1011,34 @@ class ExecutorAdapter(HarnessApp):
                             if ctx.cancelled.is_set():
                                 await _drain_after_cancel(None, None)
                                 return
-                            next_task = asyncio.create_task(_next_turn_event())
-                            wait_done, _ = await asyncio.wait(
-                                {next_task, cancel_task},
-                                return_when=asyncio.FIRST_COMPLETED,
+                            # Start anext() eagerly so already-queued events drain in
+                            # the current event-loop turn without yielding to parallel
+                            # tool callbacks before _translate_event records call_ids.
+                            next_task = asyncio.Task(
+                                _next_turn_event(), loop=loop, eager_start=True
                             )
-                            if next_task in wait_done:
-                                finished = next_task
-                                next_task = None
-                                try:
-                                    ev = finished.result()
-                                except StopAsyncIteration:
+                            if not next_task.done():
+                                wait_done, _ = await asyncio.wait(
+                                    {next_task, cancel_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if next_task not in wait_done:
+                                    # Keep the in-flight anext() running while anchoring one
+                                    # Stop deadline for trailing updates and terminal usage.
+                                    pending = next_task
+                                    next_task = None
+                                    await _drain_after_cancel(None, pending)
                                     return
-                                if ctx.cancelled.is_set():
-                                    await _drain_after_cancel(ev, None)
-                                    return
-                                yield ev
-                            else:
-                                # Keep the in-flight anext() running while anchoring one
-                                # Stop deadline for trailing updates and terminal usage.
-                                pending = next_task
-                                next_task = None
-                                await _drain_after_cancel(None, pending)
+                            finished = next_task
+                            next_task = None
+                            try:
+                                ev = finished.result()
+                            except StopAsyncIteration:
                                 return
+                            if ctx.cancelled.is_set():
+                                await _drain_after_cancel(ev, None)
+                                return
+                            yield ev
                     finally:
                         if not cancel_task.done():
                             cancel_task.cancel()
@@ -1184,9 +1195,11 @@ class ExecutorAdapter(HarnessApp):
                             )
                         raise RuntimeError(f"inner executor error: {detail}")
                 if cancelled_mid_turn:
+                    already_interrupted = self._interrupted_response_id == ctx.response_id
                     await _finish_cancelled(
                         interrupt_executor=(
-                            not terminal_received_on_cancel and self._current_ctx is ctx
+                            self._current_ctx is ctx
+                            and not (already_interrupted and terminal_received_on_cancel)
                         )
                     )
                     return
@@ -1317,6 +1330,8 @@ class ExecutorAdapter(HarnessApp):
         Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
         generation stops even when the run loop is blocked awaiting the first token.
         """
+        if self._current_ctx is not None:
+            self._interrupted_response_id = self._current_ctx.response_id
         return await _acp_elicit.interrupt_adapter_session(self, super()._handle_interrupt_event)
 
     async def _prepare_turn_retry(self) -> bool:

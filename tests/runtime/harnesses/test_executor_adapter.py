@@ -4824,7 +4824,7 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
     assert late_ctx.provider_usage["cost_usd"] == pytest.approx(0.08)
     assert late_ctx.provider_usage["total_tokens"] == 100
     assert late_ctx._event_queue.empty()
-    assert late_executor.interrupt_calls == 0
+    assert late_executor.interrupt_calls == 1
 
     # 3. Silent peer after Stop: no trailing update and no terminal reply -> stream exits
     # cleanly with response.cancelled once the Stop-anchored deadline expires.
