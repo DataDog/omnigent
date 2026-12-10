@@ -56,7 +56,12 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----",
     re.IGNORECASE,
 )
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----", re.IGNORECASE)
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]+-----", re.IGNORECASE)
 _PEM_LINE_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*", re.IGNORECASE)
+_PEM_END_LINE_RE = re.compile(r".*-----END [A-Z0-9 ]+-----", re.IGNORECASE)
+_PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
+_CANONICAL_SIGNALS: dict[str, str] = {sig.name.upper(): sig.name for sig in signal.Signals}
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n|]+?(?=\s*(?:\||\r|\n|$))"
 )
@@ -99,6 +104,7 @@ def sanitize_acp_diagnostic_text(
     cleaned = _ANSI_ESCAPE_RE.sub("", text)
     cleaned = _PEM_BLOCK_RE.sub(_REDACTED, cleaned)
     cleaned = _PEM_LINE_RE.sub(_REDACTED, cleaned)
+    cleaned = _PEM_END_LINE_RE.sub(_REDACTED, cleaned)
     cleaned = _COOKIE_HEADER_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
     cleaned = _ENV_SECRET_RE.sub(r"\1" + _REDACTED, cleaned)
@@ -111,12 +117,95 @@ def sanitize_acp_diagnostic_text(
     return cleaned
 
 
-def _signal_name(signum: int) -> str:
-    """Return a POSIX signal name (e.g. ``"SIGKILL"``) for a positive signal number."""
-    try:
-        return signal.Signals(signum).name
-    except ValueError:
-        return f"SIG{signum}"
+def canonicalize_exit_signal(value: object) -> str | None:
+    """Return a canonical POSIX signal name (e.g. ``"SIGKILL"``) or ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        if value == 0:
+            return None
+        try:
+            return signal.Signals(abs(value)).name
+        except ValueError:
+            return None
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if cleaned in _CANONICAL_SIGNALS:
+            return _CANONICAL_SIGNALS[cleaned]
+        if cleaned.isdigit():
+            num = int(cleaned)
+            if num > 0:
+                try:
+                    return signal.Signals(num).name
+                except ValueError:
+                    return None
+    return None
+
+
+def filter_pem_stderr_line(line: str, *, in_pem_block: bool) -> tuple[str | None, bool]:
+    """Filter one stderr line while tracking multiline PEM blocks.
+
+    Returns ``(line_to_keep_or_none, next_in_pem_block)``. PEM body lines are
+    dropped completely so secrets are never retained in ring buffers even if
+    the ``BEGIN`` header later scrolls out.
+    """
+    if in_pem_block:
+        end_match = _PEM_END_RE.search(line)
+        if end_match is None:
+            return None, True
+        suffix = line[end_match.end() :].strip()
+        return (suffix or None), False
+    if _PEM_BEGIN_RE.search(line):
+        redacted = _PEM_BLOCK_RE.sub(_REDACTED, line)
+        if _PEM_BEGIN_RE.search(redacted):
+            begin_match = _PEM_BEGIN_RE.search(redacted)
+            assert begin_match is not None
+            prefix = redacted[: begin_match.start()].rstrip()
+            out = f"{prefix} {_REDACTED}" if prefix else _REDACTED
+            return out, True
+        return redacted, False
+    return line, False
+
+
+def sanitize_acp_stderr_lines(
+    lines: Iterable[str],
+    *,
+    max_lines: int = _STDERR_SUMMARY_LINES,
+    max_chars: int = DEFAULT_DIAGNOSTIC_MAX_CHARS,
+) -> str | None:
+    """Redact multiline PEM blocks across *lines* before slicing and sanitizing."""
+    filtered: list[str] = []
+    in_pem = False
+    for raw in lines:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        if not in_pem and _PEM_END_RE.search(raw):
+            # Handle a stray END marker whose BEGIN header was already dropped:
+            # strip any immediately preceding base64-like body lines.
+            while filtered and _PEM_BODY_LINE_RE.fullmatch(filtered[-1].strip()):
+                filtered.pop()
+            end_match = _PEM_END_RE.search(raw)
+            assert end_match is not None
+            suffix = raw[end_match.end() :].strip()
+            filtered.append(f"{_REDACTED} {suffix}" if suffix else _REDACTED)
+            continue
+        kept, in_pem = filter_pem_stderr_line(raw, in_pem_block=in_pem)
+        if kept is not None and kept.strip():
+            filtered.append(kept)
+
+    sanitized_lines = [
+        cleaned
+        for line in filtered[-max_lines:]
+        if (cleaned := sanitize_acp_diagnostic_text(line, max_chars=max_chars))
+    ]
+    if not sanitized_lines:
+        return None
+    joined = " | ".join(sanitized_lines)
+    if max_chars > 0 and len(joined) > max_chars:
+        return joined[: max_chars - 3].rstrip() + "..." if max_chars > 3 else joined[:max_chars]
+    return joined
 
 
 def snapshot_acp_process_exit(
@@ -131,28 +220,15 @@ def snapshot_acp_process_exit(
     exit_signal: str | None = None
     if isinstance(returncode, int) and not isinstance(returncode, bool):
         if returncode < 0:
-            exit_signal = _signal_name(-returncode)
+            exit_signal = canonicalize_exit_signal(-returncode)
         else:
             exit_code = returncode
 
-    stderr_summary: str | None = None
-    if recent_stderr is not None:
-        sanitized_lines = [
-            cleaned
-            for line in list(recent_stderr)[-_STDERR_SUMMARY_LINES:]
-            if isinstance(line, str)
-            and line.strip()
-            and (cleaned := sanitize_acp_diagnostic_text(line, max_chars=max_chars))
-        ]
-        if sanitized_lines:
-            joined = " | ".join(sanitized_lines)
-            if max_chars > 0 and len(joined) > max_chars:
-                joined = (
-                    joined[: max_chars - 3].rstrip() + "..."
-                    if max_chars > 3
-                    else joined[:max_chars]
-                )
-            stderr_summary = joined
+    stderr_summary = (
+        sanitize_acp_stderr_lines(recent_stderr, max_chars=max_chars)
+        if recent_stderr is not None
+        else None
+    )
     return exit_code, exit_signal, stderr_summary
 
 
@@ -212,8 +288,9 @@ class AcpExitDiagnostics:
         }
         if self.exit_code is not None and not isinstance(self.exit_code, bool):
             payload["exit_code"] = int(self.exit_code)
-        if isinstance(self.exit_signal, str) and self.exit_signal.strip():
-            payload["exit_signal"] = self.exit_signal.strip()[:32]
+        canonical_signal = canonicalize_exit_signal(self.exit_signal)
+        if canonical_signal is not None:
+            payload["exit_signal"] = canonical_signal
         if self.attempts is not None and not isinstance(self.attempts, bool) and self.attempts > 0:
             payload["attempts"] = int(self.attempts)
         if isinstance(self.stderr_summary, str) and self.stderr_summary.strip():
@@ -243,10 +320,7 @@ def sanitize_acp_diagnostics_dict(raw: object) -> dict[str, Any] | None:
         if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool)
         else None
     )
-    raw_signal = raw.get("exit_signal")
-    exit_signal = (
-        raw_signal.strip()[:32] if isinstance(raw_signal, str) and raw_signal.strip() else None
-    )
+    exit_signal = canonicalize_exit_signal(raw.get("exit_signal"))
     raw_attempts = raw.get("attempts")
     attempts = (
         int(raw_attempts)

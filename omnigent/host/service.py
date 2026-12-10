@@ -129,6 +129,9 @@ def _systemd_unit(
         "",
         "[Service]",
         "Type=simple",
+        # Signal only the host process on service restart so it can notify
+        # active runners via SIGUSR2 instead of systemd killing the whole cgroup.
+        "KillMode=process",
         *env_lines,
         "ExecStart=" + " ".join(_systemd_quote(part, escape_dollar=True) for part in command),
         "Restart=on-failure",

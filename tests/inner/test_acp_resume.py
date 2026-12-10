@@ -2591,6 +2591,8 @@ async def test_cold_start_pre_initialize_exit_sanitizes_stderr_and_attaches_diag
         with pytest.raises(InnerExecutorError) as exc_info:
             await adapter.run_turn(_make_turn_request("first turn"), _make_ctx(conv_id, "resp_1"))
         err = exc_info.value
+        assert err.code == "acp_extension_session_lost"
+        assert err.remediation is None
         assert secret not in str(err)
         assert isinstance(err.diagnostics, dict)
         assert err.diagnostics["phase"] == "pre_initialize"
@@ -2599,6 +2601,8 @@ async def test_cold_start_pre_initialize_exit_sanitizes_stderr_and_attaches_diag
         assert secret not in str(err.diagnostics)
 
         detail = adapter._build_error_detail(err)
+        assert detail.code == "acp_extension_session_lost"
+        assert detail.remediation is None
         assert detail.diagnostics == err.diagnostics
         assert secret not in detail.message
     finally:
@@ -2639,3 +2643,117 @@ def test_runner_report_unavailable_session_lost_propagates_runner_lost_diagnosti
         "phase": "report_channel",
         "reason_category": "runner_lost",
     }
+
+
+@pytest.mark.asyncio
+async def test_stream_report_unavailable_propagates_diagnostics_to_response_failed() -> None:
+    """Live-stream report failure propagates runner_lost diagnostics into response.failed."""
+    from omnigent.acp_extensions import ensure_stream_report_subscriber
+    from omnigent.runner.app import _response_failed_payload
+
+    class _FailingManager:
+        async def get_client(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("runner harness socket closed")
+
+    opted_cache = {"s1": {"_omnigent_acp_extensions": ["com.example/demo@1"]}}
+    client, err_dict = await ensure_stream_report_subscriber(
+        _FailingManager(),
+        lambda *_a, **_k: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        "s1",
+        "acp:demo",
+        {},
+        opted_cache,
+        {},
+        lambda exc, *, context: f"{context}: {exc}",
+        0.05,
+        delays=(0.0,),
+    )
+    assert client is None
+    assert err_dict is not None
+    assert err_dict["code"] == "acp_extension_session_lost"
+    assert err_dict["diagnostics"] == {
+        "phase": "report_channel",
+        "reason_category": "runner_lost",
+    }
+
+    failed_event = _response_failed_payload(err_dict, source="stream")
+    assert failed_event["response"]["error"]["code"] == "acp_extension_session_lost"
+    assert failed_event["response"]["error"]["diagnostics"] == {
+        "phase": "report_channel",
+        "reason_category": "runner_lost",
+    }
+
+
+@pytest.mark.asyncio
+async def test_last_task_error_diagnostics_persist_and_reload_via_store(tmp_path: Path) -> None:
+    """_persist_session_status_error_labels writes diagnostics to the store and reloads them."""
+    from omnigent.server.routes._sessions.helpers import (
+        _last_task_error_from_labels,
+        _persist_session_status_error_labels,
+    )
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'conv.db'}")
+    conv = store.create_conversation(title="acp diag persistence")
+    detail = ErrorDetail(
+        code="acp_extension_session_lost",
+        message="ACP session startup failed: auth expired",
+        remediation=None,
+        diagnostics={
+            "phase": "pre_initialize",
+            "reason_category": "auth_expired",
+            "exit_code": 1,
+            "attempts": 1,
+            "stderr_summary": "token expired; please log in",
+        },
+    )
+    await _persist_session_status_error_labels(conv.id, detail, store, require_durable=True)
+
+    reloaded = store.get_conversation(conv.id)
+    assert reloaded is not None
+    projected = _last_task_error_from_labels(reloaded.labels)
+    assert projected is not None
+    assert projected["code"] == "acp_extension_session_lost"
+    assert "remediation" not in projected
+    assert projected["diagnostics"] == detail.diagnostics
+
+    # Clearing error labels clears persisted diagnostics as well.
+    await _persist_session_status_error_labels(conv.id, None, store, require_durable=True)
+    cleared = store.get_conversation(conv.id)
+    assert cleared is not None
+    assert _last_task_error_from_labels(cleared.labels) is None
+
+
+@pytest.mark.asyncio
+async def test_drain_and_snapshot_acp_exit_propagates_caller_cancellation() -> None:
+    """Caller cancellation during stderr drain propagates CancelledError cleanly."""
+    from omnigent.inner.acp_resume import drain_and_snapshot_acp_exit
+
+    started = asyncio.Event()
+
+    async def _slow_stderr() -> None:
+        started.set()
+        await asyncio.sleep(10.0)
+
+    stderr_task = asyncio.create_task(_slow_stderr())
+    await started.wait()
+    fake_executor = SimpleNamespace(
+        _proc=SimpleNamespace(returncode=1),
+        _stderr_task=stderr_task,
+        _recent_stderr=[],
+    )
+    drain_task = asyncio.create_task(
+        drain_and_snapshot_acp_exit(fake_executor, drain_timeout_s=5.0)
+    )
+    await asyncio.sleep(0.01)
+    drain_task.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await drain_task
+    finally:
+        stderr_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await stderr_task

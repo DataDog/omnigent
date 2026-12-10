@@ -76,6 +76,8 @@ class HostDaemonRecord:
     # Launch-time routing binding; unlike workspace_id this is not a probe
     # result. None identifies a legacy record without an immutable snapshot.
     org_pin: str | None = None
+    # True when this daemon installed the HOST_DRAIN_SIGNAL (SIGUSR1) handler.
+    supports_drain_signal: bool = False
 
 
 def normalize_daemon_target(server_url: str | None, *, org_id: str | None = None) -> str:
@@ -401,6 +403,7 @@ def record_from_json(raw: Mapping[str, object]) -> HostDaemonRecord | None:
         config_sig=_text("config_sig"),
         workspace_id=_text("workspace_id"),
         org_pin=_text("org_pin"),
+        supports_drain_signal=raw.get("supports_drain_signal") is True,
     )
 
 
@@ -465,7 +468,7 @@ def pid_is_recorded_daemon(
 
 _RUNNER_ENTRY_MODULE = "omnigent.runner._entry"
 _RUNNER_ZYGOTE_MODULE = "omnigent.runner._zygote"
-_ZYGOTE_HARNESS_FORKED_ENV_VAR = "OMNIGENT_HARNESS_ZYGOTE_FORKED"
+_HARNESS_RUNNER_MODULE = "omnigent.runtime.harnesses._runner"
 
 
 def _process_is_live(proc: object) -> bool:
@@ -489,14 +492,32 @@ def _process_cmdline(proc: object) -> list[str]:
 
 
 def _is_zygote_forked_harness(proc: object) -> bool:
-    """Return ``True`` when *proc* is a zygote-forked harness rather than a runner."""
+    """Return ``True`` when *proc* is a zygote-forked harness rather than a runner.
+
+    Uses process cmdline and open log file descriptors (which reflect kernel
+    state after ``os.fork()`` without ``execve()``) rather than ``environ()``.
+    """
     import psutil
 
+    cmdline = _process_cmdline(proc)
+    if _HARNESS_RUNNER_MODULE in cmdline:
+        return True
     try:
-        env = proc.environ()  # type: ignore[attr-defined]
+        open_files = proc.open_files()  # type: ignore[attr-defined]
     except (psutil.Error, OSError, AttributeError):
         return False
-    return env.get(_ZYGOTE_HARNESS_FORKED_ENV_VAR) == "1"
+    has_harness_log = False
+    has_runner_log = False
+    for entry in open_files:
+        raw_path = getattr(entry, "path", None)
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        parent_name = Path(raw_path).parent.name
+        if parent_name == "harness":
+            has_harness_log = True
+        elif parent_name == "runner":
+            has_runner_log = True
+    return has_harness_log and not has_runner_log
 
 
 def count_live_daemon_runners(daemon_pid: int) -> int:

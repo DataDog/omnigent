@@ -594,6 +594,7 @@ class AcpExecutor(Executor):
         # stderr ("no API key", "unknown flag"), and that text is the whole
         # diagnosis; without it the turn error names only the stalled RPC.
         self._recent_stderr: deque[str] = deque(maxlen=_STDERR_RING_LINES)
+        self._stderr_in_pem_block: bool = False
         # Serializes stdin writes: run_turn (prompt / request replies) and the
         # adapter's interrupt_session() write from different tasks.
         self._write_lock = asyncio.Lock()
@@ -880,6 +881,7 @@ class AcpExecutor(Executor):
         self._resume_supported = False  # acp-ext: continuity
         self._authenticated = False
         self._auth_advertisement = {}
+        self._stderr_in_pem_block = False
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
@@ -954,13 +956,19 @@ class AcpExecutor(Executor):
         text and the log file path so the full traceback is findable without
         leaking credentials.
         """
-        from omnigent.inner.acp_diagnostics import sanitize_acp_diagnostic_text
+        from omnigent.inner.acp_diagnostics import (
+            sanitize_acp_diagnostic_text,
+            sanitize_acp_stderr_lines,
+        )
 
         raw_detail = describe_exception(exc)
         detail = sanitize_acp_diagnostic_text(raw_detail, max_chars=600) or raw_detail
         if self._recent_stderr:
-            raw_tail = " | ".join(list(self._recent_stderr)[-_STDERR_QUOTED_LINES:])
-            tail = sanitize_acp_diagnostic_text(raw_tail, max_chars=_STDERR_QUOTED_LIMIT)
+            tail = sanitize_acp_stderr_lines(
+                self._recent_stderr,
+                max_lines=_STDERR_QUOTED_LINES,
+                max_chars=_STDERR_QUOTED_LIMIT,
+            )
             if tail:
                 detail = f"{detail}; {self._config.name} stderr: {tail}"
         log_path = current_process_log_path()
@@ -975,6 +983,8 @@ class AcpExecutor(Executor):
         stalling the turn. Also retains the trailing lines so a startup failure
         can quote what the agent said before it gave up.
         """
+        from omnigent.inner.acp_diagnostics import filter_pem_stderr_line
+
         assert self._proc and self._proc.stderr
         try:
             while True:
@@ -983,10 +993,15 @@ class AcpExecutor(Executor):
                     break
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 if line:
-                    if len(line) > _STDERR_LINE_LIMIT:
-                        line = line[:_STDERR_LINE_LIMIT] + "...[truncated]"
-                    self._recent_stderr.append(line)
-                    logger.debug("acp[%s] stderr: %s", self._config.name, line)
+                    kept, self._stderr_in_pem_block = filter_pem_stderr_line(
+                        line, in_pem_block=self._stderr_in_pem_block
+                    )
+                    if kept is None:
+                        continue
+                    if len(kept) > _STDERR_LINE_LIMIT:
+                        kept = kept[:_STDERR_LINE_LIMIT] + "...[truncated]"
+                    self._recent_stderr.append(kept)
+                    logger.debug("acp[%s] stderr: %s", self._config.name, kept)
         except asyncio.CancelledError:
             # Expected: close() cancels this reader task on teardown.
             pass
@@ -4094,11 +4109,21 @@ class AcpExecutor(Executor):
                 attempts=1,
                 stderr_summary=stderr_summary,
             ).to_dict()
-            yield ExecutorError(
-                message=self._startup_error_message(exc),
-                diagnostics=diagnostics,
-                retryable=False,
-            )
+            is_opted = bool(self._ext_policy and self._ext_policy.grants)
+            if is_opted and startup_phase == "pre_initialize":
+                yield ExecutorError(
+                    message=self._startup_error_message(exc),
+                    code="acp_extension_session_lost",
+                    remediation=None,
+                    diagnostics=diagnostics,
+                    retryable=False,
+                )
+            else:
+                yield ExecutorError(
+                    message=self._startup_error_message(exc),
+                    diagnostics=diagnostics,
+                    retryable=False,
+                )
             return
         finally:
             _clear_pre_prompt()

@@ -110,15 +110,26 @@ async def drain_and_snapshot_acp_exit(
     if proc is not None and getattr(proc, "returncode", None) is None and wait_briefly:
         wait_fn = getattr(proc, "wait", None)
         if callable(wait_fn):
-            with contextlib.suppress(Exception):
+            try:
                 wait_res = wait_fn()
                 if inspect.isawaitable(wait_res):
                     await asyncio.wait_for(wait_res, timeout=min(0.2, drain_timeout_s))
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
     if proc is not None and getattr(proc, "returncode", None) is not None:
         stderr_task = getattr(executor, "_stderr_task", None)
         if isinstance(stderr_task, asyncio.Task) and not stderr_task.done():
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+            try:
                 await asyncio.wait_for(asyncio.shield(stderr_task), timeout=drain_timeout_s)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                caller_cancelled = current is not None and current.cancelling() > 0
+                if caller_cancelled or not stderr_task.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001
+                pass
     return snapshot_acp_process_exit(proc, getattr(executor, "_recent_stderr", None))
 
 
@@ -746,6 +757,8 @@ async def _cleanup_failed_resume_attempt(executor: Any) -> bool:
     recent_stderr = getattr(executor, "_recent_stderr", None)
     if hasattr(recent_stderr, "clear"):
         recent_stderr.clear()
+    if hasattr(executor, "_stderr_in_pem_block"):
+        executor._stderr_in_pem_block = False
     return exited
 
 
@@ -929,9 +942,13 @@ async def start_and_resume_session(
             await _cleanup_failed_resume_attempt(executor)
             raise
         except _TRANSIENT_RESUME_ERRORS as exc:
-            exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
-                executor, wait_briefly=not isinstance(exc, TimeoutError)
-            )
+            try:
+                exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+                    executor, wait_briefly=not isinstance(exc, TimeoutError)
+                )
+            except asyncio.CancelledError:
+                await _cleanup_failed_resume_attempt(executor)
+                raise
             reason_category = classify_acp_exit_reason(
                 phase=phase,
                 exc=exc,
@@ -985,9 +1002,13 @@ async def start_and_resume_session(
                 diagnostics=diagnostics,
             ) from exc
         except Exception as exc:
-            exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
-                executor, wait_briefly=False
-            )
+            try:
+                exit_code, exit_signal, stderr_summary = await drain_and_snapshot_acp_exit(
+                    executor, wait_briefly=False
+                )
+            except asyncio.CancelledError:
+                await _cleanup_failed_resume_attempt(executor)
+                raise
             reason_category = classify_acp_exit_reason(
                 phase=phase,
                 exc=exc,

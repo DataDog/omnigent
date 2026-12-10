@@ -3492,6 +3492,7 @@ def _foreground_daemon_record(
         resolved_server_url=server_url.rstrip("/") if mode == "local" else None,
         config_sig=server_config_signature(include_features=mode == "local"),
         org_pin=_host_databricks_org_pin(server_url) if mode == "server" else None,
+        supports_drain_signal=HOST_DRAIN_SIGNAL is not None,
     )
 
 
@@ -5884,6 +5885,54 @@ def _count_running_sessions(base_url: str) -> int:
     return 0
 
 
+_DRAIN_PROBE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_drain_probe_deadline", default=None
+)
+
+
+def _remaining_drain_timeout_s() -> float | None:
+    """Return remaining seconds for an active ``--drain-timeout`` probe, or ``None``."""
+    deadline = _DRAIN_PROBE_DEADLINE.get()
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def _run_drain_probe(
+    count_running: Callable[[], int],
+    *,
+    deadline: float | None,
+    allow_zero_grace: bool = False,
+) -> int | None:
+    """Invoke *count_running* without overshooting *deadline*; return ``None`` on timeout."""
+    if deadline is None:
+        return count_running()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 and not allow_zero_grace:
+        return None
+    wait_s = max(remaining, 0.05) if allow_zero_grace and remaining <= 0 else remaining
+    result_box: list[int] = []
+    error_box: list[BaseException] = []
+    done = threading.Event()
+
+    def _target() -> None:
+        try:
+            result_box.append(count_running())
+        except BaseException as exc:  # noqa: BLE001
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    ctx = contextvars.copy_context()
+    worker = threading.Thread(target=ctx.run, args=(_target,), daemon=True)
+    worker.start()
+    if not done.wait(timeout=wait_s):
+        return None
+    if error_box:
+        raise error_box[0]
+    return result_box[0]
+
+
 def _wait_for_running_sessions(
     count_running: Callable[[], int],
     *,
@@ -5894,6 +5943,8 @@ def _wait_for_running_sessions(
 
     Polls every :data:`_UPGRADE_DRAIN_POLL_S` seconds and re-prints the count
     whenever it changes; ``Ctrl-C`` aborts the wait (and the caller) cleanly.
+    When *timeout_s* is set, the monotonic deadline starts before the first
+    probe and bounds every probe end-to-end.
 
     :param count_running: Returns how many active sessions or runners remain.
     :param force_hint: How to skip the wait, e.g.
@@ -5901,33 +5952,45 @@ def _wait_for_running_sessions(
     :param timeout_s: Optional maximum seconds to wait; ``None`` waits until idle.
     :returns: ``True`` once drained to zero, ``False`` if *timeout_s* elapsed while busy.
     """
-    count = count_running()
-    if count == 0:
-        return True
     deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
-    if deadline is not None and timeout_s is not None and timeout_s <= 0:
-        return False
-    click.echo(
-        f"Waiting for {count} running session(s) to finish — press Ctrl-C to "
-        f"abort, or {force_hint}."
-    )
-    last = count
-    while True:
-        sleep_s = _UPGRADE_DRAIN_POLL_S
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return count_running() == 0
-            sleep_s = min(sleep_s, remaining)
-        time.sleep(sleep_s)
-        count = count_running()
+    token = _DRAIN_PROBE_DEADLINE.set(deadline)
+    try:
+        count = _run_drain_probe(
+            count_running,
+            deadline=deadline,
+            allow_zero_grace=timeout_s is not None and timeout_s <= 0,
+        )
+        if count is None:
+            return False
         if count == 0:
             return True
-        if count != last:
-            click.echo(f"  {count} session(s) still running…")
-            last = count
-        if deadline is not None and time.monotonic() >= deadline:
+        if deadline is not None and timeout_s is not None and timeout_s <= 0:
             return False
+        click.echo(
+            f"Waiting for {count} running session(s) to finish — press Ctrl-C to "
+            f"abort, or {force_hint}."
+        )
+        last = count
+        while True:
+            sleep_s = _UPGRADE_DRAIN_POLL_S
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                sleep_s = min(sleep_s, remaining)
+            time.sleep(sleep_s)
+            count = _run_drain_probe(count_running, deadline=deadline)
+            if count is None:
+                return False
+            if count == 0:
+                return True
+            if count != last:
+                click.echo(f"  {count} session(s) still running…")
+                last = count
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+    finally:
+        _DRAIN_PROBE_DEADLINE.reset(token)
 
 
 def _wait_for_local_sessions_to_drain() -> None:
@@ -5965,16 +6028,24 @@ def _count_running_daemon_sessions(record: _HostDaemonRecord) -> int:
 
 
 def _count_daemon_busy_work(record: _HostDaemonRecord) -> int:
-    """Count active work on *record* combining server running sessions and local runners.
+    """Count active work on *record* using server running sessions, with local fallback.
 
-    Falls back to live local runner subprocesses when the server cannot be
-    reached, so routine upgrades do not kill active runners mid-session.
+    When the server is reachable, its ``running`` session count is authoritative
+    so idle warm runners do not report the host as busy. Falls back to live
+    local runner subprocesses only when server session status is unavailable.
     """
     if not _daemon_owner_is_live(record):
         return 0
+    result = _sessions_for_daemon(record, connected_only=True)
+    if result.error is None:
+        return sum(1 for session in result.sessions if session.get("status") == "running")
     active_runners = _count_live_daemon_runners(record.pid)
-    running_sessions = _count_running_daemon_sessions(record)
-    return max(running_sessions, active_runners)
+    # Under a bounded drain deadline, an unconfirmed probe timeout must never
+    # report the host as idle.
+    remaining = _remaining_drain_timeout_s()
+    if remaining is not None and remaining <= 0:
+        return max(1, active_runners)
+    return active_runners
 
 
 def _drain_and_stop_local_server(*, force: bool) -> None:
@@ -10420,6 +10491,15 @@ def _fetch_session_pages(
     after: str | None = None
     sessions: list[_HostSessionRow] = []
     while True:
+        remaining = _remaining_drain_timeout_s()
+        if remaining is not None and remaining <= 0:
+            return _SessionPagesResult(
+                sessions=[],
+                error="drain timeout exceeded while listing sessions",
+            )
+        http_kwargs: dict[str, Any] = {}
+        if remaining is not None:
+            http_kwargs["timeout_s"] = min(10.0, remaining)
         page_result = _host_http_json(
             base_url=base_url,
             method="GET",
@@ -10429,6 +10509,7 @@ def _fetch_session_pages(
                 after=after,
                 kind=kind,
             ),
+            **http_kwargs,
         )
         page = _decode_sessions_page(page_result)
         if page.error is not None:
@@ -10765,7 +10846,9 @@ def _add_daemon_busy_status(
         )
     payload["running_sessions"] = running_sessions
     payload["active_runners"] = active_runners
-    payload["busy"] = bool((running_sessions or 0) > 0 or active_runners > 0)
+    # Trust server running_sessions when reachable so idle warm runners do not
+    # hold the host busy; fall back to local runners only when unreachable.
+    payload["busy"] = running_sessions > 0 if running_sessions is not None else active_runners > 0
 
 
 def _daemon_status_payload(
@@ -11580,9 +11663,18 @@ def _terminate_daemon(
             )
         _delete_daemon_record(record)
         return _STOP_DROPPED_STALE
-    stop_signal = (
-        HOST_DRAIN_SIGNAL if preserve_runners and HOST_DRAIN_SIGNAL is not None else signal.SIGTERM
-    )
+    if preserve_runners:
+        if HOST_DRAIN_SIGNAL is None:
+            raise click.ClickException("--preserve-runners is not supported on this platform.")
+        if not record.supports_drain_signal:
+            raise click.ClickException(
+                f"Host daemon pid={record.pid} for {_host_display_url(record.target)!r} "
+                "does not advertise runner-preserving drain support; refusing "
+                "--preserve-runners without stopping it."
+            )
+        stop_signal = HOST_DRAIN_SIGNAL
+    else:
+        stop_signal = signal.SIGTERM
     outcome = _signal_daemon_pid(record, stop_signal)
     if outcome == _SIGNAL_FOREIGN:
         _delete_daemon_record(record)
@@ -11680,6 +11772,21 @@ def host_stop(
     if not records:
         click.echo("No matching host daemon found.")
         return
+    if preserve_runners:
+        if HOST_DRAIN_SIGNAL is None:
+            raise click.ClickException("--preserve-runners is not supported on this platform.")
+        unsupported = [
+            record
+            for record in records
+            if _daemon_owner_is_live(record) and not record.supports_drain_signal
+        ]
+        if unsupported:
+            first = unsupported[0]
+            raise click.ClickException(
+                f"Host daemon pid={first.pid} for {_host_display_url(first.target)!r} "
+                "does not advertise runner-preserving drain support; refusing "
+                "--preserve-runners without stopping it."
+            )
     if if_idle or drain_timeout is not None:
         live_records = [record for record in records if _daemon_owner_is_live(record)]
         if live_records:

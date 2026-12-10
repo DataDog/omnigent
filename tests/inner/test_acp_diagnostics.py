@@ -139,3 +139,95 @@ def test_sanitize_acp_diagnostics_dict_drops_unknown_fields_and_redacts() -> Non
         phase="pre_initialize", reason_category="startup_failed", exit_code=1
     ).to_dict()
     assert d == {"phase": "pre_initialize", "reason_category": "startup_failed", "exit_code": 1}
+
+
+def test_exit_signal_only_accepts_canonical_signals() -> None:
+    """Arbitrary strings in exit_signal are discarded; valid names/numbers canonicalize."""
+    rejected = sanitize_acp_diagnostics_dict(
+        {
+            "phase": "pre_initialize",
+            "reason_category": "runner_lost",
+            "exit_signal": "Bearer leaked-secret-value",
+        }
+    )
+    assert rejected is not None
+    assert "exit_signal" not in rejected
+
+    direct_rejected = AcpExitDiagnostics(
+        phase="pre_initialize",
+        reason_category="runner_lost",
+        exit_signal="arbitrary OOM text",
+    ).to_dict()
+    assert "exit_signal" not in direct_rejected
+
+    canonical = sanitize_acp_diagnostics_dict(
+        {
+            "phase": "pre_initialize",
+            "reason_category": "runner_lost",
+            "exit_signal": "sigterm",
+        }
+    )
+    assert canonical is not None and canonical["exit_signal"] == "SIGTERM"
+
+    numeric = sanitize_acp_diagnostics_dict(
+        {
+            "phase": "pre_initialize",
+            "reason_category": "runner_lost",
+            "exit_signal": int(signal.SIGKILL),
+        }
+    )
+    assert numeric is not None and numeric["exit_signal"] == "SIGKILL"
+
+
+@pytest.mark.asyncio
+async def test_multiline_pem_redacted_even_when_begin_scrolls_past_ring_buffer() -> None:
+    """Multiline PEM bodies never leak into stderr ring, startup message, or diagnostics."""
+    import asyncio
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    pem_body_secret = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSecretBodyLine"
+    pem_body_tail = "ZZZTrailingPemSecretChunk0123456789ABCDEFGH1234567890abcdefghijk"
+    stderr_lines = [
+        "-----BEGIN PRIVATE KEY-----",
+        pem_body_secret,
+        *[f"AAAAABBBBBCCCCCDDDDD{idx:02d}EEEEFFFFGGGGHHHH" for idx in range(14)],
+        pem_body_tail,
+        "-----END PRIVATE KEY-----",
+        "auth handshake failed: token expired",
+    ]
+
+    # 1. Direct stderr_lines sanitization (even if BEGIN already dropped).
+    _, _, summary_full = snapshot_acp_process_exit(SimpleNamespace(returncode=1), stderr_lines)
+    assert summary_full is not None
+    assert pem_body_secret not in summary_full
+    assert pem_body_tail not in summary_full
+    assert "token expired" in summary_full
+
+    _, _, summary_orphan_end = snapshot_acp_process_exit(
+        SimpleNamespace(returncode=1),
+        [pem_body_tail, "-----END PRIVATE KEY-----", "token expired"],
+    )
+    assert summary_orphan_end is not None
+    assert pem_body_tail not in summary_orphan_end
+    assert "token expired" in summary_orphan_end
+
+    # 2. Live AcpExecutor._read_stderr ring buffer + _startup_error_message.
+    reader = asyncio.StreamReader()
+    for line in stderr_lines:
+        reader.feed_data((line + "\n").encode("utf-8"))
+    reader.feed_eof()
+
+    executor = AcpExecutor(AcpAgentConfig(name="demo", command="echo"))
+    executor._proc = SimpleNamespace(stderr=reader, returncode=1)  # type: ignore[assignment]
+    await executor._read_stderr()
+
+    buffered = "\n".join(executor._recent_stderr)
+    assert pem_body_secret not in buffered
+    assert pem_body_tail not in buffered
+    assert "token expired" in buffered
+
+    startup_msg = executor._startup_error_message(EOFError("eof"))
+    assert pem_body_secret not in startup_msg
+    assert pem_body_tail not in startup_msg
+    assert "token expired" in startup_msg

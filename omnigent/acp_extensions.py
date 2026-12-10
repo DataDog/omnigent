@@ -1507,12 +1507,15 @@ async def ensure_stream_report_subscriber(
             body,
             format_detail(exc, context="ACP session reporting"),
         )
-        return None, {
+        err_payload: dict[str, Any] = {
             "code": payload["error"],
             "message": payload["detail"],
             "type": payload["error"],
             "undelivered": True,
         }
+        if isinstance(payload.get("diagnostics"), Mapping):
+            err_payload["diagnostics"] = dict(payload["diagnostics"])
+        return None, err_payload
 
 
 async def await_cancel_grace(
