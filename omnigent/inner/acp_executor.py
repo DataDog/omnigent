@@ -124,6 +124,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
     TurnLiveness,
+    UsageUpdate,
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
@@ -1157,7 +1158,25 @@ class AcpExecutor(Executor):
             )
 
     async def _call_report_sink(self, operation: Callable[..., Any], *args: Any) -> Any:
-        """Run one synchronous journal mutation and fail closed if it fails."""
+        """Run a journal mutation, retrying transient busy errors before failing closed."""
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+        retry_delays = (0.1, 0.25)
+        for attempt, delay in enumerate(retry_delays):
+            try:
+                return await asyncio.to_thread(operation, *args)
+            except SessionReportJournalBusy:
+                logger.warning(
+                    "acp[%s] report journal busy (attempt %d/%d); retrying in %.2fs",
+                    self._config.name,
+                    attempt + 1,
+                    len(retry_delays) + 1,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            except Exception as exc:
+                self._fail_report_delivery(exc)
+                raise
         try:
             return await asyncio.to_thread(operation, *args)
         except Exception as exc:
@@ -1444,9 +1463,7 @@ class AcpExecutor(Executor):
                     and config_options_seq < self._observed_config_options_seq
                 ):
                     return ""
-                return self._append_standard_report_sync(
-                    identity, kind, operation, action_origin, latch_on_failure
-                )
+                return self._append_standard_report_sync(identity, kind, operation, action_origin)
 
         if latch_on_failure:
             return await self._call_report_sink(_locked)
@@ -1458,7 +1475,6 @@ class AcpExecutor(Executor):
         kind: str,
         operation: _AcpJsonObject,
         action_origin: tuple[str, str | None, str, str] | None,
-        latch_on_failure: bool,
     ) -> str:
         sink = self._session_report_sink
         if sink is None:
@@ -1497,17 +1513,14 @@ class AcpExecutor(Executor):
             kind=kind,
             data=data,
         )
-        if latch_on_failure:  # acp-ext: port
-            sink.append(report)
-        else:
-            from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
 
-            try:
-                sink.append(report)
-            except SessionReportJournalBusy:
-                if self._next_ingress_sequence == ingress_sequence + 1:
-                    self._next_ingress_sequence = ingress_sequence
-                raise
+        try:
+            sink.append(report)
+        except SessionReportJournalBusy:
+            if self._next_ingress_sequence == ingress_sequence + 1:
+                self._next_ingress_sequence = ingress_sequence
+            raise
         if (  # acp-ext: relay
             kind == "observation.patch"
             and isinstance(operation.get("observation"), dict)
@@ -3720,7 +3733,11 @@ class AcpExecutor(Executor):
         elif update_type == _UPDATE_SESSION_INFO:
             events.append(TurnLiveness())
         elif update_type == _UPDATE_USAGE:
-            self._usage_tracker.observe_usage_update(update, self._ext_policy)
+            mid_turn_usage = self._usage_tracker.observe_usage_update(
+                update, self._ext_policy, active_model=self._active_model
+            )
+            if mid_turn_usage is not None:
+                events.append(UsageUpdate(usage=mid_turn_usage))
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             if not _acp_cfg.consume_noted(self, update):  # acp-ext: config-options
@@ -4253,6 +4270,7 @@ class AcpExecutor(Executor):
         fallback_abort_task: asyncio.Task[None] | None = None
 
         async def _run_abnormal_exit() -> None:
+            self._usage_tracker.commit_aborted_turn()
             await _stop_waiters()
             if fallback_abort_task is not None and not fallback_abort_task.done():
                 with contextlib.suppress(Exception):
@@ -4430,9 +4448,6 @@ class AcpExecutor(Executor):
                         return
                     response = fut.result()
                     result = response.get("result", {}) if isinstance(response, dict) else {}
-                    usage = (
-                        self._usage_with_active_model(result) if isinstance(result, dict) else None
-                    )
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
@@ -4450,12 +4465,25 @@ class AcpExecutor(Executor):
                         client_cancel_active=self._cancel_grace_deadline is not None,
                     )
                     if cancel_reason is not None:
-                        await _handle_abnormal_exit()
+                        cancel_usage = (
+                            self._usage_with_active_model(result)
+                            if (
+                                isinstance(result, dict)
+                                and self._ext_policy is not None
+                                and getattr(self._ext_policy, "grants", None)
+                            )
+                            else None
+                        )
                         if cancel_reason == "agent_cancelled":
                             self._unsolicited_cancelled = True
                         self._cancel_grace_deadline = None
-                        yield TurnCancelled(reason=cancel_reason)
+                        # Emit finalized cancel usage before potentially slow cleanup.
+                        yield TurnCancelled(reason=cancel_reason, usage=cancel_usage)
+                        await _handle_abnormal_exit()
                         return
+                    usage = (
+                        self._usage_with_active_model(result) if isinstance(result, dict) else None
+                    )
                     await _stop_waiters()
                     turn_finished_cleanly = True
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)

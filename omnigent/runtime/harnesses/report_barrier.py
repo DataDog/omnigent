@@ -24,6 +24,7 @@ _logger = logging.getLogger(__name__)
 
 DEFAULT_FORWARD_BARRIER_TIMEOUT_S = 10.0
 DEFAULT_FORWARD_BARRIER_POLL_S = 0.025
+_EVENT_FALLBACK_POLL_S = 0.25
 
 _OTEL_METER_NAME = "omnigent.acp_extension_relay"
 _forward_timeouts_total = 0
@@ -98,13 +99,16 @@ async def _await_forwarded_until(
     on_progress: Callable[[], None] | None,
     initial_acknowledged: int,
 ) -> tuple[bool, int]:
-    """Poll until ``acknowledged >= through`` or *deadline* elapses, returning ``(ok, acked)``."""
+    """Wait until ``acknowledged >= through`` or *deadline* elapses, returning ``(ok, acked)``."""
     last_acknowledged = initial_acknowledged
+    supports_notify = isinstance(journal, SessionReportJournal)
     while True:
+        change_version = journal.change_version if supports_notify else None
+        busy = False
         try:
             snap = await _snapshot_bounded(journal, subscriber_generation, deadline)
         except SessionReportJournalBusy:
-            snap = (-1, -1)
+            busy = True
         else:
             if snap is None:
                 return False, last_acknowledged
@@ -116,7 +120,11 @@ async def _await_forwarded_until(
             return False, last_acknowledged
         if on_progress is not None:
             on_progress()
-        await asyncio.sleep(min(poll_s, remaining))
+        if not busy and supports_notify and change_version is not None:
+            fallback_s = max(poll_s, _EVENT_FALLBACK_POLL_S)
+            await journal.wait_for_change(change_version, timeout=min(fallback_s, remaining))
+        else:
+            await asyncio.sleep(min(poll_s, remaining))
 
 
 async def await_forwarded(

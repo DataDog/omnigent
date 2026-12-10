@@ -1281,6 +1281,505 @@ def test_result_usage_explicit_cost_overrides_and_advances_baseline() -> None:
     assert turn4["cost_usd"] == pytest.approx(0.07)
 
 
+def test_opted_acp_mid_turn_usage_update_emits_events_and_reconciles_across_turns() -> None:
+    """Opted sessions emit mid-turn UsageUpdate snapshots and reconcile turn-end/abort totals."""
+    from omnigent.inner.executor import UsageUpdate
+
+    # Non-opted session emits no UsageUpdate on usage_update.
+    plain = AcpExecutor(AcpAgentConfig(command="x"))
+    plain_events = plain._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 500,
+            "outputTokens": 100,
+            "totalTokens": 600,
+            "used": 600,
+            "size": 200000,
+            "cost": {"amount": 0.02, "currency": "USD"},
+        }
+    )
+    assert plain_events == []
+
+    # Opted session emits turn-so-far UsageUpdate snapshots for both top-level and nested shapes.
+    ex = _opted_acp_executor()
+    ex._active_model = "claude-sonnet-4-6"
+    ev1 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 500,
+            "outputTokens": 100,
+            "totalTokens": 600,
+            "cachedReadTokens": 200,
+            "used": 600,
+            "size": 200000,
+            "cost": {"amount": 0.02, "currency": "USD"},
+        }
+    )
+    assert len(ev1) == 1 and isinstance(ev1[0], UsageUpdate)
+    assert ev1[0].usage == {
+        "input_tokens": 500,
+        "output_tokens": 100,
+        "total_tokens": 600,
+        "cache_read_input_tokens": 200,
+        "cost_usd": pytest.approx(0.02),
+        "context_tokens": 600,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Nested usage mapping updates mid-turn cumulative totals.
+    ev2 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "usage": {"inputTokens": 1200, "outputTokens": 340, "totalTokens": 1540},
+            "used": 1540,
+            "size": 200000,
+            "cost": {"amount": 0.05, "currency": "USD"},
+        }
+    )
+    assert len(ev2) == 1 and isinstance(ev2[0], UsageUpdate)
+    assert ev2[0].usage["input_tokens"] == 1200
+    assert ev2[0].usage["output_tokens"] == 340
+    assert ev2[0].usage["total_tokens"] == 1540
+    assert ev2[0].usage["cost_usd"] == pytest.approx(0.05)
+
+    # Turn 1 completes with PromptResponse.usage -> full turn totals returned, baselines advanced.
+    turn1 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 1300,
+                "outputTokens": 400,
+                "totalTokens": 1700,
+                "costUsd": 0.06,
+            }
+        }
+    )
+    assert turn1 is not None
+    assert turn1["input_tokens"] == 1300
+    assert turn1["output_tokens"] == 400
+    assert turn1["total_tokens"] == 1700
+    assert turn1["cost_usd"] == pytest.approx(0.06)
+
+    # Turn 2 streams mid-turn cumulative totals then aborts -> baselines commit for Turn 3.
+    ev_abort = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 1800,
+            "outputTokens": 500,
+            "totalTokens": 2300,
+            "used": 2300,
+            "size": 200000,
+            "cost": {"amount": 0.09, "currency": "USD"},
+        }
+    )
+    assert len(ev_abort) == 1 and isinstance(ev_abort[0], UsageUpdate)
+    assert ev_abort[0].usage["input_tokens"] == 500
+    assert ev_abort[0].usage["output_tokens"] == 100
+    assert ev_abort[0].usage["total_tokens"] == 600
+    assert ev_abort[0].usage["cost_usd"] == pytest.approx(0.03)
+    ex._usage_tracker.commit_aborted_turn()
+
+    # Turn 3 cumulative usage_update only emits spend above Turn 2's committed baseline.
+    ev3 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "inputTokens": 2000,
+            "outputTokens": 550,
+            "totalTokens": 2550,
+            "used": 2550,
+            "size": 200000,
+            "cost": {"amount": 0.11, "currency": "USD"},
+        }
+    )
+    assert len(ev3) == 1 and isinstance(ev3[0], UsageUpdate)
+    assert ev3[0].usage["input_tokens"] == 200
+    assert ev3[0].usage["output_tokens"] == 50
+    assert ev3[0].usage["total_tokens"] == 250
+    assert ev3[0].usage["cost_usd"] == pytest.approx(0.02)
+
+
+def test_opted_acp_vitrine_meta_usage_update_and_turn_end_reconciliation() -> None:
+    """vit wire contract: _meta["com.datadog.vitrine.usage"] + partial cost across turns."""
+    from omnigent.acp_extensions import NamespaceGrant
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.executor import UsageUpdate
+
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._ext_policy = SessionExtensionPolicy(
+        grants=(NamespaceGrant(namespace="com.datadog.vitrine/session", majors=(1,)),)
+    )
+    ex._active_model = "claude-sonnet-4-6"
+
+    # Turn 1 mid-turn update #1 with partial cost and _meta["com.datadog.vitrine.usage"].
+    t1_ev1 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 8000,
+            "size": 200000,
+            "cost": {"amount": 0.05, "currency": "USD", "_meta": {"partial": True}},
+            "_meta": {
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 6000,
+                    "outputTokens": 2000,
+                    "cachedReadTokens": 1000,
+                    "cachedWriteTokens": 200,
+                    "totalTokens": 8000,
+                }
+            },
+        }
+    )
+    assert len(t1_ev1) == 1 and isinstance(t1_ev1[0], UsageUpdate)
+    assert t1_ev1[0].usage == {
+        "input_tokens": 6000,
+        "output_tokens": 2000,
+        "total_tokens": 8000,
+        "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": 200,
+        "cost_usd": pytest.approx(0.05),
+        "context_tokens": 8000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Turn 1 mid-turn update #2 with growing cumulative session totals.
+    t1_ev2 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 14000,
+            "size": 200000,
+            "cost": {"amount": 0.12, "currency": "USD", "_meta": {"partial": True}},
+            "_meta": {
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 11000,
+                    "outputTokens": 3000,
+                    "cachedReadTokens": 1500,
+                    "cachedWriteTokens": 300,
+                    "totalTokens": 14000,
+                }
+            },
+        }
+    )
+    assert len(t1_ev2) == 1 and isinstance(t1_ev2[0], UsageUpdate)
+    assert t1_ev2[0].usage["input_tokens"] == 11000
+    assert t1_ev2[0].usage["output_tokens"] == 3000
+    assert t1_ev2[0].usage["total_tokens"] == 14000
+    assert t1_ev2[0].usage["cache_read_input_tokens"] == 1500
+    assert t1_ev2[0].usage["cache_creation_input_tokens"] == 300
+    assert t1_ev2[0].usage["cost_usd"] == pytest.approx(0.12)
+    assert t1_ev2[0].usage["context_tokens"] == 14000
+    assert t1_ev2[0].usage["context_window"] == 200000
+
+    # Turn 1 authoritative per-turn PromptResponse.usage with costUsd + costPartial.
+    turn1 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 12000,
+                "outputTokens": 3500,
+                "cachedReadTokens": 1500,
+                "cachedWriteTokens": 300,
+                "totalTokens": 15500,
+                "costUsd": 0.15,
+                "costPartial": True,
+            }
+        }
+    )
+    assert turn1 == {
+        "input_tokens": 12000,
+        "output_tokens": 3500,
+        "total_tokens": 15500,
+        "cache_read_input_tokens": 1500,
+        "cache_creation_input_tokens": 300,
+        "cost_usd": pytest.approx(0.15),
+        "context_tokens": 14000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Turn 2 mid-turn cumulative usage_update subtracts Turn 1 baselines (no double-count).
+    t2_ev = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 18000,
+            "size": 200000,
+            "cost": {"amount": 0.21, "currency": "USD", "_meta": {"partial": True}},
+            "_meta": {
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 17000,
+                    "outputTokens": 4700,
+                    "cachedReadTokens": 2000,
+                    "cachedWriteTokens": 400,
+                    "totalTokens": 21700,
+                }
+            },
+        }
+    )
+    assert len(t2_ev) == 1 and isinstance(t2_ev[0], UsageUpdate)
+    assert t2_ev[0].usage == {
+        "input_tokens": 5000,
+        "output_tokens": 1200,
+        "total_tokens": 6200,
+        "cache_read_input_tokens": 500,
+        "cache_creation_input_tokens": 100,
+        "cost_usd": pytest.approx(0.06),
+        "context_tokens": 18000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Turn 2 authoritative per-turn PromptResponse.usage reconciles cleanly.
+    turn2 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 6000,
+                "outputTokens": 1500,
+                "cachedReadTokens": 500,
+                "cachedWriteTokens": 100,
+                "totalTokens": 7500,
+                "costUsd": 0.08,
+                "costPartial": True,
+            }
+        }
+    )
+    assert turn2 == {
+        "input_tokens": 6000,
+        "output_tokens": 1500,
+        "total_tokens": 7500,
+        "cache_read_input_tokens": 500,
+        "cache_creation_input_tokens": 100,
+        "cost_usd": pytest.approx(0.08),
+        "context_tokens": 18000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Malformed _meta payloads are ignored cleanly without raising.
+    assert ex._handle_session_update({"sessionUpdate": "usage_update", "_meta": "bad"}) == []
+    assert (
+        ex._handle_session_update(
+            {
+                "sessionUpdate": "usage_update",
+                "_meta": {"com.datadog.vitrine.usage": "not-a-mapping"},
+            }
+        )
+        == []
+    )
+
+    # Collision & ungranted _meta key isolation on a fresh session.
+    ex_scoped = AcpExecutor(AcpAgentConfig(command="x"))
+    ex_scoped._ext_policy = SessionExtensionPolicy(
+        grants=(NamespaceGrant(namespace="com.datadog.vitrine/session", majors=(1,)),)
+    )
+    # Ungranted vendor key must be ignored completely.
+    assert (
+        ex_scoped._handle_session_update(
+            {
+                "sessionUpdate": "usage_update",
+                "_meta": {
+                    "other.vendor.usage": {
+                        "inputTokens": 500,
+                        "outputTokens": 100,
+                        "totalTokens": 600,
+                    }
+                },
+            }
+        )
+        == []
+    )
+    # Unscoped _meta["usage"] must not shadow the negotiated grant key.
+    collision_ev = ex_scoped._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "_meta": {
+                "usage": {"inputTokens": 999, "outputTokens": 999, "totalTokens": 1998},
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 100,
+                    "outputTokens": 20,
+                    "totalTokens": 120,
+                },
+            },
+        }
+    )
+    assert len(collision_ev) == 1 and isinstance(collision_ev[0], UsageUpdate)
+    assert collision_ev[0].usage["input_tokens"] == 100
+    assert collision_ev[0].usage["output_tokens"] == 20
+    assert collision_ev[0].usage["total_tokens"] == 120
+
+    # Downward turn-end cost reconciliation rebases _accounted_cost_usd for Turn 2.
+    ex_reconcile = AcpExecutor(AcpAgentConfig(command="x"))
+    ex_reconcile._ext_policy = SessionExtensionPolicy(
+        grants=(NamespaceGrant(namespace="com.datadog.vitrine/session", majors=(1,)),)
+    )
+    t1_partial = ex_reconcile._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "cost": {"amount": 0.10, "currency": "USD", "_meta": {"partial": True}},
+        }
+    )
+    assert len(t1_partial) == 1 and isinstance(t1_partial[0], UsageUpdate)
+    assert t1_partial[0].usage["cost_usd"] == pytest.approx(0.10)
+    t1_final = ex_reconcile._usage_with_active_model(
+        {"usage": {"inputTokens": 100, "outputTokens": 50, "costUsd": 0.08, "costPartial": True}}
+    )
+    assert t1_final is not None
+    assert t1_final["cost_usd"] == pytest.approx(0.08)
+    t2_mid = ex_reconcile._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "cost": {"amount": 0.11, "currency": "USD", "_meta": {"partial": True}},
+        }
+    )
+    assert len(t2_mid) == 1 and isinstance(t2_mid[0], UsageUpdate)
+    assert t2_mid[0].usage["cost_usd"] == pytest.approx(0.03)
+    t2_final = ex_reconcile._usage_with_active_model(
+        {"usage": {"inputTokens": 40, "outputTokens": 20}}
+    )
+    assert t2_final is not None
+    assert t2_final["cost_usd"] == pytest.approx(0.03)
+    assert t1_final["cost_usd"] + t2_final["cost_usd"] == pytest.approx(0.11)
+
+
+@pytest.mark.asyncio
+async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() -> None:
+    """Canceling an opted turn emits residual PromptResponse usage without losing Turn 2 usage."""
+    from omnigent.inner.executor import TurnCancelled, TurnComplete, UsageUpdate
+
+    ex = _opted_acp_executor()
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "acp-cancel-usage"
+    ex._system_prompt_sent = True
+
+    turn_num = 0
+
+    async def _fake_send(message: dict[str, Any]) -> None:
+        nonlocal turn_num
+        turn_num += 1
+        req_id = message["id"]
+        if turn_num == 1:
+            # Stream mid-turn cumulative usage (600 tokens / $0.02), then cancel with
+            # residual usage (850 tokens / $0.03 total for Turn 1).
+            await ex._queue.put(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp-cancel-usage",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "inputTokens": 500,
+                            "outputTokens": 100,
+                            "totalTokens": 600,
+                            "used": 600,
+                            "size": 200000,
+                            "cost": {"amount": 0.02, "currency": "USD"},
+                        },
+                    },
+                }
+            )
+            ex._pending[req_id].set_result(
+                {
+                    "result": {
+                        "stopReason": "cancelled",
+                        "usage": {
+                            "inputTokens": 700,
+                            "outputTokens": 150,
+                            "totalTokens": 850,
+                            "costUsd": 0.03,
+                        },
+                    }
+                }
+            )
+        else:
+            # Turn 2 streams cumulative session totals (1100 tokens / $0.05) and finishes
+            # with per-turn usage (250 tokens / $0.02).
+            await ex._queue.put(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp-cancel-usage",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "inputTokens": 900,
+                            "outputTokens": 200,
+                            "totalTokens": 1100,
+                            "used": 1100,
+                            "size": 200000,
+                            "cost": {"amount": 0.05, "currency": "USD"},
+                        },
+                    },
+                }
+            )
+            ex._pending[req_id].set_result(
+                {
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 200,
+                            "outputTokens": 50,
+                            "totalTokens": 250,
+                            "costUsd": 0.02,
+                        },
+                    }
+                }
+            )
+
+    ex._send = _fake_send  # type: ignore[assignment]
+
+    # Gate abnormal-exit cleanup to prove TurnCancelled yields authoritative usage
+    # before slow cleanup runs.
+    cleanup_entered = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+    orig_answer_queued = ex._answer_queued_agent_requests
+
+    async def _gated_answer_queued() -> None:
+        cleanup_entered.set()
+        await cleanup_gate.wait()
+        await orig_answer_queued()
+
+    ex._answer_queued_agent_requests = _gated_answer_queued  # type: ignore[method-assign]
+
+    turn1_iter = ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")
+    turn1_events: list[Any] = []
+    while True:
+        ev = await asyncio.wait_for(anext(turn1_iter), timeout=2.0)
+        turn1_events.append(ev)
+        if isinstance(ev, TurnCancelled):
+            break
+
+    assert isinstance(turn1_events[-1], TurnCancelled)
+    assert not cleanup_entered.is_set()
+    turn1_usages = [ev.usage for ev in turn1_events if isinstance(ev, UsageUpdate)]
+    assert len(turn1_usages) == 1
+    assert turn1_usages[0]["total_tokens"] == 600
+    assert turn1_usages[0]["cost_usd"] == pytest.approx(0.02)
+    cancel_usage = turn1_events[-1].usage
+    assert cancel_usage is not None
+    assert cancel_usage["total_tokens"] == 850
+    assert cancel_usage["cost_usd"] == pytest.approx(0.03)
+
+    async def _drain_turn1() -> list[Any]:
+        return [ev async for ev in turn1_iter]
+
+    drain_task = asyncio.create_task(_drain_turn1())
+    await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+    assert not drain_task.done()
+    cleanup_gate.set()
+    assert await asyncio.wait_for(drain_task, timeout=2.0) == []
+
+    turn2_events = [
+        ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")
+    ]
+    turn2_usages = [ev.usage for ev in turn2_events if isinstance(ev, UsageUpdate)]
+    assert len(turn2_usages) == 1
+    assert turn2_usages[0]["total_tokens"] == 250
+    assert turn2_usages[0]["cost_usd"] == pytest.approx(0.02)
+    complete = [ev for ev in turn2_events if isinstance(ev, TurnComplete)]
+    assert len(complete) == 1 and complete[0].usage is not None
+    assert complete[0].usage["total_tokens"] == 250
+    assert complete[0].usage["cost_usd"] == pytest.approx(0.02)
+    assert cancel_usage["total_tokens"] + complete[0].usage["total_tokens"] == 1100
+    assert cancel_usage["cost_usd"] + complete[0].usage["cost_usd"] == pytest.approx(0.05)
+
+
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:
     """
     ``cachedReadTokens`` surfaces as its own ``cache_read_input_tokens``.

@@ -1155,3 +1155,146 @@ async def test_start_rejects_report_source_without_private_v3_features() -> None
     async with _subscriber(server) as subscriber:
         with pytest.raises(RuntimeError, match="lacks required standard ACP report features"):
             await subscriber.start()
+
+
+@pytest.mark.asyncio
+async def test_transient_503_on_ack_flushes_pending_ack_before_next_long_poll() -> None:
+    """After a 503 on POST /reports/ack, retry flushes the ACK before long-polling GET /reports."""
+    server = _ReportServer()
+    server.reports = [
+        _association(sequence=1, ingress_sequence=1),
+        _report(
+            2,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=2,
+            target=_CHILD_NATIVE,
+        ),
+    ]
+    call_order: list[str] = []
+    fail_ack_once = True
+    real_harness = server.harness_request
+
+    async def _harness_with_ack_503(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_ack_once
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/reports/ack"):
+            call_order.append("POST /reports/ack")
+            if fail_ack_once:
+                fail_ack_once = False
+                return httpx.Response(503, json={"error": "report_journal_busy"}, request=request)
+        elif request.method == "GET" and path.endswith("/reports"):
+            call_order.append(f"GET /reports?wait_ms={request.url.params.get('wait_ms')}")
+        elif request.method == "GET" and path.endswith("/reports/capabilities"):
+            call_order.append("GET /reports/capabilities")
+        return await real_harness(request)
+
+    server.harness_request = _harness_with_ack_503  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        # First pass forwards both records durably, then hits 503 on /reports/ack.
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await subscriber._read_available_reports(wait_ms=0)
+        assert exc_info.value.response.status_code == 503
+        assert server.acknowledged == 0
+        assert subscriber._read_through == 2
+        assert subscriber._acknowledged == 0
+
+        # Next cycle with a 25s long-poll must flush POST /reports/ack BEFORE GET /reports.
+        call_order.clear()
+        had_activity = await subscriber._read_available_reports(wait_ms=25_000)
+        assert had_activity is True
+        assert server.acknowledged == 2
+        assert subscriber._acknowledged == 2
+        ack_idx = call_order.index("POST /reports/ack")
+        get_idx = call_order.index("GET /reports?wait_ms=25000")
+        assert ack_idx < get_idx
+
+
+@pytest.mark.asyncio
+async def test_transient_503_across_capabilities_reports_events_and_ack_preserves_order() -> None:
+    """Transient 503s across report endpoints drop zero records and never ACK early."""
+    server = _ReportServer()
+    server.reports = [
+        _association(sequence=1, ingress_sequence=1),
+        _report(
+            2,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=2,
+            target=_CHILD_NATIVE,
+        ),
+        _report(
+            3,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "idle"}}},
+            ingress_sequence=3,
+            target=_CHILD_NATIVE,
+        ),
+    ]
+    fail_caps_once = True
+    fail_reports_once = True
+    fail_event_seq2_once = True
+    fail_ack_once = True
+    real_harness = server.harness_request
+    real_server = server.server_request
+
+    async def _flaky_harness(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_caps_once, fail_reports_once, fail_ack_once
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/reports/capabilities") and fail_caps_once:
+            fail_caps_once = False
+            return httpx.Response(503, json={"error": "report_journal_busy"}, request=request)
+        if request.method == "GET" and path.endswith("/reports") and fail_reports_once:
+            fail_reports_once = False
+            return httpx.Response(503, json={"error": "report_journal_busy"}, request=request)
+        if request.method == "POST" and path.endswith("/reports/ack") and fail_ack_once:
+            fail_ack_once = False
+            return httpx.Response(503, json={"error": "report_journal_busy"}, request=request)
+        return await real_harness(request)
+
+    async def _flaky_server(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_event_seq2_once
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 2
+            and fail_event_seq2_once
+        ):
+            fail_event_seq2_once = False
+            return httpx.Response(503, json={"error": "temporary server error"}, request=request)
+        return await real_server(request)
+
+    server.harness_request = _flaky_harness  # type: ignore[method-assign]
+    server.server_request = _flaky_server  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        # 1. 503 on /reports/capabilities
+        with pytest.raises(httpx.HTTPStatusError):
+            await subscriber._read_available_reports(wait_ms=0)
+        assert server.acknowledged == 0
+
+        # 2. 503 on /reports
+        with pytest.raises(httpx.HTTPStatusError):
+            await subscriber._read_available_reports(wait_ms=0)
+        assert server.acknowledged == 0
+
+        # 3. Record 1 forwards durably; record 2 hits 503 on POST /events -> stays at 1.
+        with pytest.raises(httpx.HTTPStatusError):
+            await subscriber._read_available_reports(wait_ms=0)
+        assert subscriber._read_through == 1
+        assert subscriber._acknowledged == 0
+        assert server.acknowledged == 0
+
+        # 4. Next pass flushes ACK for seq 1 (hits 503 on /reports/ack before touching seq 2).
+        with pytest.raises(httpx.HTTPStatusError):
+            await subscriber._read_available_reports(wait_ms=0)
+        assert server.acknowledged == 0
+        assert subscriber._acknowledged == 0
+
+        # 5. Final pass flushes ACK for seq 1, forwards seq 2 and 3 in order, and ACKs through 3.
+        await subscriber._read_available_reports(wait_ms=0)
+        assert server.acknowledged == 3
+        assert subscriber._acknowledged == 3
+        assert subscriber._read_through == 3
+        assert [attempt["sequence"] for attempt in server.attempts] == [1, 2, 3]

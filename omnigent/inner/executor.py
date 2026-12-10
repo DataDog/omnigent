@@ -285,6 +285,13 @@ class TurnComplete(ExecutorEvent):
     usage: ExecutorUsage | None = None
 
 
+@dataclass
+class UsageUpdate(ExecutorEvent):
+    """Mid-turn cumulative usage snapshot for the active turn."""
+
+    usage: ExecutorUsage
+
+
 class ToolCallStatus(str, enum.Enum):
     SUCCESS = "success"
     ERROR = "error"
@@ -425,6 +432,7 @@ class TurnCancelled(ExecutorEvent):
 
     reason: str = "user_cancelled"
     phase: str = "model"
+    usage: ExecutorUsage | None = None
 
 
 @dataclass

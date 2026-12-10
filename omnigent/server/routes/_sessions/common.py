@@ -753,6 +753,7 @@ _FENCE_EXEMPT_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "response.elicitation_request",
         "response.elicitation_resolved",
+        "response.usage",
     }
 )
 

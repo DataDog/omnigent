@@ -2921,6 +2921,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         delta: dict[str, Any],
+        *,
+        allow_cost_reconciliation: bool = False,
     ) -> dict[str, Any]:
         """
         Atomically increment the session usage for one conversation.
@@ -2959,7 +2961,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             current: dict[str, Any] = (
                 dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
             )
-            apply_session_usage_delta(current, delta)
+            apply_session_usage_delta(
+                current, delta, allow_cost_reconciliation=allow_cost_reconciliation
+            )
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
@@ -2976,7 +2980,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             write,
         )
 
-    def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:
+    def add_daily_cost(
+        self,
+        user_id: str,
+        day_utc: str,
+        delta_usd: float,
+        *,
+        allow_reconciliation: bool = False,
+    ) -> None:
         """
         Atomically add *delta_usd* to a user's spend for one UTC day.
 
@@ -2985,20 +2996,42 @@ class SqlAlchemyConversationStore(ConversationStore):
         atomic increment (``cost_usd = cost_usd + :delta``) so
         concurrent turns never lose updates. Other dialects fall back
         to a SELECT-then-INSERT/UPDATE inside the same transaction.
-        ``delta_usd <= 0`` is a no-op (never creates a row).
+        ``delta_usd <= 0`` is a no-op unless *allow_reconciliation* is
+        ``True`` (server-side reconciliation of a lower authoritative
+        turn-end cost against an existing daily row, clamped at ``0.0``).
 
         :param user_id: The user the cost is attributed to (session
             creator), e.g. ``"alice@example.com"``.
         :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g.
             ``"2026-06-05"``.
-        :param delta_usd: USD amount to add; ``<= 0`` is a no-op.
+        :param delta_usd: USD amount to add; ``<= 0`` is a no-op unless
+            *allow_reconciliation* is ``True``.
+        :param allow_reconciliation: Allow a finite negative adjustment
+            on an existing daily cost row when reconciling turn-end cost.
         """
-        if delta_usd <= 0:
+        import math
+
+        if not math.isfinite(delta_usd) or delta_usd == 0:
+            return
+        if delta_usd < 0 and not allow_reconciliation:
             return
         now = now_epoch()
 
         def write(session: Session) -> None:
             require_active_account(session, user_id)
+            if delta_usd < 0:
+                q = select(SqlUserDailyCost).where(
+                    SqlUserDailyCost.workspace_id == current_workspace_id(),
+                    SqlUserDailyCost.user_id == user_id,
+                    SqlUserDailyCost.day_utc == day_utc,
+                )
+                if self._meta_supports_for_update:
+                    q = q.with_for_update()
+                existing = session.scalars(q).first()
+                if existing is not None:
+                    existing.cost_usd = max(0.0, existing.cost_usd + delta_usd)
+                    existing.updated_at = now
+                return
             dialect = session.bind.dialect.name if session.bind is not None else ""
             if dialect == "sqlite" or is_postgresql_family(dialect):
                 self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)

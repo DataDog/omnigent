@@ -4026,14 +4026,18 @@ async def test_live_capabilities_abandoned_during_identity_await_resets_relay_co
 
             entered = threading.Event()
             release = threading.Event()
-            orig_identity = journal.identity_for_epoch
+            orig_caps = journal.capabilities_snapshot
 
-            def _paused_identity(native_epoch: str | None) -> tuple[str, int | None]:
+            def _paused_caps(
+                native_epoch: str | None,
+                *,
+                subscriber_generation: str | None = None,
+            ) -> tuple[int, int, str, int | None]:
                 entered.set()
                 release.wait(timeout=5.0)
-                return orig_identity(native_epoch)
+                return orig_caps(native_epoch, subscriber_generation=subscriber_generation)
 
-            journal.identity_for_epoch = _paused_identity  # type: ignore[method-assign]
+            journal.capabilities_snapshot = _paused_caps  # type: ignore[method-assign]
             try:
                 caps_task = asyncio.create_task(
                     client.get(f"/v1/sessions/{session_id}/reports/capabilities")
@@ -4043,7 +4047,7 @@ async def test_live_capabilities_abandoned_during_identity_await_resets_relay_co
                 release.set()
                 caps2 = await caps_task
             finally:
-                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+                journal.capabilities_snapshot = orig_caps  # type: ignore[method-assign]
 
             assert caps2.status_code == 200
             assert caps2.json()["native_epoch"] == "epoch-la-2"
@@ -4175,18 +4179,22 @@ async def test_delayed_old_epoch_capabilities_never_clobbers_new_epoch_relay_cou
             transport=httpx.ASGITransport(app=harness_app),
             headers={"Authorization": "Bearer test-token"},
         ) as client:
-            # 1. Start E1 capabilities and hold its identity_for_epoch worker thread.
+            # 1. Start E1 capabilities and hold its capabilities_snapshot worker thread.
             e1_entered = threading.Event()
             e1_release = threading.Event()
-            orig_identity = journal.identity_for_epoch
+            orig_caps = journal.capabilities_snapshot
 
-            def _hold_e1_identity(native_epoch: str | None) -> tuple[str, int | None]:
+            def _hold_e1_caps(
+                native_epoch: str | None,
+                *,
+                subscriber_generation: str | None = None,
+            ) -> tuple[int, int, str, int | None]:
                 if native_epoch == "epoch-d1":
                     e1_entered.set()
                     e1_release.wait(timeout=5.0)
-                return orig_identity(native_epoch)
+                return orig_caps(native_epoch, subscriber_generation=subscriber_generation)
 
-            journal.identity_for_epoch = _hold_e1_identity  # type: ignore[method-assign]
+            journal.capabilities_snapshot = _hold_e1_caps  # type: ignore[method-assign]
             try:
                 delayed_e1_task = asyncio.create_task(
                     client.get(f"/v1/sessions/{session_id}/reports/capabilities")
@@ -4214,7 +4222,7 @@ async def test_delayed_old_epoch_capabilities_never_clobbers_new_epoch_relay_cou
                 assert delayed_e1_resp.json()["native_epoch"] == "epoch-d1"
             finally:
                 e1_release.set()
-                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+                journal.capabilities_snapshot = orig_caps  # type: ignore[method-assign]
 
             # 4. E2 capabilities and direct /reports must still report 3 (not clobbered to 0).
             caps_e2_after = await client.get(f"/v1/sessions/{session_id}/reports/capabilities")
@@ -4349,15 +4357,19 @@ async def test_delayed_e2_capabilities_never_rewinds_e3_latest_relay_epoch(
 
             e2_entered = threading.Event()
             e2_release = threading.Event()
-            orig_identity = journal.identity_for_epoch
+            orig_caps = journal.capabilities_snapshot
 
-            def _hold_e2_identity(native_epoch: str | None) -> tuple[str, int | None]:
+            def _hold_e2_caps(
+                native_epoch: str | None,
+                *,
+                subscriber_generation: str | None = None,
+            ) -> tuple[int, int, str, int | None]:
                 if native_epoch == "epoch-r2":
                     e2_entered.set()
                     e2_release.wait(timeout=5.0)
-                return orig_identity(native_epoch)
+                return orig_caps(native_epoch, subscriber_generation=subscriber_generation)
 
-            journal.identity_for_epoch = _hold_e2_identity  # type: ignore[method-assign]
+            journal.capabilities_snapshot = _hold_e2_caps  # type: ignore[method-assign]
             try:
                 delayed_e2_task = asyncio.create_task(
                     client.get(f"/v1/sessions/{session_id}/reports/capabilities")
@@ -4404,7 +4416,7 @@ async def test_delayed_e2_capabilities_never_rewinds_e3_latest_relay_epoch(
                 )
             finally:
                 e2_release.set()
-                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+                journal.capabilities_snapshot = orig_caps  # type: ignore[method-assign]
     finally:
         await adapter.on_shutdown()
 
@@ -4533,18 +4545,22 @@ async def test_subscriber_discards_stale_same_journal_capabilities_after_epoch_a
             assert subscriber.active_native_epoch == "epoch-s1"
             assert subscriber._epoch_ordinal == 1
 
-            # 2. Hold a second E1 refresh_source_status inside identity_for_epoch.
+            # 2. Hold a second E1 refresh_source_status inside capabilities_snapshot.
             e1_entered = threading.Event()
             e1_release = threading.Event()
-            orig_identity = journal.identity_for_epoch
+            orig_caps = journal.capabilities_snapshot
 
-            def _hold_e1_identity(native_epoch: str | None) -> tuple[str, int | None]:
+            def _hold_e1_caps(
+                native_epoch: str | None,
+                *,
+                subscriber_generation: str | None = None,
+            ) -> tuple[int, int, str, int | None]:
                 if native_epoch == "epoch-s1":
                     e1_entered.set()
                     e1_release.wait(timeout=5.0)
-                return orig_identity(native_epoch)
+                return orig_caps(native_epoch, subscriber_generation=subscriber_generation)
 
-            journal.identity_for_epoch = _hold_e1_identity  # type: ignore[method-assign]
+            journal.capabilities_snapshot = _hold_e1_caps  # type: ignore[method-assign]
             try:
                 delayed_refresh = asyncio.create_task(subscriber.refresh_source_status())
                 assert await asyncio.to_thread(e1_entered.wait, 5.0)
@@ -4569,7 +4585,7 @@ async def test_subscriber_discards_stale_same_journal_capabilities_after_epoch_a
                 assert subscriber._epoch_ordinal == 2
             finally:
                 e1_release.set()
-                journal.identity_for_epoch = orig_identity  # type: ignore[method-assign]
+                journal.capabilities_snapshot = orig_caps  # type: ignore[method-assign]
     finally:
         await adapter.on_shutdown()
 
