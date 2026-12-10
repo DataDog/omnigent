@@ -883,8 +883,25 @@ class ExecutorAdapter(HarnessApp):
                     clean_exit = True
 
                 prior_close = self._pending_turn_close.get(id(executor))
-                if prior_close is not None and not prior_close.done():
-                    await asyncio.shield(prior_close)
+                if (
+                    prior_close is not None
+                    and not prior_close.done()
+                    and not ctx.cancelled.is_set()
+                ):
+                    cancel_wait = asyncio.create_task(ctx.cancelled.wait())
+                    try:
+                        await asyncio.wait(
+                            {prior_close, cancel_wait},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not cancel_wait.done():
+                            cancel_wait.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await cancel_wait
+                if ctx.cancelled.is_set():
+                    await _finish_cancelled(interrupt_executor=False)
+                    return
                 response_text: str | None = None
                 turn_iter = executor.run_turn(
                     messages=messages,

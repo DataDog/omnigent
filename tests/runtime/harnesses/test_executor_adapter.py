@@ -5042,3 +5042,75 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled(
 
     assert gated_executor.turn2_saw_t1_cleanup_finished
     assert t2_events[-1].event == "response.completed"
+
+    # 6. Stopping Turn 2 while Turn 1 background cleanup is still gated closes Turn 2
+    # immediately with response.cancelled and never calls executor.run_turn() for Turn 2.
+    t1_cleanup_started.clear()
+    t1_cleanup_gate.clear()
+    t1_cleanup_finished.clear()
+    turn2_started.clear()
+    gated_executor2 = _GatedCleanupExecutor()
+    gated_adapter2 = ExecutorAdapter(
+        executor_factory=lambda: gated_executor2,
+        session_key="conv_stop_while_waiting",
+    )
+    gated_app2 = gated_adapter2.build()
+    gated_app2.state.conversation_id = "conv_stop_while_waiting"
+    gated_app2.state.harness_auth_token = "stop-token"
+    t2_cancelled_events: list[_ParsedSSEEvent] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gated_app2),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer stop-token"},
+    ) as client:
+
+        async def _stop_first() -> None:
+            await asyncio.wait_for(gated_executor2.mid_turn_emitted.wait(), timeout=5.0)
+            resp = await client.post(
+                "/v1/sessions/conv_stop_while_waiting/events",
+                json={"type": "interrupt"},
+            )
+            assert resp.status_code == 204
+
+        stop_first = asyncio.create_task(_stop_first())
+        async with asyncio.timeout(1.4):
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_while_waiting/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for _ in _stream_iter(response):
+                    pass
+        await stop_first
+        await asyncio.wait_for(t1_cleanup_started.wait(), timeout=2.0)
+
+        async def _run_t2_until_stopped() -> None:
+            async with client.stream(
+                "POST",
+                "/v1/sessions/conv_stop_while_waiting/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    t2_cancelled_events.append(ev)
+
+        t2_wait_task = asyncio.create_task(_run_t2_until_stopped())
+        # Wait until Turn 2 is registered in-flight and parked on prior_close.
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not gated_adapter2._in_flight and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        assert gated_adapter2._in_flight
+        stop_resp = await client.post(
+            "/v1/sessions/conv_stop_while_waiting/events",
+            json={"type": "interrupt"},
+        )
+        assert stop_resp.status_code == 204
+        # Turn 2 closes immediately while Turn 1 cleanup gate is still held.
+        await asyncio.wait_for(t2_wait_task, timeout=1.4)
+        assert not t1_cleanup_finished.is_set()
+        assert t2_cancelled_events[-1].event == "response.cancelled"
+
+        t1_cleanup_gate.set()
+        await asyncio.wait_for(t1_cleanup_finished.wait(), timeout=2.0)
+
+    assert gated_executor2.turn_count == 1
+    assert not turn2_started.is_set()
