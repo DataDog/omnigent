@@ -125,8 +125,15 @@ class AcpUsageTracker:
         self._pending_cost_usd: float | None = None
         self._accounted_tokens: dict[str, int] = {}
         self._pending_tokens: dict[str, int] = {}
+        self._emitted_cost_usd: float | None = None
+        self._emitted_tokens: dict[str, int] = {}
         self._context_observed_this_turn: bool = False
         self._last_emitted_mid_turn: dict[str, Any] | None = None
+
+    @property
+    def last_emitted_mid_turn(self) -> dict[str, Any] | None:
+        """Return a copy of the last mid-turn usage snapshot emitted for the active turn."""
+        return None if self._last_emitted_mid_turn is None else dict(self._last_emitted_mid_turn)
 
     def reset(self) -> None:
         """Clear all per-session usage observations on session reset/restart."""
@@ -136,6 +143,8 @@ class AcpUsageTracker:
         self._pending_cost_usd = None
         self._accounted_tokens.clear()
         self._pending_tokens.clear()
+        self._emitted_cost_usd = None
+        self._emitted_tokens.clear()
         self._context_observed_this_turn = False
         self._last_emitted_mid_turn = None
 
@@ -204,18 +213,25 @@ class AcpUsageTracker:
         if snapshot == self._last_emitted_mid_turn:
             return None
         self._last_emitted_mid_turn = dict(snapshot)
+        if "cost_usd" in snapshot and self._pending_cost_usd is not None:
+            self._emitted_cost_usd = self._pending_cost_usd
+        for _, omni_key in _ACP_TOKEN_KEYS:
+            if omni_key in snapshot and omni_key in self._pending_tokens:
+                self._emitted_tokens[omni_key] = self._pending_tokens[omni_key]
         return snapshot
 
     def commit_aborted_turn(self) -> None:
-        """Advance baselines for mid-turn usage already streamed before cancellation/error."""
-        if self._pending_cost_usd is not None:
-            self._accounted_cost_usd = max(self._accounted_cost_usd, self._pending_cost_usd)
-        for omni_key, observed_tok in self._pending_tokens.items():
+        """Advance baselines only through mid-turn usage actually emitted before abort."""
+        if self._emitted_cost_usd is not None:
+            self._accounted_cost_usd = max(self._accounted_cost_usd, self._emitted_cost_usd)
+        for omni_key, emitted_tok in self._emitted_tokens.items():
             prev = self._accounted_tokens.get(omni_key, 0)
-            if observed_tok > prev:
-                self._accounted_tokens[omni_key] = observed_tok
+            if emitted_tok > prev:
+                self._accounted_tokens[omni_key] = emitted_tok
         self._pending_cost_usd = None
         self._pending_tokens.clear()
+        self._emitted_cost_usd = None
+        self._emitted_tokens.clear()
         self._context_observed_this_turn = False
         self._last_emitted_mid_turn = None
 
@@ -238,6 +254,8 @@ class AcpUsageTracker:
         if not opted:
             self._pending_cost_usd = None
             self._pending_tokens.clear()
+            self._emitted_cost_usd = None
+            self._emitted_tokens.clear()
             self._context_observed_this_turn = False
             self._last_emitted_mid_turn = None
             if usage is not None and active_model and "model" not in usage:
@@ -250,6 +268,8 @@ class AcpUsageTracker:
         self._pending_tokens.clear()
         context_observed = self._context_observed_this_turn
         self._context_observed_this_turn = False
+        self._emitted_cost_usd = None
+        self._emitted_tokens.clear()
         self._last_emitted_mid_turn = None
 
         explicit_cost = usage.get("cost_usd") if usage is not None else None

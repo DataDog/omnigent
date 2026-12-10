@@ -1398,6 +1398,118 @@ def test_opted_acp_mid_turn_usage_update_emits_events_and_reconciles_across_turn
     assert ev3[0].usage["cost_usd"] == pytest.approx(0.02)
 
 
+@pytest.mark.asyncio
+async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() -> None:
+    """Canceling an opted turn emits residual PromptResponse usage without losing Turn 2 usage."""
+    from omnigent.inner.executor import TurnCancelled, TurnComplete, UsageUpdate
+
+    ex = _opted_acp_executor()
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "acp-cancel-usage"
+    ex._system_prompt_sent = True
+
+    turn_num = 0
+
+    async def _fake_send(message: dict[str, Any]) -> None:
+        nonlocal turn_num
+        turn_num += 1
+        req_id = message["id"]
+        if turn_num == 1:
+            # Stream mid-turn cumulative usage (600 tokens / $0.02), then cancel with
+            # residual usage (850 tokens / $0.03 total for Turn 1).
+            await ex._queue.put(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp-cancel-usage",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "inputTokens": 500,
+                            "outputTokens": 100,
+                            "totalTokens": 600,
+                            "used": 600,
+                            "size": 200000,
+                            "cost": {"amount": 0.02, "currency": "USD"},
+                        },
+                    },
+                }
+            )
+            ex._pending[req_id].set_result(
+                {
+                    "result": {
+                        "stopReason": "cancelled",
+                        "usage": {
+                            "inputTokens": 700,
+                            "outputTokens": 150,
+                            "totalTokens": 850,
+                            "costUsd": 0.03,
+                        },
+                    }
+                }
+            )
+        else:
+            # Turn 2 streams cumulative session totals (1100 tokens / $0.05) and finishes
+            # with per-turn usage (250 tokens / $0.02).
+            await ex._queue.put(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp-cancel-usage",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "inputTokens": 900,
+                            "outputTokens": 200,
+                            "totalTokens": 1100,
+                            "used": 1100,
+                            "size": 200000,
+                            "cost": {"amount": 0.05, "currency": "USD"},
+                        },
+                    },
+                }
+            )
+            ex._pending[req_id].set_result(
+                {
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 200,
+                            "outputTokens": 50,
+                            "totalTokens": 250,
+                            "costUsd": 0.02,
+                        },
+                    }
+                }
+            )
+
+    ex._send = _fake_send  # type: ignore[assignment]
+
+    turn1_events = [
+        ev async for ev in ex.run_turn([{"role": "user", "content": "turn 1"}], [], "")
+    ]
+    assert isinstance(turn1_events[-1], TurnCancelled)
+    turn1_usages = [ev.usage for ev in turn1_events if isinstance(ev, UsageUpdate)]
+    assert len(turn1_usages) == 2
+    assert turn1_usages[0]["total_tokens"] == 600
+    assert turn1_usages[0]["cost_usd"] == pytest.approx(0.02)
+    assert turn1_usages[1]["total_tokens"] == 850
+    assert turn1_usages[1]["cost_usd"] == pytest.approx(0.03)
+
+    turn2_events = [
+        ev async for ev in ex.run_turn([{"role": "user", "content": "turn 2"}], [], "")
+    ]
+    turn2_usages = [ev.usage for ev in turn2_events if isinstance(ev, UsageUpdate)]
+    assert len(turn2_usages) == 1
+    assert turn2_usages[0]["total_tokens"] == 250
+    assert turn2_usages[0]["cost_usd"] == pytest.approx(0.02)
+    complete = [ev for ev in turn2_events if isinstance(ev, TurnComplete)]
+    assert len(complete) == 1 and complete[0].usage is not None
+    assert complete[0].usage["total_tokens"] == 250
+    assert complete[0].usage["cost_usd"] == pytest.approx(0.02)
+    assert turn1_usages[-1]["total_tokens"] + complete[0].usage["total_tokens"] == 1100
+    assert turn1_usages[-1]["cost_usd"] + complete[0].usage["cost_usd"] == pytest.approx(0.05)
+
+
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:
     """
     ``cachedReadTokens`` surfaces as its own ``cache_read_input_tokens``.

@@ -523,6 +523,7 @@ class ExecutorAdapter(HarnessApp):
         after_sequence: int,
         subscriber_generation: str,
         limit: int,
+        lock_timeout_s: float | None = None,
     ) -> SessionReportPage | None:
         """Read one persisted report page for the bound conversation."""
         journal = self._report_journal_for(conversation_id)
@@ -533,6 +534,7 @@ class ExecutorAdapter(HarnessApp):
             after_sequence,
             subscriber_generation=subscriber_generation,
             limit=limit,
+            lock_timeout_s=lock_timeout_s,
         )
         return SessionReportPage(
             records=page.records,

@@ -4448,9 +4448,6 @@ class AcpExecutor(Executor):
                         return
                     response = fut.result()
                     result = response.get("result", {}) if isinstance(response, dict) else {}
-                    usage = (
-                        self._usage_with_active_model(result) if isinstance(result, dict) else None
-                    )
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
                         self._active_prompt_response_received = False
@@ -4468,12 +4465,27 @@ class AcpExecutor(Executor):
                         client_cancel_active=self._cancel_grace_deadline is not None,
                     )
                     if cancel_reason is not None:
+                        last_emitted = self._usage_tracker.last_emitted_mid_turn
+                        cancel_usage = (
+                            self._usage_with_active_model(result)
+                            if (
+                                isinstance(result, dict)
+                                and self._ext_policy is not None
+                                and getattr(self._ext_policy, "grants", None)
+                            )
+                            else None
+                        )
                         await _handle_abnormal_exit()
+                        if cancel_usage is not None and cancel_usage != last_emitted:
+                            yield UsageUpdate(usage=cancel_usage)
                         if cancel_reason == "agent_cancelled":
                             self._unsolicited_cancelled = True
                         self._cancel_grace_deadline = None
                         yield TurnCancelled(reason=cancel_reason)
                         return
+                    usage = (
+                        self._usage_with_active_model(result) if isinstance(result, dict) else None
+                    )
                     await _stop_waiters()
                     turn_finished_cleanly = True
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)

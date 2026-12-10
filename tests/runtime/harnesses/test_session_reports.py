@@ -885,6 +885,38 @@ def test_journal_byte_exact_cache_invalidates_on_external_write_and_tamper(
         replacement.snapshot(subscriber_generation="spawn-generation-two")
 
 
+def test_journal_cache_invalidates_before_mutation_so_failed_write_stays_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write must never leave mutated state cached in memory."""
+    import os
+
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalError
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    for seq in range(1, 51):
+        journal.append(_report(seq))
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (50, 0)
+
+    def _fail_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(SessionReportJournalError):
+        journal.append(_report(51))
+    monkeypatch.undo()
+
+    # The cache was invalidated before mutation, so the next read observes the
+    # untouched on-disk state (50 records) and can continue appending sequence 51.
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (50, 0)
+    appended = journal.append(_report(51))
+    assert appended.record.sequence == 51
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (51, 0)
+
+
 def test_journal_concurrent_append_get_ack_and_capabilities_under_load(tmp_path: Path) -> None:
     """Concurrent append, get_after, ack, and capabilities_snapshot succeed without busy errors."""
     import concurrent.futures
@@ -1036,6 +1068,47 @@ async def test_get_session_reports_wakes_on_append_and_retries_transient_busy(
         )
         assert resp_503.status_code == 503
         assert resp_503.json() == {"error": "report_journal_busy"}
+
+        # 4. Held FileLock with wait_ms=100 returns 503 promptly near wait_ms (not 5s).
+        monkeypatch.undo()
+        from filelock import FileLock
+
+        lock_path = str(journal.path) + ".lock"
+        with FileLock(lock_path, timeout=1.0):
+            start_busy = time.monotonic()
+            resp_held = await client.get(
+                f"/v1/sessions/{_PARENT_SESSION_ID}/reports",
+                params={
+                    "after": 2,
+                    "subscriber_generation": _SUBSCRIBER_GENERATION,
+                    "wait_ms": 100,
+                },
+            )
+            held_elapsed = time.monotonic() - start_busy
+        assert resp_held.status_code == 503
+        assert resp_held.json() == {"error": "report_journal_busy"}
+        assert held_elapsed < 1.0
+
+        # 5. A separate SessionReportJournal instance appending mid-poll is returned
+        # within the same long-poll via the final disk check at deadline.
+        external_writer = _journal(tmp_path)
+
+        async def _external_append() -> None:
+            await asyncio.sleep(0.05)
+            await asyncio.to_thread(external_writer.append, _report(3))
+
+        ext_task = asyncio.create_task(_external_append())
+        resp_ext = await client.get(
+            f"/v1/sessions/{_PARENT_SESSION_ID}/reports",
+            params={
+                "after": 2,
+                "subscriber_generation": _SUBSCRIBER_GENERATION,
+                "wait_ms": 300,
+            },
+        )
+        await ext_task
+        assert resp_ext.status_code == 200
+        assert [r["sequence"] for r in resp_ext.json()["records"]] == [3]
 
     await adapter.on_shutdown()
 

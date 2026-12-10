@@ -1841,6 +1841,9 @@ def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
     conversation_store: ConversationStore,
+    *,
+    allow_catalog_pricing: bool = True,
+    pricing_usage: dict[str, Any] | None = None,
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a
@@ -1885,16 +1888,34 @@ def _accumulate_session_usage(
     input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
-    if (
-        not any((input_tokens, output_tokens, total_tokens))
-        and _tu._valid_provider_cost_usd(usage_obj) is None
-    ):
-        return None
-
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
     cache_creation_input_tokens = _sane_relay_token_count(
         usage_obj.get("cache_creation_input_tokens", 0)
     )
+    price_source = pricing_usage if pricing_usage is not None else usage_obj
+    price_input_tokens = _sane_relay_token_count(price_source.get("input_tokens", 0))
+    price_output_tokens = _sane_relay_token_count(price_source.get("output_tokens", 0))
+    price_cache_read = _sane_relay_token_count(price_source.get("cache_read_input_tokens", 0))
+    price_cache_creation = _sane_relay_token_count(
+        price_source.get("cache_creation_input_tokens", 0)
+    )
+    has_priceable_tokens = allow_catalog_pricing and any(
+        (price_input_tokens, price_output_tokens, price_cache_read, price_cache_creation)
+    )
+    if (
+        not any(
+            (
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            )
+        )
+        and _tu._valid_provider_cost_usd(usage_obj) is None
+        and not has_priceable_tokens
+    ):
+        return None
 
     # Load conversation metadata for pricing only (NOT for reading session_usage —
     # the atomic increment_session_usage call below handles that separately to
@@ -1938,7 +1959,7 @@ def _accumulate_session_usage(
         ):
             cost_delta = float(provider_cost)
             priced = True
-        elif llm_model:
+        elif llm_model and allow_catalog_pricing:
             from omnigent.llms.context_window import (
                 compute_llm_cost,
                 fetch_model_pricing_with_provider,
@@ -1961,13 +1982,27 @@ def _accumulate_session_usage(
                 # cost sum (compute_llm_cost multiplies without a lower bound).
                 cost_delta = compute_llm_cost(
                     {
-                        "input_tokens": input_tokens,
-                        "output_tokens": output_tokens,
-                        "cache_read_input_tokens": cache_read_input_tokens,
-                        "cache_creation_input_tokens": cache_creation_input_tokens,
+                        "input_tokens": price_input_tokens,
+                        "output_tokens": price_output_tokens,
+                        "cache_read_input_tokens": price_cache_read,
+                        "cache_creation_input_tokens": price_cache_creation,
                     },
                     pricing,
                 )
+
+    if (
+        not any(
+            (
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            )
+        )
+        and not priced
+    ):
+        return None
 
     # Build the delta dict and atomically apply it to the persisted
     # session_usage in a single DB transaction (SELECT FOR UPDATE on
@@ -2088,15 +2123,30 @@ async def _persist_and_publish_relay_usage(
     conversation_store: ConversationStore,
     mid_turn_usage: dict[str, int | float],
     publish_when_unchanged: bool,
+    is_terminal: bool = False,
 ) -> None:
     """Persist incremental turn usage and broadcast ``session.usage`` + ancestor rollups."""
+    had_prior_authoritative_cost = "cost_usd" in mid_turn_usage
+    had_prior_tokens = any(int(mid_turn_usage.get(f, 0)) > 0 for f in _RELAY_USAGE_TOKEN_FIELDS)
     delta_usage, has_persist_delta = _compute_relay_usage_delta(raw_usage, mid_turn_usage)
-    if has_persist_delta:
+    # Defer catalog pricing until terminal response.completed so token-only
+    # mid-turn updates never pollute total_cost_usd before an authoritative
+    # cost_usd arrives. If the turn completes without any authoritative cost,
+    # price the full turn's tokens once via catalog pricing.
+    has_authoritative_cost = (
+        had_prior_authoritative_cost or _tu._valid_provider_cost_usd(raw_usage) is not None
+    )
+    allow_catalog_pricing = is_terminal and not has_authoritative_cost
+    pricing_usage = raw_usage if (allow_catalog_pricing and had_prior_tokens) else None
+    should_accumulate = has_persist_delta or (allow_catalog_pricing and had_prior_tokens)
+    if should_accumulate:
         await asyncio.to_thread(
             _accumulate_session_usage,
             {"usage": delta_usage},
             session_id,
             conversation_store,
+            allow_catalog_pricing=allow_catalog_pricing,
+            pricing_usage=pricing_usage,
         )
     context_labels = await asyncio.to_thread(_context_labels_from_turn_usage, raw_usage)
     if context_labels:
@@ -9951,6 +10001,10 @@ async def _relay_runner_stream(
             ),
         )
 
+    # Survive transport reconnects within the same turn so mid-turn usage
+    # already persisted before a drop is not double-counted after reconnect.
+    mid_turn_usage_by_response: dict[str, dict[str, int | float]] = {}
+
     while True:
         started = loop.time()
         try:
@@ -9961,6 +10015,7 @@ async def _relay_runner_stream(
                 ready,
                 runner_id=runner_id,
                 on_stream_ready=_on_stream_ready,
+                mid_turn_usage_by_response=mid_turn_usage_by_response,
             )
             return
         except _RelayTransportLost as lost:
@@ -10161,6 +10216,7 @@ async def _relay_runner_stream_once(
     *,
     runner_id: str | None = None,
     on_stream_ready: Callable[[], None] | None = None,
+    mid_turn_usage_by_response: dict[str, dict[str, int | float]] | None = None,
 ) -> None:
     """
     Subscribe to the runner's SSE stream and relay events locally.
@@ -10204,9 +10260,11 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
-    # Turn-so-far usage already persisted from mid-turn response.usage events so
+    # Turn-so-far usage keyed by response_id, shared across relay reconnects so
     # subsequent updates and response.completed apply only non-negative deltas.
-    _mid_turn_usage: dict[str, int | float] = {}
+    _mid_turn_usage_by_response: dict[str, dict[str, int | float]] = (
+        mid_turn_usage_by_response if mid_turn_usage_by_response is not None else {}
+    )
     # Map tool call_id → response_id so a function_call_output that
     # arrives after a new response.in_progress (different response_id)
     # still pairs with its matching function_call. Without this, the
@@ -10520,7 +10578,6 @@ async def _relay_runner_stream_once(
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
-                        _mid_turn_usage.clear()
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
@@ -10528,6 +10585,9 @@ async def _relay_runner_stream_once(
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
+                            if _rid not in _mid_turn_usage_by_response:
+                                _mid_turn_usage_by_response.clear()
+                                _mid_turn_usage_by_response[_rid] = {}
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:
@@ -10809,6 +10869,14 @@ async def _relay_runner_stream_once(
                     if evt_type == "response.usage":
                         _mid_usage = event.get("usage")
                         if isinstance(_mid_usage, dict):
+                            _usage_rid = (
+                                current_response_id
+                                or _session_active_response_cache.get(session_id)
+                                or ""
+                            )
+                            _turn_mid_usage = _mid_turn_usage_by_response.setdefault(
+                                _usage_rid, {}
+                            )
                             await _persist_relay_reported_model(
                                 {"usage": _mid_usage},
                                 session_id,
@@ -10818,8 +10886,9 @@ async def _relay_runner_stream_once(
                                 _mid_usage,
                                 session_id=session_id,
                                 conversation_store=conversation_store,
-                                mid_turn_usage=_mid_turn_usage,
+                                mid_turn_usage=_turn_mid_usage,
                                 publish_when_unchanged=False,
+                                is_terminal=False,
                             )
                         continue
 
@@ -10845,12 +10914,36 @@ async def _relay_runner_stream_once(
                             _response.get("usage") or {} if isinstance(_response, dict) else {}
                         )
                         if evt_type == "response.completed":
+                            _resp_rid = (
+                                _response.get("id")
+                                if isinstance(_response, dict)
+                                and isinstance(_response.get("id"), str)
+                                and _response.get("id")
+                                else None
+                            )
+                            _usage_rid = (
+                                _resp_rid
+                                or current_response_id
+                                or _session_active_response_cache.get(session_id)
+                                or ""
+                            )
+                            if (
+                                _usage_rid not in _mid_turn_usage_by_response
+                                and "" in _mid_turn_usage_by_response
+                            ):
+                                _mid_turn_usage_by_response[_usage_rid] = (
+                                    _mid_turn_usage_by_response.pop("")
+                                )
+                            _turn_mid_usage = _mid_turn_usage_by_response.setdefault(
+                                _usage_rid, {}
+                            )
                             await _persist_and_publish_relay_usage(
                                 _resp_usage,
                                 session_id=session_id,
                                 conversation_store=conversation_store,
-                                mid_turn_usage=_mid_turn_usage,
+                                mid_turn_usage=_turn_mid_usage,
                                 publish_when_unchanged=True,
+                                is_terminal=True,
                             )
                         _turn_in = _resp_usage.get("input_tokens")
                         _turn_out = _resp_usage.get("output_tokens")
@@ -10890,8 +10983,22 @@ async def _relay_runner_stream_once(
                     # Reset the turn-scoped response_id and mid-turn usage baseline
                     # on any terminal event so they don't leak to the next turn.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        _term_resp = event.get("response")
+                        _term_rid = (
+                            _term_resp.get("id")
+                            if isinstance(_term_resp, dict)
+                            and isinstance(_term_resp.get("id"), str)
+                            else None
+                        )
+                        for _key in (
+                            _term_rid,
+                            current_response_id,
+                            _session_active_response_cache.get(session_id),
+                            "",
+                        ):
+                            if _key is not None:
+                                _mid_turn_usage_by_response.pop(_key, None)
                         current_response_id = None
-                        _mid_turn_usage.clear()
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

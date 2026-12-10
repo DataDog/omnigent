@@ -271,12 +271,13 @@ class SessionReportJournal(SessionReportSink):
                     if raw_bytes is not None:
                         self._store_cache(raw_bytes, state)
                 if is_new or state.subscriber_generation != self.subscriber_generation:
-                    updated = state.model_copy(deep=True)
-                    updated.subscriber_generation = self.subscriber_generation
+                    # Detach before mutating so a failed write cannot pollute the cache.
+                    self._invalidate_cache()
+                    state.subscriber_generation = self.subscriber_generation
                     # A replacement must replay from the durable acknowledgment,
                     # not trust the previous subscriber's in-memory cursor.
-                    updated.exposed_sequence = updated.acknowledged_sequence
-                    self._write(updated)
+                    state.exposed_sequence = state.acknowledged_sequence
+                    self._write(state)
         except FileLockTimeout as exc:
             raise SessionReportJournalBusy("report journal is busy") from exc
         except OSError as exc:
@@ -422,6 +423,7 @@ class SessionReportJournal(SessionReportSink):
             if len(unacknowledged) != len(state.reports):
                 state.reports = unacknowledged
                 self._write(state)
+                self._invalidate_cache()
 
             previous = state.seen_sources.get(source_key)
             if previous is not None:
@@ -481,25 +483,29 @@ class SessionReportJournal(SessionReportSink):
         *,
         subscriber_generation: str,
         limit: int = 100,
+        lock_timeout_s: float | None = None,
     ) -> SessionReportPage:
         """Persist exposure and return a contiguous page after a known cursor."""
         self._validate_sequence(after_sequence, "after_sequence")
         self._validate_generation(subscriber_generation)
         if limit < 1 or limit > 1000:
             raise ValueError("limit must be between 1 and 1000")
-        with self._locked(subscriber_generation=subscriber_generation) as state:
+        with self._locked(
+            subscriber_generation=subscriber_generation,
+            lock_timeout_s=lock_timeout_s,
+        ) as state:
             if after_sequence > state.exposed_sequence:
                 raise SessionReportJournalConflict("report cursor skips unexposed records")
             cursor = max(after_sequence, state.acknowledged_sequence)
             pending = [report for report in state.reports if report.sequence > cursor]
             batch = pending[:limit]
             if batch:
-                updated = state.model_copy(deep=True)
-                updated.exposed_sequence = max(updated.exposed_sequence, batch[-1].sequence)
+                # Detach before mutating so a failed write cannot leave a mutated cache.
+                self._invalidate_cache()
+                state.exposed_sequence = max(state.exposed_sequence, batch[-1].sequence)
                 # The exposure frontier must survive a lost HTTP response so an
                 # acknowledgment cannot authorize records that were never read.
-                self._write(updated)
-                state = updated
+                self._write(state)
             return SessionReportPage(
                 records=tuple(self._record(report, state) for report in batch),
                 highest_sequence=state.next_sequence - 1,
@@ -531,6 +537,7 @@ class SessionReportJournal(SessionReportSink):
             # Commit the acknowledgment first. If pruning then fails, recovery
             # can safely skip these records because the acknowledgment is durable.
             self._write(state)
+            self._invalidate_cache()
             state.reports = [
                 report for report in state.reports if report.sequence > through_sequence
             ]
@@ -555,13 +562,19 @@ class SessionReportJournal(SessionReportSink):
         *,
         subscriber_generation: str | None = None,
         for_write: bool = False,
+        lock_timeout_s: float | None = None,
     ) -> Iterator[_JournalState]:
         self._ensure_open()
         if not self.path.exists():
             raise SessionReportJournalUnavailable("report journal has no explicit owner claim")
         write_seq_before = self._write_seq
+        timeout_s = (
+            _LOCK_TIMEOUT_S
+            if lock_timeout_s is None
+            else min(_LOCK_TIMEOUT_S, max(0.0, lock_timeout_s))
+        )
         try:
-            with FileLock(str(self.path) + ".lock", timeout=_LOCK_TIMEOUT_S):
+            with FileLock(str(self.path) + ".lock", timeout=timeout_s):
                 if not self.path.exists():
                     raise SessionReportJournalUnavailable(
                         "report journal has no explicit owner claim"
@@ -580,7 +593,11 @@ class SessionReportJournal(SessionReportSink):
                     raise SessionReportJournalFenced(
                         "request subscriber generation does not match this journal owner"
                     )
-                yield state.model_copy(deep=True) if for_write else state
+                if for_write:
+                    # Detach the cached reference before in-place mutations; _write()
+                    # re-populates the cache once the replacement hits disk cleanly.
+                    self._invalidate_cache()
+                yield state
         except FileLockTimeout as exc:
             raise SessionReportJournalBusy("report journal is busy") from exc
         except OSError as exc:
@@ -828,7 +845,7 @@ class SessionReportJournal(SessionReportSink):
                     }
                     if exc.errno not in unsupported_directory_sync:
                         raise
-            self._store_cache(payload, state.model_copy(deep=True), bump_write_seq=True)
+            self._store_cache(payload, state, bump_write_seq=True)
         except OSError as exc:
             self._invalidate_cache()
             raise SessionReportJournalError("report journal write failed") from exc

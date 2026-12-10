@@ -1422,6 +1422,7 @@ class HarnessApp:
         after_sequence: int,
         subscriber_generation: str,
         limit: int,
+        lock_timeout_s: float | None = None,
     ) -> SessionReportPage | None:
         """Read a durable report page, or ``None`` when the channel is unsupported."""
         return None
@@ -2115,6 +2116,7 @@ class HarnessApp:
         state_poll_s = 0.1
         page = None
         while True:
+            remaining_for_lock = max(0.0, deadline - loop.time()) if wait_ms > 0 else None
             try:
                 change_version = self._session_report_change_version(conversation_id)
                 page = await self.read_session_reports(
@@ -2122,10 +2124,13 @@ class HarnessApp:
                     after_sequence=after,
                     subscriber_generation=subscriber_generation,
                     limit=limit,
+                    lock_timeout_s=remaining_for_lock,
                 )
             except SessionReportJournalBusy as exc:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    if page is not None:
+                        break
                     return _session_report_failure(exc)
                 await asyncio.sleep(min(busy_retry_s, remaining))
                 continue
@@ -2153,10 +2158,9 @@ class HarnessApp:
             should_break = False
             while True:
                 now = loop.time()
-                if now >= deadline:
-                    should_break = True
-                    break
-                if now >= next_disk_check:
+                # Re-read disk once when next_disk_check or deadline expires so
+                # appends from a separate journal instance are returned in this poll.
+                if now >= next_disk_check or now >= deadline:
                     break
                 wait_slice = min(state_poll_s, next_disk_check - now)
                 await self._wait_for_session_report_change(
