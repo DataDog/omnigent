@@ -917,6 +917,32 @@ def test_journal_cache_invalidates_before_mutation_so_failed_write_stays_clean(
     assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (51, 0)
 
 
+def test_journal_returned_records_isolate_nested_payload_mutations(tmp_path: Path) -> None:
+    """Mutating nested fields on input or returned records cannot corrupt the cached state."""
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    report = _report(1, operation={"nested": {"status": "ok", "items": [1, 2]}})
+    appended = journal.append(report)
+    # Mutate both the caller-owned input report and the appended return value.
+    report.data["operation"]["nested"]["status"] = "mutated-input"  # type: ignore[index]
+    appended.record.data["operation"]["nested"]["items"].append(99)  # type: ignore[index]
+
+    first_page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert len(first_page.records) == 1
+    assert first_page.records[0].data["operation"] == {"nested": {"status": "ok", "items": [1, 2]}}
+
+    # Mutate a nested field on the returned record and verify the next get_after() stays clean.
+    first_page.records[0].data["operation"]["nested"]["status"] = "corrupted"  # type: ignore[index]
+    second_page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert len(second_page.records) == 1
+    assert second_page.records[0].data["operation"] == {
+        "nested": {"status": "ok", "items": [1, 2]}
+    }
+
+
 def test_journal_concurrent_append_get_ack_and_capabilities_under_load(tmp_path: Path) -> None:
     """Concurrent append, get_after, ack, and capabilities_snapshot succeed without busy errors."""
     import concurrent.futures

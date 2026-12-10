@@ -2921,6 +2921,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         delta: dict[str, Any],
+        *,
+        allow_cost_reconciliation: bool = False,
     ) -> dict[str, Any]:
         """
         Atomically increment the session usage for one conversation.
@@ -2959,7 +2961,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             current: dict[str, Any] = (
                 dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
             )
-            apply_session_usage_delta(current, delta)
+            apply_session_usage_delta(
+                current, delta, allow_cost_reconciliation=allow_cost_reconciliation
+            )
             session.execute(
                 update(SqlConversationMetadata)
                 .where(

@@ -1844,6 +1844,7 @@ def _accumulate_session_usage(
     *,
     allow_catalog_pricing: bool = True,
     pricing_usage: dict[str, Any] | None = None,
+    cost_reconciliation_usd: float | None = None,
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a
@@ -1899,6 +1900,12 @@ def _accumulate_session_usage(
     price_cache_creation = _sane_relay_token_count(
         price_source.get("cache_creation_input_tokens", 0)
     )
+    has_cost_reconciliation = (
+        isinstance(cost_reconciliation_usd, (int, float))
+        and not isinstance(cost_reconciliation_usd, bool)
+        and math.isfinite(cost_reconciliation_usd)
+        and cost_reconciliation_usd < 0
+    )
     has_priceable_tokens = allow_catalog_pricing and any(
         (price_input_tokens, price_output_tokens, price_cache_read, price_cache_creation)
     )
@@ -1913,6 +1920,7 @@ def _accumulate_session_usage(
             )
         )
         and _tu._valid_provider_cost_usd(usage_obj) is None
+        and not has_cost_reconciliation
         and not has_priceable_tokens
     ):
         return None
@@ -1950,7 +1958,10 @@ def _accumulate_session_usage(
             )
         )
     )
-    if llm_model or _tu._valid_provider_cost_usd(usage_obj) is not None:
+    if has_cost_reconciliation:
+        cost_delta = float(cost_reconciliation_usd)  # type: ignore[arg-type]
+        priced = True
+    elif llm_model or _tu._valid_provider_cost_usd(usage_obj) is not None:
         if (
             isinstance(provider_cost, (int, float))
             and not isinstance(provider_cost, bool)
@@ -2035,7 +2046,12 @@ def _accumulate_session_usage(
             model_delta["total_cost_usd"] = cost_delta
         delta["by_model"] = {llm_model: model_delta}
 
-    new_current = conversation_store.increment_session_usage(session_id, delta)
+    if has_cost_reconciliation:
+        new_current = conversation_store.increment_session_usage(
+            session_id, delta, allow_cost_reconciliation=True
+        )
+    else:
+        new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
     return _priced_cost_for_display(new_current)
@@ -2084,7 +2100,9 @@ _RELAY_USAGE_TOKEN_FIELDS: tuple[str, ...] = (
 def _compute_relay_usage_delta(
     raw_usage: dict[str, Any],
     mid_turn_usage: dict[str, int | float],
-) -> tuple[dict[str, Any], bool]:
+    *,
+    is_terminal: bool = False,
+) -> tuple[dict[str, Any], bool, float | None]:
     """Subtract already-persisted turn-so-far usage so mid-turn and terminal updates reconcile."""
     delta_usage: dict[str, Any] = {}
     has_token_delta = False
@@ -2099,21 +2117,30 @@ def _compute_relay_usage_delta(
 
     valid_cost = _tu._valid_provider_cost_usd(raw_usage)
     has_cost_delta = False
+    cost_reconciliation_usd: float | None = None
     if valid_cost is not None:
         had_cost = "cost_usd" in mid_turn_usage
         prev_cost = float(mid_turn_usage.get("cost_usd", 0.0))
-        cost_diff = max(0.0, valid_cost - prev_cost)
-        if not had_cost or valid_cost > prev_cost:
-            mid_turn_usage["cost_usd"] = max(prev_cost, valid_cost)
+        if is_terminal and had_cost and valid_cost < prev_cost:
+            # Final authoritative turn cost is lower than mid-turn streamed cost:
+            # reconcile session total_cost_usd downward by the negative delta.
+            cost_reconciliation_usd = valid_cost - prev_cost
+            mid_turn_usage["cost_usd"] = valid_cost
             has_cost_delta = True
-        # Preserve explicit cost_usd (including 0.0) so _accumulate_session_usage
-        # keeps the authoritative harness cost instead of falling back to catalog pricing.
-        delta_usage["cost_usd"] = cost_diff
+            delta_usage["cost_usd"] = 0.0
+        else:
+            cost_diff = max(0.0, valid_cost - prev_cost)
+            if not had_cost or valid_cost > prev_cost:
+                mid_turn_usage["cost_usd"] = max(prev_cost, valid_cost)
+                has_cost_delta = True
+            # Preserve explicit cost_usd (including 0.0) so _accumulate_session_usage
+            # keeps the authoritative harness cost instead of falling back to catalog pricing.
+            delta_usage["cost_usd"] = cost_diff
 
     for passthrough in ("model", "context_tokens", "context_window"):
         if passthrough in raw_usage and raw_usage[passthrough] is not None:
             delta_usage[passthrough] = raw_usage[passthrough]
-    return delta_usage, (has_token_delta or has_cost_delta)
+    return delta_usage, (has_token_delta or has_cost_delta), cost_reconciliation_usd
 
 
 async def _persist_and_publish_relay_usage(
@@ -2128,7 +2155,9 @@ async def _persist_and_publish_relay_usage(
     """Persist incremental turn usage and broadcast ``session.usage`` + ancestor rollups."""
     had_prior_authoritative_cost = "cost_usd" in mid_turn_usage
     had_prior_tokens = any(int(mid_turn_usage.get(f, 0)) > 0 for f in _RELAY_USAGE_TOKEN_FIELDS)
-    delta_usage, has_persist_delta = _compute_relay_usage_delta(raw_usage, mid_turn_usage)
+    delta_usage, has_persist_delta, cost_reconciliation_usd = _compute_relay_usage_delta(
+        raw_usage, mid_turn_usage, is_terminal=is_terminal
+    )
     # Defer catalog pricing until terminal response.completed so token-only
     # mid-turn updates never pollute total_cost_usd before an authoritative
     # cost_usd arrives. If the turn completes without any authoritative cost,
@@ -2147,6 +2176,7 @@ async def _persist_and_publish_relay_usage(
             conversation_store,
             allow_catalog_pricing=allow_catalog_pricing,
             pricing_usage=pricing_usage,
+            cost_reconciliation_usd=cost_reconciliation_usd,
         )
     context_labels = await asyncio.to_thread(_context_labels_from_turn_usage, raw_usage)
     if context_labels:
@@ -10002,8 +10032,10 @@ async def _relay_runner_stream(
         )
 
     # Survive transport reconnects within the same turn so mid-turn usage
-    # already persisted before a drop is not double-counted after reconnect.
+    # already persisted before a drop is not double-counted after reconnect,
+    # and replayed usage frames for already-finalized turns are ignored.
     mid_turn_usage_by_response: dict[str, dict[str, int | float]] = {}
+    completed_usage_response_ids: dict[str, None] = {}
 
     while True:
         started = loop.time()
@@ -10016,6 +10048,7 @@ async def _relay_runner_stream(
                 runner_id=runner_id,
                 on_stream_ready=_on_stream_ready,
                 mid_turn_usage_by_response=mid_turn_usage_by_response,
+                completed_usage_response_ids=completed_usage_response_ids,
             )
             return
         except _RelayTransportLost as lost:
@@ -10208,6 +10241,21 @@ async def _relay_runner_stream(
             return
 
 
+_MAX_COMPLETED_USAGE_RESPONSE_IDS = 256
+
+
+def _record_completed_usage_response_id(
+    completed: dict[str, None],
+    response_id: str | None,
+) -> None:
+    if not response_id:
+        return
+    completed.pop(response_id, None)
+    completed[response_id] = None
+    while len(completed) > _MAX_COMPLETED_USAGE_RESPONSE_IDS:
+        completed.pop(next(iter(completed)), None)
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -10217,6 +10265,7 @@ async def _relay_runner_stream_once(
     runner_id: str | None = None,
     on_stream_ready: Callable[[], None] | None = None,
     mid_turn_usage_by_response: dict[str, dict[str, int | float]] | None = None,
+    completed_usage_response_ids: dict[str, None] | None = None,
 ) -> None:
     """
     Subscribe to the runner's SSE stream and relay events locally.
@@ -10261,9 +10310,14 @@ async def _relay_runner_stream_once(
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
     # Turn-so-far usage keyed by response_id, shared across relay reconnects so
-    # subsequent updates and response.completed apply only non-negative deltas.
+    # subsequent updates and response.completed apply only incremental deltas.
     _mid_turn_usage_by_response: dict[str, dict[str, int | float]] = (
         mid_turn_usage_by_response if mid_turn_usage_by_response is not None else {}
+    )
+    # Bounded set of finalized response_ids shared across relay reconnects so
+    # replayed response.usage events after terminal completion are ignored.
+    _completed_usage_response_ids: dict[str, None] = (
+        completed_usage_response_ids if completed_usage_response_ids is not None else {}
     )
     # Map tool call_id → response_id so a function_call_output that
     # arrives after a new response.in_progress (different response_id)
@@ -10585,7 +10639,10 @@ async def _relay_runner_stream_once(
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
-                            if _rid not in _mid_turn_usage_by_response:
+                            if (
+                                _rid not in _completed_usage_response_ids
+                                and _rid not in _mid_turn_usage_by_response
+                            ):
                                 _mid_turn_usage_by_response.clear()
                                 _mid_turn_usage_by_response[_rid] = {}
                         _model = resp_obj.get("model")
@@ -10869,11 +10926,20 @@ async def _relay_runner_stream_once(
                     if evt_type == "response.usage":
                         _mid_usage = event.get("usage")
                         if isinstance(_mid_usage, dict):
+                            _raw_usage_rid = event.get("response_id")
+                            _event_rid = (
+                                _raw_usage_rid
+                                if isinstance(_raw_usage_rid, str) and _raw_usage_rid
+                                else None
+                            )
                             _usage_rid = (
-                                current_response_id
+                                _event_rid
+                                or current_response_id
                                 or _session_active_response_cache.get(session_id)
                                 or ""
                             )
+                            if _usage_rid and _usage_rid in _completed_usage_response_ids:
+                                continue
                             _turn_mid_usage = _mid_turn_usage_by_response.setdefault(
                                 _usage_rid, {}
                             )
@@ -10927,24 +10993,25 @@ async def _relay_runner_stream_once(
                                 or _session_active_response_cache.get(session_id)
                                 or ""
                             )
-                            if (
-                                _usage_rid not in _mid_turn_usage_by_response
-                                and "" in _mid_turn_usage_by_response
-                            ):
-                                _mid_turn_usage_by_response[_usage_rid] = (
-                                    _mid_turn_usage_by_response.pop("")
+                            if not (_usage_rid and _usage_rid in _completed_usage_response_ids):
+                                if (
+                                    _usage_rid not in _mid_turn_usage_by_response
+                                    and "" in _mid_turn_usage_by_response
+                                ):
+                                    _mid_turn_usage_by_response[_usage_rid] = (
+                                        _mid_turn_usage_by_response.pop("")
+                                    )
+                                _turn_mid_usage = _mid_turn_usage_by_response.setdefault(
+                                    _usage_rid, {}
                                 )
-                            _turn_mid_usage = _mid_turn_usage_by_response.setdefault(
-                                _usage_rid, {}
-                            )
-                            await _persist_and_publish_relay_usage(
-                                _resp_usage,
-                                session_id=session_id,
-                                conversation_store=conversation_store,
-                                mid_turn_usage=_turn_mid_usage,
-                                publish_when_unchanged=True,
-                                is_terminal=True,
-                            )
+                                await _persist_and_publish_relay_usage(
+                                    _resp_usage,
+                                    session_id=session_id,
+                                    conversation_store=conversation_store,
+                                    mid_turn_usage=_turn_mid_usage,
+                                    publish_when_unchanged=True,
+                                    is_terminal=True,
+                                )
                         _turn_in = _resp_usage.get("input_tokens")
                         _turn_out = _resp_usage.get("output_tokens")
                         _turn_cost = _resp_usage.get("cost_usd")
@@ -10998,6 +11065,10 @@ async def _relay_runner_stream_once(
                         ):
                             if _key is not None:
                                 _mid_turn_usage_by_response.pop(_key, None)
+                        for _final_rid in (_term_rid, current_response_id):
+                            _record_completed_usage_response_id(
+                                _completed_usage_response_ids, _final_rid
+                            )
                         current_response_id = None
 
                     # Patch the live event's response_id for

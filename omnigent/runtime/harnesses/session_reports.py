@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import errno
 import hashlib
 import json
@@ -440,7 +441,7 @@ class SessionReportJournal(SessionReportSink):
                         ingress_sequence=report.ingress_sequence,
                         source_id=report.source_id,
                         kind=report.kind,
-                        data=dict(report.data),
+                        data=copy.deepcopy(report.data),
                     ),
                     inserted=False,
                 )
@@ -463,7 +464,7 @@ class SessionReportJournal(SessionReportSink):
                 ingress_sequence=report.ingress_sequence,
                 source_id=report.source_id,
                 kind=report.kind,
-                data=dict(report.data),
+                data=copy.deepcopy(report.data),
             )
             state.reports.append(stored)
             state.seen_sources[source_key] = _SeenSource(
@@ -1049,7 +1050,7 @@ class SessionReportJournal(SessionReportSink):
             ingress_sequence=report.ingress_sequence,
             source_id=report.source_id,
             kind=report.kind,
-            data=dict(report.data),
+            data=copy.deepcopy(report.data),
         )
 
     def _ensure_open(self) -> None:

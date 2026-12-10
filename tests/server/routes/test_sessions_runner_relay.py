@@ -1402,6 +1402,7 @@ async def test_relay_reconnect_mid_turn_does_not_double_count_usage(
                     + json.dumps(
                         {
                             "type": "response.usage",
+                            "response_id": "resp_recon_1",
                             "usage": {
                                 "input_tokens": 15,
                                 "output_tokens": 5,
@@ -1413,20 +1414,39 @@ async def test_relay_reconnect_mid_turn_does_not_double_count_usage(
                     + "\n\n"
                 )
                 raise httpx.ReadError("simulated mid-turn disconnect")
+            if self._attempt == 2:
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_recon_1",
+                                "model": "acp",
+                                "usage": {
+                                    "input_tokens": 30,
+                                    "output_tokens": 10,
+                                    "total_tokens": 40,
+                                    "cost_usd": 0.04,
+                                },
+                            },
+                        }
+                    )
+                    + "\n\n"
+                )
+                raise httpx.ReadError("simulated post-completion disconnect")
+            # Attempt 3 replays an earlier response.usage for the already-finalized turn.
             yield (
                 "data: "
                 + json.dumps(
                     {
-                        "type": "response.completed",
-                        "response": {
-                            "id": "resp_recon_1",
-                            "model": "acp",
-                            "usage": {
-                                "input_tokens": 30,
-                                "output_tokens": 10,
-                                "total_tokens": 40,
-                                "cost_usd": 0.04,
-                            },
+                        "type": "response.usage",
+                        "response_id": "resp_recon_1",
+                        "usage": {
+                            "input_tokens": 15,
+                            "output_tokens": 5,
+                            "total_tokens": 20,
+                            "cost_usd": 0.02,
                         },
                     }
                 )
@@ -1455,7 +1475,7 @@ async def test_relay_reconnect_mid_turn_does_not_double_count_usage(
             ),
             timeout=_TASK_TIMEOUT_S,
         )
-        assert runner.attempts == 2
+        assert runner.attempts == 3
 
         usage_events: list[dict[str, Any]] = []
         while True:
@@ -1465,9 +1485,7 @@ async def test_relay_reconnect_mid_turn_does_not_double_count_usage(
                 break
             if ev["type"] == "session.usage":
                 usage_events.append(ev)
-            if ev["type"] == "response.completed":
-                break
-        assert len(usage_events) >= 2
+        assert len(usage_events) == 2
         assert usage_events[0]["total_cost_usd"] == pytest.approx(0.02)
         assert usage_events[0]["token_usage"]["total_tokens"] == 20
         assert usage_events[-1]["total_cost_usd"] == pytest.approx(0.04)
@@ -1571,10 +1589,11 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
             },
         },
         # Turn 2: streamed authoritative cost $0.05 followed by lower terminal $0.04
-        # (must clamp delta at 0.0, neither double-adding nor falling back to catalog pricing).
+        # (must reconcile session total_cost_usd down to $0.09 without catalog fallback).
         {"type": "response.in_progress", "response": {"id": "resp_edge_2", "model": "acp"}},
         {
             "type": "response.usage",
+            "response_id": "resp_edge_2",
             "usage": {
                 "input_tokens": 50,
                 "output_tokens": 10,
@@ -1619,7 +1638,9 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
         def stream(self, *_args: Any, **_kwargs: Any) -> _EdgeStream:
             return _EdgeStream()
 
+    collector = None
     try:
+        collector = await start_session_stream_collector(session_id)
         await asyncio.wait_for(
             sessions_module._relay_runner_stream(
                 session_id,
@@ -1631,6 +1652,20 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
         )
         assert pricing_calls == 0
 
+        usage_events: list[dict[str, Any]] = []
+        while True:
+            try:
+                ev = await asyncio.wait_for(collector.next_event(), timeout=0.2)
+            except TimeoutError:
+                break
+            if ev["type"] == "session.usage":
+                usage_events.append(ev)
+        assert usage_events
+        assert usage_events[-1]["total_cost_usd"] == pytest.approx(0.09)
+        assert usage_events[-1]["usage_by_model"]["claude-sonnet-4-6"][
+            "total_cost_usd"
+        ] == pytest.approx(0.09)
+
         app = FastAPI()
         app.include_router(
             sessions_module.create_sessions_router(store, SqlAlchemyAgentStore(db_uri)),
@@ -1641,13 +1676,18 @@ async def test_relay_usage_defers_catalog_pricing_clamps_lower_terminal_and_pers
             base_url="http://testserver",
         ) as api_client:
             snap = (await api_client.get(f"/v1/sessions/{session_id}")).json()
-            assert snap["total_cost_usd"] == pytest.approx(0.10)
+            assert snap["total_cost_usd"] == pytest.approx(0.09)
+            assert snap["usage_by_model"]["claude-sonnet-4-6"]["total_cost_usd"] == pytest.approx(
+                0.09
+            )
             assert snap["token_usage"]["input_tokens"] == 150
             assert snap["token_usage"]["output_tokens"] == 30
             assert snap["token_usage"]["total_tokens"] == 180
             assert snap["token_usage"]["cache_read_input_tokens"] == 400
             assert snap["token_usage"]["cache_creation_input_tokens"] == 50
     finally:
+        if collector is not None:
+            await collector.stop()
         sessions_module._runner_relay_tasks.clear()
         sessions_module._session_status_cache.pop(session_id, None)
         sessions_module._session_active_response_cache.pop(session_id, None)

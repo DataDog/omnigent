@@ -1971,6 +1971,7 @@ class ExecutorAdapter(HarnessApp):
                     ResponseUsageEvent(
                         type="response.usage",
                         usage=build_usage_from_dict(event.usage),
+                        response_id=ctx.response_id,
                     )
                 )
         elif isinstance(event, TurnComplete):

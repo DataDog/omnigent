@@ -5988,6 +5988,7 @@ class ResponseUsageEvent(_SSEEventBase):
 
     type: Literal["response.usage"]
     usage: Usage
+    response_id: str | None = None
 
 
 HarnessStreamEvent = (
