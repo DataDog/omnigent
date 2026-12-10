@@ -4630,6 +4630,7 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
         Executor,
         ExecutorConfig,
         ExecutorEvent,
+        TextChunk,
         TurnCancelled,
         TurnComplete,
         UsageUpdate,
@@ -4638,10 +4639,11 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
     from omnigent.server.schemas import CreateResponseRequest
 
     class _InterruptUsageExecutor(Executor):
-        def __init__(self) -> None:
+        def __init__(self, *, trailing_chunks: tuple[str, ...] = ()) -> None:
             self.mid_turn_emitted = asyncio.Event()
             self.interrupted = asyncio.Event()
             self.interrupt_calls = 0
+            self._trailing_chunks = trailing_chunks
 
         async def run_turn(
             self,
@@ -4662,6 +4664,8 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
             )
             self.mid_turn_emitted.set()
             await self.interrupted.wait()
+            for chunk in self._trailing_chunks:
+                yield TextChunk(text=chunk)
             yield TurnCancelled(
                 reason="user_cancelled",
                 usage={
@@ -4684,49 +4688,57 @@ async def test_interrupt_preserves_terminal_usage_on_response_cancelled() -> Non
         async def close(self) -> None:
             return None
 
-    # 1. Real HTTP interrupt path: POST interrupt sets ctx.cancelled before TurnCancelled.
-    cancel_executor = _InterruptUsageExecutor()
-    adapter = ExecutorAdapter(
-        executor_factory=lambda: cancel_executor,
-        session_key="conv_stop_usage",
-    )
-    app = adapter.build()
-    app.state.conversation_id = "conv_stop_usage"
-    app.state.harness_auth_token = "stop-token"
-    events: list[_ParsedSSEEvent] = []
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://harness",
-        headers={"Authorization": "Bearer stop-token"},
-    ) as client:
+    # 1. Real HTTP interrupt path: both direct TurnCancelled and trailing non-terminal
+    # text chunks queued between Stop and TurnCancelled suppress output and keep $0.08.
+    for session_suffix, trailing in (("direct", ()), ("trailing", ("queued-after-stop",))):
+        conv_id = f"conv_stop_usage_{session_suffix}"
+        cancel_executor = _InterruptUsageExecutor(trailing_chunks=trailing)
+        adapter = ExecutorAdapter(
+            executor_factory=lambda ex=cancel_executor: ex,
+            session_key=conv_id,
+        )
+        app = adapter.build()
+        app.state.conversation_id = conv_id
+        app.state.harness_auth_token = "stop-token"
+        events: list[_ParsedSSEEvent] = []
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://harness",
+            headers={"Authorization": "Bearer stop-token"},
+        ) as client:
 
-        async def _send_stop() -> None:
-            await asyncio.wait_for(cancel_executor.mid_turn_emitted.wait(), timeout=5.0)
-            resp = await client.post(
-                "/v1/sessions/conv_stop_usage/events",
-                json={"type": "interrupt"},
-            )
-            assert resp.status_code == 204
+            async def _send_stop(
+                _client: httpx.AsyncClient = client,
+                _ex: _InterruptUsageExecutor = cancel_executor,
+                _conv_id: str = conv_id,
+            ) -> None:
+                await asyncio.wait_for(_ex.mid_turn_emitted.wait(), timeout=5.0)
+                resp = await _client.post(
+                    f"/v1/sessions/{_conv_id}/events",
+                    json={"type": "interrupt"},
+                )
+                assert resp.status_code == 204
 
-        stop_task = asyncio.create_task(_send_stop())
-        async with client.stream(
-            "POST",
-            "/v1/sessions/conv_stop_usage/events",
-            json=_start_turn_body(),
-        ) as response:
-            async for ev in _stream_iter(response):
-                events.append(ev)
-        await stop_task
+            stop_task = asyncio.create_task(_send_stop())
+            async with client.stream(
+                "POST",
+                f"/v1/sessions/{conv_id}/events",
+                json=_start_turn_body(),
+            ) as response:
+                async for ev in _stream_iter(response):
+                    events.append(ev)
+            await stop_task
 
-    usage_events = [ev for ev in events if ev.event == "response.usage"]
-    assert len(usage_events) == 1
-    assert usage_events[0].data["usage"]["cost_usd"] == pytest.approx(0.10)
-    assert events[-1].event == "response.cancelled"
-    terminal_resp = events[-1].data["response"]
-    assert terminal_resp["status"] == "cancelled"
-    assert terminal_resp["usage"]["cost_usd"] == pytest.approx(0.08)
-    assert terminal_resp["usage"]["total_tokens"] == 150
-    assert cancel_executor.interrupt_calls == 1
+        usage_events = [ev for ev in events if ev.event == "response.usage"]
+        assert len(usage_events) == 1
+        assert usage_events[0].data["usage"]["cost_usd"] == pytest.approx(0.10)
+        assert not any(ev.event == "response.output_text.delta" for ev in events)
+        assert events[-1].event == "response.cancelled"
+        terminal_resp = events[-1].data["response"]
+        assert terminal_resp["status"] == "cancelled"
+        assert terminal_resp["usage"]["cost_usd"] == pytest.approx(0.08)
+        assert terminal_resp["usage"]["total_tokens"] == 150
+        assert cancel_executor.interrupt_calls == 1
 
     # 2. Late TurnComplete arriving after ctx.cancelled is set preserves usage without
     # reopening normal output emission.

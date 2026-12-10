@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +119,9 @@ _MCP_TOOL_NAME_PREFIX = "mcp__"
 # _INTERRUPT_SLICE_S must exceed _PiRpcSession.close()'s inner 2.0s process.wait() so the
 # slice never fires first and inject a CancelledError that bypasses the SIGKILL fallback.
 _INTERRUPT_SLICE_S = 3.0
+# Bounded drain for trailing queued updates after Stop before TurnCancelled arrives.
+_CANCEL_TERMINAL_DRAIN_MAX_EVENTS = 64
+_CANCEL_TERMINAL_DRAIN_TIMEOUT_S = 0.5
 
 # Interrupting an executor abandoned by an abnormal exit usually fails because the
 # harness is already gone -- that absence is what abandoned it. Its socket refuses or
@@ -869,19 +872,43 @@ class ExecutorAdapter(HarnessApp):
                     clean_exit = True
 
                 response_text: str | None = None
-                async for event in executor.run_turn(
+                turn_iter = executor.run_turn(
                     messages=messages,
                     tools=tools,
                     system_prompt=system_prompt,
                     config=config,
-                ):
+                )
+                async for event in turn_iter:
                     if ctx.cancelled.is_set():
+                        terminal_received = isinstance(event, (TurnCancelled, TurnComplete))
                         if isinstance(event, (TurnCancelled, TurnComplete)):
                             if event.usage is not None:
                                 ctx.provider_usage = event.usage
-                            await _finish_cancelled(interrupt_executor=False)
-                            return
-                        await _finish_cancelled(interrupt_executor=self._current_ctx is ctx)
+                        elif not isinstance(event, ExecutorError):
+                            drain_deadline = time.monotonic() + _CANCEL_TERMINAL_DRAIN_TIMEOUT_S
+                            for _ in range(_CANCEL_TERMINAL_DRAIN_MAX_EVENTS):
+                                remaining = drain_deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                try:
+                                    next_event = await asyncio.wait_for(
+                                        anext(turn_iter), timeout=remaining
+                                    )
+                                except (StopAsyncIteration, TimeoutError):
+                                    break
+                                if isinstance(next_event, (TurnCancelled, TurnComplete)):
+                                    terminal_received = True
+                                    if next_event.usage is not None:
+                                        ctx.provider_usage = next_event.usage
+                                    break
+                                if isinstance(next_event, ExecutorError):
+                                    break
+                        if isinstance(turn_iter, AsyncGenerator):
+                            with contextlib.suppress(Exception):
+                                await turn_iter.aclose()
+                        await _finish_cancelled(
+                            interrupt_executor=(not terminal_received and self._current_ctx is ctx)
+                        )
                         return
                     # --- Tracing: emit spans per event ---
                     if tctx is not None:
