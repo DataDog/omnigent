@@ -52,11 +52,57 @@ def _extract_token_counts(mapping: Mapping[str, Any]) -> dict[str, int]:
     return out
 
 
-def _extract_update_tokens(update: Mapping[str, Any]) -> dict[str, int]:
+def _extract_meta_usage_tokens(
+    meta: Mapping[str, Any],
+    *,
+    grants: tuple[Any, ...] = (),
+) -> dict[str, int]:
+    """Extract cumulative ACP token counters from a ``usage_update._meta`` mapping.
+
+    Checks ``usage`` / ``tokens`` keys first, then keys scoped to granted
+    extension namespaces (``<ns>/usage``, ``<ns>.usage``, and
+    ``<domain>.usage``), and finally any namespaced ``*.usage`` or
+    ``*/usage`` extension mapping carrying recognized ACP token counters.
+    """
+    for direct_key in ("usage", "tokens"):
+        nested = meta.get(direct_key)
+        if isinstance(nested, Mapping):
+            tokens = _extract_token_counts(nested)
+            if tokens:
+                return tokens
+    for grant in grants:
+        namespace = getattr(grant, "namespace", None)
+        if not isinstance(namespace, str) or not namespace:
+            continue
+        domain = namespace.split("/", 1)[0]
+        for candidate in (f"{namespace}/usage", f"{namespace}.usage", f"{domain}.usage"):
+            nested = meta.get(candidate)
+            if isinstance(nested, Mapping):
+                tokens = _extract_token_counts(nested)
+                if tokens:
+                    return tokens
+    for key, value in meta.items():
+        if (
+            isinstance(key, str)
+            and key.endswith((".usage", "/usage"))
+            and isinstance(value, Mapping)
+        ):
+            tokens = _extract_token_counts(value)
+            if tokens:
+                return tokens
+    return {}
+
+
+def _extract_update_tokens(
+    update: Mapping[str, Any],
+    *,
+    grants: tuple[Any, ...] = (),
+) -> dict[str, int]:
     """Extract cumulative token counters from a ``usage_update`` payload.
 
-    Accepts top-level camelCase ACP token keys first and falls back to nested
-    ``usage`` or ``tokens`` mappings when top-level keys are absent.
+    Accepts top-level camelCase ACP token keys first, then nested ``usage``
+    or ``tokens`` mappings, and finally namespaced usage mappings under
+    ``_meta``.
     """
     tokens = _extract_token_counts(update)
     if tokens:
@@ -67,6 +113,9 @@ def _extract_update_tokens(update: Mapping[str, Any]) -> dict[str, int]:
             tokens = _extract_token_counts(nested)
             if tokens:
                 return tokens
+    meta = update.get("_meta")
+    if isinstance(meta, Mapping):
+        return _extract_meta_usage_tokens(meta, grants=grants)
     return {}
 
 
@@ -175,7 +224,9 @@ class AcpUsageTracker:
             self._pending_cost_usd = cost
             updated = True
 
-        observed_tokens = _extract_update_tokens(update)
+        raw_grants = getattr(policy, "grants", ())
+        grants = tuple(raw_grants) if isinstance(raw_grants, (tuple, list)) else ()
+        observed_tokens = _extract_update_tokens(update, grants=grants)
         if observed_tokens:
             self._pending_tokens.update(observed_tokens)
             updated = True

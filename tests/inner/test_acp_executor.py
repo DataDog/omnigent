@@ -1398,6 +1398,173 @@ def test_opted_acp_mid_turn_usage_update_emits_events_and_reconciles_across_turn
     assert ev3[0].usage["cost_usd"] == pytest.approx(0.02)
 
 
+def test_opted_acp_vitrine_meta_usage_update_and_turn_end_reconciliation() -> None:
+    """vit wire contract: _meta["com.datadog.vitrine.usage"] + partial cost across turns."""
+    from omnigent.acp_extensions import NamespaceGrant
+    from omnigent.inner.acp_negotiation import SessionExtensionPolicy
+    from omnigent.inner.executor import UsageUpdate
+
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._ext_policy = SessionExtensionPolicy(
+        grants=(NamespaceGrant(namespace="com.datadog.vitrine/session", majors=(1,)),)
+    )
+    ex._active_model = "claude-sonnet-4-6"
+
+    # Turn 1 mid-turn update #1 with partial cost and _meta["com.datadog.vitrine.usage"].
+    t1_ev1 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 8000,
+            "size": 200000,
+            "cost": {"amount": 0.05, "currency": "USD", "_meta": {"partial": True}},
+            "_meta": {
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 6000,
+                    "outputTokens": 2000,
+                    "cachedReadTokens": 1000,
+                    "cachedWriteTokens": 200,
+                    "totalTokens": 8000,
+                }
+            },
+        }
+    )
+    assert len(t1_ev1) == 1 and isinstance(t1_ev1[0], UsageUpdate)
+    assert t1_ev1[0].usage == {
+        "input_tokens": 6000,
+        "output_tokens": 2000,
+        "total_tokens": 8000,
+        "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": 200,
+        "cost_usd": pytest.approx(0.05),
+        "context_tokens": 8000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Turn 1 mid-turn update #2 with growing cumulative session totals.
+    t1_ev2 = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 14000,
+            "size": 200000,
+            "cost": {"amount": 0.12, "currency": "USD", "_meta": {"partial": True}},
+            "_meta": {
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 11000,
+                    "outputTokens": 3000,
+                    "cachedReadTokens": 1500,
+                    "cachedWriteTokens": 300,
+                    "totalTokens": 14000,
+                }
+            },
+        }
+    )
+    assert len(t1_ev2) == 1 and isinstance(t1_ev2[0], UsageUpdate)
+    assert t1_ev2[0].usage["input_tokens"] == 11000
+    assert t1_ev2[0].usage["output_tokens"] == 3000
+    assert t1_ev2[0].usage["total_tokens"] == 14000
+    assert t1_ev2[0].usage["cache_read_input_tokens"] == 1500
+    assert t1_ev2[0].usage["cache_creation_input_tokens"] == 300
+    assert t1_ev2[0].usage["cost_usd"] == pytest.approx(0.12)
+    assert t1_ev2[0].usage["context_tokens"] == 14000
+    assert t1_ev2[0].usage["context_window"] == 200000
+
+    # Turn 1 authoritative per-turn PromptResponse.usage with costUsd + costPartial.
+    turn1 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 12000,
+                "outputTokens": 3500,
+                "cachedReadTokens": 1500,
+                "cachedWriteTokens": 300,
+                "totalTokens": 15500,
+                "costUsd": 0.15,
+                "costPartial": True,
+            }
+        }
+    )
+    assert turn1 == {
+        "input_tokens": 12000,
+        "output_tokens": 3500,
+        "total_tokens": 15500,
+        "cache_read_input_tokens": 1500,
+        "cache_creation_input_tokens": 300,
+        "cost_usd": pytest.approx(0.15),
+        "context_tokens": 14000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Turn 2 mid-turn cumulative usage_update subtracts Turn 1 baselines (no double-count).
+    t2_ev = ex._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "used": 18000,
+            "size": 200000,
+            "cost": {"amount": 0.21, "currency": "USD", "_meta": {"partial": True}},
+            "_meta": {
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 17000,
+                    "outputTokens": 4700,
+                    "cachedReadTokens": 2000,
+                    "cachedWriteTokens": 400,
+                    "totalTokens": 21700,
+                }
+            },
+        }
+    )
+    assert len(t2_ev) == 1 and isinstance(t2_ev[0], UsageUpdate)
+    assert t2_ev[0].usage == {
+        "input_tokens": 5000,
+        "output_tokens": 1200,
+        "total_tokens": 6200,
+        "cache_read_input_tokens": 500,
+        "cache_creation_input_tokens": 100,
+        "cost_usd": pytest.approx(0.06),
+        "context_tokens": 18000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Turn 2 authoritative per-turn PromptResponse.usage reconciles cleanly.
+    turn2 = ex._usage_with_active_model(
+        {
+            "usage": {
+                "inputTokens": 6000,
+                "outputTokens": 1500,
+                "cachedReadTokens": 500,
+                "cachedWriteTokens": 100,
+                "totalTokens": 7500,
+                "costUsd": 0.08,
+                "costPartial": True,
+            }
+        }
+    )
+    assert turn2 == {
+        "input_tokens": 6000,
+        "output_tokens": 1500,
+        "total_tokens": 7500,
+        "cache_read_input_tokens": 500,
+        "cache_creation_input_tokens": 100,
+        "cost_usd": pytest.approx(0.08),
+        "context_tokens": 18000,
+        "context_window": 200000,
+        "model": "claude-sonnet-4-6",
+    }
+
+    # Malformed _meta payloads are ignored cleanly without raising.
+    assert ex._handle_session_update({"sessionUpdate": "usage_update", "_meta": "bad"}) == []
+    assert (
+        ex._handle_session_update(
+            {
+                "sessionUpdate": "usage_update",
+                "_meta": {"com.datadog.vitrine.usage": "not-a-mapping"},
+            }
+        )
+        == []
+    )
+
+
 @pytest.mark.asyncio
 async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() -> None:
     """Canceling an opted turn emits residual PromptResponse usage without losing Turn 2 usage."""
