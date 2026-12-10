@@ -57,19 +57,11 @@ def _extract_meta_usage_tokens(
     *,
     grants: tuple[Any, ...] = (),
 ) -> dict[str, int]:
-    """Extract cumulative ACP token counters from a ``usage_update._meta`` mapping.
+    """Extract cumulative ACP token counters from granted ``usage_update._meta`` keys.
 
-    Checks ``usage`` / ``tokens`` keys first, then keys scoped to granted
-    extension namespaces (``<ns>/usage``, ``<ns>.usage``, and
-    ``<domain>.usage``), and finally any namespaced ``*.usage`` or
-    ``*/usage`` extension mapping carrying recognized ACP token counters.
+    Matches only exact keys derived from the session's negotiated extension
+    grants (``<grant>/usage``, ``<grant>.usage``, and ``<domain>.usage``).
     """
-    for direct_key in ("usage", "tokens"):
-        nested = meta.get(direct_key)
-        if isinstance(nested, Mapping):
-            tokens = _extract_token_counts(nested)
-            if tokens:
-                return tokens
     for grant in grants:
         namespace = getattr(grant, "namespace", None)
         if not isinstance(namespace, str) or not namespace:
@@ -81,15 +73,6 @@ def _extract_meta_usage_tokens(
                 tokens = _extract_token_counts(nested)
                 if tokens:
                     return tokens
-    for key, value in meta.items():
-        if (
-            isinstance(key, str)
-            and key.endswith((".usage", "/usage"))
-            and isinstance(value, Mapping)
-        ):
-            tokens = _extract_token_counts(value)
-            if tokens:
-                return tokens
     return {}
 
 
@@ -326,12 +309,10 @@ class AcpUsageTracker:
         explicit_cost = usage.get("cost_usd") if usage is not None else None
         cost_delta: float | None = None
         if isinstance(explicit_cost, float):
-            # Reconcile accounted spend so any later cumulative usage_update
-            # emits only the remaining delta above what this turn already billed.
-            accounted = self._accounted_cost_usd + explicit_cost
-            if observed_cost is not None:
-                accounted = max(accounted, observed_cost)
-            self._accounted_cost_usd = accounted
+            # Rebase accounted spend on the authoritative turn cost so later
+            # cumulative usage_update deltas stay accurate even when turn-end
+            # cost reconciles downward from a partial mid-turn estimate.
+            self._accounted_cost_usd = self._accounted_cost_usd + explicit_cost
         elif observed_cost is not None:
             if observed_cost >= self._accounted_cost_usd:
                 cost_delta = observed_cost - self._accounted_cost_usd

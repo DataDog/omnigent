@@ -1564,6 +1564,79 @@ def test_opted_acp_vitrine_meta_usage_update_and_turn_end_reconciliation() -> No
         == []
     )
 
+    # Collision & ungranted _meta key isolation on a fresh session.
+    ex_scoped = AcpExecutor(AcpAgentConfig(command="x"))
+    ex_scoped._ext_policy = SessionExtensionPolicy(
+        grants=(NamespaceGrant(namespace="com.datadog.vitrine/session", majors=(1,)),)
+    )
+    # Ungranted vendor key must be ignored completely.
+    assert (
+        ex_scoped._handle_session_update(
+            {
+                "sessionUpdate": "usage_update",
+                "_meta": {
+                    "other.vendor.usage": {
+                        "inputTokens": 500,
+                        "outputTokens": 100,
+                        "totalTokens": 600,
+                    }
+                },
+            }
+        )
+        == []
+    )
+    # Unscoped _meta["usage"] must not shadow the negotiated grant key.
+    collision_ev = ex_scoped._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "_meta": {
+                "usage": {"inputTokens": 999, "outputTokens": 999, "totalTokens": 1998},
+                "com.datadog.vitrine.usage": {
+                    "inputTokens": 100,
+                    "outputTokens": 20,
+                    "totalTokens": 120,
+                },
+            },
+        }
+    )
+    assert len(collision_ev) == 1 and isinstance(collision_ev[0], UsageUpdate)
+    assert collision_ev[0].usage["input_tokens"] == 100
+    assert collision_ev[0].usage["output_tokens"] == 20
+    assert collision_ev[0].usage["total_tokens"] == 120
+
+    # Downward turn-end cost reconciliation rebases _accounted_cost_usd for Turn 2.
+    ex_reconcile = AcpExecutor(AcpAgentConfig(command="x"))
+    ex_reconcile._ext_policy = SessionExtensionPolicy(
+        grants=(NamespaceGrant(namespace="com.datadog.vitrine/session", majors=(1,)),)
+    )
+    t1_partial = ex_reconcile._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "cost": {"amount": 0.10, "currency": "USD", "_meta": {"partial": True}},
+        }
+    )
+    assert len(t1_partial) == 1 and isinstance(t1_partial[0], UsageUpdate)
+    assert t1_partial[0].usage["cost_usd"] == pytest.approx(0.10)
+    t1_final = ex_reconcile._usage_with_active_model(
+        {"usage": {"inputTokens": 100, "outputTokens": 50, "costUsd": 0.08, "costPartial": True}}
+    )
+    assert t1_final is not None
+    assert t1_final["cost_usd"] == pytest.approx(0.08)
+    t2_mid = ex_reconcile._handle_session_update(
+        {
+            "sessionUpdate": "usage_update",
+            "cost": {"amount": 0.11, "currency": "USD", "_meta": {"partial": True}},
+        }
+    )
+    assert len(t2_mid) == 1 and isinstance(t2_mid[0], UsageUpdate)
+    assert t2_mid[0].usage["cost_usd"] == pytest.approx(0.03)
+    t2_final = ex_reconcile._usage_with_active_model(
+        {"usage": {"inputTokens": 40, "outputTokens": 20}}
+    )
+    assert t2_final is not None
+    assert t2_final["cost_usd"] == pytest.approx(0.03)
+    assert t1_final["cost_usd"] + t2_final["cost_usd"] == pytest.approx(0.11)
+
 
 @pytest.mark.asyncio
 async def test_opted_acp_cancelled_turn_preserves_residual_usage_across_turns() -> None:
