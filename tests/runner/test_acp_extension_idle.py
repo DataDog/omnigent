@@ -1987,3 +1987,59 @@ async def test_stale_pending_release_does_not_clear_newer_on_negotiated_lease(
         assert not idle_mgr._timer_tasks[session_id].done()
     finally:
         await idle_mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_startup_subscriber_stop_does_not_release_existing_extension_lease(
+    tmp_path: Path,
+) -> None:
+    """A subscriber whose start() failed before negotiating must not release an active lease."""
+    from unittest.mock import AsyncMock
+
+    session_id = "conv_failed_start_no_release"
+    pm = HarnessProcessManager(idle_timeout_s=10.0, reaper_interval_s=1.0, tmp_parent=tmp_path)
+    pm._entries[session_id] = _make_live_entry()[0]
+    idle_mgr = AcpExtensionIdleLeaseManager(
+        process_manager=pm,
+        is_turn_active=lambda _sid: False,
+        timeout_s=86_400.0,
+    )
+    double = _ReportDouble()
+    double.capabilities_response = httpx.Response(503, json={"error": "capabilities_unavailable"})
+    harness_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(double.harness_handler),
+        base_url="http://harness.test",
+    )
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(double.server_handler),
+        base_url="http://server.test",
+    )
+    try:
+        assert await idle_mgr.on_negotiated(session_id) is True
+        assert idle_mgr.is_holding(session_id) is True
+
+        sub = AcpSessionReportSubscriber(
+            parent_id=session_id,
+            harness_client=harness_client,
+            server_client=server_client,
+            generation=_GENERATION,
+            connection_admission_id="conn-failed-start",
+            runtime_incarnation=1,
+            activity_callback=AsyncMock(),
+            lease_callback=AsyncMock(),
+            note_activity=lambda _sid: None,
+            lookup_children=AsyncMock(return_value={}),
+            recover_open_child=AsyncMock(),
+            lookup_associations=AsyncMock(return_value=[]),
+            extension_activity_callback=idle_mgr.on_report_event,
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            await sub.start()
+        await sub.stop(settle=False)
+
+        assert idle_mgr.is_holding(session_id) is True
+        assert pm.has_active_background_activity(session_id) is True
+    finally:
+        await harness_client.aclose()
+        await server_client.aclose()
+        await idle_mgr.shutdown()
