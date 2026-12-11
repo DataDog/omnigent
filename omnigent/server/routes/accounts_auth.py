@@ -50,6 +50,7 @@ from omnigent.stores.permission_store import PermissionStore
 
 if TYPE_CHECKING:
     from omnigent.server.device_grant_store import DeviceGrantStore
+    from omnigent.server.host_registry import HostRegistry
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
@@ -222,6 +223,7 @@ def create_accounts_auth_router(
     permission_store: PermissionStore | None = None,
     device_grant_store: DeviceGrantStore | None = None,
     scheduled_task_store: ScheduledTaskStore | None = None,
+    host_registry: HostRegistry | None = None,
 ) -> APIRouter:
     """Build the ``/auth/*`` router for the accounts provider.
 
@@ -265,6 +267,11 @@ def create_accounts_auth_router(
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
     _session_max_age = config.session_ttl_hours * 3600
+
+    def _revoke_user_hosts(request: Request, target_user_id: str) -> None:
+        registry = host_registry or getattr(request.app.state, "host_registry", None)
+        if registry is not None:
+            registry.revoke_user(target_user_id)
 
     def _reissue_session_cookie(response: Response, user_id: str, generation: str) -> None:
         """Keep the caller signed in after rotating their own account generation."""
@@ -793,6 +800,7 @@ def create_accounts_auth_router(
             for task_id in owned_task_ids:
                 scheduler.remove(task_id)
         auth_provider.revoke_user_sessions(user_id)
+        _revoke_user_hosts(request, user_id)
         return Response(status_code=204)
 
     @router.post("/users/{user_id}/reset")
@@ -818,6 +826,7 @@ def create_accounts_auth_router(
                 user_id, hash_password(new_password), revoke_sessions=True
             )
         auth_provider.revoke_user_sessions(user_id)
+        _revoke_user_hosts(request, user_id)
         _logger.info(
             "auth/users/reset: %s reset by %s",
             _redact_for_log(user_id),
@@ -863,6 +872,7 @@ def create_accounts_auth_router(
             user_id, hash_password(body.new_password), revoke_sessions=True
         )
         auth_provider.revoke_user_sessions(user_id)
+        _revoke_user_hosts(request, user_id)
         _logger.info("auth/users/me/password: changed for %s", _redact_for_log(user_id))
         resp = Response(status_code=204)
         if generation is not None:

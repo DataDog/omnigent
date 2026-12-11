@@ -254,6 +254,7 @@ def test_admin_self_reset_keeps_admin_signed_in(setup_app):
 @pytest.mark.parametrize("credential", ["user", "launch_token"])
 async def test_connected_host_cannot_launch_after_reset_until_it_reconnects(setup_app, credential):
     import asyncio
+    import contextlib
     import time
     import uuid
 
@@ -307,17 +308,23 @@ async def test_connected_host_cannot_launch_after_reset_until_it_reconnects(setu
     connection = await connect()
     try:
         await register(connection)
+        old_conn = registry.get(host_id)
+        assert old_conn is not None
         reset = await asyncio.to_thread(admin.post, "/auth/users/alice/reset")
         assert reset.status_code == 200, reset.text
-        # Still registered, but its handshake generation no longer authorizes launches.
-        conn = registry.get(host_id)
-        assert conn is not None
+        closed = await connection.receive_output(timeout=5)
+        assert closed["type"] == "websocket.close", closed
+        assert closed["code"] == 4004
+        await connection.wait(timeout=5)
+        assert registry.get(host_id) is None
+        assert stores["host_store"].get_host(host_id).status == "offline"
         current = stores["account_store"].get_user("alice").account_generation
-        assert conn.account_generation != current
+        assert old_conn.account_generation != current
         with pytest.raises(OmnigentError, match="revoked"):
-            await registry.admit_launch(conn, session_id)
+            await registry.admit_launch(old_conn, session_id)
     finally:
-        await disconnect(connection)
+        with contextlib.suppress(Exception):
+            await disconnect(connection)
 
     reconnected = await connect()
     if credential == "user":
@@ -889,7 +896,6 @@ async def test_stale_schedule_cannot_contact_replacement_host(
 @pytest.mark.parametrize("admitted", [False, True])
 async def test_scheduled_dispatch_obeys_revocation_boundary(setup_app, monkeypatch, admitted):
     import asyncio
-    import json
     import uuid
 
     from omnigent.host.frames import HostHelloFrame
@@ -978,16 +984,11 @@ async def test_scheduled_dispatch_obeys_revocation_boundary(setup_app, monkeypat
         assert stores["host_store"].get_host(host_id) is None
         assert tasks.get(task.id).state == "deleted"
         resume.set()
-        if admitted:
-            frame = json.loads(
-                (await asyncio.wait_for(conn.outbound_queue.get(), timeout=10)).data
-            )
-            assert frame["kind"] == "host.launch_runner"
-            conn.pending_launches.pop(frame["request_id"]).set_result(
-                {"status": "failed", "error": "test transport: runner was not started"}
-            )
         await asyncio.wait_for(fire, timeout=10)
-        assert conn.outbound_queue.empty()
+        queued = []
+        while not conn.outbound_queue.empty():
+            queued.append(conn.outbound_queue.get_nowait())
+        assert queued == [None]
         runs, _ = tasks.list_runs(task.id)
         assert len(runs) == 1 and runs[0].status == "failed"
     finally:
@@ -1305,8 +1306,16 @@ def test_http_launch_rechecks_revocation_before_binding(setup_app, monkeypatch, 
         finally:
             resume.set()
         response = pending.result(timeout=15)
-    assert response.status_code == 401, response.text
-    assert conn.outbound_queue.empty()
+    if launch_kind in ("initial", "transfer"):
+        # Deleting alice immediately revokes her host tunnel before workspace validation.
+        assert response.status_code == 409, response.text
+        assert "offline" in response.text.lower()
+    else:
+        assert response.status_code == 401, response.text
+    queued = []
+    while not conn.outbound_queue.empty():
+        queued.append(conn.outbound_queue.get_nowait())
+    assert queued == ([None] if host_owner == "alice" else [])
     assert stores["conversation_store"].get_conversation(snapshots[0]).runner_id is None
 
 
@@ -1549,3 +1558,198 @@ def test_account_deletion_before_legacy_startup_finishes(setup_app, monkeypatch,
     assert scheduler.is_started
     assert scheduler.job_count == 0
     assert tasks.list_runs(created.json()["id"])[0] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["reset", "change"])
+async def test_password_rotation_closes_tunnel_marks_hosts_offline_and_fails_rpcs(
+    setup_app, revocation
+):
+    """Rotating a password closes live host tunnels, flips status offline, and fails RPCs."""
+    import asyncio
+    import contextlib
+    import uuid
+
+    import httpx
+    from asgiref.testing import ApplicationCommunicator
+
+    from tests.server.integration.test_host_tunnel_route import (
+        _make_hello,
+        _wait_registered,
+        _websocket_scope,
+    )
+
+    admin, alice, _stores, _ = setup_app
+    host_id = uuid.uuid4().hex
+    scope = _websocket_scope(f"/v1/hosts/{host_id}/tunnel")
+    cookie = "; ".join(f"{key}={value}" for key, value in alice.cookies.items())
+    scope["headers"] = [(b"cookie", cookie.encode())]
+    registry = admin.app.state.host_registry
+
+    connection = ApplicationCommunicator(admin.app, dict(scope))
+    await connection.send_input({"type": "websocket.connect"})
+    try:
+        accepted = await connection.receive_output(timeout=5)
+        assert accepted["type"] == "websocket.accept", accepted
+        await connection.send_input({"type": "websocket.receive", "text": _make_hello()})
+        await asyncio.wait_for(_wait_registered(registry, host_id), timeout=5)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=admin.app),
+            base_url="http://testserver",
+            cookies=dict(alice.cookies),
+        ) as async_alice:
+            listed = await async_alice.get("/v1/hosts")
+            assert listed.status_code == 200
+            assert listed.json()["hosts"][0]["status"] == "online"
+            fetched = await async_alice.get(f"/v1/hosts/{host_id}")
+            assert fetched.status_code == 200
+            assert fetched.json()["status"] == "online"
+
+            # Start an in-flight host RPC and wait until its request frame is dispatched.
+            inflight = asyncio.create_task(async_alice.get(f"/v1/hosts/{host_id}/filesystem/tmp"))
+            dispatched = await connection.receive_output(timeout=5)
+            assert dispatched["type"] == "websocket.send", dispatched
+
+            if revocation == "reset":
+                rotated = await asyncio.to_thread(admin.post, "/auth/users/alice/reset")
+                assert rotated.status_code == 200, rotated.text
+                new_password = rotated.json()["new_password"]
+            else:
+                rotated = await asyncio.to_thread(
+                    alice.post,
+                    "/auth/users/me/password",
+                    json={"old_password": "alice-pw-1234", "new_password": "alice-new-pw-1234"},
+                )
+                assert rotated.status_code == 204, rotated.text
+                new_password = None
+
+            rpc_response = await asyncio.wait_for(inflight, timeout=5)
+            assert rpc_response.status_code == 502, rpc_response.text
+            assert "connection lost" in rpc_response.text
+
+            closed = await connection.receive_output(timeout=5)
+            assert closed["type"] == "websocket.close", closed
+            assert closed["code"] == 4004
+            await connection.wait(timeout=5)
+            assert registry.get(host_id) is None
+
+            if revocation == "reset":
+                assert new_password is not None
+                await asyncio.to_thread(_login, alice, "alice", new_password)
+
+            async_alice.cookies.clear()
+            async_alice.cookies.update(dict(alice.cookies))
+
+            listed_after = await async_alice.get("/v1/hosts")
+            assert listed_after.status_code == 200
+            assert listed_after.json()["hosts"][0]["status"] == "offline"
+            fetched_after = await async_alice.get(f"/v1/hosts/{host_id}")
+            assert fetched_after.status_code == 200
+            assert fetched_after.json()["status"] == "offline"
+
+            post_rpc = await async_alice.get(f"/v1/hosts/{host_id}/filesystem/tmp")
+            assert post_rpc.status_code == 409, post_rpc.text
+            assert "offline" in post_rpc.text.lower()
+    finally:
+        with contextlib.suppress(Exception):
+            await connection.send_input({"type": "websocket.disconnect", "code": 1000})
+            await connection.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["stat", "launch"])
+async def test_midflight_stat_and_launch_return_502_and_rollback_on_revocation(setup_app, phase):
+    """Mid-flight host.stat or host.launch_runner fails with 502 and rolls back on revocation."""
+    import asyncio
+    import contextlib
+    import uuid
+
+    import httpx
+    from asgiref.testing import ApplicationCommunicator
+
+    from omnigent.host.frames import (
+        HostLaunchRunnerFrame,
+        HostStatFrame,
+        HostStatResultFrame,
+        decode_host_frame,
+        encode_host_frame,
+    )
+    from tests.server.integration.test_host_tunnel_route import (
+        _make_hello,
+        _websocket_scope,
+    )
+
+    admin, alice, stores, _ = setup_app
+    host_id = uuid.uuid4().hex
+    scope = _websocket_scope(f"/v1/hosts/{host_id}/tunnel")
+    cookie = "; ".join(f"{key}={value}" for key, value in alice.cookies.items())
+    assert cookie
+    scope["headers"] = [(b"cookie", cookie.encode())]
+    connection = ApplicationCommunicator(admin.app, scope)
+    await connection.send_input({"type": "websocket.connect"})
+    assert (await connection.receive_output(timeout=5))["type"] == "websocket.accept"
+    await connection.send_input({"type": "websocket.receive", "text": _make_hello()})
+    registry = admin.app.state.host_registry
+    for _ in range(100):
+        if registry.get(host_id) is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert registry.get(host_id) is not None
+
+    created = await asyncio.to_thread(create_session, alice)
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id"]
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=admin.app),
+            base_url="http://testserver",
+            cookies=dict(alice.cookies),
+        ) as async_alice:
+            inflight = asyncio.create_task(
+                async_alice.post(
+                    f"/v1/hosts/{host_id}/runners",
+                    json={"session_id": session_id, "workspace": "/tmp/workspace"},
+                )
+            )
+            # Wait for the expected host frame before revoking credentials.
+            while True:
+                msg = await connection.receive_output(timeout=5)
+                if msg["type"] != "websocket.send":
+                    continue
+                frame = decode_host_frame(msg["text"])
+                if phase == "stat" and isinstance(frame, HostStatFrame):
+                    break
+                if phase == "launch" and isinstance(frame, HostStatFrame):
+                    await connection.send_input(
+                        {
+                            "type": "websocket.receive",
+                            "text": encode_host_frame(
+                                HostStatResultFrame(
+                                    request_id=frame.request_id,
+                                    status="ok",
+                                    exists=True,
+                                    type="directory",
+                                    canonical_path=frame.path,
+                                )
+                            ),
+                        }
+                    )
+                    continue
+                if phase == "launch" and isinstance(frame, HostLaunchRunnerFrame):
+                    break
+
+            reset = await asyncio.to_thread(admin.post, "/auth/users/alice/reset")
+            assert reset.status_code == 200, reset.text
+
+            response = await asyncio.wait_for(inflight, timeout=5)
+            assert response.status_code == 502, response.text
+            assert "connection lost" in response.text.lower()
+            conv = stores["conversation_store"].get_conversation(session_id)
+            assert conv is not None
+            assert conv.runner_id is None
+    finally:
+        with contextlib.suppress(Exception):
+            await connection.send_input({"type": "websocket.disconnect", "code": 1000})
+            await connection.wait(timeout=5)

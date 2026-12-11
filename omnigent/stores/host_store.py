@@ -59,6 +59,8 @@ from omnigent.harness_availability import HarnessAvailability, is_harness_availa
 # still heart-beating is never falsely aged out.
 HOST_LIVENESS_TTL_S = 90
 
+_UNSET_ACCOUNT_GENERATION = object()
+
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
 
@@ -701,18 +703,32 @@ class HostStore:
             acp_extensions=parse_host_report_json(acp_extensions_json),  # acp-ext: host-report
         )
 
-    def set_offline(self, host_id: str, *, cancelled: Callable[[], bool] | None = None) -> None:
+    def set_offline(
+        self,
+        host_id: str,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+        expected_account_generation: str | object | None = _UNSET_ACCOUNT_GENERATION,
+        managed_token: str | None = None,
+    ) -> None:
         """
         Mark a host as offline when its WebSocket disconnects.
 
-        No-op if the host does not exist (the disconnect callback
-        may fire after a failed registration).
+        No-op if the host does not exist or has already moved to a newer
+        account generation or managed launch token.
 
         :param host_id: Host identifier, e.g.
             ``"host_a1b2c3d4..."``.
         :param cancelled: Optional abandonment check after acquiring the row lock.
+        :param expected_account_generation: When provided, only mark offline if
+            the locked row still carries this account generation.
+        :param managed_token: When provided, only mark offline if the locked row
+            still carries this managed launch token.
         """
         updated_at = now_epoch()
+        expected_token_hash = (
+            hash_host_launch_token(managed_token) if managed_token is not None else None
+        )
 
         def write(session: Session) -> None:
             row = session.execute(
@@ -724,11 +740,18 @@ class HostStore:
                 )
                 .with_for_update()
             ).scalar_one_or_none()
-            # A timed-out worker must not write after a reconnect. Once locked,
-            # any later reconnect waits for this transaction to finish.
-            if row is not None and not (cancelled is not None and cancelled()):
-                row.status = encode_host_status("offline")
-                row.updated_at = updated_at
+            # A timed-out or delayed worker must not overwrite a newer registration.
+            if row is None or (cancelled is not None and cancelled()):
+                return
+            if (
+                expected_account_generation is not _UNSET_ACCOUNT_GENERATION
+                and row.account_generation != expected_account_generation
+            ):
+                return
+            if expected_token_hash is not None and row.token_hash != expected_token_hash:
+                return
+            row.status = encode_host_status("offline")
+            row.updated_at = updated_at
 
         run_write_transaction(self._session_immediate, "set_host_offline", write)
 
@@ -809,6 +832,7 @@ class HostStore:
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.host_id == host_id,
                     SqlHost.deleted_at.is_(None),
+                    SqlHost.status == encode_host_status("online"),
                 )
                 .values(updated_at=updated_at)
             )
@@ -816,7 +840,6 @@ class HostStore:
                 statement = statement.where(
                     SqlHost.token_hash == hash_host_launch_token(managed_token),
                     SqlHost.token_expires_at.is_not(None),
-                    SqlHost.status == encode_host_status("online"),
                     SqlHost.sandbox_provider.is_not(None),
                     SqlHost.sandbox_id.is_not(None),
                     or_(

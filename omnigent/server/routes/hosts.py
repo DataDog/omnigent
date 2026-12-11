@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, Field
 
+from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -238,6 +239,26 @@ async def _connected_owned_host(
     return host, conn
 
 
+def _host_is_effectively_live(
+    host: Host,
+    conn: HostConnection | None,
+    *,
+    now: int,
+) -> bool:
+    """Return True only when *host* is fresh in the DB and matches caller generation."""
+    if not host_is_live(host, now=now):
+        return False
+    actor = current_account_user()
+    if actor is not None and host.user_id == actor:
+        expected_generation = account_generation(actor)
+        if expected_generation is not None:
+            if host.account_generation != expected_generation:
+                return False
+            if conn is not None and conn.account_generation != expected_generation:
+                return False
+    return True
+
+
 async def _proxy_model_options(
     *,
     host_registry: HostRegistry,
@@ -318,23 +339,21 @@ async def _proxy_list_dir(
         )
     )
     try:
-        try:
-            host_registry.send_text(host_conn, frame)
-        except ConnectionError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"host '{host_conn.host_id}' connection lost",
-            ) from exc
-        try:
-            return await asyncio.wait_for(future, timeout=_LIST_DIR_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=504,
-                detail=(
-                    f"host '{host_conn.host_id}' did not respond to list_dir "
-                    f"within {_LIST_DIR_TIMEOUT_S:.0f}s"
-                ),
-            ) from exc
+        host_registry.send_text(host_conn, frame)
+        return await asyncio.wait_for(future, timeout=_LIST_DIR_TIMEOUT_S)
+    except ConnectionError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"host '{host_conn.host_id}' connection lost",
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"host '{host_conn.host_id}' did not respond to list_dir "
+                f"within {_LIST_DIR_TIMEOUT_S:.0f}s"
+            ),
+        ) from exc
     finally:
         # Cleanup runs on every path so a cancelled caller doesn't
         # leave an orphan in the pending dict.
@@ -378,23 +397,21 @@ async def _proxy_create_dir(
         )
     )
     try:
-        try:
-            host_registry.send_text(host_conn, frame)
-        except ConnectionError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"host '{host_conn.host_id}' connection lost",
-            ) from exc
-        try:
-            return await asyncio.wait_for(future, timeout=_CREATE_DIR_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=504,
-                detail=(
-                    f"host '{host_conn.host_id}' did not respond to create_dir "
-                    f"within {_CREATE_DIR_TIMEOUT_S:.0f}s"
-                ),
-            ) from exc
+        host_registry.send_text(host_conn, frame)
+        return await asyncio.wait_for(future, timeout=_CREATE_DIR_TIMEOUT_S)
+    except ConnectionError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"host '{host_conn.host_id}' connection lost",
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"host '{host_conn.host_id}' did not respond to create_dir "
+                f"within {_CREATE_DIR_TIMEOUT_S:.0f}s"
+            ),
+        ) from exc
     finally:
         # Cleanup runs on every path so a cancelled caller doesn't
         # leave an orphan in the pending dict.
@@ -439,23 +456,21 @@ async def _proxy_install_harness(
         )
     )
     try:
-        try:
-            host_registry.send_text(host_conn, frame)
-        except ConnectionError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"host '{host_conn.host_id}' connection lost",
-            ) from exc
-        try:
-            return await asyncio.wait_for(future, timeout=_INSTALL_HARNESS_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=504,
-                detail=(
-                    f"host '{host_conn.host_id}' did not respond to install_harness "
-                    f"within {_INSTALL_HARNESS_TIMEOUT_S:.0f}s"
-                ),
-            ) from exc
+        host_registry.send_text(host_conn, frame)
+        return await asyncio.wait_for(future, timeout=_INSTALL_HARNESS_TIMEOUT_S)
+    except ConnectionError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"host '{host_conn.host_id}' connection lost",
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"host '{host_conn.host_id}' did not respond to install_harness "
+                f"within {_INSTALL_HARNESS_TIMEOUT_S:.0f}s"
+            ),
+        ) from exc
     finally:
         # Cleanup runs on every path so a cancelled caller doesn't
         # leave an orphan in the pending dict.
@@ -606,23 +621,21 @@ async def _proxy_store_secret(
     future: asyncio.Future[dict[str, Any]] = loop.create_future()
     host_conn.pending_secret_writes[request_id] = future
     try:
-        try:
-            host_registry.send_text(host_conn, encode_host_frame(frame))
-        except ConnectionError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"host '{host_conn.host_id}' connection lost",
-            ) from exc
-        try:
-            return await asyncio.wait_for(future, timeout=_STORE_SECRET_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=504,
-                detail=(
-                    f"host '{host_conn.host_id}' did not respond to store_secret "
-                    f"within {_STORE_SECRET_TIMEOUT_S:.0f}s"
-                ),
-            ) from exc
+        host_registry.send_text(host_conn, encode_host_frame(frame))
+        return await asyncio.wait_for(future, timeout=_STORE_SECRET_TIMEOUT_S)
+    except ConnectionError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"host '{host_conn.host_id}' connection lost",
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"host '{host_conn.host_id}' did not respond to store_secret "
+                f"within {_STORE_SECRET_TIMEOUT_S:.0f}s"
+            ),
+        ) from exc
     finally:
         host_conn.pending_secret_writes.pop(request_id, None)
 
@@ -648,23 +661,21 @@ async def _proxy_detect_credentials(
     host_conn.pending_credential_detects[request_id] = future
     frame = encode_host_frame(HostDetectCredentialsFrame(request_id=request_id))
     try:
-        try:
-            host_registry.send_text(host_conn, frame)
-        except ConnectionError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"host '{host_conn.host_id}' connection lost",
-            ) from exc
-        try:
-            return await asyncio.wait_for(future, timeout=_STORE_SECRET_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=504,
-                detail=(
-                    f"host '{host_conn.host_id}' did not respond to detect_credentials "
-                    f"within {_STORE_SECRET_TIMEOUT_S:.0f}s"
-                ),
-            ) from exc
+        host_registry.send_text(host_conn, frame)
+        return await asyncio.wait_for(future, timeout=_STORE_SECRET_TIMEOUT_S)
+    except ConnectionError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"host '{host_conn.host_id}' connection lost",
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"host '{host_conn.host_id}' did not respond to detect_credentials "
+                f"within {_STORE_SECRET_TIMEOUT_S:.0f}s"
+            ),
+        ) from exc
     finally:
         host_conn.pending_credential_detects.pop(request_id, None)
 
@@ -905,32 +916,18 @@ def create_hosts_router(
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:
-            # Status comes from the DB, not host_registry. The registry
-            # is per-replica; if a host is connected to replica B and
-            # this request lands on replica A, A's registry won't know
-            # about it. The hosts table is the cross-replica source of
-            # truth — written by the tunnel endpoint on the replica
-            # that owns the connection (upsert_on_connect / set_offline).
-            # A stored "online" is only trusted if the host was seen
-            # recently: a crashed host never runs set_offline and would
-            # otherwise show as online forever in the picker.
+            # Status comes from the DB so it is consistent across replicas,
+            # gated on liveness freshness and matching account generation.
             conn = host_registry.get(host.host_id)
+            live = _host_is_effectively_live(host, conn, now=now)
+            live_conn = conn if live else None
             item: dict[str, Any] = {
                 "host_id": host.host_id,
                 "name": host.name,
                 "owner": host.user_id,
-                "status": "online" if host_is_live(host, now=now) else "offline",
-                # Non-None marks a server-managed sandbox host (e.g.
-                # "modal"). Clients use it to hide sandbox-backed
-                # hosts from manual host pickers — they are launch
-                # targets the server creates on demand, not
-                # user-connectable machines.
+                "status": "online" if live else "offline",
                 "sandbox_provider": host.sandbox_provider,
                 "configured_harnesses": host.configured_harnesses,
-                # Held in memory from the host's connect handshake, not the
-                # hosts row. ``None`` means this replica has no report yet —
-                # emitted as-is so a client can tell "unknown" from "not
-                # gateway-backed".
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
             }
@@ -938,17 +935,17 @@ def create_hosts_router(
                 item["acp_extensions"] = host.acp_extensions
             if (
                 harness_setup_enabled
-                and conn is not None
-                and CAP_HARNESS_ACCOUNTS in conn.hello.capabilities
-                and conn.hello.harness_accounts is not None
+                and live_conn is not None
+                and CAP_HARNESS_ACCOUNTS in live_conn.hello.capabilities
+                and live_conn.hello.harness_accounts is not None
             ):
-                item["harness_accounts"] = conn.hello.harness_accounts
+                item["harness_accounts"] = live_conn.hello.harness_accounts
             if harness_setup_enabled:
                 item["harness_accounts_supported"] = bool(
-                    conn is not None and CAP_HARNESS_ACCOUNTS in conn.hello.capabilities
+                    live_conn is not None and CAP_HARNESS_ACCOUNTS in live_conn.hello.capabilities
                 )
                 item["harness_login_supported"] = bool(
-                    conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
+                    live_conn is not None and CAP_HARNESS_LOGIN in live_conn.hello.capabilities
                 )
             result.append(item)
         return {"hosts": result}
@@ -979,21 +976,18 @@ def create_hosts_router(
             raise HTTPException(status_code=403, detail="not your host")
 
         # Status comes from the DB so the answer is consistent across
-        # replicas, gated on the liveness freshness window — see
-        # list_hosts above for the full rationale.
+        # replicas, gated on liveness freshness and matching account generation.
         conn = host_registry.get(host.host_id)
+        live = _host_is_effectively_live(host, conn, now=now_epoch())
+        live_conn = conn if live else None
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {
             "host_id": host.host_id,
             "name": host.name,
             "owner": host.user_id,
-            "status": "online" if host_is_live(host) else "offline",
-            # Same semantics as list_hosts: non-None marks a
-            # server-managed sandbox host (e.g. "modal").
+            "status": "online" if live else "offline",
             "sandbox_provider": host.sandbox_provider,
             "configured_harnesses": host.configured_harnesses,
-            # Same semantics as list_hosts: reported on connect and held in
-            # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "runners": [],
@@ -1002,17 +996,17 @@ def create_hosts_router(
             result["acp_extensions"] = host.acp_extensions
         if (
             harness_setup_enabled
-            and conn is not None
-            and CAP_HARNESS_ACCOUNTS in conn.hello.capabilities
-            and conn.hello.harness_accounts is not None
+            and live_conn is not None
+            and CAP_HARNESS_ACCOUNTS in live_conn.hello.capabilities
+            and live_conn.hello.harness_accounts is not None
         ):
-            result["harness_accounts"] = conn.hello.harness_accounts
+            result["harness_accounts"] = live_conn.hello.harness_accounts
         if harness_setup_enabled:
             result["harness_accounts_supported"] = bool(
-                conn is not None and CAP_HARNESS_ACCOUNTS in conn.hello.capabilities
+                live_conn is not None and CAP_HARNESS_ACCOUNTS in live_conn.hello.capabilities
             )
             result["harness_login_supported"] = bool(
-                conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
+                live_conn is not None and CAP_HARNESS_LOGIN in live_conn.hello.capabilities
             )
         catalog = getattr(request.app.state, "sandbox_profiles", None)
         if include == "sandbox_profile" and catalog is not None:
@@ -1162,6 +1156,8 @@ def create_hosts_router(
         workspace = body.workspace
         if agent_store is not None and agent_cache is not None:
             from omnigent.server.routes._workspace_validation import (
+                WorkspaceHostConnectionLostError,
+                WorkspaceHostOfflineError,
                 WorkspaceValidationError,
                 validate_workspace,
             )
@@ -1175,6 +1171,10 @@ def create_hosts_router(
                     spec_cwd=spec_cwd,
                     host_name_for_errors=target.host.name,
                 )
+            except WorkspaceHostOfflineError as exc:
+                raise HTTPException(status_code=409, detail=exc.message) from exc
+            except WorkspaceHostConnectionLostError as exc:
+                raise HTTPException(status_code=502, detail=exc.message) from exc
             except WorkspaceValidationError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
         else:
@@ -1538,6 +1538,13 @@ def create_hosts_router(
                 timeout=launch_timeout_s,
             )
             add_audit_attrs(host_launch_ack_ms=round((time.monotonic() - launch_sent_at) * 1000))
+        except ConnectionError:
+            conn.pending_launches.pop(request_id, None)
+            await _rollback_failed_launch()
+            raise HTTPException(
+                status_code=502,
+                detail=f"host '{conn.host_id}' connection lost",
+            ) from None
         except TimeoutError:
             conn.pending_launches.pop(request_id, None)
             await _rollback_failed_launch()
