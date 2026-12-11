@@ -124,8 +124,11 @@ def _poison_outbound_queue(conn: HostConnection) -> None:
 def _fail_pending_harness_startup(conn: HostConnection) -> None:
     """Settle launch settings requests when their tunnel can no longer reply."""
     current_loop = _running_loop()
-    while conn.pending_harness_startup:
-        _, future = conn.pending_harness_startup.popitem()
+    while True:
+        try:
+            _, future = conn.pending_harness_startup.popitem()
+        except KeyError:
+            break
         if future.done():
             continue
         try:
@@ -154,8 +157,11 @@ def _fail_pending_imports(conn: HostConnection) -> None:
     """
     current_loop = _running_loop()
     owner_loop = conn.owner_loop
-    while conn.pending_import_local:
-        _request_id, queue = conn.pending_import_local.popitem()
+    while True:
+        try:
+            _request_id, queue = conn.pending_import_local.popitem()
+        except KeyError:
+            break
         item: tuple[str, dict[str, Any]] = (
             "done",
             {
@@ -255,13 +261,18 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
 
 
 def _fail_pending_host_rpcs(conn: HostConnection) -> None:
-    """Fail in-flight host directory, install, credential, and model-option waiters."""
+    """Fail in-flight host RPC waiters when the tunnel disconnects or is revoked."""
     for pending in (
+        conn.pending_launches,
+        conn.pending_stops,
+        conn.pending_runner_status,
+        conn.pending_stats,
         conn.pending_list_dirs,
         conn.pending_create_dirs,
         conn.pending_installs,
         conn.pending_secret_writes,
         conn.pending_credential_detects,
+        conn.pending_fs_requests,
         conn.pending_model_options,
     ):
         _fail_pending_inventory(pending, conn.host_id)

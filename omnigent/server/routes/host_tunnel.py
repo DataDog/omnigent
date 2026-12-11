@@ -369,6 +369,8 @@ def create_host_tunnel_router(
         )
         conn: HostConnection | None = None
         host_persisted = False
+        persisted_account_generation: str | None = None
+        offline_cleaned_up = False
         stage = "hello"
         connected_at = time.monotonic()
         ended_by: str | None = None
@@ -434,6 +436,7 @@ def create_host_tunnel_router(
                 managed_token=managed_token,
             )
             host_persisted = True
+            persisted_account_generation = persisted_host.account_generation
             if persisted_host.account_generation is not None:
                 from omnigent.db.account_authority import bind_account_authority
 
@@ -500,13 +503,36 @@ def create_host_tunnel_router(
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
+                accepts_generation = (
+                    getattr(auth_provider, "accepts_account_generation", None)
+                    if auth_provider is not None
+                    else None
+                )
+                generation_check_requested: asyncio.Event | None = None
+                generation_check_task: asyncio.Task[None] | None = None
+                if (
+                    callable(accepts_generation)
+                    and conn.owner is not None
+                    and conn.account_generation is not None
+                ):
+                    generation_check_requested = asyncio.Event()
+                    generation_check_task = asyncio.create_task(
+                        _generation_check_loop(
+                            ws,
+                            conn,
+                            host_id,
+                            generation_check_requested,
+                            accepts_generation=accepts_generation,
+                        ),
+                        name=f"host-gen-check:{host_id}",
+                    )
                 ping_task = asyncio.create_task(
                     _ping_loop(
                         ws,
                         conn,
                         host_id,
                         heartbeat_gate,
-                        auth_provider=auth_provider,
+                        generation_check_requested=generation_check_requested,
                     ),
                     name=f"host-ping:{host_id}",
                 )
@@ -551,8 +577,15 @@ def create_host_tunnel_router(
                                 host_id,
                             )
 
+                    wait_tasks: set[asyncio.Task[None]] = {
+                        sender_task,
+                        ping_task,
+                        receive_task,
+                    }
+                    if generation_check_task is not None:
+                        wait_tasks.add(generation_check_task)
                     done, _pending = await asyncio.wait(
-                        {sender_task, ping_task, receive_task},
+                        wait_tasks,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     ended_by = ",".join(sorted(t.get_name().split(":", 1)[0] for t in done))
@@ -567,6 +600,8 @@ def create_host_tunnel_router(
                     # stalled dependency hold shutdown indefinitely.
                     try:
                         cleanup_tasks = [sender_task, ping_task, receive_task, heartbeat_task]
+                        if generation_check_task is not None:
+                            cleanup_tasks.append(generation_check_task)
                         if account_probe_task is not None:
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
@@ -580,7 +615,19 @@ def create_host_tunnel_router(
                                     return_exceptions=True,
                                 )
                             finally:
+                                # Deliver a requested close code (e.g. 4004) even if
+                                # receive/ping exited before sender_task drained None.
+                                if (
+                                    conn.close_requested_code is not None
+                                    and ws.application_state == WebSocketState.CONNECTED
+                                ):
+                                    with contextlib.suppress(Exception):
+                                        await ws.close(
+                                            code=conn.close_requested_code,
+                                            reason=conn.close_requested_reason or "",
+                                        )
                                 # A replaced connection must not mark its successor offline.
+                                offline_cleaned_up = True
                                 if _should_mark_host_offline(host_registry, host_id, conn):
                                     offline_cancelled = threading.Event()
                                     try:
@@ -588,6 +635,8 @@ def create_host_tunnel_router(
                                             host_store.set_offline,
                                             host_id,
                                             cancelled=offline_cancelled.is_set,
+                                            expected_account_generation=persisted_account_generation,
+                                            managed_token=managed_token,
                                         )
                                     except Exception:
                                         _logger.exception(
@@ -637,8 +686,16 @@ def create_host_tunnel_router(
             # connects with another owner's host_id — must not deregister
             # or flip that owner's host offline (cross-user DoS).
             if conn is not None:
-                if _should_mark_host_offline(host_registry, host_id, conn):
-                    await asyncio.to_thread(host_store.set_offline, host_id)
+                if not offline_cleaned_up and _should_mark_host_offline(
+                    host_registry, host_id, conn
+                ):
+                    offline_cleaned_up = True
+                    await asyncio.to_thread(
+                        host_store.set_offline,
+                        host_id,
+                        expected_account_generation=persisted_account_generation,
+                        managed_token=managed_token,
+                    )
                 if on_host_disconnect is not None:
                     try:
                         await on_host_disconnect(host_id, tunnel_owner)
@@ -667,10 +724,24 @@ def create_host_tunnel_router(
             with contextlib.suppress(Exception):
                 await ws.close(code=4005, reason="host connection failed")
             if conn is not None:
-                if _should_mark_host_offline(host_registry, host_id, conn):
-                    await asyncio.to_thread(host_store.set_offline, host_id)
-            elif host_persisted:
-                await asyncio.to_thread(host_store.set_offline, host_id)
+                if not offline_cleaned_up and _should_mark_host_offline(
+                    host_registry, host_id, conn
+                ):
+                    offline_cleaned_up = True
+                    await asyncio.to_thread(
+                        host_store.set_offline,
+                        host_id,
+                        expected_account_generation=persisted_account_generation,
+                        managed_token=managed_token,
+                    )
+            elif host_persisted and not offline_cleaned_up:
+                offline_cleaned_up = True
+                await asyncio.to_thread(
+                    host_store.set_offline,
+                    host_id,
+                    expected_account_generation=persisted_account_generation,
+                    managed_token=managed_token,
+                )
         finally:
             if conn is not None or disconnect_error is not None:
                 log = _logger.info
@@ -1466,69 +1537,69 @@ async def _heartbeat_loop(
             last_failure_log_at = 0.0
 
 
+async def _generation_check_loop(
+    ws: WebSocket,
+    conn: HostConnection,
+    host_id: str,
+    requested: asyncio.Event,
+    *,
+    accepts_generation: Callable[..., object],
+) -> None:
+    """Check account generation off the ping loop so DB stalls never delay 4003."""
+    while True:
+        await requested.wait()
+        requested.clear()
+        if conn.owner is None or conn.account_generation is None:
+            continue
+        try:
+            generation_valid = await asyncio.to_thread(
+                accepts_generation,
+                conn.owner,
+                conn.account_generation,
+            )
+        except Exception as exc:  # noqa: BLE001 -- transient DB error must not kill a healthy tunnel
+            _logger.warning(
+                "Host %s account generation check failed (%s)",
+                host_id,
+                type(exc).__name__,
+            )
+            continue
+        if not generation_valid:
+            conn.retirement_reason = "account_revoked"
+            conn.close_requested_code = 4004
+            conn.close_requested_reason = "account credentials rotated"
+            _logger.info(
+                "Host %s account generation revoked; closing tunnel",
+                host_id,
+                extra=debug_event(
+                    "host_account_revoked",
+                    host_id=host_id,
+                    connection_id=conn.hello.connection_id,
+                    close_requested_code=4004,
+                    close_requested_reason="account credentials rotated",
+                ),
+            )
+            with contextlib.suppress(RuntimeError):
+                await ws.close(code=4004, reason="account credentials rotated")
+            return
+
+
 async def _ping_loop(
     ws: WebSocket,
     conn: HostConnection,
     host_id: str,
     heartbeat_gate: _HeartbeatGate,
     *,
-    auth_provider: AuthProvider | None = None,
+    generation_check_requested: asyncio.Event | None = None,
 ) -> None:
-    """Send pings every PING_INTERVAL_S; declare dead on silence or revoked credentials.
+    """Send pings every PING_INTERVAL_S; declare dead after missed intervals.
 
-    Heartbeat persistence is signalled to a separate connection-owned worker
-    only after inbound frames confirm the tunnel is alive. Periodic account
-    generation checks catch password rotations performed on another replica.
-
-    :param ws: Accepted Starlette WebSocket.
-    :param conn: Host connection for timing checks.
-    :param host_id: Host id for logging.
-    :param heartbeat_gate: Gate controlling when DB heartbeats are requested.
-    :param auth_provider: Optional auth provider for cross-replica generation checks.
+    Heartbeat persistence and cross-replica generation checks are signalled
+    to separate connection-owned workers so slow or failing DB lookups never
+    delay pings or the 4003 silence timeout.
     """
-    accepts_generation = (
-        getattr(auth_provider, "accepts_account_generation", None)
-        if auth_provider is not None
-        else None
-    )
     while True:
         await asyncio.sleep(PING_INTERVAL_S)
-        if (
-            callable(accepts_generation)
-            and conn.owner is not None
-            and conn.account_generation is not None
-        ):
-            try:
-                generation_valid = await asyncio.to_thread(
-                    accepts_generation,
-                    conn.owner,
-                    conn.account_generation,
-                )
-            except Exception as exc:  # noqa: BLE001 -- transient DB error must not kill a healthy tunnel
-                _logger.warning(
-                    "Host %s account generation check failed (%s)",
-                    host_id,
-                    type(exc).__name__,
-                )
-            else:
-                if not generation_valid:
-                    conn.retirement_reason = "account_revoked"
-                    conn.close_requested_code = 4004
-                    conn.close_requested_reason = "account credentials rotated"
-                    _logger.info(
-                        "Host %s account generation revoked; closing tunnel",
-                        host_id,
-                        extra=debug_event(
-                            "host_account_revoked",
-                            host_id=host_id,
-                            connection_id=conn.hello.connection_id,
-                            close_requested_code=4004,
-                            close_requested_reason="account credentials rotated",
-                        ),
-                    )
-                    with contextlib.suppress(RuntimeError):
-                        await ws.close(code=4004, reason="account credentials rotated")
-                    return
         elapsed = time.monotonic() - conn.last_frame_monotonic
         if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
             conn.close_requested_code = 4003
@@ -1557,6 +1628,8 @@ async def _ping_loop(
             with contextlib.suppress(RuntimeError):
                 await ws.close(code=4003, reason="ping timeout")
             return
+        if generation_check_requested is not None:
+            generation_check_requested.set()
         heartbeat_gate.on_ping_tick(conn.last_frame_monotonic)
         try:
             ping_ts = int(time.time() * 1000)

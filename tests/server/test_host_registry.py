@@ -705,11 +705,16 @@ async def test_revoke_user_retires_connections_and_fails_pending_host_rpcs() -> 
         )
 
     pending_futures = [
+        ("pending_launches", loop.create_future()),
+        ("pending_stops", loop.create_future()),
+        ("pending_runner_status", loop.create_future()),
+        ("pending_stats", loop.create_future()),
         ("pending_list_dirs", loop.create_future()),
         ("pending_create_dirs", loop.create_future()),
         ("pending_installs", loop.create_future()),
         ("pending_secret_writes", loop.create_future()),
         ("pending_credential_detects", loop.create_future()),
+        ("pending_fs_requests", loop.create_future()),
         ("pending_model_options", loop.create_future()),
     ]
     for attr, future in pending_futures:
@@ -754,3 +759,36 @@ async def test_get_hides_mismatched_generation_without_killing_newer_connection(
     assert conn.outbound_queue.empty()
     with account_authority_scope("alice", "gen-2"):
         assert registry.get(conn.host_id) is conn
+
+
+async def test_off_loop_retirement_handles_concurrent_pending_map_mutation() -> None:
+    """Concurrent owner-loop pops during off-loop retirement never raise KeyError."""
+
+    class RacingPopDict(dict):
+        def __bool__(self) -> bool:
+            return True
+
+        def popitem(self):
+            if not len(self):
+                raise KeyError("popitem(): dictionary is empty")
+            return super().popitem()
+
+    registry = HostRegistry()
+    loop = asyncio.get_running_loop()
+    conn = registry.register("host_race", FakeWebSocket(), _make_hello(), owner="alice")
+    # Simulate empty maps whose truthiness raced ahead of popitem().
+    conn.pending_harness_startup = RacingPopDict()
+    conn.pending_import_local = RacingPopDict()
+    stat_future = loop.create_future()
+    launch_future = loop.create_future()
+    conn.pending_stats["stat-1"] = stat_future
+    conn.pending_launches["launch-1"] = launch_future
+
+    revoked = await asyncio.to_thread(registry.revoke_user, "alice")
+    assert [c.host_id for c in revoked] == [conn.host_id]
+    await asyncio.sleep(0)
+    with pytest.raises(ConnectionError, match="disconnected"):
+        stat_future.result()
+    with pytest.raises(ConnectionError, match="disconnected"):
+        launch_future.result()
+    assert conn.outbound_queue.get_nowait() is None

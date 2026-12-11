@@ -688,6 +688,221 @@ async def test_host_tunnel_cross_replica_revocation_closes_4004_and_marks_offlin
             await comm.wait(timeout=budget(2.0))
 
 
+async def test_delayed_old_tunnel_cleanup_does_not_mark_new_generation_offline(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delayed set_offline from an old generation never overwrites a new reconnect."""
+    from omnigent.db.account_authority import bind_account_authority
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.passwords import hash_password
+    from omnigent.server.routes import host_tunnel
+
+    monkeypatch.setattr(host_tunnel, "PING_INTERVAL_S", 0.03)
+    monkeypatch.setattr(host_tunnel, "PING_MISS_THRESHOLD", 100_000)
+    account_store = SqlAlchemyAccountStore(db_uri)
+    user_v1 = account_store.create_user_with_password("alice", hash_password("alice-pw-1234"))
+    assert user_v1.account_generation is not None
+    old_gen = user_v1.account_generation
+    current_gen = old_gen
+
+    class FakeAuthProvider:
+        def get_user_id(self, _conn: object) -> str:
+            bind_account_authority("alice", current_gen)
+            return "alice"
+
+    registry = HostRegistry()
+    store = HostStore(db_uri)
+    old_offline_entered = threading.Event()
+    release_old_offline = threading.Event()
+    original_set_offline = store.set_offline
+
+    def delayed_set_offline(host_id: str, **kwargs: object) -> None:
+        if kwargs.get("expected_account_generation") == old_gen:
+            old_offline_entered.set()
+            release_old_offline.wait(timeout=budget(3.0))
+        original_set_offline(host_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "set_offline", delayed_set_offline)
+    app = FastAPI()
+    app.include_router(
+        create_host_tunnel_router(
+            registry,
+            store,
+            auth_provider=FakeAuthProvider(),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+
+    old_comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(old_comm, registry, connection_id="conn-old-gen")
+    new_comm = None
+    try:
+        # Trigger old tunnel disconnect so it pauses right inside set_offline.
+        await old_comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        assert await asyncio.to_thread(old_offline_entered.wait, budget(2.0))
+
+        # Password rotates and the host reconnects under the new generation.
+        gen_v2 = account_store.update_password(
+            "alice", hash_password("alice-pw-5678"), revoke_sessions=True
+        )
+        assert gen_v2 is not None and gen_v2 != old_gen
+        current_gen = gen_v2
+        new_comm = await _connect_route(app, _TUNNEL_PATH)
+        await _send_hello_and_wait(new_comm, registry, connection_id="conn-new-gen")
+
+        # Allow the delayed old-generation cleanup to finish.
+        release_old_offline.set()
+        await old_comm.wait(timeout=budget(2.0))
+
+        host = store.get_host(_HOST_ID)
+        assert host is not None
+        assert host.status == "online"
+        assert host.account_generation == current_gen
+
+        # Heartbeat on the new live tunnel continues advancing updated_at.
+        older = now_epoch() - 60
+        with Session(get_or_create_engine(db_uri)) as session:
+            row = session.execute(select(SqlHost).where(SqlHost.host_id == _HOST_ID)).scalar_one()
+            row.updated_at = older
+            session.commit()
+        await _receive_ping_and_pong(new_comm)
+        await _wait_updated_at_at_least(store, _HOST_ID, older + 1)
+    finally:
+        release_old_offline.set()
+        for comm in (old_comm, new_comm):
+            if comm is not None:
+                with contextlib.suppress(Exception):
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait(timeout=budget(2.0))
+
+
+async def test_same_replica_revocation_delivers_4004_even_if_receive_exits_before_sender(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teardown still sends close code 4004 if receive exits before sender drains None."""
+    from omnigent.db.account_authority import bind_account_authority
+    from omnigent.server.routes import host_tunnel
+
+    monkeypatch.setattr(host_tunnel, "PING_INTERVAL_S", 10.0)
+    sender_blocked = asyncio.Event()
+
+    async def stalled_sender(ws, conn) -> None:
+        sender_blocked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host_tunnel, "_sender_loop", stalled_sender)
+
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.passwords import hash_password
+
+    account = SqlAlchemyAccountStore(db_uri).create_user_with_password(
+        "alice", hash_password("alice-pw-1234")
+    )
+    assert account.account_generation is not None
+    expected_gen = account.account_generation
+
+    class FakeAuthProvider:
+        def get_user_id(self, _conn: object) -> str:
+            bind_account_authority("alice", expected_gen)
+            return "alice"
+
+    registry = HostRegistry()
+    store = HostStore(db_uri)
+    app = FastAPI()
+    app.include_router(
+        create_host_tunnel_router(
+            registry,
+            store,
+            auth_provider=FakeAuthProvider(),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="race-4004")
+    try:
+        await asyncio.wait_for(sender_blocked.wait(), timeout=budget(2.0))
+        registry.revoke_user("alice")
+        # Force _receive_loop to exit while _sender_loop is still stalled.
+        await comm.send_input({"type": "websocket.receive", "text": "not-json"})
+        closed = await comm.receive_output(timeout=budget(2.0))
+        assert closed["type"] == "websocket.close", closed
+        assert closed["code"] == 4004
+        assert closed["reason"] == "account credentials rotated"
+        await comm.wait(timeout=budget(2.0))
+    finally:
+        with contextlib.suppress(Exception):
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait(timeout=budget(2.0))
+
+
+async def test_stalled_generation_check_does_not_delay_4003_ping_timeout(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked accepts_account_generation check never delays the 4003 silence timeout."""
+    from omnigent.db.account_authority import bind_account_authority
+    from omnigent.server.routes import host_tunnel
+
+    monkeypatch.setattr(host_tunnel, "PING_INTERVAL_S", 0.03)
+    monkeypatch.setattr(host_tunnel, "PING_MISS_THRESHOLD", 2)
+    check_started = threading.Event()
+    release_check = threading.Event()
+
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.passwords import hash_password
+
+    account = SqlAlchemyAccountStore(db_uri).create_user_with_password(
+        "alice", hash_password("alice-pw-1234")
+    )
+    assert account.account_generation is not None
+    expected_gen = account.account_generation
+
+    class SlowAuthProvider:
+        def get_user_id(self, _conn: object) -> str:
+            bind_account_authority("alice", expected_gen)
+            return "alice"
+
+        def accepts_account_generation(self, _user_id: str, _generation: str | None) -> bool:
+            check_started.set()
+            release_check.wait(timeout=budget(5.0))
+            return True
+
+    registry = HostRegistry()
+    store = HostStore(db_uri)
+    app = FastAPI()
+    app.include_router(
+        create_host_tunnel_router(
+            registry,
+            store,
+            auth_provider=SlowAuthProvider(),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="slow-gen-check")
+    try:
+        assert await asyncio.to_thread(check_started.wait, budget(2.0))
+        # Keep accepts_account_generation blocked; ping timeout still fires 4003 promptly.
+        async with asyncio.timeout(budget(2.0)):
+            while True:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if message["type"] == "websocket.close":
+                    assert message["code"] == 4003
+                    assert message["reason"] == "ping timeout"
+                    break
+        await comm.wait(timeout=budget(2.0))
+        assert registry.get(_HOST_ID) is None
+    finally:
+        release_check.set()
+        with contextlib.suppress(Exception):
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait(timeout=budget(2.0))
+
+
 async def test_host_close_retains_blocked_send_before_cleanup(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,

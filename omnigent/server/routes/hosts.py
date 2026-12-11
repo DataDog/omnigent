@@ -1156,6 +1156,8 @@ def create_hosts_router(
         workspace = body.workspace
         if agent_store is not None and agent_cache is not None:
             from omnigent.server.routes._workspace_validation import (
+                WorkspaceHostConnectionLostError,
+                WorkspaceHostOfflineError,
                 WorkspaceValidationError,
                 validate_workspace,
             )
@@ -1169,6 +1171,10 @@ def create_hosts_router(
                     spec_cwd=spec_cwd,
                     host_name_for_errors=target.host.name,
                 )
+            except WorkspaceHostOfflineError as exc:
+                raise HTTPException(status_code=409, detail=exc.message) from exc
+            except WorkspaceHostConnectionLostError as exc:
+                raise HTTPException(status_code=502, detail=exc.message) from exc
             except WorkspaceValidationError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
         else:
@@ -1532,6 +1538,13 @@ def create_hosts_router(
                 timeout=launch_timeout_s,
             )
             add_audit_attrs(host_launch_ack_ms=round((time.monotonic() - launch_sent_at) * 1000))
+        except ConnectionError:
+            conn.pending_launches.pop(request_id, None)
+            await _rollback_failed_launch()
+            raise HTTPException(
+                status_code=502,
+                detail=f"host '{conn.host_id}' connection lost",
+            ) from None
         except TimeoutError:
             conn.pending_launches.pop(request_id, None)
             await _rollback_failed_launch()
