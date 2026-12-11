@@ -787,6 +787,22 @@ def test_heartbeat_noop_for_unknown_host(host_store: HostStore) -> None:
     host_store.heartbeat("aababcc3941edb738172734a9ab7bb8c")
 
 
+def test_heartbeat_noop_for_offline_host(host_store: HostStore, db_uri: str) -> None:
+    """A late heartbeat must not touch updated_at on an already-offline host row."""
+    host_id = "12b05166b1e4ccd4dce299285b12442f"
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    host_store.set_offline(host_id)
+    stale = now_epoch() - 10_000
+    _set_updated_at(db_uri, host_id, stale)
+
+    host_store.heartbeat(host_id)
+
+    fetched = host_store.get_host(host_id)
+    assert fetched is not None
+    assert fetched.status == "offline"
+    assert fetched.updated_at == stale
+
+
 @pytest.mark.parametrize(("expires_in", "token_ttl_s"), [(30, 60), (3600, 60), (30, None)])
 @pytest.mark.parametrize(
     "write_state", ["ready", "delayed", "observed", "cancelled-before", "cancelled-after"]

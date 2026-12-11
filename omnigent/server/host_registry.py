@@ -99,12 +99,50 @@ def _canonical_host_id(host_id: str) -> str:
         return host_id
 
 
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _poison_outbound_queue(conn: HostConnection) -> None:
+    """Enqueue the retirement sentinel safely from any thread or event loop."""
+    owner_loop = conn.owner_loop
+    current_loop = _running_loop()
+    if owner_loop is not None and owner_loop is not current_loop:
+        if owner_loop.is_closed():
+            return
+        try:
+            owner_loop.call_soon_threadsafe(conn.outbound_queue.put_nowait, None)
+        except RuntimeError:
+            return
+        return
+    conn.outbound_queue.put_nowait(None)
+
+
 def _fail_pending_harness_startup(conn: HostConnection) -> None:
     """Settle launch settings requests when their tunnel can no longer reply."""
+    current_loop = _running_loop()
     while conn.pending_harness_startup:
         _, future = conn.pending_harness_startup.popitem()
-        if not future.done():
-            future.set_result(None)
+        if future.done():
+            continue
+        try:
+            owner_loop = future.get_loop()
+            if owner_loop.is_closed():
+                continue
+
+            def settle(future: asyncio.Future[HarnessStartup | None] = future) -> None:
+                if not future.done():
+                    future.set_result(None)
+
+            if owner_loop is current_loop:
+                settle()
+            else:
+                owner_loop.call_soon_threadsafe(settle)
+        except RuntimeError:
+            continue
 
 
 def _fail_pending_imports(conn: HostConnection) -> None:
@@ -114,41 +152,41 @@ def _fail_pending_imports(conn: HostConnection) -> None:
     signal the import request only learns of the drop by waiting out its
     per-frame timeout (60s of "Importing…" in the UI).
     """
+    current_loop = _running_loop()
+    owner_loop = conn.owner_loop
     while conn.pending_import_local:
         _request_id, queue = conn.pending_import_local.popitem()
-        queue.put_nowait(
-            (
-                "done",
-                {
-                    "status": "failed",
-                    "error": f"host '{conn.host_id}' disconnected mid-import",
-                },
-            )
+        item: tuple[str, dict[str, Any]] = (
+            "done",
+            {
+                "status": "failed",
+                "error": f"host '{conn.host_id}' disconnected mid-import",
+            },
         )
+        if owner_loop is not None and owner_loop is not current_loop:
+            if owner_loop.is_closed():
+                continue
+            try:
+                owner_loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                continue
+        else:
+            queue.put_nowait(item)
 
 
 def _fail_pending_plugins(conn: HostConnection) -> None:
     """Fail plugin requests as soon as their tunnel disconnects or is replaced."""
-    while conn.pending_plugins:
-        _request_id, future = conn.pending_plugins.popitem()
-        if not future.done():
-            future.set_exception(ConnectionError(f"host '{conn.host_id}' disconnected"))
+    _fail_pending_inventory(conn.pending_plugins, conn.host_id)
 
 
 def _fail_pending_skill_content(conn: HostConnection) -> None:
     """Settle lookups immediately when their host connection disappears."""
-    while conn.pending_skill_content:
-        _request_id, future = conn.pending_skill_content.popitem()
-        if not future.done():
-            future.set_exception(ConnectionError("host disconnected"))
+    _fail_pending_inventory(conn.pending_skill_content, conn.host_id)
 
 
 def _fail_pending_mcp_tools(conn: HostConnection) -> None:
     """Settle probes immediately when their host connection disappears."""
-    while conn.pending_mcp_tools:
-        _request_id, future = conn.pending_mcp_tools.popitem()
-        if not future.done():
-            future.set_exception(ConnectionError("host disconnected"))
+    _fail_pending_inventory(conn.pending_mcp_tools, conn.host_id)
 
 
 def _fail_pending_inventory(pending: dict[str, asyncio.Future[Any]], host_id: str) -> None:
@@ -214,6 +252,45 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         conn.pending_harness_logouts,
     ):
         _fail_pending_inventory(pending, conn.host_id)
+
+
+def _fail_pending_host_rpcs(conn: HostConnection) -> None:
+    """Fail in-flight host directory, install, credential, and model-option waiters."""
+    for pending in (
+        conn.pending_list_dirs,
+        conn.pending_create_dirs,
+        conn.pending_installs,
+        conn.pending_secret_writes,
+        conn.pending_credential_detects,
+        conn.pending_model_options,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+
+
+def _retire_connection(
+    conn: HostConnection,
+    *,
+    retirement_reason: str,
+    close_code: int | None = None,
+    close_reason: str | None = None,
+) -> None:
+    """Retire a removed connection, poison its sender, and fail pending RPC waiters."""
+    if conn.retirement_reason is None or retirement_reason in ("replaced", "account_revoked"):
+        conn.retirement_reason = retirement_reason
+    if close_code is not None:
+        conn.close_requested_code = close_code
+        conn.close_requested_reason = close_reason
+    _poison_outbound_queue(conn)
+    _fail_pending_imports(conn)
+    _fail_pending_harness_startup(conn)
+    _fail_pending_plugins(conn)
+    _fail_pending_skill_content(conn)
+    _fail_pending_mcp_tools(conn)
+    _fail_pending_skills(conn)
+    _fail_pending_mcp_servers(conn)
+    _fail_pending_worktrees(conn)
+    _fail_pending_harness_rpcs(conn)
+    _fail_pending_host_rpcs(conn)
 
 
 def update_harness_accounts(conn: HostConnection, accounts: HarnessAccounts) -> None:
@@ -501,6 +578,7 @@ class HostConnection:
     close_requested_code: int | None = None
     close_requested_reason: str | None = None
     account_generation: str | None = None
+    owner_loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
     # True when this tunnel authenticated with a valid managed-sandbox launch
     # token, i.e. a server-provisioned sandbox proving itself on connect — not a
     # user machine reusing a managed host's id under ordinary login. Read by the
@@ -694,6 +772,7 @@ class HostRegistry:
             hello=hello,
             owner=owner,
             account_generation=account_generation(owner) if owner else None,
+            owner_loop=_running_loop(),
             outbound_queue=asyncio.Queue(),
             connected_at=now,
             last_frame_at=now,
@@ -703,23 +782,6 @@ class HostRegistry:
         with self._lock:
             key = (ws_id, host_id)
             old = self._hosts.get(key)
-            if old is not None:
-                _logger.info(
-                    "replacing stale host connection: ws=%s host=%s",
-                    ws_id,
-                    host_id,
-                )
-                old.retirement_reason = "replaced"
-                old.outbound_queue.put_nowait(None)
-                _fail_pending_imports(old)
-                _fail_pending_harness_startup(old)
-                _fail_pending_plugins(old)
-                _fail_pending_skill_content(old)
-                _fail_pending_mcp_tools(old)
-                _fail_pending_skills(old)
-                _fail_pending_mcp_servers(old)
-                _fail_pending_worktrees(old)
-                _fail_pending_harness_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -727,6 +789,13 @@ class HostRegistry:
                 )
             else:
                 self._interactive_shells.pop(host_id, None)
+        if old is not None:
+            _logger.info(
+                "replacing stale host connection: ws=%s host=%s",
+                ws_id,
+                host_id,
+            )
+            _retire_connection(old, retirement_reason="replaced")
         return conn
 
     def deregister(
@@ -760,18 +829,40 @@ class HostRegistry:
             removed = self._hosts.pop(key)
         # Without this the route handler's loops keep running and its ping loop
         # keeps the host row online, even though the host is now unreachable.
-        removed.retirement_reason = "deregistered"
-        removed.outbound_queue.put_nowait(None)
-        _fail_pending_imports(removed)
-        _fail_pending_harness_startup(removed)
-        _fail_pending_plugins(removed)
-        _fail_pending_skill_content(removed)
-        _fail_pending_mcp_tools(removed)
-        _fail_pending_skills(removed)
-        _fail_pending_mcp_servers(removed)
-        _fail_pending_worktrees(removed)
-        _fail_pending_harness_rpcs(removed)
+        _retire_connection(removed, retirement_reason="deregistered")
         return True
+
+    def revoke_user(
+        self,
+        user_id: str,
+        *,
+        workspace_id: int | None = None,
+        code: int = 4004,
+        reason: str = "account credentials rotated",
+    ) -> list[HostConnection]:
+        """Retire every active host connection for *user_id* in the workspace."""
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        with self._lock:
+            keys = [
+                key
+                for key, conn in self._hosts.items()
+                if key[0] == ws_id and conn.owner == user_id
+            ]
+            retired = [self._hosts.pop(key) for key in keys]
+        for conn in retired:
+            _retire_connection(
+                conn,
+                retirement_reason="account_revoked",
+                close_code=code,
+                close_reason=reason,
+            )
+        return retired
+
+    def has_connection(self, host_id: str, workspace_id: int | None = None) -> bool:
+        """Return whether any live connection is currently registered for *host_id*."""
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        with self._lock:
+            return (ws_id, _canonical_host_id(host_id)) in self._hosts
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:
         """Record that a frame arrived for ``conn``.
@@ -788,7 +879,7 @@ class HostRegistry:
             return True
 
     def get(self, host_id: str, workspace_id: int | None = None) -> HostConnection | None:
-        """Look up a live host connection.
+        """Look up a live host connection, retiring any stale account generation.
 
         :param host_id: Host identifier, in any accepted spelling
             (see :func:`_canonical_host_id`).
@@ -798,8 +889,21 @@ class HostRegistry:
             otherwise ``None``.
         """
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        key = (ws_id, _canonical_host_id(host_id))
+        actor = current_account_user()
+        expected_generation = account_generation(actor) if actor is not None else None
         with self._lock:
-            return self._hosts.get((ws_id, _canonical_host_id(host_id)))
+            conn = self._hosts.get(key)
+            if (
+                conn is not None
+                and actor is not None
+                and conn.owner == actor
+                and expected_generation != conn.account_generation
+            ):
+                # Do not retire conn here: a stale caller (e.g. a durable job)
+                # must not kill a newer replacement connection.
+                return None
+            return conn
 
     def online_host_ids(self, workspace_id: int | None = None) -> list[str]:
         """Return IDs of all hosts connected in one workspace.

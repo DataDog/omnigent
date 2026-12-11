@@ -486,6 +486,7 @@ def create_host_tunnel_router(
                     name=f"host-sender:{host_id}",
                 )
                 heartbeat_requested = asyncio.Event()
+                heartbeat_gate = _HeartbeatGate(heartbeat_requested, conn.last_frame_monotonic)
                 if managed_token_ttl_s is not None:
                     heartbeat_requested.set()
                 heartbeat_task = asyncio.create_task(
@@ -500,7 +501,13 @@ def create_host_tunnel_router(
                     name=f"host-heartbeat:{host_id}",
                 )
                 ping_task = asyncio.create_task(
-                    _ping_loop(ws, conn, host_id, heartbeat_requested),
+                    _ping_loop(
+                        ws,
+                        conn,
+                        host_id,
+                        heartbeat_gate,
+                        auth_provider=auth_provider,
+                    ),
                     name=f"host-ping:{host_id}",
                 )
                 receive_task = asyncio.create_task(
@@ -513,6 +520,7 @@ def create_host_tunnel_router(
                         runner_exit_reports,
                         on_runner_exited,
                         on_host_update,
+                        heartbeat_gate,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -573,7 +581,7 @@ def create_host_tunnel_router(
                                 )
                             finally:
                                 # A replaced connection must not mark its successor offline.
-                                if host_registry.deregister(host_id, conn=conn):
+                                if _should_mark_host_offline(host_registry, host_id, conn):
                                     offline_cancelled = threading.Event()
                                     try:
                                         await asyncio.to_thread(
@@ -629,7 +637,7 @@ def create_host_tunnel_router(
             # connects with another owner's host_id — must not deregister
             # or flip that owner's host offline (cross-user DoS).
             if conn is not None:
-                if host_registry.deregister(host_id, conn=conn):
+                if _should_mark_host_offline(host_registry, host_id, conn):
                     await asyncio.to_thread(host_store.set_offline, host_id)
                 if on_host_disconnect is not None:
                     try:
@@ -659,7 +667,7 @@ def create_host_tunnel_router(
             with contextlib.suppress(Exception):
                 await ws.close(code=4005, reason="host connection failed")
             if conn is not None:
-                if host_registry.deregister(host_id, conn=conn):
+                if _should_mark_host_offline(host_registry, host_id, conn):
                     await asyncio.to_thread(host_store.set_offline, host_id)
             elif host_persisted:
                 await asyncio.to_thread(host_store.set_offline, host_id)
@@ -771,6 +779,41 @@ async def _probe_accounts_after_connect(
         _logger.exception("Initial harness account probe failed for host %s", conn.host_id)
 
 
+class _HeartbeatGate:
+    """Gate DB heartbeat refreshes on observed inbound tunnel traffic."""
+
+    def __init__(self, requested: asyncio.Event, initial_frame_monotonic: float) -> None:
+        self._requested = requested
+        self._last_heartbeated_frame = initial_frame_monotonic
+        self._last_request_monotonic = initial_frame_monotonic
+
+    def note_inbound_frame(self, frame_monotonic: float, *, is_pong: bool) -> None:
+        min_interval = PING_INTERVAL_S / 2 if is_pong else PING_INTERVAL_S
+        if frame_monotonic - self._last_request_monotonic >= min_interval:
+            self._last_heartbeated_frame = frame_monotonic
+            self._last_request_monotonic = frame_monotonic
+            self._requested.set()
+
+    def on_ping_tick(self, last_frame_monotonic: float) -> None:
+        if last_frame_monotonic > self._last_heartbeated_frame:
+            self._last_heartbeated_frame = last_frame_monotonic
+            self._last_request_monotonic = time.monotonic()
+            self._requested.set()
+
+
+def _should_mark_host_offline(
+    host_registry: HostRegistry,
+    host_id: str,
+    conn: HostConnection,
+) -> bool:
+    """Return True when disconnect cleanup should mark *host_id* offline in the DB."""
+    if host_registry.deregister(host_id, conn=conn):
+        return True
+    return conn.retirement_reason == "account_revoked" and not host_registry.has_connection(
+        host_id, workspace_id=conn.workspace_id
+    )
+
+
 async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
     """Send queued frames on the WebSocket owner loop.
 
@@ -784,6 +827,15 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
         frame = await conn.outbound_queue.get()
         if frame is None:
             conn.sender_end_reason = "queue_retired"
+            if (
+                conn.close_requested_code is not None
+                and ws.application_state == WebSocketState.CONNECTED
+            ):
+                with contextlib.suppress(RuntimeError):
+                    await ws.close(
+                        code=conn.close_requested_code,
+                        reason=conn.close_requested_reason or "",
+                    )
             return
         conn.diagnostics.dequeued(frame)
         try:
@@ -820,6 +872,7 @@ async def _receive_loop(
     runner_exit_reports: RunnerExitReports | None,
     on_runner_exited: RunnerExitedCallback | None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None,
+    heartbeat_gate: _HeartbeatGate,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -878,9 +931,7 @@ async def _receive_loop(
                 continue
             if isinstance(runner_frame, PongFrame):
                 conn.diagnostics.app_pong_received(runner_frame.ts)
-                # Host-tunnel keepalive round-trip. DEBUG because pings are
-                # frequent — opt in via log level. ``ts`` is epoch-ms stamped
-                # when the server pinged, so now - ts is the daemon round-trip.
+                heartbeat_gate.note_inbound_frame(conn.last_frame_monotonic, is_pong=True)
                 _logger.debug(
                     "host %s tunnel keepalive: pong rtt=%dms",
                     host_id,
@@ -893,6 +944,8 @@ async def _receive_loop(
                 type(runner_frame).__name__,
             )
             continue
+
+        heartbeat_gate.note_inbound_frame(conn.last_frame_monotonic, is_pong=False)
 
         if isinstance(frame, HostHarnessReadinessFrame):
             await asyncio.to_thread(
@@ -1417,22 +1470,65 @@ async def _ping_loop(
     ws: WebSocket,
     conn: HostConnection,
     host_id: str,
-    heartbeat_requested: asyncio.Event,
+    heartbeat_gate: _HeartbeatGate,
+    *,
+    auth_provider: AuthProvider | None = None,
 ) -> None:
-    """Send pings every PING_INTERVAL_S; declare dead after misses.
+    """Send pings every PING_INTERVAL_S; declare dead on silence or revoked credentials.
 
-    Heartbeat persistence is signalled to a separate connection-owned worker,
-    so a slow or failing store cannot delay application pings or tear down the
-    socket route. The host's last-seen timestamp remains the liveness gate:
-    when a dead host stops responding, the ping timeout still closes it.
+    Heartbeat persistence is signalled to a separate connection-owned worker
+    only after inbound frames confirm the tunnel is alive. Periodic account
+    generation checks catch password rotations performed on another replica.
 
     :param ws: Accepted Starlette WebSocket.
     :param conn: Host connection for timing checks.
     :param host_id: Host id for logging.
-    :param heartbeat_requested: Event consumed by the heartbeat writer.
+    :param heartbeat_gate: Gate controlling when DB heartbeats are requested.
+    :param auth_provider: Optional auth provider for cross-replica generation checks.
     """
+    accepts_generation = (
+        getattr(auth_provider, "accepts_account_generation", None)
+        if auth_provider is not None
+        else None
+    )
     while True:
         await asyncio.sleep(PING_INTERVAL_S)
+        if (
+            callable(accepts_generation)
+            and conn.owner is not None
+            and conn.account_generation is not None
+        ):
+            try:
+                generation_valid = await asyncio.to_thread(
+                    accepts_generation,
+                    conn.owner,
+                    conn.account_generation,
+                )
+            except Exception as exc:  # noqa: BLE001 -- transient DB error must not kill a healthy tunnel
+                _logger.warning(
+                    "Host %s account generation check failed (%s)",
+                    host_id,
+                    type(exc).__name__,
+                )
+            else:
+                if not generation_valid:
+                    conn.retirement_reason = "account_revoked"
+                    conn.close_requested_code = 4004
+                    conn.close_requested_reason = "account credentials rotated"
+                    _logger.info(
+                        "Host %s account generation revoked; closing tunnel",
+                        host_id,
+                        extra=debug_event(
+                            "host_account_revoked",
+                            host_id=host_id,
+                            connection_id=conn.hello.connection_id,
+                            close_requested_code=4004,
+                            close_requested_reason="account credentials rotated",
+                        ),
+                    )
+                    with contextlib.suppress(RuntimeError):
+                        await ws.close(code=4004, reason="account credentials rotated")
+                    return
         elapsed = time.monotonic() - conn.last_frame_monotonic
         if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
             conn.close_requested_code = 4003
@@ -1461,9 +1557,7 @@ async def _ping_loop(
             with contextlib.suppress(RuntimeError):
                 await ws.close(code=4003, reason="ping timeout")
             return
-        # Keep persistence off this task: a slow/failing store must not delay
-        # the application ping or terminate the socket route.
-        heartbeat_requested.set()
+        heartbeat_gate.on_ping_tick(conn.last_frame_monotonic)
         try:
             ping_ts = int(time.time() * 1000)
             conn.enqueue(encode_frame(PingFrame(ts=ping_ts)), app_ping_ts=ping_ts)

@@ -7571,6 +7571,113 @@ async def test_connected_host_auth_rejection_prints_notice_once(
     assert err.count(f"HTTP {status}") == 1
 
 
+async def test_host_4004_close_clears_cached_auth_reloads_credentials_and_reconnects(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A 4004 auth-revocation close clears cached auth, reloads credentials, and reconnects."""
+    import websockets.asyncio.client as ws_client
+    from websockets.exceptions import ConnectionClosed
+    from websockets.frames import Close
+
+    import omnigent.runner._entry as entry_mod
+
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.delenv("OMNIGENT_HOST_TOKEN", raising=False)
+
+    current_token = "old-token"
+    invalidations: list[str] = []
+    factory_builds: list[str] = []
+    seen_headers: list[str] = []
+    owner_lookups: list[str] = []
+
+    class FakeFactory:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def __call__(self) -> str:
+            return self.token
+
+        def invalidate(self) -> bool:
+            invalidations.append(self.token)
+            return True
+
+    def make_factory(*, server_url: str | None = None) -> FakeFactory:
+        factory_builds.append(current_token)
+        return FakeFactory(current_token)
+
+    class _RevokingWs:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+
+        async def send(self, _data: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            raise self._exc
+
+    class _ScriptedConnect:
+        def __init__(self) -> None:
+            self.attempt = 0
+
+        def __call__(self, _url: str, **kwargs: object) -> object:
+            nonlocal current_token
+            headers = kwargs.get("additional_headers")
+            assert isinstance(headers, dict)
+            seen_headers.append(str(headers.get("Authorization")))
+            self.attempt += 1
+            if self.attempt == 1:
+                ws = _RevokingWs(
+                    ConnectionClosed(Close(4004, "account credentials rotated"), None)
+                )
+                return _AcceptingConnectWithWs(ws)
+            if self.attempt == 2:
+                # Credentials rotated on disk after the first rejected retry.
+                current_token = "fresh-token"
+                return _HandshakeFailingConnect(_invalid_status(401))
+            if self.attempt == 3:
+                ws = _RevokingWs(asyncio.CancelledError())
+                return _AcceptingConnectWithWs(ws)
+            return _HandshakeFailingConnect(asyncio.CancelledError())
+
+    class _AcceptingConnectWithWs:
+        def __init__(self, ws: _RevokingWs) -> None:
+            self._ws = ws
+
+        async def __aenter__(self) -> _RevokingWs:
+            return self._ws
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    scripted = _ScriptedConnect()
+    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", make_factory)
+    monkeypatch.setattr(ws_client, "connect", scripted)
+
+    host = _host()
+
+    async def fake_ensure_owner(*, headers: dict[str, str] | None = None) -> None:
+        if host._owner_user_id is None:
+            token = (headers or {}).get("Authorization", "")
+            owner_lookups.append(token)
+            host._owner_user_id = "alice"
+
+    monkeypatch.setattr(host, "_ensure_owner_user_id", fake_ensure_owner)
+
+    await host.run()
+
+    assert seen_headers == [
+        "Bearer old-token",
+        "Bearer old-token",
+        "Bearer fresh-token",
+    ]
+    assert invalidations == ["old-token", "old-token"]
+    assert factory_builds == ["old-token", "old-token", "fresh-token"]
+    assert owner_lookups == ["Bearer old-token", "Bearer fresh-token"]
+    err = capsys.readouterr().err
+    assert "account credentials rotated" in err
+
+
 @pytest.mark.parametrize("status", [401, 403])
 async def test_fresh_host_retries_auth_rejection_before_failing_loud(
     monkeypatch: pytest.MonkeyPatch,

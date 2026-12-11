@@ -809,6 +809,7 @@ class HostStore:
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.host_id == host_id,
                     SqlHost.deleted_at.is_(None),
+                    SqlHost.status == encode_host_status("online"),
                 )
                 .values(updated_at=updated_at)
             )
@@ -816,7 +817,6 @@ class HostStore:
                 statement = statement.where(
                     SqlHost.token_hash == hash_host_launch_token(managed_token),
                     SqlHost.token_expires_at.is_not(None),
-                    SqlHost.status == encode_host_status("online"),
                     SqlHost.sandbox_provider.is_not(None),
                     SqlHost.sandbox_id.is_not(None),
                     or_(
