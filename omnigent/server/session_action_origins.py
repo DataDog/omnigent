@@ -43,7 +43,19 @@ _pinned_specs: OrderedDict[str, AgentSpec] = OrderedDict()
 _pinned_specs_lock = threading.Lock()
 
 
-def _forbidden() -> OmnigentError:
+def _forbidden(
+    reason: str = "unspecified",
+    *,
+    session_id: str | None = None,
+    runner_id: str | None = None,
+) -> OmnigentError:
+    _logger.warning(
+        "Rejecting ACP action origin request (403 %s) for session=%s runner_id=%s",
+        reason,
+        session_id,
+        runner_id,
+        extra={"session_id": session_id} if session_id else None,
+    )
     return OmnigentError("Detached child origin context is unavailable.", code=ErrorCode.FORBIDDEN)
 
 
@@ -108,10 +120,10 @@ def validate_action_origin_child_target(
         or child.id != child_id
         or child.labels.get("omnigent.acp.subagent_id") != child_key
     ):
-        raise _forbidden()
+        raise _forbidden("child_target_binding_mismatch", session_id=parent_id)
     if child_association is None:
         if child.parent_conversation_id != parent_id:
-            raise _forbidden()
+            raise _forbidden("child_target_parent_mismatch", session_id=parent_id)
         return child_id
 
     contexts = origin.get("child_context_generations")
@@ -136,12 +148,14 @@ def validate_action_origin_child_target(
         or parent_association.get("native_session_id") != parent_native_session_id
         or parent_association.get("conversation_id") != child.parent_conversation_id
     ):
-        raise _forbidden()
+        raise _forbidden("child_target_association_mismatch", session_id=parent_id)
     return child_id
 
 
 def _runner_for_request(request: object, conversation: Conversation) -> str:
     """Bind the HTTP caller to the conversation's authenticated runner."""
+    session_id = conversation.id
+    declared_runner_id = conversation.runner_id
     raw_headers = getattr(request, "headers", None)
     if isinstance(raw_headers, Headers):
         headers = raw_headers
@@ -149,28 +163,29 @@ def _runner_for_request(request: object, conversation: Conversation) -> str:
         normalized_headers: list[tuple[bytes, bytes]] = []
         for name, value in raw_headers.items():
             if not isinstance(name, str) or not isinstance(value, str):
-                raise _forbidden()
+                raise _forbidden("invalid_headers", session_id=session_id)
             try:
                 normalized_headers.append(
                     (name.lower().encode("latin-1"), value.encode("latin-1"))
                 )
             except UnicodeEncodeError as exc:
-                raise _forbidden() from exc
+                raise _forbidden("invalid_headers", session_id=session_id) from exc
         headers = Headers(raw=normalized_headers)
     else:
-        raise _forbidden()
+        raise _forbidden("invalid_headers", session_id=session_id)
     token = (headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     app = getattr(request, "app", None)
     allowed = getattr(getattr(app, "state", None), "runner_tunnel_tokens", None)
     client = getattr(request, "client", None)
     is_loopback = is_loopback_peer_host(getattr(client, "host", None))
-    declared_runner_id = conversation.runner_id
     if not isinstance(declared_runner_id, str) or not declared_runner_id:
-        raise _forbidden()
+        raise _forbidden("missing_declared_runner", session_id=session_id)
     context_runner_id = getattr(request, "runner_id", None)
     if isinstance(context_runner_id, str):
         if context_runner_id != declared_runner_id:
-            raise _forbidden()
+            raise _forbidden(
+                "context_runner_mismatch", session_id=session_id, runner_id=declared_runner_id
+            )
         if token:
             try:
                 validate_runner_token_for_declared_runner(
@@ -180,7 +195,9 @@ def _runner_for_request(request: object, conversation: Conversation) -> str:
                     is_loopback=is_loopback,
                 )
             except ValueError as exc:
-                raise _forbidden() from exc
+                raise _forbidden(
+                    "invalid_tunnel_token", session_id=session_id, runner_id=declared_runner_id
+                ) from exc
         return context_runner_id
     try:
         runner_id = validate_runner_token_for_declared_runner(
@@ -190,9 +207,11 @@ def _runner_for_request(request: object, conversation: Conversation) -> str:
             is_loopback=is_loopback,
         )
     except ValueError as exc:
-        raise _forbidden() from exc
+        raise _forbidden(
+            "invalid_tunnel_token", session_id=session_id, runner_id=declared_runner_id
+        ) from exc
     if runner_id != conversation.runner_id:
-        raise _forbidden()
+        raise _forbidden("runner_id_mismatch", session_id=session_id, runner_id=declared_runner_id)
     return runner_id
 
 
@@ -200,7 +219,7 @@ def bound_runner_for_request(request: object, *, conversation: Conversation) -> 
     """Return the authenticated runner bound to *conversation* or reject the caller."""
     runner_id = _runner_for_request(request, conversation)
     if not runner_id:
-        raise _forbidden()
+        raise _forbidden("missing_declared_runner", session_id=conversation.id)
     return runner_id
 
 
@@ -214,24 +233,36 @@ def validate_action_origin_request(
     credential_principal: str | None,
 ) -> dict[str, Any]:
     """Verify the runner tunnel, principal, conversation, and bound generation."""
-    if (
-        origin is None
-        or credential_principal is None
-        or re.fullmatch(r"[0-9a-f]{32}", token) is None
-    ):
-        raise _forbidden()
+    session_id = conversation.id
+    if origin is None:
+        raise _forbidden("missing_origin", session_id=session_id, runner_id=conversation.runner_id)
+    if credential_principal is None:
+        raise _forbidden(
+            "missing_principal", session_id=session_id, runner_id=conversation.runner_id
+        )
+    if re.fullmatch(r"[0-9a-f]{32}", token) is None:
+        raise _forbidden(
+            "invalid_token_format", session_id=session_id, runner_id=conversation.runner_id
+        )
     runner_id = _runner_for_request(request, conversation)
-    if (
-        origin.get("session_id") != conversation.id
-        or origin.get("workspace_id") != current_workspace_id()
-        or origin.get("runner_id") != runner_id
-        or origin.get("bound_runner_id") != runner_id
-        or origin.get("bound_harness_generation") != generation
-        or origin.get("bound_credential_principal") != credential_principal
-    ):
-        raise _forbidden()
+    if origin.get("session_id") != conversation.id:
+        raise _forbidden("origin_session_mismatch", session_id=session_id, runner_id=runner_id)
+    if origin.get("workspace_id") != current_workspace_id():
+        raise _forbidden("origin_workspace_mismatch", session_id=session_id, runner_id=runner_id)
+    if origin.get("runner_id") != runner_id:
+        raise _forbidden("origin_runner_mismatch", session_id=session_id, runner_id=runner_id)
+    if origin.get("bound_runner_id") != runner_id:
+        raise _forbidden(
+            "origin_bound_runner_mismatch", session_id=session_id, runner_id=runner_id
+        )
+    if origin.get("bound_harness_generation") != generation:
+        raise _forbidden(
+            "origin_harness_generation_mismatch", session_id=session_id, runner_id=runner_id
+        )
+    if origin.get("bound_credential_principal") != credential_principal:
+        raise _forbidden("origin_principal_mismatch", session_id=session_id, runner_id=runner_id)
     if not isinstance(origin.get("agent_id"), str):
-        raise _forbidden()
+        raise _forbidden("origin_missing_agent_id", session_id=session_id, runner_id=runner_id)
     return origin
 
 
@@ -243,10 +274,12 @@ def bind_action_origin_request(
 ) -> str:
     """Validate a first bind request and return the conversation's runner ID."""
     if credential_principal is None:
-        raise _forbidden()
+        raise _forbidden(
+            "missing_principal", session_id=conversation.id, runner_id=conversation.runner_id
+        )
     runner_id = _runner_for_request(request, conversation)
     if not runner_id:
-        raise _forbidden()
+        raise _forbidden("missing_declared_runner", session_id=conversation.id)
     return runner_id
 
 
@@ -295,7 +328,7 @@ def load_pinned_action_spec(
         )
         or workspace_id != current_workspace_id()
     ):
-        raise _forbidden()
+        raise _forbidden("pinned_spec_metadata_invalid", session_id=conversation.id)
     cache_id = session_action_spec_cache_id(
         agent_id=agent_id,
         bundle_location=bundle_location,
@@ -336,12 +369,12 @@ def load_pinned_action_spec(
                 "Pinned ACP action spec could not be loaded",
                 extra={"session_id": conversation.id, "exception_type": type(exc).__name__},
             )
-            raise _forbidden() from exc
+            raise _forbidden("pinned_spec_load_failed", session_id=conversation.id) from exc
         if (
             actual_spec_digest != expected_spec_digest
             or actual_environment_digest != expected_environment_digest
         ):
-            raise _forbidden()
+            raise _forbidden("pinned_spec_digest_mismatch", session_id=conversation.id)
         base_spec = copy.deepcopy(loaded.spec)
         with _pinned_specs_lock:
             _pinned_specs[cache_id] = copy.deepcopy(base_spec)
@@ -351,7 +384,7 @@ def load_pinned_action_spec(
     try:
         return selected_mcp_spec(base_spec, selection)
     except OmnigentError as exc:
-        raise _forbidden() from exc
+        raise _forbidden("pinned_spec_mcp_selection_invalid", session_id=conversation.id) from exc
 
 
 def resolve_action_origin_context(
@@ -376,7 +409,7 @@ def resolve_action_origin_context(
     )
     actor = validated.get("actor")
     if not isinstance(actor, str) or not actor:
-        raise _forbidden()
+        raise _forbidden("origin_missing_actor", session_id=conversation.id)
     spec = load_pinned_action_spec(
         validated,
         conversation=conversation,

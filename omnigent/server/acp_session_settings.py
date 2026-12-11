@@ -2060,9 +2060,11 @@ class _ReportContextHelper:
         reason: str,
         conv: Any,
         report: Mapping[str, Any],
-        expected: Any,
+        expected: Any = (),
+        *,
+        detail: str | None = None,
     ) -> None:
-        log_report_ctx_403(reason, conv, report, expected)
+        log_report_ctx_403(reason, conv, report, expected, detail=detail)
 
     @staticmethod
     async def allow(
@@ -2070,12 +2072,17 @@ class _ReportContextHelper:
         conv: Any,
         report: Mapping[str, Any],
         trusted_context_generations: Collection[str],
+        *,
+        credential_principal: str | None = None,
+        active_origins: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> bool:
         return await allow_report_ctx(
             conversation_store,
             conv,
             report,
             trusted_context_generations,
+            credential_principal=credential_principal,
+            active_origins=active_origins,
         )
 
     @staticmethod

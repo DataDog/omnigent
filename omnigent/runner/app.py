@@ -1801,6 +1801,8 @@ def create_runner_app(
             return True
         if any(subscriber.is_busy for subscriber in _acp_session_report_subscribers.values()):
             return True
+        if _acp_r.has_broken_report_channel():
+            return True
         for timers in _session_timers.values():
             for timer_task in timers.values():
                 if not timer_task.done():
@@ -5516,6 +5518,7 @@ def create_runner_app(
         if queue is not None:
             queue.put_nowait(None)
 
+        _acp_r.clear_report_channel_broken(session_id)
         if process_manager is not None:
             await _stop_acp_report_subscriber(session_id, settle=True)
             await process_manager.release(session_id)

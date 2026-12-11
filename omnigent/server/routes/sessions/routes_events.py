@@ -1717,6 +1717,7 @@ def register_events_routes(
         if body.type == _EXTERNAL_ACP_SESSION_REPORT_TYPE and not _has_bound_runner_authority(
             request, conv
         ):
+            report_context.log_403("bound_runner_authority", conv, body.data)
             raise OmnigentError(
                 "ACP session reports require the session's bound runner.",
                 code=ErrorCode.FORBIDDEN,
@@ -4012,7 +4013,12 @@ def register_events_routes(
                     trusted_context_generations
                     and context_generation not in trusted_context_generations
                     and not await report_context.allow(
-                        conversation_store, conv, report, trusted_context_generations
+                        conversation_store,
+                        conv,
+                        report,
+                        trusted_context_generations,
+                        credential_principal=user_id,
+                        active_origins=active_origins,
                     )
                 ):
                     raise OmnigentError(
@@ -4206,11 +4212,13 @@ def register_events_routes(
                 token = action_origin["token"]
                 origin_generation = action_origin["generation"]
                 if action_runner_id is None:
+                    report_context.log_403("child_origin_unbound_runner", conv, report)
                     raise OmnigentError(
                         "ACP child origin is not bound to the session runner.",
                         code=ErrorCode.FORBIDDEN,
                     )
                 if not isinstance(user_id, str) or not user_id:
+                    report_context.log_403("child_origin_missing_principal", conv, report)
                     raise OmnigentError(
                         "ACP child origin has no authenticated principal.",
                         code=ErrorCode.FORBIDDEN,

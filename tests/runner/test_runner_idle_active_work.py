@@ -896,3 +896,90 @@ async def test_native_pane_with_live_work_holds_watchdog_despite_idle_edge(
                 background(conv_id, False)
                 assert app.state.has_active_work() is False
                 assert app.state.has_sandbox_work() is False
+
+
+@pytest.mark.asyncio
+async def test_broken_report_channel_blocks_idle_shutdown_until_delete_or_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503 broken report channel keeps the runner awake until session deletion or recovery."""
+    from omnigent.acp_extensions import ACP_SESSION_SETTINGS_HEADER
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+    from omnigent.runner.native.orchestration import ResolvedSpec
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+    from tests.runner.conftest import _runner_client
+    from tests.runner.test_acp_extension_private_keys import (
+        _FlakyCapabilitiesHarnessClient,
+        _RelayInfoServerClient,
+        _ReportCapableProcessManager,
+        _write_demo_acp_config,
+    )
+
+    _write_demo_acp_config(tmp_path, monkeypatch)
+    spec = AgentSpec(
+        spec_version=1,
+        name="demo",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp:demo"}),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=spec,
+            workdir=None,
+            bundle_location="captured-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="captured-spec-digest",
+            operator_environment_digest="captured-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    harness = _FlakyCapabilitiesHarnessClient([])
+    harness.fail_next_capabilities = 10
+    manager = _ReportCapableProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager,
+        spec_resolver=resolve,
+        server_client=_RelayInfoServerClient(relay_version=1),
+    )
+    app.state.acp_report_recovery_wait_seconds = 0.05
+    session_id = "conv_broken_report_idle"
+
+    async with _runner_client(app) as client:
+        turn = await client.post(
+            f"/v1/sessions/{session_id}/events?stream=true",
+            headers={ACP_SESSION_SETTINGS_HEADER: "1"},
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent-1",
+                "caller_user_id": "alice@example.com",
+                "content": [{"type": "input_text", "text": "hello"}],
+                "_omnigent_action_origin_token": "0" * 32,
+                "_omnigent_acp_extensions": ["com.example/demo@1"],
+            },
+        )
+        assert turn.status_code == 503, turn.text
+        assert turn.json()["error"] == "acp_extension_session_lost"
+        assert app.state.has_active_work() is True
+
+        async def _delete_session() -> None:
+            deleted = await client.delete(f"/v1/sessions/{session_id}")
+            assert deleted.status_code == 200, deleted.text
+
+        await _assert_monitor_blocked_then_shuts_down(
+            has_active_work=app.state.has_active_work,
+            release=_delete_session,
+        )
+
+    # Also verify direct recovery clears the broken-report-channel flag on RunnerAcpReportSupport.
+    support = RunnerAcpReportSupport(
+        core=(AsyncMock(), RuntimeError, None),
+        tracking=({}, {}, lambda _sid, _ev: None),
+        session_state=({}, {}, lambda *_a, **_k: None, set()),
+        wait_seconds=lambda: 1.0,
+    )
+    support.mark_report_channel_broken("sess_recover")
+    assert support.has_broken_report_channel() is True
+    support.clear_report_channel_broken("sess_recover")
+    assert support.has_broken_report_channel() is False

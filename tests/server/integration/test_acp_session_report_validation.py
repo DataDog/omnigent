@@ -2084,6 +2084,737 @@ async def test_relaunched_runner_real_subscriber_drains_pending_tail_and_advance
 
 
 @pytest.mark.asyncio
+async def test_relaunched_runner_pre_e2_startup_replay_accepts_same_session_prior_cg(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Runner 2 startup replays unacked E1 (cg1) tail before E2 begins without 403 deadlock."""
+    import asyncio
+    import json
+
+    from omnigent.acp_extensions import encode_acp_state
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.inner.executor import SESSION_REPORT_FEATURES, SESSION_REPORT_PROTOCOL_VERSION
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+    from omnigent.runtime.harnesses.session_reports import SessionReport, SessionReportJournal
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    with conversation_store._conv_session("test_opt_in_pre_e2") as db_sess:
+        row = db_sess.get(SqlConversationMetadata, (current_workspace_id(), root_id))
+        assert row is not None
+        row.session_state = encode_acp_state({"extensions": ["com.example/demo@1"]})
+        db_sess.commit()
+
+    runner1_token = _RUNNER_TOKEN
+    runner1_id = _RUNNER_ID
+    runner2_token = "runner-token-relaunch-pre-e2-2"
+    runner2_id = token_bound_runner_id(runner2_token)
+
+    journal_root = tmp_path / "pre-e2-journal"
+    journal = SessionReportJournal(
+        root_id,
+        server_identity=_SERVER_IDENTITY,
+        subscriber_generation="sub-gen-1",
+        root=journal_root,
+    )
+    journal.acquire_owner()
+    features = list(SESSION_REPORT_FEATURES)
+
+    def _make_harness_client(
+        active_epoch: str | None,
+        generation: str,
+    ) -> httpx.AsyncClient:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/reports/capabilities"):
+                jid, ordinal = journal.identity_for_epoch(active_epoch)
+                highest_seq, acked_seq = journal.snapshot(subscriber_generation=generation)
+                return httpx.Response(
+                    200,
+                    json={
+                        "protocol": "acp-session-reports",
+                        "version": SESSION_REPORT_PROTOCOL_VERSION,
+                        "subscriber_generation": generation,
+                        "journal_id": jid,
+                        "native_epoch": active_epoch,
+                        "epoch_ordinal": ordinal,
+                        "highest_sequence": highest_seq,
+                        "acknowledged_sequence": acked_seq,
+                        "source_status": {"state": "healthy"},
+                        "features": features,
+                    },
+                )
+            if path.endswith("/reports"):
+                after = int(request.url.params.get("after", "0"))
+                limit = int(request.url.params.get("limit", "100"))
+                gen = request.url.params["subscriber_generation"]
+                page = journal.get_after(after, subscriber_generation=gen, limit=limit)
+                return httpx.Response(
+                    200,
+                    json={
+                        "protocol": "acp-session-reports",
+                        "version": SESSION_REPORT_PROTOCOL_VERSION,
+                        "subscriber_generation": gen,
+                        "features": features,
+                        "records": [
+                            {
+                                "sequence": rec.sequence,
+                                "journal_id": rec.journal_id,
+                                "epoch_ordinal": rec.epoch_ordinal,
+                                "native_epoch": rec.native_epoch,
+                                "ingress_sequence": rec.ingress_sequence,
+                                "source_id": rec.source_id,
+                                "kind": rec.kind,
+                                "data": dict(rec.data),
+                            }
+                            for rec in page.records
+                        ],
+                        "highest_sequence": page.highest_sequence,
+                        "exposed_through": page.exposed_through,
+                        "more": page.more,
+                    },
+                )
+            if path.endswith("/reports/ack"):
+                body = json.loads(request.content.decode("utf-8"))
+                acked = journal.ack(
+                    int(body["through_sequence"]),
+                    subscriber_generation=str(body["subscriber_generation"]),
+                )
+                return httpx.Response(200, json={"acknowledged_sequence": acked})
+            return httpx.Response(404)
+
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler),
+            base_url="http://harness.local",
+        )
+
+    def _make_server_client(token: str) -> httpx.AsyncClient:
+        async def _dispatch(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path.endswith("/events"):
+                payload = json.loads(request.content.decode("utf-8"))
+                etype = payload.get("type")
+                data = payload.get("data") or {}
+                if etype == "external_acp_report_owner_admit":
+                    conversation_store.admit_acp_report_owner(
+                        root_id,
+                        data["connection_admission_id"],
+                        data["runtime_incarnation"],
+                        data["journal_id"],
+                    )
+                    return httpx.Response(202, json={"accepted": True})
+                if etype == "external_acp_report_epoch_activate":
+                    conversation_store.activate_acp_report_epoch(
+                        root_id,
+                        data["connection_admission_id"],
+                        data["runtime_incarnation"],
+                        data["journal_id"],
+                        data["native_epoch"],
+                        data["epoch_ordinal"],
+                        historical_only=(data.get("mode") == "historical"),
+                    )
+                    return httpx.Response(202, json={"accepted": True})
+                return await auth_client.post(
+                    request.url.path,
+                    headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: token},
+                    json=payload,
+                )
+            return await auth_client.request(
+                request.method,
+                str(request.url.raw_path, "ascii"),
+                headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: token},
+                content=request.content,
+            )
+
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(_dispatch),
+            base_url=str(auth_client.base_url),
+        )
+
+    async def _noop_activity(_sid: str, _busy: bool) -> None:
+        return None
+
+    async def _noop_lease(_sid: str, _ck: str, _active: bool) -> None:
+        return None
+
+    async def _noop_children(_sid: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _lookup_associations(sid: str) -> list[dict[str, Any]]:
+        return list(conversation_store.list_acp_session_associations(sid).data)
+
+    async def _noop_recover(_sid: str, _ck: str, _child: str, _gen: str) -> None:
+        return None
+
+    async def _wait_acked(target_seq: int, generation: str) -> int:
+        for _ in range(100):
+            acked = journal.ack(0, subscriber_generation=generation)
+            if acked >= target_seq:
+                return acked
+            await asyncio.sleep(0.02)
+        return journal.ack(0, subscriber_generation=generation)
+
+    base_origin = {
+        "session_id": root_id,
+        "workspace_id": current_workspace_id(),
+        "agent_id": agent["id"],
+        "bundle_location": "/tmp/relaunch-pre-e2-bundle",
+        "agent_provenance": "tenant",
+        "operator_authored": False,
+        "operator_environment_digest": "env-digest",
+        "policy_scope_digest": "policy-digest",
+        "mcp_selection_snapshot": {},
+        "effective_spec_digest": "spec-digest",
+        "actor": _OWNER,
+    }
+
+    # Runner 1 binds O1 (cg1) and delivers E1 seq=1 through the real subscriber.
+    assert conversation_store.set_runner_id(root_id, runner1_id)
+    conn_id_r1 = _server_connection_id(f"pre-e2-r1:{root_id}")
+    attempt_r1 = conversation_store.prepare_acp_report_connection_attempt(
+        root_id, runner1_id, _OWNER, conn_id_r1
+    )
+    conversation_store.admit_acp_report_connection(
+        attempt_r1,
+        SimpleNamespace(
+            runner_id=runner1_id,
+            owner=_OWNER,
+            server_connection_id=conn_id_r1,
+            superseded=False,
+        ),
+    )
+    tok_r1 = "a" * 32
+    conversation_store.register_session_action_origin(
+        root_id, tok_r1, {**base_origin, "runner_id": runner1_id, "turn_id": "turn-r1"}
+    )
+    bind_r1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok_r1}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+        json={"generation": "gen-r1"},
+    )
+    assert bind_r1.status_code == 200, bind_r1.text
+    cg1 = bind_r1.json()["context_generation"]
+
+    epoch1 = "epoch-pre-e2-r1"
+    journal.begin_native_epoch(epoch1)
+    journal.bind_native_session(epoch1, _ROOT_NATIVE)
+    journal.append(
+        SessionReport(
+            native_epoch=epoch1,
+            ingress_sequence=1,
+            source_id=acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch1, 1),
+            kind="observation.patch",
+            data={
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {
+                        "state": {"present": True, "value": {"state": "running"}},
+                    }
+                },
+            },
+        )
+    )
+
+    async with (
+        _make_harness_client(epoch1, "sub-gen-1") as h_client_1,
+        _make_server_client(runner1_token) as s_client_1,
+    ):
+        sub1 = AcpSessionReportSubscriber(
+            parent_id=root_id,
+            harness_client=h_client_1,
+            server_client=s_client_1,
+            generation="sub-gen-1",
+            connection_admission_id=attempt_r1,
+            runtime_incarnation=1,
+            activity_callback=_noop_activity,
+            lease_callback=_noop_lease,
+            note_activity=lambda _sid: None,
+            lookup_children=_noop_children,
+            lookup_associations=_lookup_associations,
+            recover_open_child=_noop_recover,
+        )
+        await sub1.start()
+        assert await _wait_acked(1, "sub-gen-1") == 1
+        await sub1.stop()
+
+    # Leave unacked E1 (cg1) tail record seq=2 in the journal before Runner 1 dies.
+    journal.append(
+        SessionReport(
+            native_epoch=epoch1,
+            ingress_sequence=2,
+            source_id=acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch1, 2),
+            kind="observation.patch",
+            data={
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {
+                        "state": {"present": True, "value": {"state": "idle"}},
+                    }
+                },
+            },
+        )
+    )
+
+    # Runner 2 replaces Runner 1 and binds O2 (cg2) BEFORE epoch-r2 has started.
+    conversation_store.replace_runner_id(root_id, runner2_id, expected_runner_id=runner1_id)
+    conn_id_r2 = _server_connection_id(f"pre-e2-r2:{root_id}")
+    attempt_r2 = conversation_store.prepare_acp_report_connection_attempt(
+        root_id, runner2_id, _OWNER, conn_id_r2
+    )
+    conversation_store.admit_acp_report_connection(
+        attempt_r2,
+        SimpleNamespace(
+            runner_id=runner2_id,
+            owner=_OWNER,
+            server_connection_id=conn_id_r2,
+            superseded=False,
+        ),
+    )
+    tok_r2 = "b" * 32
+    conversation_store.register_session_action_origin(
+        root_id, tok_r2, {**base_origin, "runner_id": runner2_id, "turn_id": "turn-r2"}
+    )
+    bind_r2 = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok_r2}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+        json={"generation": "gen-r2"},
+    )
+    assert bind_r2.status_code == 200, bind_r2.text
+    cg2 = bind_r2.json()["context_generation"]
+    assert cg2 != cg1
+
+    journal = SessionReportJournal(
+        root_id,
+        server_identity=_SERVER_IDENTITY,
+        subscriber_generation="sub-gen-2",
+        root=journal_root,
+    )
+    journal.acquire_owner()
+
+    # No epoch-r2 yet: capabilities still advertise epoch1 (ordinal 1) on startup replay.
+    async with (
+        _make_harness_client(epoch1, "sub-gen-2") as h_client_2,
+        _make_server_client(runner2_token) as s_client_2,
+    ):
+        sub2 = AcpSessionReportSubscriber(
+            parent_id=root_id,
+            harness_client=h_client_2,
+            server_client=s_client_2,
+            generation="sub-gen-2",
+            connection_admission_id=attempt_r2,
+            runtime_incarnation=2,
+            activity_callback=_noop_activity,
+            lease_callback=_noop_lease,
+            note_activity=lambda _sid: None,
+            lookup_children=_noop_children,
+            lookup_associations=_lookup_associations,
+            recover_open_child=_noop_recover,
+        )
+        await sub2.start()
+        assert await _wait_acked(2, "sub-gen-2") == 2
+        assert sub2.dead_lettered_count == 0
+        await sub2.stop()
+
+    obs_after = conversation_store.get_acp_session_observation(root_id)
+    assert obs_after is not None
+    assert obs_after["state"] == {"present": True, "value": {"state": "idle"}}
+
+    # Subsequent E2 turn on Runner 2 (cg2) advances normally after pre-E2 replay succeeded.
+    epoch2 = "epoch-pre-e2-r2"
+    journal.begin_native_epoch(epoch2)
+    journal.bind_native_session(epoch2, _ROOT_NATIVE)
+    journal.append(
+        SessionReport(
+            native_epoch=epoch2,
+            ingress_sequence=1,
+            source_id=acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch2, 1),
+            kind="observation.patch",
+            data={
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg2,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {
+                        "state": {"present": True, "value": {"state": "running"}},
+                    }
+                },
+            },
+        )
+    )
+    async with (
+        _make_harness_client(epoch2, "sub-gen-2") as h_client_2b,
+        _make_server_client(runner2_token) as s_client_2b,
+    ):
+        sub2b = AcpSessionReportSubscriber(
+            parent_id=root_id,
+            harness_client=h_client_2b,
+            server_client=s_client_2b,
+            generation="sub-gen-2",
+            connection_admission_id=attempt_r2,
+            runtime_incarnation=2,
+            activity_callback=_noop_activity,
+            lease_callback=_noop_lease,
+            note_activity=lambda _sid: None,
+            lookup_children=_noop_children,
+            lookup_associations=_lookup_associations,
+            recover_open_child=_noop_recover,
+        )
+        await sub2b.start()
+        assert await _wait_acked(3, "sub-gen-2") == 3
+        assert sub2b.dead_lettered_count == 0
+        await sub2b.stop()
+
+    obs_e2 = conversation_store.get_acp_session_observation(root_id)
+    assert obs_e2 is not None
+    assert obs_e2["state"] == {"present": True, "value": {"state": "running"}}
+
+
+@pytest.mark.asyncio
+async def test_historical_report_ctx_isolation_and_forbidden_branch_logging(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Historical ctx allow stays strictly same-session/principal and logs 403 branches safely."""
+    from omnigent.acp_extensions import allow_report_ctx, encode_acp_state
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.errors import OmnigentError
+    from omnigent.server.session_action_origins import validate_action_origin_request
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+
+    def _mark_opted(session_id: str) -> None:
+        with conversation_store._conv_session("test_mark_opted_iso") as db_sess:
+            row = db_sess.get(SqlConversationMetadata, (current_workspace_id(), session_id))
+            assert row is not None
+            row.session_state = encode_acp_state({"extensions": ["com.example/demo@1"]})
+            db_sess.commit()
+
+    agent_a = await create_test_agent(auth_client, user=_OWNER)
+    root_a = agent_a["_session_id"]
+    _mark_opted(root_a)
+
+    agent_b = await create_test_agent(auth_client, user=_OWNER)
+    root_b = agent_b["_session_id"]
+    _mark_opted(root_b)
+
+    runner1_token = _RUNNER_TOKEN
+    runner1_id = _RUNNER_ID
+    runner2_token = "runner-token-isolation-r2"
+    runner2_id = token_bound_runner_id(runner2_token)
+
+    def _base_origin(
+        session_id: str, agent_id: str, runner_id: str, turn_id: str
+    ) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent_id,
+            "bundle_location": "/tmp/iso-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": runner_id,
+            "turn_id": turn_id,
+        }
+
+    # Session B gets its own bound context_generation cg_b.
+    assert conversation_store.set_runner_id(root_b, runner1_id)
+    tok_b = "3" * 32
+    conversation_store.register_session_action_origin(
+        root_b, tok_b, _base_origin(root_b, agent_b["id"], runner1_id, "turn-b1")
+    )
+    bind_b = await auth_client.post(
+        f"/v1/sessions/{root_b}/action-origins/{tok_b}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+        json={"generation": "gen-b1"},
+    )
+    assert bind_b.status_code == 200, bind_b.text
+    cg_b = bind_b.json()["context_generation"]
+
+    # Session A: Runner 1 binds cg1 and persists E1, then Runner 2 binds cg2 and activates E2
+    # WITHOUT persisting any E2 root association yet.
+    assert conversation_store.set_runner_id(root_a, runner1_id)
+    delivery_a1 = _admit_report_source(
+        conversation_store, root_a, runner_id=runner1_id, native_epoch="epoch-a1"
+    )
+    tok_a1 = "4" * 32
+    conversation_store.register_session_action_origin(
+        root_a, tok_a1, _base_origin(root_a, agent_a["id"], runner1_id, "turn-a1")
+    )
+    bind_a1 = await auth_client.post(
+        f"/v1/sessions/{root_a}/action-origins/{tok_a1}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+        json={"generation": "gen-a1"},
+    )
+    assert bind_a1.status_code == 200, bind_a1.text
+    cg_a1 = bind_a1.json()["context_generation"]
+    res_a1 = await auth_client.post(
+        f"/v1/sessions/{root_a}/events",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 1,
+                **delivery_a1,
+                "native_epoch": "epoch-a1",
+                "ingress_sequence": 1,
+                "source_id": acp_standard_report_source_id(
+                    _SERVER_IDENTITY, root_a, "epoch-a1", 1
+                ),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_a,
+                "context_generation": cg_a1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert res_a1.status_code == 202, res_a1.text
+
+    conversation_store.replace_runner_id(root_a, runner2_id, expected_runner_id=runner1_id)
+    conn_a2 = _server_connection_id(f"iso-a2:{root_a}")
+    attempt_a2 = conversation_store.prepare_acp_report_connection_attempt(
+        root_a, runner2_id, _OWNER, conn_a2
+    )
+    conversation_store.admit_acp_report_connection(
+        attempt_a2,
+        SimpleNamespace(
+            runner_id=runner2_id,
+            owner=_OWNER,
+            server_connection_id=conn_a2,
+            superseded=False,
+        ),
+    )
+    journal_a = delivery_a1["journal_id"]
+    conversation_store.admit_acp_report_owner(root_a, attempt_a2, 2, journal_a)
+    conversation_store.activate_acp_report_epoch(
+        root_a, attempt_a2, 2, journal_a, "epoch-a1", 1, historical_only=True
+    )
+    conversation_store.activate_acp_report_epoch(root_a, attempt_a2, 2, journal_a, "epoch-a2", 2)
+    tok_a2 = "5" * 32
+    conversation_store.register_session_action_origin(
+        root_a, tok_a2, _base_origin(root_a, agent_a["id"], runner2_id, "turn-a2")
+    )
+    bind_a2 = await auth_client.post(
+        f"/v1/sessions/{root_a}/action-origins/{tok_a2}/bind",
+        headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+        json={"generation": "gen-a2"},
+    )
+    assert bind_a2.status_code == 200, bind_a2.text
+    cg_a2 = bind_a2.json()["context_generation"]
+
+    # 1. Stale cg_a1 targeting newly activated epoch-a2 (no root association yet) -> 403.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="omnigent.acp_extensions"):
+        res_stale_e2 = await auth_client.post(
+            f"/v1/sessions/{root_a}/events",
+            headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+            json={
+                "type": "external_acp_session_report",
+                "data": {
+                    "sequence": 2,
+                    "connection_admission_id": attempt_a2,
+                    "runtime_incarnation": 2,
+                    "journal_id": journal_a,
+                    "epoch_ordinal": 2,
+                    "native_epoch": "epoch-a2",
+                    "ingress_sequence": 1,
+                    "source_id": acp_standard_report_source_id(
+                        _SERVER_IDENTITY, root_a, "epoch-a2", 1
+                    ),
+                    "kind": "observation.patch",
+                    "server_identity": _SERVER_IDENTITY,
+                    "root_conversation_id": root_a,
+                    "context_generation": cg_a1,
+                    "root_native_session_id": _ROOT_NATIVE,
+                    "target_session_id": _ROOT_NATIVE,
+                    "parent_session_id": None,
+                    "operation": {
+                        "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                    },
+                },
+            },
+        )
+    assert res_stale_e2.status_code == 403, res_stale_e2.text
+    assert any(
+        "detail=epoch_not_prior_or_pre_rollover" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelname == "WARNING"
+    )
+
+    # 2. Cross-session cg_b targeting Session A's prior epoch-a1 -> 403 (never cross-session).
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="omnigent.acp_extensions"):
+        res_cross = await auth_client.post(
+            f"/v1/sessions/{root_a}/events",
+            headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+            json={
+                "type": "external_acp_session_report",
+                "data": {
+                    "sequence": 2,
+                    "connection_admission_id": attempt_a2,
+                    "runtime_incarnation": 2,
+                    "journal_id": journal_a,
+                    "epoch_ordinal": 1,
+                    "native_epoch": "epoch-a1",
+                    "ingress_sequence": 2,
+                    "source_id": acp_standard_report_source_id(
+                        _SERVER_IDENTITY, root_a, "epoch-a1", 2
+                    ),
+                    "kind": "observation.patch",
+                    "server_identity": _SERVER_IDENTITY,
+                    "root_conversation_id": root_a,
+                    "context_generation": cg_b,
+                    "root_native_session_id": _ROOT_NATIVE,
+                    "target_session_id": _ROOT_NATIVE,
+                    "parent_session_id": None,
+                    "operation": {
+                        "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                    },
+                },
+            },
+        )
+    assert res_cross.status_code == 403, res_cross.text
+    assert any(
+        "detail=root_association_cg_mismatch" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelname == "WARNING"
+    )
+
+    # 3. Cross-principal call directly to allow_report_ctx -> False with detail=principal_mismatch.
+    conv_a = conversation_store.get_conversation(root_a)
+    assert conv_a is not None
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="omnigent.acp_extensions"):
+        allowed_wrong_principal = await allow_report_ctx(
+            conversation_store,
+            conv_a,
+            {
+                "kind": "observation.patch",
+                "native_epoch": "epoch-a1",
+                "root_native_session_id": _ROOT_NATIVE,
+                "context_generation": cg_a1,
+                "journal_id": journal_a,
+                "epoch_ordinal": 1,
+            },
+            {cg_a2},
+            credential_principal="other-user@example.com",
+        )
+    assert allowed_wrong_principal is False
+    assert any(
+        "detail=principal_mismatch" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelname == "WARNING"
+    )
+
+    # 4. Wrong runner token hits bound_runner_authority 403 and logs branch without secret leakage.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="omnigent.acp_extensions"):
+        res_wrong_runner = await auth_client.post(
+            f"/v1/sessions/{root_a}/events",
+            headers={"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token},
+            json={
+                "type": "external_acp_session_report",
+                "data": {
+                    "sequence": 2,
+                    "connection_admission_id": attempt_a2,
+                    "runtime_incarnation": 2,
+                    "journal_id": journal_a,
+                    "epoch_ordinal": 2,
+                    "native_epoch": "epoch-a2",
+                    "ingress_sequence": 1,
+                    "source_id": acp_standard_report_source_id(
+                        _SERVER_IDENTITY, root_a, "epoch-a2", 1
+                    ),
+                    "kind": "observation.patch",
+                    "server_identity": _SERVER_IDENTITY,
+                    "root_conversation_id": root_a,
+                    "context_generation": cg_a2,
+                    "root_native_session_id": _ROOT_NATIVE,
+                    "target_session_id": _ROOT_NATIVE,
+                    "parent_session_id": None,
+                    "operation": {
+                        "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                    },
+                },
+            },
+        )
+    assert res_wrong_runner.status_code == 403, res_wrong_runner.text
+    bound_warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert any("403 bound_runner_authority" in m and root_a in m for m in bound_warns), bound_warns
+    assert all(runner1_token not in m and runner2_token not in m for m in bound_warns)
+
+    # 5. session_action_origins._forbidden logs exact branch names without leaking tokens.
+    caplog.clear()
+    secret_action_tok = "9" * 32
+    fake_req = SimpleNamespace(
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: runner2_token},
+        runner_id=runner2_id,
+        app=None,
+        client=None,
+    )
+    with caplog.at_level("WARNING", logger="omnigent.server.session_action_origins"):
+        with pytest.raises(OmnigentError):
+            validate_action_origin_request(
+                fake_req,
+                conversation=conv_a,
+                origin=None,
+                token=secret_action_tok,
+                generation="gen-a2",
+                credential_principal=_OWNER,
+            )
+        with pytest.raises(OmnigentError):
+            validate_action_origin_request(
+                fake_req,
+                conversation=conv_a,
+                origin={
+                    "session_id": root_a,
+                    "workspace_id": current_workspace_id(),
+                    "runner_id": runner2_id,
+                    "bound_runner_id": runner2_id,
+                    "bound_harness_generation": "gen-other",
+                    "bound_credential_principal": _OWNER,
+                    "agent_id": agent_a["id"],
+                },
+                token=secret_action_tok,
+                generation="gen-a2",
+                credential_principal=_OWNER,
+            )
+    sao_warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert any("403 missing_origin" in m and root_a in m for m in sao_warns), sao_warns
+    assert any("403 origin_harness_generation_mismatch" in m and root_a in m for m in sao_warns), (
+        sao_warns
+    )
+    assert all(secret_action_tok not in m and runner2_token not in m for m in sao_warns)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("inference_snapshot", [None, {"harness": "acp", "runtime_config": {}}])
 async def test_post_session_event_surfaces_503_session_lost_without_forwarding(
     app: Any,

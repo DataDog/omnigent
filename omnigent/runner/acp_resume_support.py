@@ -75,6 +75,19 @@ class RunnerAcpReportSupport:
         self._turn_live_model_switch = turn_live_model_switch
         self._wait_seconds = wait_seconds
         self._verified_handoffs: dict[tuple[int, str], int] = {}
+        self._broken_report_channels: set[str] = set()
+
+    def mark_report_channel_broken(self, session_id: str) -> None:
+        """Record that *session_id* hit a broken report channel and must not idle out."""
+        self._broken_report_channels.add(session_id)
+
+    def clear_report_channel_broken(self, session_id: str) -> None:
+        """Clear broken-report-channel idle protection once recovered or deleted."""
+        self._broken_report_channels.discard(session_id)
+
+    def has_broken_report_channel(self) -> bool:
+        """Return True if any session currently has an unresolved broken report channel."""
+        return bool(self._broken_report_channels)
 
     def _record_verified_handoff(self, session_id: str, client: Any) -> None:
         task = asyncio.current_task()
@@ -183,6 +196,7 @@ class RunnerAcpReportSupport:
                     "ACP report recovery lost ownership of the replacement generation"
                 )
             if generation_after is None:
+                self.clear_report_channel_broken(session_id)
                 return result
             reporter = self._subscribers.get(session_id)
             if (
@@ -190,6 +204,7 @@ class RunnerAcpReportSupport:
                 and reporter.generation == generation_after
                 and reporter.is_ready
             ):
+                self.clear_report_channel_broken(session_id)
                 return result
             if expected_generation is None and generation_after != generation_before:
                 harness_client = await _reacquire()
@@ -297,6 +312,7 @@ class RunnerAcpReportSupport:
                 ),
             )
         except (httpx.HTTPError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
+            self.mark_report_channel_broken(conv_id)
             _logger.error(
                 "ACP session-report channel is unavailable for %s",
                 conv_id,
@@ -339,6 +355,7 @@ class RunnerAcpReportSupport:
             readiness_timeout=self._wait_seconds(),
         )
         if err is not None:
+            self.mark_report_channel_broken(conv_id)
             from omnigent.runner.app import (
                 _input_identity,
                 _response_failed_event,
