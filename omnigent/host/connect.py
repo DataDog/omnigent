@@ -1389,6 +1389,7 @@ class HostProcess:
         # to retry credential discovery.
         self._auth_token_factory: Callable[[], str | None] | None = None
         self._auth_token_factory_resolved = False
+        self._auth_revoked_notified = False
         # This host's owning user, resolved once after the first accepted tunnel
         # upgrade (GET /v1/me). Injected into every runner it spawns and published
         # to OMNIGENT_USER_ID so host/runner debug-log rows carry it. None until
@@ -5439,8 +5440,7 @@ class HostProcess:
         except (InvalidURI, InvalidStatus) as exc:
             if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
                 # Rediscover repaired credentials instead of reusing a rejected SDK cache.
-                self._auth_token_factory = None
-                self._auth_token_factory_resolved = False
+                self._clear_cached_auth_state()
             # The upgrade itself was rejected. Fail loud on permanent
             # failures (auth / authorization / outdated server); let the
             # reconnect loop retry transient ones.
@@ -5460,6 +5460,7 @@ class HostProcess:
         self._ever_connected = True
         self._login_redirect_streak = 0
         self._auth_retry_streak = 0
+        self._auth_revoked_notified = False
         self._refused_streak = 0
         self._transient_404_streak = 0
         self._conn_upgrade_accepted = True
@@ -5509,6 +5510,23 @@ class HostProcess:
                 await self._serve_frames(ws, connection_id=connection_id)
         except BaseException as exc:
             disconnect_error = exc
+            if isinstance(exc, ConnectionClosed) and websocket_close_code(exc) == 4004:
+                self._clear_cached_auth_state()
+                reason = websocket_close_reason(exc) or "credentials revoked"
+                _logger.warning(
+                    "Host tunnel closed with 4004 (%s); clearing cached auth state and retrying."
+                    " %s",
+                    reason,
+                    self._credentials_fix_hint(),
+                )
+                if not self._auth_revoked_notified:
+                    self._auth_revoked_notified = True
+                    _print_host_status(
+                        f"⚠ Host credentials were revoked ({reason}). "
+                        "The daemon will reconnect automatically once updated credentials "
+                        f"are available. {self._credentials_fix_hint()}",
+                        stderr=True,
+                    )
             raise
         finally:
             protocol = getattr(ws, "protocol", None)
@@ -5657,6 +5675,18 @@ class HostProcess:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         return headers
+
+    def _clear_cached_auth_state(self) -> None:
+        """Invalidate and clear cached auth state so reconnects reload credentials."""
+        factory = self._auth_token_factory
+        if factory is not None:
+            from omnigent.runner._entry import _invalidate_auth_token_factory
+
+            with contextlib.suppress(Exception):
+                _invalidate_auth_token_factory(factory)
+        self._auth_token_factory = None
+        self._auth_token_factory_resolved = False
+        self._owner_user_id = None
 
     def _current_auth_token(self, *, initialize: bool = True) -> str | None:
         """Return a bearer from the host's retained refreshable auth context.

@@ -690,3 +690,105 @@ def test_mcp_launch_activation_defaults_closed_and_reads_gate_per_launch():
     assert registry.mcp_disabled_servers_active_harnesses() is None
     # Exhausting the callable also fails closed.
     assert registry.mcp_disabled_servers_active_harnesses() is None
+
+
+async def test_revoke_user_retires_connections_and_fails_pending_host_rpcs() -> None:
+    """Revoking a user retires all their workspace connections and wakes RPC waiters."""
+    registry = HostRegistry()
+    loop = asyncio.get_running_loop()
+    alice_one = registry.register("host_alice_1", FakeWebSocket(), _make_hello(), owner="alice")
+    alice_two = registry.register("host_alice_2", FakeWebSocket(), _make_hello(), owner="alice")
+    bob = registry.register("host_bob_1", FakeWebSocket(), _make_hello(), owner="bob")
+    with workspace_scope(1):
+        alice_other_ws = registry.register(
+            "host_alice_ws1", FakeWebSocket(), _make_hello(), owner="alice"
+        )
+
+    pending_futures = [
+        ("pending_launches", loop.create_future()),
+        ("pending_stops", loop.create_future()),
+        ("pending_runner_status", loop.create_future()),
+        ("pending_stats", loop.create_future()),
+        ("pending_list_dirs", loop.create_future()),
+        ("pending_create_dirs", loop.create_future()),
+        ("pending_installs", loop.create_future()),
+        ("pending_secret_writes", loop.create_future()),
+        ("pending_credential_detects", loop.create_future()),
+        ("pending_fs_requests", loop.create_future()),
+        ("pending_model_options", loop.create_future()),
+    ]
+    for attr, future in pending_futures:
+        getattr(alice_one, attr)["req-1"] = future
+
+    revoked = registry.revoke_user("alice")
+
+    assert {conn.host_id for conn in revoked} == {alice_one.host_id, alice_two.host_id}
+    assert registry.get(alice_one.host_id) is None
+    assert registry.get(alice_two.host_id) is None
+    for conn in (alice_one, alice_two):
+        assert conn.retirement_reason == "account_revoked"
+        assert conn.close_requested_code == 4004
+        assert conn.close_requested_reason == "account credentials rotated"
+        assert conn.outbound_queue.get_nowait() is None
+
+    for attr, future in pending_futures:
+        with pytest.raises(ConnectionError, match="disconnected"):
+            future.result()
+        assert getattr(alice_one, attr) == {}
+
+    assert registry.get(bob.host_id) is bob
+    assert bob.outbound_queue.empty()
+    with workspace_scope(1):
+        assert registry.get(alice_other_ws.host_id) is alice_other_ws
+        assert alice_other_ws.outbound_queue.empty()
+
+
+async def test_get_hides_mismatched_generation_without_killing_newer_connection() -> None:
+    """Looking up a host under a different account generation returns None safely."""
+    from omnigent.db.account_authority import account_authority_scope
+
+    registry = HostRegistry()
+    with account_authority_scope("alice", "gen-2"):
+        conn = registry.register("host_gen_check", FakeWebSocket(), _make_hello(), owner="alice")
+
+    # A stale caller (e.g. durable job on gen-1) cannot see or poison the gen-2 connection.
+    with account_authority_scope("alice", "gen-1"):
+        assert registry.get(conn.host_id) is None
+
+    assert conn.retirement_reason is None
+    assert conn.outbound_queue.empty()
+    with account_authority_scope("alice", "gen-2"):
+        assert registry.get(conn.host_id) is conn
+
+
+async def test_off_loop_retirement_handles_concurrent_pending_map_mutation() -> None:
+    """Concurrent owner-loop pops during off-loop retirement never raise KeyError."""
+
+    class RacingPopDict(dict):
+        def __bool__(self) -> bool:
+            return True
+
+        def popitem(self):
+            if not len(self):
+                raise KeyError("popitem(): dictionary is empty")
+            return super().popitem()
+
+    registry = HostRegistry()
+    loop = asyncio.get_running_loop()
+    conn = registry.register("host_race", FakeWebSocket(), _make_hello(), owner="alice")
+    # Simulate empty maps whose truthiness raced ahead of popitem().
+    conn.pending_harness_startup = RacingPopDict()
+    conn.pending_import_local = RacingPopDict()
+    stat_future = loop.create_future()
+    launch_future = loop.create_future()
+    conn.pending_stats["stat-1"] = stat_future
+    conn.pending_launches["launch-1"] = launch_future
+
+    revoked = await asyncio.to_thread(registry.revoke_user, "alice")
+    assert [c.host_id for c in revoked] == [conn.host_id]
+    await asyncio.sleep(0)
+    with pytest.raises(ConnectionError, match="disconnected"):
+        stat_future.result()
+    with pytest.raises(ConnectionError, match="disconnected"):
+        launch_future.result()
+    assert conn.outbound_queue.get_nowait() is None

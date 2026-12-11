@@ -106,6 +106,14 @@ class WorkspaceValidationError(Exception):
         self.message = message
 
 
+class WorkspaceHostOfflineError(WorkspaceValidationError):
+    """Raised when workspace validation finds no live host tunnel."""
+
+
+class WorkspaceHostConnectionLostError(WorkspaceValidationError):
+    """Raised when the host tunnel drops mid-flight during host.stat."""
+
+
 async def _ask_host_stat(
     *,
     host_registry: HostRegistry,
@@ -140,19 +148,16 @@ async def _ask_host_stat(
 
     frame = encode_host_frame(HostStatFrame(request_id=request_id, path=path))
     try:
-        try:
-            host_registry.send_text(host_conn, frame)
-        except ConnectionError as exc:
-            raise WorkspaceValidationError(
-                f"host '{host_conn.host_id}' connection lost during stat"
-            ) from exc
-
-        try:
-            result = await asyncio.wait_for(future, timeout=_STAT_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise WorkspaceValidationError(
-                f"host '{host_conn.host_id}' did not respond to stat within {_STAT_TIMEOUT_S:.0f}s"
-            ) from exc
+        host_registry.send_text(host_conn, frame)
+        result = await asyncio.wait_for(future, timeout=_STAT_TIMEOUT_S)
+    except ConnectionError as exc:
+        raise WorkspaceHostConnectionLostError(
+            f"host '{host_conn.host_id}' connection lost"
+        ) from exc
+    except TimeoutError as exc:
+        raise WorkspaceValidationError(
+            f"host '{host_conn.host_id}' did not respond to stat within {_STAT_TIMEOUT_S:.0f}s"
+        ) from exc
     finally:
         # Clean up the pending entry on every path. The receive
         # loop in host_tunnel.py also pops on success, so
@@ -271,7 +276,7 @@ async def validate_workspace(
     # Step 0: host must be online.
     host_conn = host_registry.get(host_id)
     if host_conn is None:
-        raise WorkspaceValidationError(
+        raise WorkspaceHostOfflineError(
             f"host '{display_host}' is offline; reconnect the host and try again"
         )
 

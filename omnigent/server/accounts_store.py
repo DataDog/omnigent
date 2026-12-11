@@ -42,6 +42,7 @@ from omnigent.db.enum_codecs import (
     decode_account_token_kind,
     encode_account_token_kind,
     encode_device_grant_status,
+    encode_host_status,
     encode_scheduled_task_state,
 )
 from omnigent.db.utils import (
@@ -177,7 +178,7 @@ def _carry_registration_work(session: Session, user_id: str, *, old: str, new: s
             SqlHost.user_id == user_id,
             SqlHost.account_generation == old,
         )
-        .values(account_generation=new)
+        .values(account_generation=new, status=encode_host_status("offline"))
     )
 
 

@@ -787,6 +787,59 @@ def test_heartbeat_noop_for_unknown_host(host_store: HostStore) -> None:
     host_store.heartbeat("aababcc3941edb738172734a9ab7bb8c")
 
 
+def test_heartbeat_noop_for_offline_host(host_store: HostStore, db_uri: str) -> None:
+    """A late heartbeat must not touch updated_at on an already-offline host row."""
+    host_id = "12b05166b1e4ccd4dce299285b12442f"
+    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    host_store.set_offline(host_id)
+    stale = now_epoch() - 10_000
+    _set_updated_at(db_uri, host_id, stale)
+
+    host_store.heartbeat(host_id)
+
+    fetched = host_store.get_host(host_id)
+    assert fetched is not None
+    assert fetched.status == "offline"
+    assert fetched.updated_at == stale
+
+
+def test_set_offline_ignores_stale_account_generation_and_preserves_heartbeat(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """Delayed set_offline for an old generation must not clobber a newer reconnect."""
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.passwords import hash_password
+
+    account_store = SqlAlchemyAccountStore(db_uri)
+    user_v1 = account_store.create_user_with_password("alice", hash_password("alice-pw-1234"))
+    assert user_v1.account_generation is not None
+    host_id = "22b05166b1e4ccd4dce299285b12442f"
+    with account_authority_scope("alice", user_v1.account_generation):
+        host_store.upsert_on_connect(host_id, "laptop", "alice")
+    gen_v2 = account_store.update_password(
+        "alice", hash_password("alice-pw-5678"), revoke_sessions=True
+    )
+    assert gen_v2 is not None and gen_v2 != user_v1.account_generation
+    with account_authority_scope("alice", gen_v2):
+        host_store.upsert_on_connect(host_id, "laptop", "alice")
+
+    host_store.set_offline(host_id, expected_account_generation=user_v1.account_generation)
+
+    fetched = host_store.get_host(host_id)
+    assert fetched is not None
+    assert fetched.status == "online"
+    assert fetched.account_generation == gen_v2
+
+    older = now_epoch() - 60
+    _set_updated_at(db_uri, host_id, older)
+    host_store.heartbeat(host_id)
+    refreshed = host_store.get_host(host_id)
+    assert refreshed is not None
+    assert refreshed.status == "online"
+    assert refreshed.updated_at > older
+
+
 @pytest.mark.parametrize(("expires_in", "token_ttl_s"), [(30, 60), (3600, 60), (30, None)])
 @pytest.mark.parametrize(
     "write_state", ["ready", "delayed", "observed", "cancelled-before", "cancelled-after"]
