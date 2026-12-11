@@ -888,9 +888,10 @@ def test_journal_byte_exact_cache_invalidates_on_external_write_and_tamper(
 def test_journal_cache_invalidates_before_mutation_so_failed_write_stays_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed write must never leave mutated state cached in memory."""
+    """Failed delta appends and failed compaction replaces never leave mutated state cached."""
     import os
 
+    import omnigent.runtime.harnesses.session_reports as sr_mod
     from omnigent.runtime.harnesses.session_reports import SessionReportJournalError
 
     journal = _journal(tmp_path)
@@ -901,20 +902,41 @@ def test_journal_cache_invalidates_before_mutation_so_failed_write_stays_clean(
         journal.append(_report(seq))
     assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (50, 0)
 
-    def _fail_replace(_src: Any, _dst: Any) -> None:
-        raise OSError("disk full")
+    # 1. Failed delta append rolls back partial bytes and keeps cache clean.
+    real_fsync = os.fsync
+    failed_once = False
 
-    monkeypatch.setattr(os, "replace", _fail_replace)
+    def _fail_delta_fsync(fd: int) -> None:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise OSError("disk full on delta")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_delta_fsync)
     with pytest.raises(SessionReportJournalError):
         journal.append(_report(51))
     monkeypatch.undo()
 
-    # The cache was invalidated before mutation, so the next read observes the
-    # untouched on-disk state (50 records) and can continue appending sequence 51.
     assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (50, 0)
     appended = journal.append(_report(51))
     assert appended.record.sequence == 51
     assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (51, 0)
+
+    # 2. Failed compaction os.replace keeps cache and on-disk state untouched.
+    def _fail_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("disk full on compact")
+
+    monkeypatch.setattr(sr_mod, "_COMPACT_MAX_DELTA_RECORDS", 1)
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(SessionReportJournalError):
+        journal.append(_report(52))
+    monkeypatch.undo()
+
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (51, 0)
+    appended52 = journal.append(_report(52))
+    assert appended52.record.sequence == 52
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (52, 0)
 
 
 def test_journal_returned_records_isolate_nested_payload_mutations(tmp_path: Path) -> None:
@@ -1186,3 +1208,513 @@ async def test_acp_executor_call_report_sink_retries_transient_busy_without_skip
     page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION)
     assert len(page.records) == 1
     assert page.records[0].ingress_sequence == 1
+
+
+def _seed_large_v3_journal(journal: SessionReportJournal, *, count: int = 4000) -> int:
+    """Populate a pure single-file schema v3 snapshot with *count* acknowledged tombstones."""
+    journal.acquire_owner()
+    raw = json.loads(journal.path.read_text(encoding="utf-8"))
+    journal_id = raw["journal_id"]
+    seen_sources: dict[str, dict[str, Any]] = {}
+    for seq in range(1, count + 1):
+        report = _report(seq)
+        source_key = SessionReportJournal._source_key(_NATIVE_EPOCH, report.source_id)
+        payload_hash = SessionReportJournal._payload_hash(
+            journal_id,
+            1,
+            _NATIVE_EPOCH,
+            seq,
+            report.source_id,
+            report.kind,
+            report.data,
+        )
+        seen_sources[source_key] = {
+            "sequence": seq,
+            "payload_hash": payload_hash,
+            "native_epoch": _NATIVE_EPOCH,
+            "ingress_sequence": seq,
+            "source_id": report.source_id,
+        }
+    raw["next_epoch_ordinal"] = 2
+    raw["next_sequence"] = count + 1
+    raw["acknowledged_sequence"] = count
+    raw["exposed_sequence"] = count
+    raw["reports"] = []
+    raw["seen_sources"] = seen_sources
+    raw["native_epochs"] = {
+        _NATIVE_EPOCH: {
+            "epoch_ordinal": 1,
+            "native_session_id": _ROOT_NATIVE_SESSION_ID,
+            "context_generation": _CONTEXT_GENERATION,
+            "next_ingress_sequence": count + 1,
+        }
+    }
+    journal.path.with_suffix(".delta.jsonl").unlink(missing_ok=True)
+    journal.path.write_text(json.dumps(raw) + "\n", encoding="utf-8")
+    journal._invalidate_cache()
+    return journal.path.stat().st_size
+
+
+def test_large_journal_incremental_writes_are_o_delta_and_stay_responsive_under_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Incremental mutations on a multi-MB journal write O(delta) bytes and avoid busy stalls."""
+    import concurrent.futures
+    import os
+
+    journal = _journal(tmp_path)
+    base_size = _seed_large_v3_journal(journal, count=4000)
+    assert base_size > 1_000_000
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (4000, 4000)
+
+    base_ino = journal.path.stat().st_ino
+    snapshot_bytes_written = 0
+    real_fdopen = os.fdopen
+
+    class _CountingStream:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def write(self, data: bytes) -> int:
+            nonlocal snapshot_bytes_written
+            written = self._inner.write(data)
+            snapshot_bytes_written += len(data)
+            return written
+
+        def __enter__(self) -> _CountingStream:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._inner.__exit__(*args)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def _counting_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        if "w" in mode or "a" in mode:
+            return _CountingStream(stream)
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", _counting_fdopen)
+    delta_path = journal.path.with_suffix(".delta.jsonl")
+    delta_before = delta_path.stat().st_size if delta_path.exists() else 0
+
+    for seq in range(4001, 4011):
+        res = journal.append(_report(seq, operation={"observation": {"seq": seq}}))
+        assert res.inserted is True
+        assert res.record.sequence == seq
+        page = journal.get_after(seq - 1, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert [rec.sequence for rec in page.records] == [seq]
+        assert journal.ack(seq, subscriber_generation=_SUBSCRIBER_GENERATION) == seq
+
+    monkeypatch.undo()
+    delta_after = delta_path.stat().st_size if delta_path.exists() else 0
+    total_written = snapshot_bytes_written + max(0, delta_after - delta_before)
+
+    assert journal.path.stat().st_ino == base_ino
+    assert total_written < base_size // 10, (
+        f"expected O(delta) writes (< {base_size // 10} B), got {total_written} B "
+        f"(base snapshot {base_size} B)"
+    )
+
+    reopened = _journal(tmp_path)
+    assert reopened.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (4010, 4010)
+    assert reopened.epoch_next_ingress_sequence(_NATIVE_EPOCH) == 4011
+    reopened.close()
+
+    # Concurrent append, get_after, ack, and capabilities_snapshot on the large journal.
+    received: list[int] = []
+
+    def _writer() -> None:
+        for seq in range(4011, 4031):
+            journal.append(_report(seq, operation={"observation": {"seq": seq}}))
+
+    def _reader_and_acker() -> None:
+        cursor = 4010
+        while cursor < 4030:
+            page = journal.get_after(
+                cursor, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10
+            )
+            if page.records:
+                for rec in page.records:
+                    received.append(rec.sequence)
+                cursor = page.records[-1].sequence
+                journal.ack(cursor, subscriber_generation=_SUBSCRIBER_GENERATION)
+
+    def _capabilities_poller() -> None:
+        for _ in range(30):
+            highest, acked, _, ordinal = journal.capabilities_snapshot(
+                _NATIVE_EPOCH, subscriber_generation=_SUBSCRIBER_GENERATION
+            )
+            assert ordinal == 1
+            assert acked <= highest
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(_writer),
+            pool.submit(_reader_and_acker),
+            pool.submit(_capabilities_poller),
+        ]
+        for fut in futures:
+            fut.result()
+
+    assert received == list(range(4011, 4031))
+    assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (4030, 4030)
+    journal.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_executor_degrades_on_persistent_busy_buffers_fifo_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """Persistent SessionReportJournalBusy buffers FIFO reports and surfaces degraded status."""
+    from omnigent.inner.acp_standard_subagents import AcpSessionReportIdentity
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    busy = True
+    real_append = journal.append
+
+    def _gated_append(report: SessionReport) -> Any:
+        if busy:
+            raise SessionReportJournalBusy("persistent lock contention")
+        return real_append(report)
+
+    journal.append = _gated_append  # type: ignore[method-assign]
+
+    executor = AcpExecutor(AcpAgentConfig(command="true"))
+    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.set_session_report_sink(journal)
+    executor._session_reports_negotiated = True
+    executor._native_epoch = _NATIVE_EPOCH
+    executor._session_id = _ROOT_NATIVE_SESSION_ID
+    executor._native_context_generation = _CONTEXT_GENERATION
+    executor._report_sink_busy_retry_delays = (0.01, 0.01)  # type: ignore[attr-defined]
+    executor._buffered_report_flush_backoff_s = (0.02, 0.02)  # type: ignore[attr-defined]
+
+    identity = AcpSessionReportIdentity(
+        server_identity=_SERVER_IDENTITY,
+        root_conversation_id=_PARENT_SESSION_ID,
+        native_epoch=_NATIVE_EPOCH,
+        context_generation=_CONTEXT_GENERATION,
+        root_native_session_id=_ROOT_NATIVE_SESSION_ID,
+        target_session_id=_ROOT_NATIVE_SESSION_ID,
+        parent_session_id=None,
+    )
+
+    try:
+        source_ids = [
+            await executor._append_standard_report(
+                identity, "observation.patch", {"observation": {"step": idx}}
+            )
+            for idx in (1, 2, 3)
+        ]
+        assert all(source_ids)
+        assert len(set(source_ids)) == 3
+        assert executor._report_failure is None
+        assert executor._report_failure_shutdown_task is None
+        status = executor.session_report_status()
+        assert status is not None
+        assert status.state == "degraded"
+        assert status.error
+
+        # Still buffered while busy.
+        assert journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION).records == ()
+
+        # Release contention and wait for background flush to drain in FIFO order.
+        busy = False
+        for _ in range(100):
+            cur = executor.session_report_status()
+            if cur is not None and cur.state == "active":
+                break
+            await asyncio.sleep(0.02)
+
+        recovered = executor.session_report_status()
+        assert recovered is not None
+        assert recovered.state == "active"
+        assert recovered.error is None
+
+        page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert [rec.ingress_sequence for rec in page.records] == [1, 2, 3]
+        assert [rec.source_id for rec in page.records] == source_ids
+        assert [rec.data["operation"]["observation"]["step"] for rec in page.records] == [1, 2, 3]
+
+        fourth = await executor._append_standard_report(
+            identity, "observation.patch", {"observation": {"step": 4}}
+        )
+        assert fourth
+        page2 = journal.get_after(3, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert [rec.ingress_sequence for rec in page2.records] == [4]
+    finally:
+        await executor.close()
+        journal.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_executor_busy_buffer_full_tail_drop_relay_and_non_busy_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Buffer-full tail-drop stays contiguous; relay stays retryable; fatal errors fail closed."""
+    from omnigent.inner.acp_standard_subagents import AcpSessionReportIdentity
+    from omnigent.runtime.harnesses.session_reports import (
+        SessionReportJournalBusy,
+        SessionReportJournalCapacity,
+        SessionReportJournalFenced,
+    )
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    busy = True
+    real_append = journal.append
+
+    def _gated_append(report: SessionReport) -> Any:
+        if busy:
+            raise SessionReportJournalBusy("lock held")
+        return real_append(report)
+
+    journal.append = _gated_append  # type: ignore[method-assign]
+
+    executor = AcpExecutor(AcpAgentConfig(command="true"))
+    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.set_session_report_sink(journal)
+    executor._session_reports_negotiated = True
+    executor._native_epoch = _NATIVE_EPOCH
+    executor._session_id = _ROOT_NATIVE_SESSION_ID
+    executor._native_context_generation = _CONTEXT_GENERATION
+    executor._report_sink_busy_retry_delays = (0.01,)  # type: ignore[attr-defined]
+    executor._buffered_report_flush_backoff_s = (0.05,)  # type: ignore[attr-defined]
+    executor._max_buffered_reports = 2  # type: ignore[attr-defined]
+
+    identity = AcpSessionReportIdentity(
+        server_identity=_SERVER_IDENTITY,
+        root_conversation_id=_PARENT_SESSION_ID,
+        native_epoch=_NATIVE_EPOCH,
+        context_generation=_CONTEXT_GENERATION,
+        root_native_session_id=_ROOT_NATIVE_SESSION_ID,
+        target_session_id=_ROOT_NATIVE_SESSION_ID,
+        parent_session_id=None,
+    )
+
+    try:
+        s1 = await executor._append_standard_report(
+            identity, "observation.patch", {"observation": {"n": 1}}
+        )
+        s2 = await executor._append_standard_report(
+            identity, "observation.patch", {"observation": {"n": 2}}
+        )
+        dropped = await executor._append_standard_report(
+            identity, "observation.patch", {"observation": {"n": 3}}
+        )
+        assert s1 and s2
+        assert dropped == ""
+        assert executor._report_failure is None
+        degraded = executor.session_report_status()
+        assert degraded is not None
+        assert degraded.state == "degraded"
+        assert degraded.error and "dropped" in degraded.error.lower()
+
+        # Relay path (latch_on_failure=False) still raises retryable Busy without skipping seq.
+        with pytest.raises(SessionReportJournalBusy):
+            await executor._append_standard_report(
+                identity,
+                "observation.patch",
+                {"observation": {"relay": True}},
+                latch_on_failure=False,
+            )
+        assert executor._report_failure is None
+
+        # Once unblocked, relay call flushes buffered reports first and appends contiguously.
+        busy = False
+        relay_src = await executor._append_standard_report(
+            identity,
+            "observation.patch",
+            {"observation": {"relay": True}},
+            latch_on_failure=False,
+        )
+        assert relay_src
+        page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert [rec.ingress_sequence for rec in page.records] == [1, 2, 3]
+        assert [rec.data["operation"]["observation"] for rec in page.records] == [
+            {"n": 1},
+            {"n": 2},
+            {"relay": True},
+        ]
+
+        # Non-busy journal errors still fail closed.
+        for error_cls in (
+            SessionReportJournalCapacity,
+            SessionReportJournalFenced,
+            SessionReportJournalCorrupt,
+        ):
+            fail_exec = AcpExecutor(AcpAgentConfig(command="true"))
+            fail_exec.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+            fail_exec.set_session_report_sink(journal)
+            fail_exec._session_reports_negotiated = True
+            fail_exec._native_epoch = _NATIVE_EPOCH
+            fail_exec._session_id = _ROOT_NATIVE_SESSION_ID
+            fail_exec._native_context_generation = _CONTEXT_GENERATION
+
+            def _raise_fatal(_report: SessionReport, _cls: type[Exception] = error_cls) -> Any:
+                raise _cls("fatal journal error")
+
+            journal.append = _raise_fatal  # type: ignore[method-assign]
+            try:
+                with pytest.raises(error_cls):
+                    await fail_exec._append_standard_report(
+                        identity, "observation.patch", {"observation": {"fatal": True}}
+                    )
+                assert isinstance(fail_exec._report_failure, error_cls)
+                fail_status = fail_exec.session_report_status()
+                assert fail_status is not None and fail_status.state == "failed"
+            finally:
+                await fail_exec.close()
+    finally:
+        await executor.close()
+        journal.close()
+
+
+@pytest.mark.asyncio
+async def test_record_transport_diagnostic_resyncs_on_sequence_conflict_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    """Transport-loss recording resyncs drifted sequences and deduplicates repeat calls."""
+    from omnigent.inner.acp_executor import _StandardSessionAssociation
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    journal.append(_report(1))
+    journal.append(_report(2))
+
+    executor = AcpExecutor(AcpAgentConfig(command="true"))
+    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.set_session_report_sink(journal)
+    executor._session_reports_negotiated = True
+    executor._native_epoch = _NATIVE_EPOCH
+    executor._session_id = _ROOT_NATIVE_SESSION_ID
+    executor._native_context_generation = _CONTEXT_GENERATION
+    # Executor sequence is behind durable journal (1 vs durable next 3).
+    executor._next_ingress_sequence = 1
+    executor._standard_associations["child-1"] = _StandardSessionAssociation(
+        parent_session_id=_ROOT_NATIVE_SESSION_ID,
+        association_source_id="src-1",
+        origin=None,
+    )
+    executor._standard_associations["child-2"] = _StandardSessionAssociation(
+        parent_session_id=_ROOT_NATIVE_SESSION_ID,
+        association_source_id="src-2",
+        origin=None,
+    )
+
+    try:
+        await executor._record_transport_diagnostic("unconfirmed", "stdout_reader_error")
+        assert executor._report_failure is None
+        page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        diag_records = page.records[2:]
+        assert [rec.ingress_sequence for rec in diag_records] == [3, 4]
+        assert [rec.data["target_session_id"] for rec in diag_records] == ["child-1", "child-2"]
+        assert all(
+            rec.data["operation"]["observation"]["transport"]
+            == {"state": "unconfirmed", "reason": "stdout_reader_error"}
+            for rec in diag_records
+        )
+
+        # Second call with the same diagnostic is an idempotent no-op.
+        await executor._record_transport_diagnostic("unconfirmed", "stdout_reader_error")
+        assert executor._report_failure is None
+        assert journal.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (4, 0)
+
+        # Executor sequence ahead of durable journal (10 vs durable next 5).
+        executor._next_ingress_sequence = 10
+        await executor._record_transport_diagnostic("disconnected", "stdout_eof")
+        assert executor._report_failure is None
+        page2 = journal.get_after(4, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert [rec.ingress_sequence for rec in page2.records] == [5, 6]
+        assert [rec.data["target_session_id"] for rec in page2.records] == ["child-1", "child-2"]
+    finally:
+        await executor.close()
+        journal.close()
+
+
+def test_journal_legacy_v3_migration_compaction_and_stale_delta_crash_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Existing single-file v3 journals migrate seamlessly, compact, and recover stale deltas."""
+    import omnigent.runtime.harnesses.session_reports as sr_mod
+
+    # 1. Start from a pure single-file schema v3 snapshot (no .delta.jsonl sibling).
+    journal = _journal(tmp_path)
+    _seed_large_v3_journal(journal, count=20)
+    delta_path = journal.path.with_suffix(".delta.jsonl")
+    assert not delta_path.exists()
+    journal.close()
+
+    # Reopen, append/expose/ack via delta log, and verify fresh instance replay.
+    live = _journal(tmp_path)
+    live.append(_report(21, operation={"observation": {"v": 21}}))
+    live.append(_report(22, operation={"observation": {"v": 22}}))
+    page = live.get_after(20, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+    assert [rec.sequence for rec in page.records] == [21, 22]
+    assert live.ack(21, subscriber_generation=_SUBSCRIBER_GENERATION) == 21
+    assert delta_path.exists()
+    stale_delta_bytes = delta_path.read_bytes()
+    assert stale_delta_bytes
+
+    reopened = _journal(tmp_path)
+    assert reopened.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (22, 21)
+    replayed = reopened.get_after(21, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+    assert [rec.sequence for rec in replayed.records] == [22]
+    reopened.close()
+
+    # 2. Trigger compaction via threshold and verify .delta.jsonl is cleaned up and .json is v3.
+    monkeypatch.setattr(sr_mod, "_COMPACT_MAX_DELTA_RECORDS", 5)
+    live.ack(22, subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert not delta_path.exists()
+    compacted_json = json.loads(journal.path.read_text(encoding="utf-8"))
+    assert compacted_json["schema_version"] == 3
+    assert compacted_json["next_sequence"] == 23
+    assert compacted_json["acknowledged_sequence"] == 22
+    monkeypatch.undo()
+    live.close()
+
+    # 3. Simulate crash between snapshot os.replace and delta unlink: restore stale delta file
+    # carrying the pre-compaction base fingerprint and same journal_id.
+    delta_path.write_bytes(stale_delta_bytes)
+    recovered = _journal(tmp_path)
+    assert recovered.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (22, 22)
+    # Next write succeeds and replaces/cleans the stale delta cleanly.
+    recovered.append(_report(23, operation={"observation": {"v": 23}}))
+    rec_page = recovered.get_after(22, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+    assert [rec.sequence for rec in rec_page.records] == [23]
+    recovered.ack(23, subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert recovered.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (23, 23)
+    recovered.close()
+
+    # 4. Compaction near max_journal_bytes reclaims acknowledged delta payloads before rejecting.
+    small_root = tmp_path / "tight"
+    tight = SessionReportJournal(
+        _PARENT_SESSION_ID,
+        server_identity=_SERVER_IDENTITY,
+        subscriber_generation=_SUBSCRIBER_GENERATION,
+        root=small_root,
+        max_journal_bytes=16 * 1024,
+    )
+    tight.acquire_owner()
+    tight.begin_native_epoch(_NATIVE_EPOCH)
+    tight.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    for seq in range(1, 12):
+        tight.append(_report(seq, operation={"observation": {"blob": "x" * 1800}}))
+        tight.get_after(seq - 1, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        tight.ack(seq, subscriber_generation=_SUBSCRIBER_GENERATION)
+    assert tight.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (11, 11)
+    tight.close()

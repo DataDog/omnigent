@@ -18,6 +18,7 @@ the protocol-only implementation did not expose child sessions.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1533,11 +1534,39 @@ def test_committed_acp_report_is_retried_before_journal_ack_advances(tmp_path: P
                 paths = journal_root.rglob("*.json") if journal_root.exists() else ()
                 for path in paths:
                     try:
-                        state = json.loads(path.read_text())
-                    except (OSError, json.JSONDecodeError):
+                        raw_bytes = path.read_bytes()
+                        state = json.loads(raw_bytes.decode("utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                         continue
-                    if state.get("parent_session_id") == parent_id:
-                        return state
+                    if state.get("parent_session_id") != parent_id:
+                        continue
+                    delta_path = path.with_suffix(".delta.jsonl")
+                    if delta_path.exists():
+                        base_sha = hashlib.sha256(raw_bytes).hexdigest()
+                        try:
+                            delta_lines = delta_path.read_text(encoding="utf-8").splitlines()
+                        except OSError:
+                            delta_lines = []
+                        for line in delta_lines:
+                            if not line.strip():
+                                continue
+                            try:
+                                delta = json.loads(line)
+                            except json.JSONDecodeError:
+                                break
+                            if (
+                                delta.get("journal_id") != state.get("journal_id")
+                                or delta.get("base") != base_sha
+                            ):
+                                break
+                            op = delta.get("op")
+                            if op == "append":
+                                state["next_sequence"] = state.get("next_sequence", 1) + 1
+                            elif op == "expose":
+                                state["exposed_sequence"] = delta["exposed_sequence"]
+                            elif op == "ack":
+                                state["acknowledged_sequence"] = delta["acknowledged_sequence"]
+                    return state
                 return {}
 
             try:

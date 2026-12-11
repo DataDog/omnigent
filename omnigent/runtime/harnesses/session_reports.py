@@ -13,7 +13,7 @@ import re
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -49,6 +49,10 @@ SESSION_REPORT_MAX_RECORDS = 10_000
 _DEFAULT_MAX_REPORTS = SESSION_REPORT_MAX_RECORDS
 _DEFAULT_MAX_SEEN_IDS = 50_000
 _DEFAULT_MAX_JOURNAL_BYTES = 32 * 1024 * 1024
+_COMPACT_MAX_DELTA_RECORDS = 512
+_COMPACT_MAX_DELTA_BYTES = 4 * 1024 * 1024
+_DELTA_OPS = frozenset({"begin_epoch", "bind_session", "append", "expose", "ack"})
+_StatSig = tuple[int, int, int, int]
 _KIND_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _REPORT_KINDS = frozenset(
     {
@@ -195,11 +199,17 @@ class SessionReportJournal(SessionReportSink):
             / self.server_identity_hash
             / f"{hashlib.sha256(parent_session_id.encode('utf-8')).hexdigest()}.json"
         )
+        self._delta_path = self.path.with_suffix(".delta.jsonl")
         self._closed = False
         self._committed_epoch: tuple[str, str, int] | None = None
         self._cache_lock = threading.Lock()
-        self._cached_raw_bytes: bytes | None = None
         self._cached_state: _JournalState | None = None
+        self._cached_base_stat: _StatSig | None = None
+        self._cached_base_sha256: str | None = None
+        self._cached_delta_stat: _StatSig | None = None
+        self._cached_delta_records: int = 0
+        self._cached_delta_bytes: int = 0
+        self._cached_stale_delta: bool = False
         self._write_seq: int = 0
         self._notify_lock = threading.Lock()
         self._change_version: int = 0
@@ -243,17 +253,44 @@ class SessionReportJournal(SessionReportSink):
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(event.set)
 
+    @staticmethod
+    def _stat_sig(path: Path) -> _StatSig | None:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
     def _invalidate_cache(self) -> None:
         with self._cache_lock:
-            self._cached_raw_bytes = None
             self._cached_state = None
+            self._cached_base_stat = None
+            self._cached_base_sha256 = None
+            self._cached_delta_stat = None
+            self._cached_delta_records = 0
+            self._cached_delta_bytes = 0
+            self._cached_stale_delta = False
 
     def _store_cache(
-        self, raw_bytes: bytes, state: _JournalState, *, bump_write_seq: bool = False
+        self,
+        state: _JournalState,
+        *,
+        base_stat: _StatSig,
+        base_sha256: str,
+        delta_stat: _StatSig | None,
+        delta_records: int,
+        delta_bytes: int,
+        stale_delta: bool = False,
+        bump_write_seq: bool = False,
     ) -> None:
         with self._cache_lock:
-            self._cached_raw_bytes = raw_bytes
             self._cached_state = state
+            self._cached_base_stat = base_stat
+            self._cached_base_sha256 = base_sha256
+            self._cached_delta_stat = delta_stat
+            self._cached_delta_records = delta_records
+            self._cached_delta_bytes = delta_bytes
+            self._cached_stale_delta = stale_delta
             if bump_write_seq:
                 self._write_seq += 1
 
@@ -265,12 +302,9 @@ class SessionReportJournal(SessionReportSink):
         try:
             with FileLock(str(self.path) + ".lock", timeout=_LOCK_TIMEOUT_S):
                 is_new = not self.path.exists()
-                state, raw_bytes, from_cache = self._read_or_create(allow_missing=True)
-                if not from_cache:
-                    self._validate_scope(state)
-                    self._validate_state(state)
-                    if raw_bytes is not None:
-                        self._store_cache(raw_bytes, state)
+                if is_new:
+                    self._delta_path.unlink(missing_ok=True)
+                state = self._load_state_locked(allow_missing=True)
                 if is_new or state.subscriber_generation != self.subscriber_generation:
                     # Detach before mutating so a failed write cannot pollute the cache.
                     self._invalidate_cache()
@@ -278,7 +312,7 @@ class SessionReportJournal(SessionReportSink):
                     # A replacement must replay from the durable acknowledgment,
                     # not trust the previous subscriber's in-memory cursor.
                     state.exposed_sequence = state.acknowledged_sequence
-                    self._write(state)
+                    self._write_snapshot(state)
         except FileLockTimeout as exc:
             raise SessionReportJournalBusy("report journal is busy") from exc
         except OSError as exc:
@@ -300,6 +334,15 @@ class SessionReportJournal(SessionReportSink):
             if binding is None:
                 raise SessionReportJournalConflict("native epoch was not started")
             return binding.epoch_ordinal
+
+    def epoch_next_ingress_sequence(self, native_epoch: str) -> int:
+        """Return the next expected ingress sequence for a started native epoch."""
+        self._validate_native_epoch(native_epoch)
+        with self._locked() as state:
+            binding = state.native_epochs.get(native_epoch)
+            if binding is None:
+                raise SessionReportJournalConflict("native epoch was not started")
+            return binding.next_ingress_sequence
 
     def identity_for_epoch(self, native_epoch: str | None) -> tuple[str, int | None]:
         """Return the journal lineage and optional bound ordinal atomically."""
@@ -361,7 +404,7 @@ class SessionReportJournal(SessionReportSink):
     def begin_native_epoch(self, native_epoch: str) -> None:
         """Persist a unique epoch ordinal before ACP session creation."""
         self._validate_native_epoch(native_epoch)
-        with self._locked(for_write=True) as state:
+        with self._locked() as state:
             if native_epoch in state.native_epochs:
                 raise SessionReportJournalConflict("native epoch has already been used")
             if len(state.native_epochs) >= self._max_native_epochs:
@@ -369,16 +412,27 @@ class SessionReportJournal(SessionReportSink):
             ordinal = state.next_epoch_ordinal
             if ordinal > _MAX_EPOCH_ORDINAL:
                 raise SessionReportJournalCapacity("native epoch ordinal limit reached")
-            state.next_epoch_ordinal = ordinal + 1
-            state.native_epochs[native_epoch] = _EpochBinding(epoch_ordinal=ordinal)
-            self._write(state)
+
+            def _apply() -> None:
+                state.next_epoch_ordinal = ordinal + 1
+                state.native_epochs[native_epoch] = _EpochBinding(epoch_ordinal=ordinal)
+
+            self._commit_delta(
+                state,
+                {
+                    "op": "begin_epoch",
+                    "native_epoch": native_epoch,
+                    "epoch_ordinal": ordinal,
+                },
+                _apply,
+            )
 
     def bind_native_session(self, native_epoch: str, native_session_id: str) -> None:
         """Bind the server-assigned ACP session id to its previously saved nonce."""
         self._validate_native_epoch(native_epoch)
         if not native_session_id or len(native_session_id) > _MAX_NATIVE_SESSION_ID_LENGTH:
             raise ValueError("native_session_id must contain 1 to 512 characters")
-        with self._locked(for_write=True) as state:
+        with self._locked() as state:
             binding = state.native_epochs.get(native_epoch)
             if binding is None:
                 raise SessionReportJournalConflict("native epoch was not started")
@@ -386,8 +440,19 @@ class SessionReportJournal(SessionReportSink):
                 if binding.native_session_id == native_session_id:
                     return
                 raise SessionReportJournalConflict("native epoch is already bound")
-            binding.native_session_id = native_session_id
-            self._write(state)
+
+            def _apply() -> None:
+                binding.native_session_id = native_session_id
+
+            self._commit_delta(
+                state,
+                {
+                    "op": "bind_session",
+                    "native_epoch": native_epoch,
+                    "native_session_id": native_session_id,
+                },
+                _apply,
+            )
             if not self._committed_epoch or binding.epoch_ordinal >= self._committed_epoch[2]:
                 self._committed_epoch = (state.journal_id, native_epoch, binding.epoch_ordinal)
 
@@ -398,13 +463,22 @@ class SessionReportJournal(SessionReportSink):
         if len(canonical_data) > _MAX_REPORT_DATA_BYTES:
             raise SessionReportJournalCapacity("report data exceeds the per-record limit")
         source_key = self._source_key(report.native_epoch, report.source_id)
-        with self._locked(for_write=True) as state:
+        with self._locked() as state:
             binding = state.native_epochs.get(report.native_epoch)
             if binding is None or binding.native_session_id is None:
                 raise SessionReportJournalConflict("report native epoch is not bound")
-            if binding.context_generation is None:
-                binding.context_generation = report.data["context_generation"]
-            self._validate_bound_identity(report, binding)
+            context_generation = str(report.data["context_generation"])
+            if (
+                binding.context_generation is not None
+                and binding.context_generation != context_generation
+            ):
+                raise SessionReportJournalConflict(
+                    "report context generation changed within a native epoch"
+                )
+            if report.data["root_native_session_id"] != binding.native_session_id:
+                raise SessionReportJournalConflict(
+                    "report root native session does not match its bound epoch"
+                )
             payload_hash = self._payload_hash(
                 state.journal_id,
                 binding.epoch_ordinal,
@@ -415,16 +489,15 @@ class SessionReportJournal(SessionReportSink):
                 report.data,
             )
 
-            # The acknowledgment is committed before its payload-pruning write.
-            # Finish any interrupted pruning before applying the pending-report
+            # Finish any legacy interrupted pruning before applying the pending-report
             # capacity limit, while retaining seen_sources as replay tombstones.
             unacknowledged = [
                 stored for stored in state.reports if stored.sequence > state.acknowledged_sequence
             ]
             if len(unacknowledged) != len(state.reports):
-                state.reports = unacknowledged
-                self._write(state)
                 self._invalidate_cache()
+                state.reports = unacknowledged
+                self._write_snapshot(state)
 
             previous = state.seen_sources.get(source_key)
             if previous is not None:
@@ -457,7 +530,6 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalCapacity("report identity limit reached")
 
             sequence = state.next_sequence
-            state.next_sequence += 1
             stored = _StoredReport(
                 sequence=sequence,
                 native_epoch=report.native_epoch,
@@ -466,16 +538,33 @@ class SessionReportJournal(SessionReportSink):
                 kind=report.kind,
                 data=copy.deepcopy(report.data),
             )
-            state.reports.append(stored)
-            state.seen_sources[source_key] = _SeenSource(
+            seen = _SeenSource(
                 sequence=sequence,
                 payload_hash=payload_hash,
                 native_epoch=report.native_epoch,
                 ingress_sequence=report.ingress_sequence,
                 source_id=report.source_id,
             )
-            binding.next_ingress_sequence += 1
-            self._write(state)
+
+            def _apply() -> None:
+                if binding.context_generation is None:
+                    binding.context_generation = context_generation
+                state.next_sequence = sequence + 1
+                state.reports.append(stored)
+                state.seen_sources[source_key] = seen
+                binding.next_ingress_sequence += 1
+
+            self._commit_delta(
+                state,
+                {
+                    "op": "append",
+                    "report": stored.model_dump(mode="json"),
+                    "source_key": source_key,
+                    "seen": seen.model_dump(mode="json"),
+                    "context_generation": context_generation,
+                },
+                _apply,
+            )
             return SessionReportAppendResult(record=self._record(stored, state), inserted=True)
 
     def get_after(
@@ -501,12 +590,18 @@ class SessionReportJournal(SessionReportSink):
             pending = [report for report in state.reports if report.sequence > cursor]
             batch = pending[:limit]
             if batch:
-                # Detach before mutating so a failed write cannot leave a mutated cache.
-                self._invalidate_cache()
-                state.exposed_sequence = max(state.exposed_sequence, batch[-1].sequence)
-                # The exposure frontier must survive a lost HTTP response so an
-                # acknowledgment cannot authorize records that were never read.
-                self._write(state)
+                new_exposed = max(state.exposed_sequence, batch[-1].sequence)
+                if new_exposed > state.exposed_sequence:
+                    # The exposure frontier must survive a lost HTTP response so an
+                    # acknowledgment cannot authorize records that were never read.
+                    def _apply() -> None:
+                        state.exposed_sequence = new_exposed
+
+                    self._commit_delta(
+                        state,
+                        {"op": "expose", "exposed_sequence": new_exposed},
+                        _apply,
+                    )
             return SessionReportPage(
                 records=tuple(self._record(report, state) for report in batch),
                 highest_sequence=state.next_sequence - 1,
@@ -515,34 +610,35 @@ class SessionReportJournal(SessionReportSink):
             )
 
     def ack(self, through_sequence: int, *, subscriber_generation: str) -> int:
-        """Persist a monotonic acknowledgment, then prune acknowledged payloads."""
+        """Persist a monotonic acknowledgment and prune acknowledged payloads."""
         self._validate_sequence(through_sequence, "through_sequence")
         self._validate_generation(subscriber_generation)
-        with self._locked(subscriber_generation=subscriber_generation, for_write=True) as state:
+        with self._locked(subscriber_generation=subscriber_generation) as state:
             if through_sequence <= state.acknowledged_sequence:
-                # An earlier ACK may have been persisted even though the
-                # following prune write failed. A retry must finish that prune.
                 unacknowledged = [
                     report
                     for report in state.reports
                     if report.sequence > state.acknowledged_sequence
                 ]
                 if len(unacknowledged) != len(state.reports):
+                    self._invalidate_cache()
                     state.reports = unacknowledged
-                    self._write(state)
+                    self._write_snapshot(state)
                 return state.acknowledged_sequence
             if through_sequence > state.exposed_sequence:
                 raise SessionReportJournalConflict("acknowledgment exceeds exposed reports")
 
-            state.acknowledged_sequence = through_sequence
-            # Commit the acknowledgment first. If pruning then fails, recovery
-            # can safely skip these records because the acknowledgment is durable.
-            self._write(state)
-            self._invalidate_cache()
-            state.reports = [
-                report for report in state.reports if report.sequence > through_sequence
-            ]
-            self._write(state)
+            def _apply() -> None:
+                state.acknowledged_sequence = through_sequence
+                state.reports = [
+                    report for report in state.reports if report.sequence > through_sequence
+                ]
+
+            self._commit_delta(
+                state,
+                {"op": "ack", "acknowledged_sequence": through_sequence},
+                _apply,
+            )
             return state.acknowledged_sequence
 
     def snapshot(self, *, subscriber_generation: str) -> tuple[int, int]:
@@ -562,7 +658,6 @@ class SessionReportJournal(SessionReportSink):
         self,
         *,
         subscriber_generation: str | None = None,
-        for_write: bool = False,
         lock_timeout_s: float | None = None,
     ) -> Iterator[_JournalState]:
         self._ensure_open()
@@ -580,12 +675,7 @@ class SessionReportJournal(SessionReportSink):
                     raise SessionReportJournalUnavailable(
                         "report journal has no explicit owner claim"
                     )
-                state, raw_bytes, from_cache = self._read_or_create()
-                if not from_cache:
-                    self._validate_scope(state)
-                    self._validate_state(state)
-                    if raw_bytes is not None:
-                        self._store_cache(raw_bytes, state)
+                state = self._load_state_locked(allow_missing=False)
                 self._require_owner(state, self.subscriber_generation)
                 if (
                     subscriber_generation is not None
@@ -594,10 +684,6 @@ class SessionReportJournal(SessionReportSink):
                     raise SessionReportJournalFenced(
                         "request subscriber generation does not match this journal owner"
                     )
-                if for_write:
-                    # Detach the cached reference before in-place mutations; _write()
-                    # re-populates the cache once the replacement hits disk cleanly.
-                    self._invalidate_cache()
                 yield state
         except FileLockTimeout as exc:
             raise SessionReportJournalBusy("report journal is busy") from exc
@@ -607,38 +693,89 @@ class SessionReportJournal(SessionReportSink):
             if self._write_seq != write_seq_before:
                 self._notify_change()
 
-    def _read_or_create(
-        self, *, allow_missing: bool = False
-    ) -> tuple[_JournalState, bytes | None, bool]:
+    def _load_state_locked(self, *, allow_missing: bool) -> _JournalState:
+        """Load journal state via O(1) stat cache, incremental tail replay, or full reload."""
+        base_stat = self._stat_sig(self.path)
+        if base_stat is None:
+            if not allow_missing:
+                raise SessionReportJournalUnavailable("report journal has no explicit owner claim")
+            return _JournalState(
+                parent_session_id=self.parent_session_id,
+                server_identity_hash=self.server_identity_hash,
+                subscriber_generation=self.subscriber_generation,
+                journal_id=uuid.uuid4().hex,
+                next_epoch_ordinal=1,
+            )
+        delta_stat = self._stat_sig(self._delta_path)
+        with self._cache_lock:
+            cached_state = self._cached_state
+            cached_base_stat = self._cached_base_stat
+            cached_base_sha256 = self._cached_base_sha256
+            cached_delta_stat = self._cached_delta_stat
+            cached_delta_records = self._cached_delta_records
+            cached_delta_bytes = self._cached_delta_bytes
+            cached_stale_delta = self._cached_stale_delta
+
+        if (
+            cached_state is not None
+            and cached_base_stat == base_stat
+            and cached_base_sha256 is not None
+        ):
+            if cached_delta_stat == delta_stat:
+                return cached_state
+            # Incremental tail replay when an external writer appended to the same delta log.
+            if (
+                not cached_stale_delta
+                and delta_stat is not None
+                and (
+                    (cached_delta_stat is None and cached_delta_bytes == 0)
+                    or (
+                        cached_delta_stat is not None
+                        and delta_stat[0] == cached_delta_stat[0]
+                        and delta_stat[1] > cached_delta_bytes
+                    )
+                )
+            ):
+                tail_records = self._read_delta_tail(
+                    cached_delta_bytes,
+                    expected_journal_id=cached_state.journal_id,
+                    expected_base_sha256=cached_base_sha256,
+                )
+                # Detach before mutating so any validation error leaves cache clean.
+                self._invalidate_cache()
+                for record in tail_records:
+                    self._apply_delta_record(cached_state, record, validate_record=True)
+                self._store_cache(
+                    cached_state,
+                    base_stat=base_stat,
+                    base_sha256=cached_base_sha256,
+                    delta_stat=delta_stat,
+                    delta_records=cached_delta_records + len(tail_records),
+                    delta_bytes=delta_stat[1],
+                )
+                return cached_state
+
+        # Full snapshot load + delta replay.
+        if base_stat[1] > self._max_journal_bytes:
+            raise SessionReportJournalCapacity("report journal byte limit reached")
         try:
-            if self.path.stat().st_size > self._max_journal_bytes:
-                raise SessionReportJournalCapacity("report journal byte limit reached")
             raw_bytes = self.path.read_bytes()
         except FileNotFoundError as exc:
             if not allow_missing:
                 raise SessionReportJournalUnavailable(
                     "report journal has no explicit owner claim"
                 ) from exc
-            return (
-                _JournalState(
-                    parent_session_id=self.parent_session_id,
-                    server_identity_hash=self.server_identity_hash,
-                    subscriber_generation=self.subscriber_generation,
-                    journal_id=uuid.uuid4().hex,
-                    next_epoch_ordinal=1,
-                ),
-                None,
-                False,
+            return _JournalState(
+                parent_session_id=self.parent_session_id,
+                server_identity_hash=self.server_identity_hash,
+                subscriber_generation=self.subscriber_generation,
+                journal_id=uuid.uuid4().hex,
+                next_epoch_ordinal=1,
             )
         except OSError as exc:
             raise SessionReportJournalError("report journal could not be read") from exc
         if len(raw_bytes) > self._max_journal_bytes:
             raise SessionReportJournalCapacity("report journal byte limit reached")
-        with self._cache_lock:
-            cached_bytes = self._cached_raw_bytes
-            cached_state = self._cached_state
-        if cached_bytes is not None and cached_state is not None and raw_bytes == cached_bytes:
-            return cached_state, raw_bytes, True
         try:
             raw = raw_bytes.decode("utf-8")
             value = json.loads(raw)
@@ -653,11 +790,281 @@ class SessionReportJournal(SessionReportSink):
                     f"schema {_SCHEMA_VERSION}; "
                     "the existing journal was preserved and was not reinterpreted"
                 )
-            return _JournalState.model_validate(value), raw_bytes, False
+            state = _JournalState.model_validate(value)
         except SessionReportJournalVersionMismatch:
             raise
         except (ValidationError, ValueError) as exc:
             raise SessionReportJournalCorrupt("report journal is corrupt") from exc
+
+        base_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        self._validate_scope(state)
+        delta_records_count = 0
+        delta_bytes_count = 0
+        stale_delta = False
+        if delta_stat is not None and delta_stat[1] > 0:
+            delta_records, stale_delta = self._read_full_delta(
+                expected_journal_id=state.journal_id,
+                expected_base_sha256=base_sha256,
+            )
+            if not stale_delta:
+                for record in delta_records:
+                    self._apply_delta_record(state, record, validate_record=False)
+                delta_records_count = len(delta_records)
+                delta_bytes_count = delta_stat[1]
+
+        self._validate_state(state)
+        self._store_cache(
+            state,
+            base_stat=base_stat,
+            base_sha256=base_sha256,
+            delta_stat=delta_stat,
+            delta_records=delta_records_count,
+            delta_bytes=delta_bytes_count,
+            stale_delta=stale_delta,
+        )
+        return state
+
+    def _parse_delta_lines(self, raw_bytes: bytes) -> list[dict[str, object]]:
+        if not raw_bytes:
+            return []
+        if not raw_bytes.endswith(b"\n"):
+            raise SessionReportJournalCorrupt("report journal delta log is truncated")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SessionReportJournalCorrupt("report journal delta log is corrupt") from exc
+        records: list[dict[str, object]] = []
+        for line in text.splitlines():
+            if not line:
+                raise SessionReportJournalCorrupt("report journal delta log contains empty line")
+            try:
+                value = json.loads(line)
+            except ValueError as exc:
+                raise SessionReportJournalCorrupt("report journal delta log is corrupt") from exc
+            if not isinstance(value, dict):
+                raise SessionReportJournalCorrupt("report journal delta record must be an object")
+            records.append(value)
+        return records
+
+    def _read_full_delta(
+        self, *, expected_journal_id: str, expected_base_sha256: str
+    ) -> tuple[list[dict[str, object]], bool]:
+        try:
+            if self._delta_path.stat().st_size > self._max_journal_bytes:
+                raise SessionReportJournalCapacity("report journal byte limit reached")
+            raw_bytes = self._delta_path.read_bytes()
+        except FileNotFoundError:
+            return [], False
+        except OSError as exc:
+            raise SessionReportJournalError("report journal delta could not be read") from exc
+        records = self._parse_delta_lines(raw_bytes)
+        if not records:
+            return [], False
+        first_base = records[0].get("base")
+        if not isinstance(first_base, str) or len(first_base) != 64:
+            raise SessionReportJournalCorrupt("report journal delta base digest is invalid")
+        # A crash between snapshot replace and delta unlink leaves an intact delta
+        # log bound to the previous snapshot of the same journal lineage.
+        is_stale = first_base != expected_base_sha256
+        for record in records:
+            if record.get("journal_id") != expected_journal_id:
+                raise SessionReportJournalCorrupt("report journal delta lineage does not match")
+            if record.get("base") != first_base:
+                raise SessionReportJournalCorrupt("report journal delta base digest changed")
+            if record.get("op") not in _DELTA_OPS:
+                raise SessionReportJournalCorrupt("report journal delta operation is unknown")
+        if is_stale:
+            return [], True
+        return records, False
+
+    def _read_delta_tail(
+        self,
+        offset: int,
+        *,
+        expected_journal_id: str,
+        expected_base_sha256: str,
+    ) -> list[dict[str, object]]:
+        try:
+            with self._delta_path.open("rb") as stream:
+                stream.seek(offset)
+                tail_bytes = stream.read()
+        except OSError as exc:
+            raise SessionReportJournalError("report journal delta tail could not be read") from exc
+        records = self._parse_delta_lines(tail_bytes)
+        for record in records:
+            if (
+                record.get("journal_id") != expected_journal_id
+                or record.get("base") != expected_base_sha256
+                or record.get("op") not in _DELTA_OPS
+            ):
+                raise SessionReportJournalCorrupt("report journal delta tail is invalid")
+        return records
+
+    def _apply_delta_record(
+        self,
+        state: _JournalState,
+        record: dict[str, object],
+        *,
+        validate_record: bool,
+    ) -> None:
+        op = record.get("op")
+        if op == "begin_epoch":
+            native_epoch = record.get("native_epoch")
+            epoch_ordinal = record.get("epoch_ordinal")
+            if (
+                not isinstance(native_epoch, str)
+                or isinstance(epoch_ordinal, bool)
+                or not isinstance(epoch_ordinal, int)
+                or native_epoch in state.native_epochs
+                or epoch_ordinal != state.next_epoch_ordinal
+                or epoch_ordinal > _MAX_EPOCH_ORDINAL
+            ):
+                raise SessionReportJournalCorrupt("report journal delta begin_epoch is invalid")
+            if validate_record:
+                try:
+                    self._validate_native_epoch(native_epoch)
+                except ValueError as exc:
+                    raise SessionReportJournalCorrupt(
+                        "report journal delta native_epoch is invalid"
+                    ) from exc
+                if len(state.native_epochs) >= self._max_native_epochs:
+                    raise SessionReportJournalCapacity("native epoch limit reached")
+            state.native_epochs[native_epoch] = _EpochBinding(epoch_ordinal=epoch_ordinal)
+            state.next_epoch_ordinal = epoch_ordinal + 1
+            return
+
+        if op == "bind_session":
+            native_epoch = record.get("native_epoch")
+            native_session_id = record.get("native_session_id")
+            if (
+                not isinstance(native_epoch, str)
+                or not isinstance(native_session_id, str)
+                or not native_session_id
+                or len(native_session_id) > _MAX_NATIVE_SESSION_ID_LENGTH
+            ):
+                raise SessionReportJournalCorrupt("report journal delta bind_session is invalid")
+            binding = state.native_epochs.get(native_epoch)
+            if binding is None or (
+                binding.native_session_id is not None
+                and binding.native_session_id != native_session_id
+            ):
+                raise SessionReportJournalCorrupt("report journal delta bind_session conflicts")
+            binding.native_session_id = native_session_id
+            return
+
+        if op == "append":
+            try:
+                stored = _StoredReport.model_validate(record.get("report"))
+                seen = _SeenSource.model_validate(record.get("seen"))
+            except ValidationError as exc:
+                raise SessionReportJournalCorrupt(
+                    "report journal delta append is invalid"
+                ) from exc
+            source_key = record.get("source_key")
+            context_generation = record.get("context_generation")
+            if (
+                not isinstance(source_key, str)
+                or not isinstance(context_generation, str)
+                or not context_generation
+                or len(context_generation) > _MAX_CONTEXT_GENERATION_LENGTH
+            ):
+                raise SessionReportJournalCorrupt(
+                    "report journal delta append metadata is invalid"
+                )
+            binding = state.native_epochs.get(stored.native_epoch)
+            if (
+                binding is None
+                or binding.native_session_id is None
+                or stored.sequence != state.next_sequence
+                or seen.sequence != stored.sequence
+                or stored.ingress_sequence != binding.next_ingress_sequence
+                or seen.ingress_sequence != stored.ingress_sequence
+                or seen.native_epoch != stored.native_epoch
+                or seen.source_id != stored.source_id
+                or source_key != self._source_key(stored.native_epoch, stored.source_id)
+                or source_key in state.seen_sources
+            ):
+                raise SessionReportJournalCorrupt(
+                    "report journal delta append sequence is invalid"
+                )
+            if (
+                binding.context_generation is not None
+                and binding.context_generation != context_generation
+            ):
+                raise SessionReportJournalCorrupt(
+                    "report journal delta context generation drifted"
+                )
+            if validate_record:
+                session_report = SessionReport(
+                    native_epoch=stored.native_epoch,
+                    ingress_sequence=stored.ingress_sequence,
+                    source_id=stored.source_id,
+                    kind=stored.kind,
+                    data=stored.data,
+                )
+                try:
+                    self._validate_report(session_report)
+                    expected_hash = self._payload_hash(
+                        state.journal_id,
+                        binding.epoch_ordinal,
+                        stored.native_epoch,
+                        stored.ingress_sequence,
+                        stored.source_id,
+                        stored.kind,
+                        stored.data,
+                    )
+                except ValueError as exc:
+                    raise SessionReportJournalCorrupt(
+                        "report journal delta report is invalid"
+                    ) from exc
+                if (
+                    stored.data.get("root_native_session_id") != binding.native_session_id
+                    or stored.data.get("context_generation") != context_generation
+                    or seen.payload_hash != expected_hash
+                ):
+                    raise SessionReportJournalCorrupt(
+                        "report journal delta report identity is inconsistent"
+                    )
+                if len(state.reports) >= self._max_reports:
+                    raise SessionReportJournalCapacity("pending report limit reached")
+                if len(state.seen_sources) >= self._max_seen_ids:
+                    raise SessionReportJournalCapacity("report identity limit reached")
+            if binding.context_generation is None:
+                binding.context_generation = context_generation
+            state.next_sequence += 1
+            state.reports.append(stored)
+            state.seen_sources[source_key] = seen
+            binding.next_ingress_sequence += 1
+            return
+
+        if op == "expose":
+            exposed_sequence = record.get("exposed_sequence")
+            if (
+                isinstance(exposed_sequence, bool)
+                or not isinstance(exposed_sequence, int)
+                or exposed_sequence < state.exposed_sequence
+                or exposed_sequence > state.next_sequence - 1
+            ):
+                raise SessionReportJournalCorrupt("report journal delta expose is invalid")
+            state.exposed_sequence = exposed_sequence
+            return
+
+        if op == "ack":
+            acknowledged_sequence = record.get("acknowledged_sequence")
+            if (
+                isinstance(acknowledged_sequence, bool)
+                or not isinstance(acknowledged_sequence, int)
+                or acknowledged_sequence < state.acknowledged_sequence
+                or acknowledged_sequence > state.exposed_sequence
+            ):
+                raise SessionReportJournalCorrupt("report journal delta ack is invalid")
+            state.acknowledged_sequence = acknowledged_sequence
+            state.reports = [
+                report for report in state.reports if report.sequence > acknowledged_sequence
+            ]
+            return
+
+        raise SessionReportJournalCorrupt("report journal delta operation is unknown")
 
     def _validate_scope(self, state: _JournalState) -> None:
         if (
@@ -814,7 +1221,132 @@ class SessionReportJournal(SessionReportSink):
         if state.subscriber_generation != generation:
             raise SessionReportJournalFenced("report subscriber generation has been replaced")
 
-    def _write(self, state: _JournalState) -> None:
+    def _fsync_dir(self) -> None:
+        if os.name == "nt":
+            return
+        try:
+            directory_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError as exc:
+            unsupported_directory_sync = {
+                errno.EINVAL,
+                getattr(errno, "ENOTSUP", errno.EINVAL),
+                getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+            }
+            if exc.errno not in unsupported_directory_sync:
+                raise
+
+    def _commit_delta(
+        self,
+        state: _JournalState,
+        delta_fields: dict[str, object],
+        apply_mutation: Callable[[], None],
+    ) -> None:
+        """Persist one delta mutation (or compact into the v3 snapshot when due)."""
+        with self._cache_lock:
+            base_stat = self._cached_base_stat
+            base_sha256 = self._cached_base_sha256
+            delta_records = self._cached_delta_records
+            delta_bytes = self._cached_delta_bytes
+            stale_delta = self._cached_stale_delta
+
+        if base_stat is None or base_sha256 is None:
+            self._invalidate_cache()
+            apply_mutation()
+            self._write_snapshot(state)
+            return
+
+        record: dict[str, object] = {
+            "journal_id": state.journal_id,
+            "base": base_sha256,
+            **delta_fields,
+        }
+        try:
+            line = (
+                json.dumps(
+                    record,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+                + b"\n"
+            )
+        except (TypeError, ValueError) as exc:
+            raise SessionReportJournalCorrupt(
+                "report journal delta could not be serialized"
+            ) from exc
+
+        compact_bytes_limit = min(
+            _COMPACT_MAX_DELTA_BYTES, max(1024, self._max_journal_bytes // 2)
+        )
+        should_compact = (
+            delta_records + 1 >= _COMPACT_MAX_DELTA_RECORDS
+            or delta_bytes + len(line) >= compact_bytes_limit
+            or base_stat[1] + delta_bytes + len(line) > self._max_journal_bytes
+        )
+        if should_compact:
+            self._invalidate_cache()
+            apply_mutation()
+            self._write_snapshot(state)
+            return
+
+        if stale_delta:
+            self._delta_path.unlink(missing_ok=True)
+            self._fsync_dir()
+            delta_records = 0
+            delta_bytes = 0
+
+        pre_offset = 0
+        created_new = not self._delta_path.exists()
+        try:
+            fd = os.open(
+                self._delta_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            try:
+                pre_offset = os.fstat(fd).st_size
+                with os.fdopen(fd, "ab") as stream:
+                    fd = -1
+                    try:
+                        stream.write(line)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    except OSError:
+                        with contextlib.suppress(OSError):
+                            os.ftruncate(stream.fileno(), pre_offset)
+                            os.fsync(stream.fileno())
+                        raise
+                    st = os.fstat(stream.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if created_new:
+                self._fsync_dir()
+        except OSError as exc:
+            if created_new and pre_offset == 0:
+                with contextlib.suppress(OSError):
+                    self._delta_path.unlink(missing_ok=True)
+            self._invalidate_cache()
+            raise SessionReportJournalError("report journal delta write failed") from exc
+
+        apply_mutation()
+        delta_stat: _StatSig = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        self._store_cache(
+            state,
+            base_stat=base_stat,
+            base_sha256=base_sha256,
+            delta_stat=delta_stat,
+            delta_records=delta_records + 1,
+            delta_bytes=delta_bytes + len(line),
+            stale_delta=False,
+            bump_write_seq=True,
+        )
+
+    def _write_snapshot(self, state: _JournalState) -> None:
         self._validate_state(state)
         try:
             payload = state.model_dump_json().encode("utf-8") + b"\n"
@@ -831,22 +1363,22 @@ class SessionReportJournal(SessionReportSink):
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
             temporary = ""
-            if os.name != "nt":
-                try:
-                    directory_fd = os.open(self.path.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
-                except OSError as exc:
-                    unsupported_directory_sync = {
-                        errno.EINVAL,
-                        getattr(errno, "ENOTSUP", errno.EINVAL),
-                        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
-                    }
-                    if exc.errno not in unsupported_directory_sync:
-                        raise
-            self._store_cache(payload, state, bump_write_seq=True)
+            self._delta_path.unlink(missing_ok=True)
+            self._fsync_dir()
+            base_stat = self._stat_sig(self.path)
+            if base_stat is None:
+                raise SessionReportJournalError("report journal snapshot missing after replace")
+            base_sha256 = hashlib.sha256(payload).hexdigest()
+            self._store_cache(
+                state,
+                base_stat=base_stat,
+                base_sha256=base_sha256,
+                delta_stat=None,
+                delta_records=0,
+                delta_bytes=0,
+                stale_delta=False,
+                bump_write_seq=True,
+            )
         except OSError as exc:
             self._invalidate_cache()
             raise SessionReportJournalError("report journal write failed") from exc
