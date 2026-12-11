@@ -1609,7 +1609,9 @@ def log_report_ctx_403(
     reason: str,
     conv: Any,
     report: Mapping[str, Any],
-    expected: Mapping[str, Any] | Collection[str],
+    expected: Mapping[str, Any] | Collection[str] = (),
+    *,
+    detail: str | None = None,
 ) -> None:
     """Log diagnostic context for a 403 ACP report rejection without leaking secrets."""
     root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
@@ -1622,7 +1624,7 @@ def log_report_ctx_403(
     _logger.warning(
         "Rejecting external_acp_session_report (403 %s) for session %s: "
         "kind=%s native_epoch=%s runner_id=%s report_cg=%s expected_cg=%s "
-        "action_origin_present=%s",
+        "action_origin_present=%s detail=%s",
         reason,
         root_id,
         report.get("kind"),
@@ -1631,24 +1633,58 @@ def log_report_ctx_403(
         _cg_prefix(report.get("context_generation")),
         expected_prefixes,
         report.get("_omnigent_action_origin") is not None,
+        detail or reason,
         extra={"session_id": root_id},
     )
 
 
-def _is_superseded_report_epoch(
+def _has_same_session_prior_origin(
+    active_origins: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    workspace_id: int,
+    root_id: str,
+    context_generation: str,
+    credential_principal: str | None,
+) -> bool:
+    """Return True if *active_origins* has a bound origin for this exact session/principal."""
+    if not isinstance(active_origins, Mapping):
+        return False
+    for origin_record in active_origins.values():
+        if not isinstance(origin_record, Mapping):
+            continue
+        if (
+            origin_record.get("session_id") == root_id
+            and origin_record.get("workspace_id") == workspace_id
+            and origin_record.get("bound_context_generation") == context_generation
+            and (
+                credential_principal is None
+                or origin_record.get("bound_credential_principal") == credential_principal
+            )
+        ):
+            return True
+    return False
+
+
+def _is_admitted_historical_report_epoch(
     conversation_store: Any,
     root_id: str,
     journal_id: str,
     epoch_ordinal: int,
     native_epoch: str,
-) -> bool:
-    """Return True iff ``(journal_id, epoch_ordinal, native_epoch)`` is a persisted prior epoch."""
+    *,
+    credential_principal: str | None = None,
+    conv_owner: str | None = None,
+    has_matching_root: bool = True,
+    has_same_session_prior_origin: bool = False,
+) -> tuple[bool, str]:
+    """Verify an admitted prior or pre-rollover epoch strictly scoped to this session."""
     session_maker: Any = getattr(conversation_store, "_conv_session", None)
     if not callable(session_maker):
-        return False
+        return False, "store_session_unavailable"
     from sqlalchemy import select
 
     from omnigent.db.db_models import (
+        SqlAcpReportConnectionAttempt,
         SqlAcpReportEpoch,
         SqlAcpReportRootState,
         current_workspace_id,
@@ -1658,13 +1694,24 @@ def _is_superseded_report_epoch(
     session_cm: Any = session_maker("check_acp_historical_report_epoch")
     with session_cm as session:
         state = session.get(SqlAcpReportRootState, (workspace_id, root_id))
-        if state is None or state.current_native_epoch == native_epoch:
-            return False
-        if (
-            state.current_epoch_ordinal is not None
-            and epoch_ordinal >= state.current_epoch_ordinal
-        ):
-            return False
+        if state is None:
+            return False, "missing_root_state"
+        if credential_principal is not None:
+            if state.principal_bound and state.authenticated_principal != credential_principal:
+                return False, "principal_mismatch"
+            if conv_owner is not None and conv_owner != credential_principal:
+                return False, "principal_mismatch"
+            if state.current_connection_admission_id is not None:
+                attempt = session.get(
+                    SqlAcpReportConnectionAttempt,
+                    (workspace_id, state.current_connection_admission_id),
+                )
+                if (
+                    attempt is not None
+                    and attempt.authenticated_principal is not None
+                    and attempt.authenticated_principal != credential_principal
+                ):
+                    return False, "principal_mismatch"
         epoch_row = session.scalar(
             select(SqlAcpReportEpoch).where(
                 SqlAcpReportEpoch.workspace_id == workspace_id,
@@ -1674,7 +1721,25 @@ def _is_superseded_report_epoch(
                 SqlAcpReportEpoch.native_epoch == native_epoch,
             )
         )
-        return epoch_row is not None
+        if epoch_row is None:
+            return False, "epoch_not_admitted"
+        is_superseded = state.current_native_epoch != native_epoch and (
+            state.current_epoch_ordinal is None or epoch_ordinal < state.current_epoch_ordinal
+        )
+        if is_superseded:
+            if has_matching_root:
+                return True, "superseded_epoch"
+            if has_same_session_prior_origin:
+                return True, "superseded_epoch_prior_origin"
+            return False, "no_root_association"
+        is_pre_rollover_current = (
+            state.current_native_epoch == native_epoch
+            and state.current_journal_id == journal_id
+            and state.current_epoch_ordinal == epoch_ordinal
+        )
+        if is_pre_rollover_current and has_matching_root:
+            return True, "pre_rollover_current_epoch"
+        return False, "epoch_not_prior_or_pre_rollover"
 
 
 async def allow_report_ctx(
@@ -1682,16 +1747,22 @@ async def allow_report_ctx(
     conv: Any,
     report: Mapping[str, Any],
     trusted_context_generations: Collection[str] = (),
+    *,
+    credential_principal: str | None = None,
+    active_origins: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Allow unacknowledged non-action-origin tail reports from a superseded opted root epoch.
+    """Allow unacknowledged non-action-origin tail reports from a session's own prior context.
 
-    Returns ``True`` only when an opted ACP session's surviving journal drains
-    an observation/entity report whose ``(root_id, native_epoch,
-    root_native_session_id)`` was already persisted with the exact same
-    ``context_generation`` on a strictly prior/superseded delivery epoch (never
-    the current active epoch). Otherwise logs a structured 403 diagnostic
-    warning (no secrets) and returns ``False``.
+    Returns ``True`` only for an opted ACP session strictly scoped to
+    ``(workspace_id, root_id, credential_principal)`` when draining a
+    non-action-origin observation/entity report from either a strictly
+    superseded admitted epoch or an established pre-rollover current epoch
+    whose persisted root association already recorded the same
+    ``context_generation``. Otherwise logs a structured 403 diagnostic warning
+    naming the exact rejection branch (without secrets) and returns ``False``.
     """
+    from omnigent.db.db_models import current_workspace_id
+
     root_id = str(getattr(conv, "id", None) or report.get("root_conversation_id") or "")
     runner_id = getattr(conv, "runner_id", None)
     kind = report.get("kind")
@@ -1703,10 +1774,14 @@ async def allow_report_ctx(
     action_origin = report.get("_omnigent_action_origin")
     settings_getter = getattr(conversation_store, "get_acp_session_settings", None)
     assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
-    if (
-        action_origin is None
-        and kind not in ("association.patch", "tool.references")
-        and isinstance(native_epoch, str)
+
+    rejection_detail = "invalid_report_envelope"
+    if action_origin is not None:
+        rejection_detail = "action_origin_present"
+    elif kind in ("association.patch", "tool.references"):
+        rejection_detail = "disallowed_kind"
+    elif (
+        isinstance(native_epoch, str)
         and isinstance(root_native_session_id, str)
         and isinstance(context_generation, str)
         and isinstance(journal_id, str)
@@ -1722,35 +1797,61 @@ async def allow_report_ctx(
         is_opted = isinstance(exts, list | tuple) and any(
             isinstance(item, str) and bool(item.strip()) for item in exts
         )
-        if is_opted:
+        if not is_opted:
+            rejection_detail = "not_opted"
+        else:
             existing_root = await asyncio.to_thread(
                 assoc_getter, root_id, native_epoch, root_native_session_id
             )
-            if (
+            has_matching_root = (
                 isinstance(existing_root, Mapping)
                 and existing_root.get("parent_native_session_id") is None
                 and existing_root.get("context_generation") == context_generation
-                and await asyncio.to_thread(
-                    _is_superseded_report_epoch,
+            )
+            if isinstance(existing_root, Mapping) and not has_matching_root:
+                rejection_detail = "root_association_cg_mismatch"
+            else:
+                has_prior_origin = _has_same_session_prior_origin(
+                    active_origins,
+                    workspace_id=current_workspace_id(),
+                    root_id=root_id,
+                    context_generation=context_generation,
+                    credential_principal=credential_principal,
+                )
+                allowed, mode_or_detail = await asyncio.to_thread(
+                    _is_admitted_historical_report_epoch,
                     conversation_store,
                     root_id,
                     journal_id,
                     epoch_ordinal,
                     native_epoch,
+                    credential_principal=credential_principal,
+                    conv_owner=getattr(conv, "owner", None),
+                    has_matching_root=has_matching_root,
+                    has_same_session_prior_origin=has_prior_origin,
                 )
-            ):
-                _logger.info(
-                    "Allowing historical ACP report tail for superseded opted root epoch: "
-                    "session=%s kind=%s native_epoch=%s runner_id=%s report_cg=%s",
-                    root_id,
-                    kind,
-                    native_epoch,
-                    runner_id,
-                    _cg_prefix(context_generation),
-                    extra={"session_id": root_id},
-                )
-                return True
-    log_report_ctx_403("unbound_context_generation", conv, report, trusted_context_generations)
+                if allowed:
+                    _logger.info(
+                        "Allowing historical ACP report tail (%s) for opted root epoch: "
+                        "session=%s kind=%s native_epoch=%s runner_id=%s report_cg=%s",
+                        mode_or_detail,
+                        root_id,
+                        kind,
+                        native_epoch,
+                        runner_id,
+                        _cg_prefix(context_generation),
+                        extra={"session_id": root_id},
+                    )
+                    return True
+                rejection_detail = mode_or_detail
+
+    log_report_ctx_403(
+        "unbound_context_generation",
+        conv,
+        report,
+        trusted_context_generations,
+        detail=rejection_detail,
+    )
     return False
 
 

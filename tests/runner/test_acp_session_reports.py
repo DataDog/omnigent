@@ -1298,3 +1298,324 @@ async def test_transient_503_across_capabilities_reports_events_and_ack_preserve
         assert subscriber._acknowledged == 3
         assert subscriber._read_through == 3
         assert [attempt["sequence"] for attempt in server.attempts] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_permanent_403_record_dead_letters_and_unblocks_startup_replay(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A permanently 403-rejected replayed record dead-letters instead of wedging start()."""
+    server = _ReportServer()
+    server.reports = [
+        _report(
+            1,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=1,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+        _report(
+            2,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "idle"}}},
+            ingress_sequence=2,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+    ]
+    real_server = server.server_request
+
+    async def _reject_seq1_403(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "code": "forbidden",
+                        "message": "ACP report context does not match a bound action origin.",
+                    }
+                },
+                request=request,
+            )
+        return await real_server(request)
+
+    server.server_request = _reject_seq1_403  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        with caplog.at_level("WARNING", logger="omnigent.runner.app"):
+            await subscriber.start()
+        assert server.acknowledged == 2
+        assert subscriber._acknowledged == 2
+        assert subscriber.dead_lettered_count == 1
+        assert [attempt["sequence"] for attempt in server.attempts] == [2]
+        assert any(
+            "403" in rec.getMessage()
+            and "ACP report context does not match a bound action origin." in rec.getMessage()
+            for rec in caplog.records
+            if rec.levelname == "WARNING"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        (400, {"error": {"code": "invalid_input", "message": "malformed report payload"}}),
+        (
+            403,
+            {
+                "error": {
+                    "code": "forbidden",
+                    "message": (
+                        "ACP report context mismatch Bearer topsecretjwt token=abcdef123456"
+                    ),
+                }
+            },
+        ),
+        (404, {"error": {"code": "not_found", "message": "session missing"}}),
+        (409, {"error": {"code": "conflict", "message": "payload hash mismatch"}}),
+        (422, {"error": {"code": "validation_error", "message": "unprocessable report"}}),
+    ],
+)
+async def test_permanent_record_4xx_dead_letters_with_redacted_warning_and_advances_ack(
+    status_code: int,
+    body: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Permanent record-level 4xx responses dead-letter safely, redact secrets, and unblock ACK."""
+    server = _ReportServer()
+    server.reports = [
+        _report(
+            1,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=1,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+        _report(
+            2,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "idle"}}},
+            ingress_sequence=2,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+    ]
+    real_server = server.server_request
+
+    async def _reject_seq1(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(status_code, json=body, request=request)
+        return await real_server(request)
+
+    server.server_request = _reject_seq1  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        with caplog.at_level("WARNING", logger="omnigent.runner.app"):
+            await subscriber.start()
+        assert server.acknowledged == 2
+        assert subscriber.dead_lettered_count == 1
+        assert [attempt["sequence"] for attempt in server.attempts] == [2]
+        warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+        assert any(f"status={status_code}" in m and "seq=1" in m for m in warns), warns
+        assert all("topsecretjwt" not in m and "abcdef123456" not in m for m in warns)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        (401, {"error": {"code": "unauthorized", "message": "auth expired"}}),
+        (408, {"error": {"code": "timeout", "message": "request timed out"}}),
+        (429, {"error": {"code": "rate_limited", "message": "slow down"}}),
+        (500, {"error": {"code": "internal", "message": "boom"}}),
+        (503, {"error": {"code": "unavailable", "message": "restarting"}}),
+        (
+            403,
+            {
+                "error": {
+                    "code": "forbidden",
+                    "message": "ACP session reports require the session's bound runner.",
+                }
+            },
+        ),
+        (
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": (
+                        "ACP session report was rejected: "
+                        "ACP report epoch requires the exact current owner"
+                    ),
+                }
+            },
+        ),
+        (
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": (
+                        "ACP session report was rejected: "
+                        "ACP report delivery owner was never admitted"
+                    ),
+                }
+            },
+        ),
+        (
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": (
+                        "ACP session report was rejected: "
+                        "ACP report native epoch was never activated for this journal"
+                    ),
+                }
+            },
+        ),
+    ],
+)
+async def test_transient_and_fencing_errors_are_never_dead_lettered(
+    status_code: int,
+    body: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Transient 4xx/5xx and fencing 403/409 must raise and never advance the ACK cursor."""
+    server = _ReportServer()
+    server.reports = [
+        _report(
+            1,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=1,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+    ]
+    real_server = server.server_request
+
+    async def _fail_seq1(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(status_code, json=body, request=request)
+        return await real_server(request)
+
+    server.server_request = _fail_seq1  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        with caplog.at_level("WARNING", logger="omnigent.runner.app"):
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await subscriber.start()
+        assert exc_info.value.response.status_code == status_code
+        assert server.acknowledged == 0
+        assert subscriber.dead_lettered_count == 0
+        if status_code == 403:
+            warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+            assert any("require the session's bound runner" in m for m in warns), warns
+
+
+@pytest.mark.asyncio
+async def test_dead_lettered_association_skips_promotion_and_dead_letters_dependents() -> None:
+    """Dead-lettered association.patch skips promotion and dead-letters dependent child records."""
+    server = _ReportServer()
+    assoc = _association(sequence=1, ingress_sequence=1)
+    dependent_obs = _report(
+        2,
+        "observation.patch",
+        {"observation": {"state": {"present": True, "value": "running"}}},
+        ingress_sequence=2,
+        target=_CHILD_NATIVE,
+    )
+    root_obs = _report(
+        3,
+        "observation.patch",
+        {"observation": {"state": {"present": True, "value": "idle"}}},
+        ingress_sequence=3,
+        target=_ROOT_NATIVE,
+        parent=None,
+    )
+    server.reports = [assoc, dependent_obs, root_obs]
+    real_server = server.server_request
+
+    async def _reject_assoc_403(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(
+                403,
+                json={"error": {"code": "forbidden", "message": "stale action origin"}},
+                request=request,
+            )
+        return await real_server(request)
+
+    server.server_request = _reject_assoc_403  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        await subscriber.start()
+        assert server.acknowledged == 3
+        assert subscriber.dead_lettered_count == 2
+        assert assoc["source_id"] not in subscriber._associations_by_source
+        assert (_EPOCH, _CHILD_NATIVE) not in subscriber._native_child_keys
+        assert [attempt["sequence"] for attempt in server.attempts] == [3]
+
+        # An unrelated unknown child target that was NEVER dead-lettered still raises RuntimeError.
+        unknown_child_obs = _report(
+            4,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=4,
+            target="never-dead-lettered-child",
+        )
+        server.reports.append(unknown_child_obs)
+        with pytest.raises(RuntimeError, match="ACP report target has no validated association"):
+            await subscriber._read_available_reports(wait_ms=0)
+
+
+@pytest.mark.asyncio
+async def test_subscriber_marks_broken_report_channel_busy_until_recovery() -> None:
+    """A poll delivery error pins report_channel_broken/is_busy until a clean poll recovers."""
+    server = _ReportServer()
+    fail_once = asyncio.Event()
+    entered_failure = asyncio.Event()
+    real_harness = server.harness_request
+
+    async def _flaky_harness(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/reports"):
+            if not fail_once.is_set():
+                entered_failure.set()
+                return httpx.Response(503, json={"error": "report_channel_down"}, request=request)
+        return await real_harness(request)
+
+    server.harness_request = _flaky_harness  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        await subscriber.start()
+        await asyncio.wait_for(entered_failure.wait(), timeout=2.0)
+        for _ in range(50):
+            if subscriber.report_channel_broken:
+                break
+            await asyncio.sleep(0.01)
+        assert subscriber.report_channel_broken is True
+        assert subscriber.is_busy is True
+
+        fail_once.set()
+        await subscriber._read_available_reports(wait_ms=0)
+        assert subscriber.report_channel_broken is False
+        assert subscriber.is_busy is False
