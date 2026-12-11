@@ -62,9 +62,10 @@ _FENCING_409_MARKERS = (
 )
 _SECRET_VALUE_RE = re.compile(
     r"""(?i)(\b(?:bearer|basic)\s+)[^\s,;\"']+"""
-    r"""|([\"']?\b(?:authorization|cookie|set-cookie|x-omnigent-runner-token|"""
-    r"""token|secret|password|api[_-]?key|access[_-]?token|refresh[_-]?token)\b[\"']?\s*[:=]\s*)"""
-    r"""("[^"]*"|'[^']*'|[^\s,;}\]]+)"""
+    r"""|([\"']?\b(?:proxy-authorization|authorization|cookie|set-cookie|"""
+    r"""x-omnigent-runner-token|token|secret|password|api[_-]?key|access[_-]?token|"""
+    r"""refresh[_-]?token)\b[\"']?\s*[:=]\s*)"""
+    r"""(?:(?:bearer|basic)\s+)?("[^"]*"|'[^']*'|[^\s,;}\]]+)"""
 )
 
 

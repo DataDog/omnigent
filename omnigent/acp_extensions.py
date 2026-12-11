@@ -1673,7 +1673,6 @@ def _is_admitted_historical_report_epoch(
     native_epoch: str,
     *,
     credential_principal: str | None = None,
-    conv_owner: str | None = None,
     has_matching_root: bool = True,
     has_same_session_prior_origin: bool = False,
 ) -> tuple[bool, str]:
@@ -1698,8 +1697,6 @@ def _is_admitted_historical_report_epoch(
             return False, "missing_root_state"
         if credential_principal is not None:
             if state.principal_bound and state.authenticated_principal != credential_principal:
-                return False, "principal_mismatch"
-            if conv_owner is not None and conv_owner != credential_principal:
                 return False, "principal_mismatch"
             if state.current_connection_admission_id is not None:
                 attempt = session.get(
@@ -1826,7 +1823,6 @@ async def allow_report_ctx(
                     epoch_ordinal,
                     native_epoch,
                     credential_principal=credential_principal,
-                    conv_owner=getattr(conv, "owner", None),
                     has_matching_root=has_matching_root,
                     has_same_session_prior_origin=has_prior_origin,
                 )

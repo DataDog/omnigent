@@ -1372,7 +1372,11 @@ async def test_permanent_403_record_dead_letters_and_unblocks_startup_replay(
                 "error": {
                     "code": "forbidden",
                     "message": (
-                        "ACP report context mismatch Bearer topsecretjwt token=abcdef123456"
+                        "ACP report context mismatch Bearer topsecretjwt "
+                        "Authorization: Bearer sk-abc123 "
+                        "Proxy-Authorization: Bearer sk-proxy999 "
+                        "Authorization: Basic dXNlcjpwYXNz "
+                        "token=abcdef123456"
                     ),
                 }
             },
@@ -1428,7 +1432,14 @@ async def test_permanent_record_4xx_dead_letters_with_redacted_warning_and_advan
         assert [attempt["sequence"] for attempt in server.attempts] == [2]
         warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
         assert any(f"status={status_code}" in m and "seq=1" in m for m in warns), warns
-        assert all("topsecretjwt" not in m and "abcdef123456" not in m for m in warns)
+        for secret in (
+            "topsecretjwt",
+            "sk-abc123",
+            "sk-proxy999",
+            "dXNlcjpwYXNz",
+            "abcdef123456",
+        ):
+            assert all(secret not in m for m in warns), (secret, warns)
 
 
 @pytest.mark.asyncio
