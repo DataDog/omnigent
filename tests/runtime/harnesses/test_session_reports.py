@@ -1718,3 +1718,121 @@ def test_journal_legacy_v3_migration_compaction_and_stale_delta_crash_recovery(
         tight.ack(seq, subscriber_generation=_SUBSCRIBER_GENERATION)
     assert tight.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (11, 11)
     tight.close()
+
+
+def test_journal_recovers_from_torn_trailing_delta_write_and_still_rejects_corrupt_complete_lines(
+    tmp_path: Path,
+) -> None:
+    """Unterminated trailing delta bytes are ignored on load and truncated before next append."""
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    journal.append(_report(1, operation={"observation": {"v": 1}}))
+    delta_path = journal.path.with_suffix(".delta.jsonl")
+    assert delta_path.exists()
+    valid_prefix = delta_path.read_bytes()
+
+    # Append a torn (unterminated) partial JSON fragment simulating a crash mid-write.
+    delta_path.write_bytes(valid_prefix + b'{"journal_id":"partial","op":"app')
+    journal.close()
+
+    # Fresh instance ignores the torn tail and replays all complete records.
+    recovered = _journal(tmp_path)
+    assert recovered.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (1, 0)
+    page = recovered.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+    assert [rec.sequence for rec in page.records] == [1]
+
+    # Subsequent append truncates the torn fragment before writing the next complete delta.
+    res2 = recovered.append(_report(2, operation={"observation": {"v": 2}}))
+    assert res2.record.sequence == 2
+    assert delta_path.read_bytes().endswith(b"\n")
+    recovered.close()
+
+    reopened = _journal(tmp_path)
+    assert reopened.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (2, 0)
+    page2 = reopened.get_after(1, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+    assert [rec.sequence for rec in page2.records] == [2]
+
+    # A torn tail seen via incremental tail replay on a cached instance is also ignored
+    # and truncated on the next write.
+    delta_path.write_bytes(delta_path.read_bytes() + b'{"journal_id":"torn-tail')
+    assert reopened.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION) == (2, 0)
+    res3 = reopened.append(_report(3, operation={"observation": {"v": 3}}))
+    assert res3.record.sequence == 3
+    assert delta_path.read_bytes().endswith(b"\n")
+
+    # A complete newline-terminated malformed line is still rejected as corrupt.
+    delta_path.write_bytes(delta_path.read_bytes() + b"{not valid json\n")
+    reopened._invalidate_cache()
+    with pytest.raises(SessionReportJournalCorrupt):
+        reopened.snapshot(subscriber_generation=_SUBSCRIBER_GENERATION)
+    reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_resync_emptying_buffered_reports_clears_degraded_status(
+    tmp_path: Path,
+) -> None:
+    """When sequence resync drops all stale buffered entries, status returns to active."""
+    from omnigent.inner.acp_standard_subagents import AcpSessionReportIdentity
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    busy = True
+    real_append = journal.append
+
+    def _gated_append(report: SessionReport) -> Any:
+        if busy:
+            raise SessionReportJournalBusy("lock held")
+        return real_append(report)
+
+    journal.append = _gated_append  # type: ignore[method-assign]
+
+    executor = AcpExecutor(AcpAgentConfig(command="true"))
+    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.set_session_report_sink(journal)
+    executor._session_reports_negotiated = True
+    executor._native_epoch = _NATIVE_EPOCH
+    executor._session_id = _ROOT_NATIVE_SESSION_ID
+    executor._native_context_generation = _CONTEXT_GENERATION
+    executor._report_sink_busy_retry_delays = (0.01,)
+    executor._buffered_report_flush_backoff_s = (5.0,)
+
+    identity = AcpSessionReportIdentity(
+        server_identity=_SERVER_IDENTITY,
+        root_conversation_id=_PARENT_SESSION_ID,
+        native_epoch=_NATIVE_EPOCH,
+        context_generation=_CONTEXT_GENERATION,
+        root_native_session_id=_ROOT_NATIVE_SESSION_ID,
+        target_session_id=_ROOT_NATIVE_SESSION_ID,
+        parent_session_id=None,
+    )
+
+    try:
+        src = await executor._append_standard_report(
+            identity, "observation.patch", {"observation": {"step": 1}}
+        )
+        assert src
+        degraded = executor.session_report_status()
+        assert degraded is not None and degraded.state == "degraded"
+
+        # Advance durable journal past the buffered sequence, then resync.
+        busy = False
+        real_append(_report(1))
+        real_append(_report(2))
+        assert executor._resync_ingress_sequence_from_sink_sync() is True
+        assert not executor._buffered_reports
+        assert executor._next_ingress_sequence == 3
+
+        status = executor.session_report_status()
+        assert status is not None
+        assert status.state == "active"
+        assert status.error is None
+    finally:
+        await executor.close()
+        journal.close()

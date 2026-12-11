@@ -261,6 +261,23 @@ _MAX_BUFFERED_REPORTS = 1024
 _REPORT_DEGRADED_LOG_INTERVAL_S = 10.0
 
 
+class _DegradableLockedOp:
+    """Wrap a report-sink callable with a busy fallback while preserving ``_locked``."""
+
+    __name__ = "_locked"
+
+    def __init__(
+        self,
+        operation: Callable[[], str],
+        on_busy: Callable[[BaseException], str],
+    ) -> None:
+        self._operation = operation
+        self._on_report_busy = on_busy
+
+    def __call__(self) -> str:
+        return self._operation()
+
+
 @dataclass
 class _StandardSessionAssociation:
     parent_session_id: str | None
@@ -1179,6 +1196,8 @@ class AcpExecutor(Executor):
                     self._next_ingress_sequence = durable_next
             else:
                 self._next_ingress_sequence = durable_next
+            if not self._buffered_reports:
+                self._clear_report_degraded_locked("resynced with durable journal")
         return True
 
     async def _append_diagnostic_with_retries(
@@ -1300,6 +1319,7 @@ class AcpExecutor(Executor):
     def _flush_buffered_reports_sync(self) -> bool:
         with self._report_append_lock:
             if not self._buffered_reports:
+                self._clear_report_degraded_locked("buffer is empty")
                 return True
             sink = self._session_report_sink
             if sink is None:
@@ -1662,14 +1682,7 @@ class AcpExecutor(Executor):
                         identity, kind, operation, action_origin, exc
                     )
 
-            class _DegradableLockedOp:
-                __name__ = "_locked"
-                _on_report_busy = staticmethod(_buffer_on_busy)
-
-                def __call__(self) -> str:
-                    return _locked()
-
-            return await self._call_report_sink(_DegradableLockedOp())
+            return await self._call_report_sink(_DegradableLockedOp(_locked, _buffer_on_busy))
         return await asyncio.to_thread(_locked)
 
     def _build_standard_report_sync(
@@ -1719,21 +1732,26 @@ class AcpExecutor(Executor):
         ):
             self._extension_negotiation_committed = True
 
+    def _clear_report_degraded_locked(self, reason: str) -> None:
+        if self._report_degraded_warning is None:
+            return
+        dropped = self._dropped_buffered_reports
+        self._report_degraded_warning = None
+        self._dropped_buffered_reports = 0
+        logger.info(
+            "acp[%s] report journal recovered; %s%s",
+            self._config.name,
+            reason,
+            f" ({dropped} dropped while buffer was full)" if dropped else "",
+        )
+
     def _flush_buffered_reports_locked(self, sink: SessionReportSink) -> None:
         while self._buffered_reports:
             pending = self._buffered_reports[0]
             sink.append(pending)
             self._buffered_reports.popleft()
             self._note_committed_report_sync(pending)
-        if self._report_degraded_warning is not None:
-            dropped = self._dropped_buffered_reports
-            self._report_degraded_warning = None
-            self._dropped_buffered_reports = 0
-            logger.info(
-                "acp[%s] report journal recovered; flushed buffered reports%s",
-                self._config.name,
-                f" ({dropped} dropped while buffer was full)" if dropped else "",
-            )
+        self._clear_report_degraded_locked("flushed buffered reports")
 
     def _enqueue_buffered_report_locked(
         self,

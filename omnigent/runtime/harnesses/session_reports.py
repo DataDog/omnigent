@@ -736,7 +736,7 @@ class SessionReportJournal(SessionReportSink):
                     )
                 )
             ):
-                tail_records = self._read_delta_tail(
+                tail_records, valid_tail_bytes = self._read_delta_tail(
                     cached_delta_bytes,
                     expected_journal_id=cached_state.journal_id,
                     expected_base_sha256=cached_base_sha256,
@@ -751,7 +751,7 @@ class SessionReportJournal(SessionReportSink):
                     base_sha256=cached_base_sha256,
                     delta_stat=delta_stat,
                     delta_records=cached_delta_records + len(tail_records),
-                    delta_bytes=delta_stat[1],
+                    delta_bytes=cached_delta_bytes + valid_tail_bytes,
                 )
                 return cached_state
 
@@ -802,7 +802,7 @@ class SessionReportJournal(SessionReportSink):
         delta_bytes_count = 0
         stale_delta = False
         if delta_stat is not None and delta_stat[1] > 0:
-            delta_records, stale_delta = self._read_full_delta(
+            delta_records, stale_delta, valid_delta_bytes = self._read_full_delta(
                 expected_journal_id=state.journal_id,
                 expected_base_sha256=base_sha256,
             )
@@ -810,7 +810,7 @@ class SessionReportJournal(SessionReportSink):
                 for record in delta_records:
                     self._apply_delta_record(state, record, validate_record=False)
                 delta_records_count = len(delta_records)
-                delta_bytes_count = delta_stat[1]
+                delta_bytes_count = valid_delta_bytes
 
         self._validate_state(state)
         self._store_cache(
@@ -824,13 +824,16 @@ class SessionReportJournal(SessionReportSink):
         )
         return state
 
-    def _parse_delta_lines(self, raw_bytes: bytes) -> list[dict[str, object]]:
+    def _parse_delta_lines(self, raw_bytes: bytes) -> tuple[list[dict[str, object]], int]:
         if not raw_bytes:
-            return []
-        if not raw_bytes.endswith(b"\n"):
-            raise SessionReportJournalCorrupt("report journal delta log is truncated")
+            return [], 0
+        # Ignore an unterminated trailing fragment from a torn write; keep all complete lines.
+        last_newline = raw_bytes.rfind(b"\n")
+        if last_newline < 0:
+            return [], 0
+        complete_bytes = raw_bytes[: last_newline + 1]
         try:
-            text = raw_bytes.decode("utf-8")
+            text = complete_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise SessionReportJournalCorrupt("report journal delta log is corrupt") from exc
         records: list[dict[str, object]] = []
@@ -844,22 +847,22 @@ class SessionReportJournal(SessionReportSink):
             if not isinstance(value, dict):
                 raise SessionReportJournalCorrupt("report journal delta record must be an object")
             records.append(value)
-        return records
+        return records, len(complete_bytes)
 
     def _read_full_delta(
         self, *, expected_journal_id: str, expected_base_sha256: str
-    ) -> tuple[list[dict[str, object]], bool]:
+    ) -> tuple[list[dict[str, object]], bool, int]:
         try:
             if self._delta_path.stat().st_size > self._max_journal_bytes:
                 raise SessionReportJournalCapacity("report journal byte limit reached")
             raw_bytes = self._delta_path.read_bytes()
         except FileNotFoundError:
-            return [], False
+            return [], False, 0
         except OSError as exc:
             raise SessionReportJournalError("report journal delta could not be read") from exc
-        records = self._parse_delta_lines(raw_bytes)
+        records, valid_bytes = self._parse_delta_lines(raw_bytes)
         if not records:
-            return [], False
+            return [], False, 0
         first_base = records[0].get("base")
         if not isinstance(first_base, str) or len(first_base) != 64:
             raise SessionReportJournalCorrupt("report journal delta base digest is invalid")
@@ -874,8 +877,8 @@ class SessionReportJournal(SessionReportSink):
             if record.get("op") not in _DELTA_OPS:
                 raise SessionReportJournalCorrupt("report journal delta operation is unknown")
         if is_stale:
-            return [], True
-        return records, False
+            return [], True, 0
+        return records, False, valid_bytes
 
     def _read_delta_tail(
         self,
@@ -883,14 +886,14 @@ class SessionReportJournal(SessionReportSink):
         *,
         expected_journal_id: str,
         expected_base_sha256: str,
-    ) -> list[dict[str, object]]:
+    ) -> tuple[list[dict[str, object]], int]:
         try:
             with self._delta_path.open("rb") as stream:
                 stream.seek(offset)
                 tail_bytes = stream.read()
         except OSError as exc:
             raise SessionReportJournalError("report journal delta tail could not be read") from exc
-        records = self._parse_delta_lines(tail_bytes)
+        records, valid_tail_bytes = self._parse_delta_lines(tail_bytes)
         for record in records:
             if (
                 record.get("journal_id") != expected_journal_id
@@ -898,7 +901,7 @@ class SessionReportJournal(SessionReportSink):
                 or record.get("op") not in _DELTA_OPS
             ):
                 raise SessionReportJournalCorrupt("report journal delta tail is invalid")
-        return records
+        return records, valid_tail_bytes
 
     def _apply_delta_record(
         self,
@@ -1308,7 +1311,14 @@ class SessionReportJournal(SessionReportSink):
                 0o600,
             )
             try:
-                pre_offset = os.fstat(fd).st_size
+                current_size = os.fstat(fd).st_size
+                if current_size > delta_bytes:
+                    # Truncate any uncommitted torn trailing fragment before appending.
+                    os.ftruncate(fd, delta_bytes)
+                    os.fsync(fd)
+                    pre_offset = delta_bytes
+                else:
+                    pre_offset = current_size
                 with os.fdopen(fd, "ab") as stream:
                     fd = -1
                     try:
