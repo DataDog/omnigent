@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -123,40 +123,31 @@ class RelayTurnState:
         *,
         message_id: str | None = None,
         acp_meta: Mapping[str, Any] | None = None,
-    ) -> RelayTextSegment | None:
-        """Append delta to the open segment, returning a completed prior segment on id switch."""
+    ) -> None:
+        """Append delta to the open segment, preserving the first non-empty message_id/acp_meta."""
         if not isinstance(delta, str) or not delta:
-            return None
+            return
         mid = message_id if isinstance(message_id, str) and message_id else None
         meta = copy.deepcopy(dict(acp_meta)) if isinstance(acp_meta, Mapping) else None
         if not self.chunks:
             self._message_id = mid
             self._acp_meta = meta
             self.chunks.append(delta)
-            return None
-        if mid != self._message_id:
-            prior = RelayTextSegment(
-                message_id=self._message_id,
-                chunks=list(self.chunks),
-                acp_meta=copy.deepcopy(self._acp_meta),
-            )
-            self.chunks[:] = [delta]
-            self._message_id = mid
-            self._acp_meta = meta
-            return prior
+            return
         self.chunks.append(delta)
+        if self._message_id is None and mid is not None:
+            self._message_id = mid
         if self._acp_meta is None and meta is not None:
             self._acp_meta = meta
-        return None
 
-    def observe_text_delta(self, event: Mapping[str, Any]) -> RelayTextSegment | None:
+    def observe_text_delta(self, event: Mapping[str, Any]) -> None:
         """Extract delta/identity fields from an SSE text delta event and append them."""
         delta = event.get("delta")
         if not isinstance(delta, str) or not delta:
-            return None
+            return
         raw_mid = event.get("message_id")
         raw_meta = event.get("acp_meta")
-        return self.append_delta(
+        self.append_delta(
             delta,
             message_id=raw_mid if isinstance(raw_mid, str) and raw_mid else None,
             acp_meta=raw_meta if isinstance(raw_meta, Mapping) else None,
@@ -332,34 +323,12 @@ def apply_relay_sync(
     return state.response_id, state.model
 
 
-async def flush_switched_segment(
-    state: RelayTurnState,
-    event: Mapping[str, Any],
-    flush_fn: Callable[..., Awaitable[None]],
-    conversation_store: Any,
-    session_id: str,
-) -> None:
-    """Append a relayed text delta and flush the completed prior segment on message_id switch."""
-    if (prior := state.observe_text_delta(event)) is not None:
-        await flush_fn(
-            conversation_store,
-            session_id,
-            prior.chunks,
-            state.response_id,
-            state.model,
-            evaluate_response_phase=True,
-            turn_final=False,
-            message_id=prior.message_id,
-        )
-
-
 __all__ = [
     "RELAY_SYNC_EVENT_TYPE",
     "RelaySyncTracker",
     "RelayTextSegment",
     "RelayTurnState",
     "apply_relay_sync",
-    "flush_switched_segment",
     "is_relay_flush_boundary",
     "is_relay_text_delta",
     "is_relay_turn_terminal",

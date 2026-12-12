@@ -10761,9 +10761,7 @@ async def _relay_runner_stream_once(
                     # malformed delta can't break the later "".join(text_acc).
                     # acp-ext: message-identity
                     if evt_type == "response.output_text.delta" and event.get("index") is None:
-                        await relay_sync.flush_switched_segment(
-                            state, event, _flush_relay_text, conversation_store, session_id
-                        )
+                        state.observe_text_delta(event)
 
                     # Track tool call_id → response_id so a
                     # function_call_output that arrives under a later

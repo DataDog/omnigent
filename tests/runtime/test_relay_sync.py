@@ -69,12 +69,12 @@ def test_shared_predicates_match_relay_boundaries() -> None:
     assert not is_relay_turn_terminal({"type": "session.status", "status": "waiting"})
 
 
-def test_relay_turn_state_message_id_switch_and_idempotent_sync() -> None:
-    """Switching message_id yields prior segment; apply_sync_event is idempotent."""
+def test_relay_turn_state_coalesces_deltas_and_idempotent_sync() -> None:
+    """Deltas without a flush boundary coalesce keeping first identity; sync is idempotent."""
     state = RelayTurnState()
     state.observe_in_progress({"id": "resp_1", "model": "agent-1", "status": "in_progress"})
-    assert state.append_delta("A1-", message_id="msg_a", acp_meta={"ns": {"k": 1}}) is None
-    assert state.append_delta("A2", message_id="msg_a") is None
+    state.append_delta("A1-", message_id="msg_a", acp_meta={"ns": {"k": 1}})
+    state.append_delta("A2", message_id="msg_a")
 
     sync = state.to_sync_event()
     assert sync is not None
@@ -94,15 +94,20 @@ def test_relay_turn_state_message_id_switch_and_idempotent_sync() -> None:
     assert restored.chunks == ["A1-A2"]
     assert restored.active_message_id == "msg_a"
 
-    # Switching message_id emits prior segment cleanly and starts the new one.
-    prior = restored.append_delta("B1", message_id="msg_b", acp_meta={"ns": {"k": 2}})
-    assert prior is not None
-    assert prior.message_id == "msg_a"
-    assert "".join(prior.chunks) == "A1-A2"
-    assert prior.acp_meta == {"ns": {"k": 1}}
-    assert restored.chunks == ["B1"]
-    assert restored.active_message_id == "msg_b"
-    assert restored.active_acp_meta == {"ns": {"k": 2}}
+    # Interleaved message_id without a flush boundary coalesces into the same segment,
+    # keeping the first non-empty message_id and acp_meta.
+    restored.append_delta("-B1", message_id="msg_b", acp_meta={"ns": {"k": 2}})
+    assert "".join(restored.chunks) == "A1-A2-B1"
+    assert restored.active_message_id == "msg_a"
+    assert restored.active_acp_meta == {"ns": {"k": 1}}
+
+    # If the opening delta had no message_id/meta, the first subsequent non-empty value fills it.
+    late_id = RelayTurnState()
+    late_id.append_delta("x")
+    late_id.append_delta("y", message_id="msg_late", acp_meta={"ns": {"k": 3}})
+    assert "".join(late_id.chunks) == "xy"
+    assert late_id.active_message_id == "msg_late"
+    assert late_id.active_acp_meta == {"ns": {"k": 3}}
 
 
 def test_tracker_keeps_header_across_flush_and_clears_on_terminal() -> None:
@@ -120,14 +125,14 @@ def test_tracker_keeps_header_across_flush_and_clears_on_terminal() -> None:
     snap = tracker.snapshot_event("s1")
     assert snap is not None and snap["segment"]["text"] == "alpha"
 
-    # Switching message_id replaces the runner open segment (server already flushed msg_1).
+    # Additional deltas before a flush boundary coalesce under the first message_id.
     tracker.observe_delivered(
         "s1", {"type": "response.output_text.delta", "delta": "beta", "message_id": "msg_2"}
     )
     snap2 = tracker.snapshot_event("s1")
     assert snap2 is not None and snap2["segment"] == {
-        "message_id": "msg_2",
-        "text": "beta",
+        "message_id": "msg_1",
+        "text": "alphabeta",
         "acp_meta": None,
     }
 
@@ -144,6 +149,17 @@ def test_tracker_keeps_header_across_flush_and_clears_on_terminal() -> None:
     assert snap3["response_id"] == "resp_9"
     assert snap3["model"] == "m9"
     assert snap3["segment"] is None
+
+    # A new delta after the flush boundary starts a clean segment with its own message_id.
+    tracker.observe_delivered(
+        "s1", {"type": "response.output_text.delta", "delta": "gamma", "message_id": "msg_3"}
+    )
+    snap4 = tracker.snapshot_event("s1")
+    assert snap4 is not None and snap4["segment"] == {
+        "message_id": "msg_3",
+        "text": "gamma",
+        "acp_meta": None,
+    }
 
     # Terminal clears everything.
     tracker.observe_delivered("s1", {"type": "response.completed", "response": {"id": "resp_9"}})

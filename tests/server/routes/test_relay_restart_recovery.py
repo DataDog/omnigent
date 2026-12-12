@@ -989,7 +989,7 @@ async def test_control_non_restart_message_unchanged(db_uri: str, message_id: st
 
 @pytest.mark.asyncio
 async def test_control_restart_between_messages_no_cross_message_merging(db_uri: str) -> None:
-    """Restarts between messages (tool boundary, turn boundary, message_id switch) never merge."""
+    """Restarts between messages (tool boundary, turn boundary, delegation) never merge."""
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
     store = SqlAlchemyConversationStore(db_uri)
@@ -1073,21 +1073,26 @@ async def test_control_restart_between_messages_no_cross_message_merging(db_uri:
             lambda evs: any(e.get("type") == "response.completed" for e in evs),
         )
 
-        # (c) Turn 2 starts after turn-boundary restart (must emit NO relay_sync) and has two
-        # distinct message_ids with no tool call in between, restarting right between them.
+        # (c) Turn 2 starts after turn-boundary restart (must emit NO relay_sync), flushes
+        # Message C at a child-session delegation boundary, restarts, then finishes Message D
+        # (including interleaved message_ids without a flush boundary, which coalesce into D).
         client_t2_part1, _ = await _run_pass(
             [
                 {"type": "response.in_progress", "response": {"id": "resp_t2", "model": "m1"}},
                 {"type": "response.output_text.delta", "delta": "MsgC", "message_id": "msg_c"},
+                {"type": "session.created", "child_session_id": "conv_child_boundary"},
             ],
-            lambda evs: any(e.get("delta") == "MsgC" for e in evs),
+            lambda evs: any(
+                e.get("type") == "session.created"
+                and e.get("child_session_id") == "conv_child_boundary"
+                for e in evs
+            ),
         )
         assert not any(
             '"session.relay_sync"' in frame for frame in client_t2_part1.raw_frames_by_attempt[0]
         )
 
-        # Restart before msg_d arrives -> msg_c flushes separately when msg_d starts;
-        # then restart mid-msg_d after its first delta is delivered -> msg_c is NOT re-merged.
+        # Restart right after the delegation boundary: Message D must not merge with Message C.
         await _run_pass(
             [
                 {"type": "response.output_text.delta", "delta": "MsgD-1-", "message_id": "msg_d"},
@@ -1096,7 +1101,7 @@ async def test_control_restart_between_messages_no_cross_message_merging(db_uri:
         )
         await _run_pass(
             [
-                {"type": "response.output_text.delta", "delta": "MsgD-2", "message_id": "msg_d"},
+                {"type": "response.output_text.delta", "delta": "MsgD-2", "message_id": "msg_d2"},
                 {"type": "response.completed", "response": {"id": "resp_t2", "model": "m1"}},
             ],
             lambda evs: True,
