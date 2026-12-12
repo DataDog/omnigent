@@ -126,6 +126,7 @@ from omnigent.runtime import (
     inflight_text,
     pending_elicitations,
     pending_inputs,
+    relay_sync,
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import (
@@ -10104,6 +10105,7 @@ async def _relay_runner_stream(
     # and replayed usage frames for already-finalized turns are ignored.
     mid_turn_usage_by_response: dict[str, dict[str, Any]] = {}
     completed_usage_response_ids: dict[str, None] = {}
+    relay_state = relay_sync.RelayTurnState()
 
     while True:
         started = loop.time()
@@ -10117,6 +10119,7 @@ async def _relay_runner_stream(
                 on_stream_ready=_on_stream_ready,
                 mid_turn_usage_by_response=mid_turn_usage_by_response,
                 completed_usage_response_ids=completed_usage_response_ids,
+                relay_state=relay_state,
             )
             return
         except _RelayTransportLost as lost:
@@ -10334,6 +10337,7 @@ async def _relay_runner_stream_once(
     on_stream_ready: Callable[[], None] | None = None,
     mid_turn_usage_by_response: dict[str, dict[str, Any]] | None = None,
     completed_usage_response_ids: dict[str, None] | None = None,
+    relay_state: relay_sync.RelayTurnState | None = None,
 ) -> None:
     """
     Subscribe to the runner's SSE stream and relay events locally.
@@ -10366,13 +10370,14 @@ async def _relay_runner_stream_once(
         ``session.heartbeat``. The supervisor uses it for one recovery row;
         it is synchronous and does not create a helper task.
     """
-    text_acc: list[str] = []
-    current_response_id: str | None = None
+    state = relay_state if relay_state is not None else relay_sync.RelayTurnState()
+    text_acc = state.chunks
+    current_response_id: str | None = state.response_id
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
     # Model/agent label from the turn header, stamped on text segments
     # flushed at tool-call boundaries (the boundary event carries no model).
-    current_model: str | None = None
+    current_model: str | None = state.model
     failure_agent_name: str | None = None
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
@@ -10415,7 +10420,7 @@ async def _relay_runner_stream_once(
         # status edges are handled below; an older runner ignores the parameter.
         async with runner_client.stream(
             "GET",
-            f"/v1/sessions/{session_id}/stream?accepts_inferred_status=true",
+            f"/v1/sessions/{session_id}/stream?accepts_inferred_status=true&accepts_relay_sync=true",
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()
@@ -10487,6 +10492,11 @@ async def _relay_runner_stream_once(
                                 on_stream_ready()
                         if ready is not None:
                             ready.set()
+                        continue
+                    if evt_type == relay_sync.RELAY_SYNC_EVENT_TYPE:
+                        current_response_id, current_model = relay_sync.apply_relay_sync(
+                            state, event, session_id, _session_active_response_cache, inflight_text
+                        )
                         continue
 
                     _term_event_rid: str | None = None
@@ -10563,6 +10573,7 @@ async def _relay_runner_stream_once(
                                 text_acc,
                                 current_response_id,
                                 current_model,
+                                message_id=state.active_message_id,
                             )
                             await record_subagent_activity(
                                 child_id, "delegated", conversation_store, parent_id=session_id
@@ -10600,6 +10611,7 @@ async def _relay_runner_stream_once(
                                 from_runner=True,
                             )
                             pending_subagent_return_id = None
+                        current_response_id = state.on_session_status(status, current_response_id)
                         if status:
                             # Forward the runner's failure detail on a
                             # ``failed`` transition so a SETUP-phase
@@ -10697,7 +10709,6 @@ async def _relay_runner_stream_once(
                                 ),
                             )
                         if status == "running":
-                            text_acc.clear()
                             # A new turn invalidates any deny marker a prior
                             # turn left un-consumed (e.g. its terminal event
                             # never reached the relay across a reconnect).
@@ -10740,6 +10751,7 @@ async def _relay_runner_stream_once(
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:
                             current_model = _model
+                        state.observe_in_progress(resp_obj)
 
                     # Accumulate response-scoped (scaffold) text deltas for
                     # persistence. Native message-scoped deltas (with a
@@ -10749,9 +10761,7 @@ async def _relay_runner_stream_once(
                     # malformed delta can't break the later "".join(text_acc).
                     # acp-ext: message-identity
                     if evt_type == "response.output_text.delta" and event.get("index") is None:
-                        _delta = event.get("delta")
-                        if isinstance(_delta, str) and _delta:
-                            text_acc.append(_delta)
+                        state.observe_text_delta(event)
 
                     # Track tool call_id → response_id so a
                     # function_call_output that arrives under a later
@@ -10829,6 +10839,7 @@ async def _relay_runner_stream_once(
                             evaluate_response_phase=_boundary_deny is None,
                             # Progress text precedes more tool calls.
                             turn_final=False,
+                            message_id=state.active_message_id,
                         )
                         # A failed append leaves text_acc for retry — re-arm
                         # the marker so the retry persists the sentinel.
@@ -10906,6 +10917,7 @@ async def _relay_runner_stream_once(
                             evaluate_response_phase=_deny_reason is None,
                             # Only successful completion triggers final-response actions.
                             turn_final=evt_type == "response.completed",
+                            message_id=state.active_message_id,
                         )
                         # A failed append leaves text_acc intact for a retry
                         # at a later flush — re-arm the marker so the retry
@@ -11163,6 +11175,7 @@ async def _relay_runner_stream_once(
                         if _term_rid is None or _term_rid == current_response_id:
                             _mid_turn_usage_by_response.pop("", None)
                             current_response_id = None
+                            state.clear_turn(preserve_unflushed=True)
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

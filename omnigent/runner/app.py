@@ -226,6 +226,7 @@ from omnigent.runtime.prompt import (
     build_instructions_nullable,
     raw_author_instructions,
 )
+from omnigent.runtime.relay_sync import RelaySyncTracker, requeue_event_front
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
 from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
@@ -1691,6 +1692,8 @@ def create_runner_app(
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
     _acp_elicit = _acp.elicit(app, _session_event_queues)  # acp-ext: elicitation-ledger
+    _relay_sync = RelaySyncTracker()
+    app.state.relay_sync_tracker = _relay_sync
     app.state.session_event_queues = _session_event_queues
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
@@ -5313,7 +5316,9 @@ def create_runner_app(
 
     @app.get("/v1/sessions/{session_id}/stream")
     async def stream_session(
-        session_id: str, accepts_inferred_status: bool = False
+        session_id: str,
+        accepts_inferred_status: bool = False,
+        accepts_relay_sync: bool = False,
     ) -> StreamingResponse:
         global _server_accepts_inferred_status
         # A reconnecting server reopens every bound session's stream, idle ones included.
@@ -5327,6 +5332,8 @@ def create_runner_app(
                 _session_event_queues[session_id] = queue
             heartbeat_frame = b'data: {"type": "session.heartbeat"}\n\n'
             yield heartbeat_frame
+            if accepts_relay_sync and (sync := _relay_sync.snapshot_event(session_id)) is not None:
+                yield ("data: " + json.dumps(sync) + "\n\n").encode("utf-8")
             while True:
                 try:
                     event = await asyncio.wait_for(
@@ -5344,8 +5351,9 @@ def create_runner_app(
                 try:
                     yield frame.encode("utf-8")
                 except (GeneratorExit, asyncio.CancelledError):
-                    queue.put_nowait(event)
+                    requeue_event_front(queue, event)
                     return
+                _relay_sync.observe_delivered(session_id, event)
             yield b"data: [DONE]\n\n"
 
         return StreamingResponse(
@@ -5570,6 +5578,7 @@ def create_runner_app(
         _session_histories.pop(session_id, None)
         _acp_cfg.pop(session_id, None)  # acp-ext: session-settings
         _last_server_item_id.pop(session_id, None)
+        _relay_sync.discard(session_id)
         _session_event_queues.pop(session_id, None)
         _session_inboxes.pop(session_id, None)
         _subagent_recovery_done.discard(session_id)
