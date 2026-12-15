@@ -7,6 +7,24 @@
   },
   "overrides": {
     "brace-expansion": "5.0.12",
-    "undici": "8.10.2"
+    "@earendil-works/pi-coding-agent": {
+      "cross-spawn": "^7.1.1",
+      "@earendil-works/pi-mcp": {
+        "cross-spawn": "^7.1.1"
+      },
+      "undici": "8.14.1",
+      "@earendil-works/pi-agent-core": {
+        "@earendil-works/pi-ai": {
+          "openai": {
+            "undici": "8.14.1"
+          }
+        }
+      },
+      "@earendil-works/pi-ai": {
+        "openai": {
+          "undici": "8.14.1"
+        }
+      }
+    }
   }
 }
