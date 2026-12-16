@@ -6353,10 +6353,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         source_id: str,
         *,
         expected_child_id: str | None = None,
-    ) -> None:
-        """Clear a pending-reservation child marker after apply or completed cleanup."""
+    ) -> list[str]:
+        """Clear a pending-reservation child marker and return removed child IDs."""
 
-        def write(meta_sess: Session) -> None:
+        def write(meta_sess: Session) -> list[str]:
             q = select(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == root_conversation_id,
@@ -6365,19 +6365,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q = q.with_for_update()
             meta = meta_sess.scalars(q).first()
             if meta is None or not meta.session_state:
-                return
+                return []
             state, todos, origins = _decode_session_state_private(meta.session_state)
             pending = self._normalize_pending_acp_children(
                 state.get(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY)
             )
             entries = pending.get(source_id)
             if not entries:
-                return
+                return []
             if expected_child_id is None:
-                pending.pop(source_id, None)
+                removed = list(pending.pop(source_id, []))
             else:
                 if expected_child_id not in entries:
-                    return
+                    return []
+                removed = [expected_child_id]
                 remaining = [cid for cid in entries if cid != expected_child_id]
                 if remaining:
                     pending[source_id] = remaining
@@ -6388,8 +6389,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             else:
                 state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
             meta.session_state = _encode_session_state(state, todos, origins)
+            return removed
 
-        run_write_transaction(self._session_immediate, "clear_pending_acp_child", write)
+        return run_write_transaction(self._session_immediate, "clear_pending_acp_child", write)
 
     @staticmethod
     def _delete_unreferenced_acp_child_under_lock(
@@ -6763,12 +6765,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             "verify_or_cleanup_reserved_acp_subagent",
             verify_or_cleanup,
         )
-        if outcome == "pending":
-            return child_id, inserted_metadata
-        if outcome == "applied":
-            self._clear_pending_acp_child(
-                root_conversation_id, source_id, expected_child_id=child_id
-            )
+        if outcome in {"pending", "applied"}:
             return child_id, inserted_metadata
         if outcome == "aborted":
             self._delete_conversation_metadata_rows([child_id])
@@ -7396,8 +7393,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "apply_acp_session_report",
                 write,
             )
+        created_pending_child = False
         if kind == "association.patch":
-            self._clear_pending_acp_child(root_conversation_id, source_id)
+            cleared = self._clear_pending_acp_child(root_conversation_id, source_id)
+            if not applied_result.get("duplicate"):
+                created_pending_child = conversation_id in cleared
+        applied_result["created_pending_child"] = created_pending_child
         return applied_result
 
     def _acp_report_materialized_item(

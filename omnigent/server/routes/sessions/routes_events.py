@@ -4429,7 +4429,6 @@ def register_events_routes(
                     raise OmnigentError(
                         f"ACP session report was rejected: {exc}", code=ErrorCode.CONFLICT
                     ) from exc
-                created_new_child = False
                 if existing_association is None:
                     if parent_conversation.agent_id is None:
                         raise OmnigentError(
@@ -4449,7 +4448,7 @@ def register_events_routes(
                         initial_description if isinstance(initial_description, str) else ""
                     )
                     try:
-                        child_id, created_new_child = await asyncio.to_thread(
+                        child_id, _created_new_child = await asyncio.to_thread(
                             conversation_store.create_acp_subagent_conversation_if_reserved,
                             root_conversation_id=root_id,
                             parent_conversation_id=parent_conversation_id,
@@ -4474,7 +4473,6 @@ def register_events_routes(
                         code=ErrorCode.CONFLICT,
                     )
             elif target_session_id == root_native_session_id:
-                created_new_child = False
                 parent_conversation_id = root_id
                 parent_conversation = conv
                 if parent_session_id is not None:
@@ -4484,7 +4482,6 @@ def register_events_routes(
                     )
                 child_id = root_id
             else:
-                created_new_child = False
                 parent_conversation_id = root_id
                 parent_conversation = conv
                 target_association = await asyncio.to_thread(
@@ -4551,7 +4548,7 @@ def register_events_routes(
                     f"ACP session report was rejected: {exc}", code=ErrorCode.CONFLICT
                 ) from exc
 
-            if created_new_child and child_id is not None:
+            if result.get("created_pending_child") and child_id is not None:
                 from omnigent.server.routes._sessions import helpers as _session_helpers
 
                 await _session_helpers._publish_session_created(

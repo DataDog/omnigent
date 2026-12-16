@@ -4729,9 +4729,18 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
     assert skip5_res.status_code == 202, skip5_res.text
     assert conversation_store.get_conversation(preexisting_conv.id) is not None
 
-    # Lost commit response followed by identical association.patch retry:
-    # child row committed without metadata; retry completes metadata and runner
-    # binding idempotently and returns durable 202 for that exact child.
+    from omnigent.server.routes._sessions import helpers as session_helpers
+
+    session_created_events: list[str] = []
+    orig_publish_created = session_helpers._publish_session_created
+
+    async def capture_session_created(parent_id, child_id, agent_id, store, **kwargs):
+        session_created_events.append(child_id)
+        await orig_publish_created(parent_id, child_id, agent_id, store, **kwargs)
+
+    monkeypatch.setattr(session_helpers, "_publish_session_created", capture_session_created)
+
+    # Case A: lost response right after conversation-row commit -> retry + exact duplicate.
     seq6_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 6)
     seq6_payload = {
         "type": "external_acp_session_report",
@@ -4777,6 +4786,13 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
     assert retry_assoc_body["durable"] is True
     assert retry_assoc_body["child_session_id"] == retry_child_id
 
+    dup6_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq6_payload
+    )
+    assert dup6_res.status_code == 202, dup6_res.text
+    assert dup6_res.json()["duplicate"] is True
+    assert dup6_res.json()["child_session_id"] == retry_child_id
+
     initialized_meta = conversation_store._get_meta(retry_child_id)
     assert initialized_meta is not None
     assert initialized_meta.runner_id == _RUNNER_ID
@@ -4786,19 +4802,101 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
     assert initialized_child.kind == "sub_agent"
     assert initialized_child.runner_id == _RUNNER_ID
     assert conversation_store._get_pending_acp_children(root_id, seq6_source) == []
+    assert session_created_events == [retry_child_id]
+    delegated_after_seq6 = [
+        item.data.resource_id
+        for item in conversation_store.list_items(root_id).data
+        if getattr(item.data, "event_type", None) == "session.subagent.delegated"
+    ]
+    assert delegated_after_seq6 == [retry_child_id]
 
-    # Seq 7 applies contiguously.
-    seq7 = await auth_client.post(
+    # Case B: lost response right after metadata commit (before apply_acp_session_report)
+    # -> retry + exact duplicate still publishes exactly one session.created and activity link.
+    seq7_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 7)
+    seq7_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 7,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 7,
+            "source_id": seq7_source,
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-lost-meta-commit-retry",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-lost-meta-commit-retry",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "child-lost-meta-commit-retry", "state": {"state": "running"}},
+            },
+        },
+    }
+
+    def lose_meta_commit_response(
+        session_maker: Any, name: str, fn: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = orig_run_write(session_maker, name, fn, *args, **kwargs)
+        if name == "insert_acp_subagent_metadata":
+            raise ConnectionError("simulated lost response after metadata commit")
+        return result
+
+    monkeypatch.setattr(sa_store_mod, "run_write_transaction", lose_meta_commit_response)
+    with pytest.raises(ConnectionError, match="simulated lost response after metadata commit"):
+        await auth_client.post(
+            f"/v1/sessions/{root_id}/events", headers=headers, json=seq7_payload
+        )
+    monkeypatch.setattr(sa_store_mod, "run_write_transaction", orig_run_write)
+
+    meta_pending_children = conversation_store._get_pending_acp_children(root_id, seq7_source)
+    assert len(meta_pending_children) == 1
+    meta_child_id = meta_pending_children[0]
+    assert conversation_store.get_conversation(meta_child_id) is not None
+    assert conversation_store._get_meta(meta_child_id) is not None
+    assert session_created_events == [retry_child_id]
+
+    retry_meta_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq7_payload
+    )
+    assert retry_meta_res.status_code == 202, retry_meta_res.text
+    assert retry_meta_res.json()["durable"] is True
+    assert retry_meta_res.json()["child_session_id"] == meta_child_id
+
+    dup7_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq7_payload
+    )
+    assert dup7_res.status_code == 202, dup7_res.text
+    assert dup7_res.json()["duplicate"] is True
+    assert dup7_res.json()["child_session_id"] == meta_child_id
+
+    meta_child_meta = conversation_store._get_meta(meta_child_id)
+    assert meta_child_meta is not None
+    assert meta_child_meta.runner_id == _RUNNER_ID
+    assert meta_child_meta.sub_agent_name == "child-lost-meta-commit-retry"
+    assert conversation_store._get_pending_acp_children(root_id, seq7_source) == []
+    assert session_created_events == [retry_child_id, meta_child_id]
+    delegated_after_seq7 = [
+        item.data.resource_id
+        for item in conversation_store.list_items(root_id).data
+        if getattr(item.data, "event_type", None) == "session.subagent.delegated"
+    ]
+    assert delegated_after_seq7 == [retry_child_id, meta_child_id]
+
+    # Seq 8 applies contiguously.
+    seq8 = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
         headers=headers,
         json={
             "type": "external_acp_session_report",
             "data": {
-                "sequence": 7,
+                "sequence": 8,
                 **delivery,
                 "native_epoch": epoch,
-                "ingress_sequence": 7,
-                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 7),
+                "ingress_sequence": 8,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 8),
                 "kind": "observation.patch",
                 "server_identity": _SERVER_IDENTITY,
                 "root_conversation_id": root_id,
@@ -4812,4 +4910,4 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
             },
         },
     )
-    assert seq7.status_code == 202, seq7.text
+    assert seq8.status_code == 202, seq8.text
