@@ -385,6 +385,7 @@ def cache_runner_acp_settings(
 ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
 ACP_SKIPPED_TARGETS_STATE_KEY = "_omnigent_private_acp_skipped_targets_v1"
 ACP_PENDING_CHILDREN_STATE_KEY = "_omnigent_private_acp_pending_children_v1"
+ACP_RELEASED_ORIGINS_STATE_KEY = "_omnigent_private_acp_released_origins_v1"
 OPTED_SETTLEMENT_TOKEN_KEY = "optedSettlementToken"
 
 
@@ -568,6 +569,7 @@ def merge_acp_session_state(
         ACP_SESSION_SETTINGS_STATE_KEY,
         ACP_SKIPPED_TARGETS_STATE_KEY,
         ACP_PENDING_CHILDREN_STATE_KEY,
+        ACP_RELEASED_ORIGINS_STATE_KEY,
     )
     merged = {k: v for k, v in new_state.items() if k not in private_keys}
     for key in private_keys:
@@ -1653,23 +1655,25 @@ def _has_same_session_prior_origin(
     root_id: str,
     context_generation: str,
     credential_principal: str | None,
+    released_origins: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Return True if *active_origins* has a bound origin for this exact session/principal."""
-    if not isinstance(active_origins, Mapping):
-        return False
-    for origin_record in active_origins.values():
-        if not isinstance(origin_record, Mapping):
+    """Return True if active or released origins hold a bound record for this session/principal."""
+    for origin_pool in (active_origins, released_origins):
+        if not isinstance(origin_pool, Mapping):
             continue
-        if (
-            origin_record.get("session_id") == root_id
-            and origin_record.get("workspace_id") == workspace_id
-            and origin_record.get("bound_context_generation") == context_generation
-            and (
-                credential_principal is None
-                or origin_record.get("bound_credential_principal") == credential_principal
-            )
-        ):
-            return True
+        for origin_record in origin_pool.values():
+            if not isinstance(origin_record, Mapping):
+                continue
+            if (
+                origin_record.get("session_id") == root_id
+                and origin_record.get("workspace_id") == workspace_id
+                and origin_record.get("bound_context_generation") == context_generation
+                and (
+                    credential_principal is None
+                    or origin_record.get("bound_credential_principal") == credential_principal
+                )
+            ):
+                return True
     return False
 
 
@@ -1755,6 +1759,7 @@ async def allow_report_ctx(
     *,
     credential_principal: str | None = None,
     active_origins: Mapping[str, Mapping[str, Any]] | None = None,
+    released_origins: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
     """Allow unacknowledged non-action-origin tail reports from a session's own prior context.
 
@@ -1783,7 +1788,7 @@ async def allow_report_ctx(
     rejection_detail = "invalid_report_envelope"
     if action_origin is not None:
         rejection_detail = "action_origin_present"
-    elif kind in ("association.patch", "tool.references"):
+    elif kind == "tool.references":
         rejection_detail = "disallowed_kind"
     elif (
         isinstance(native_epoch, str)
@@ -1816,12 +1821,22 @@ async def allow_report_ctx(
             if isinstance(existing_root, Mapping) and not has_matching_root:
                 rejection_detail = "root_association_cg_mismatch"
             else:
+                effective_released_origins = released_origins
+                if effective_released_origins is None:
+                    released_getter = getattr(
+                        conversation_store, "list_released_session_action_origins", None
+                    )
+                    if callable(released_getter):
+                        effective_released_origins = await asyncio.to_thread(
+                            released_getter, root_id
+                        )
                 has_prior_origin = _has_same_session_prior_origin(
                     active_origins,
                     workspace_id=current_workspace_id(),
                     root_id=root_id,
                     context_generation=context_generation,
                     credential_principal=credential_principal,
+                    released_origins=effective_released_origins,
                 )
                 allowed, mode_or_detail = await asyncio.to_thread(
                     _is_admitted_historical_report_epoch,

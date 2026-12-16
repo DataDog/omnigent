@@ -364,6 +364,7 @@ async def _subscriber(
     server: _ReportServer,
     *,
     lease_callback: Callable[[str, str, bool], Awaitable[None]] | None = None,
+    report_channel_state_callback: Callable[[str, bool, str | None], None] | None = None,
     connection_admission_id: str = _CONNECTION_ADMISSION_ID,
     runtime_incarnation: int = _RUNTIME_INCARNATION,
 ) -> AsyncIterator[AcpSessionReportSubscriber]:
@@ -391,6 +392,7 @@ async def _subscriber(
                 0, result=list(server.associations.values())
             ),
             recover_open_child=lambda _key, _child_id, _reason: asyncio.sleep(0),
+            report_channel_state_callback=report_channel_state_callback,
         )
         try:
             yield subscriber
@@ -1982,7 +1984,7 @@ async def test_replacement_subscriber_skips_dependent_records_after_tombstoned_a
         assert [skip["sequence"] for skip in server.skips] == [1, 2]
         assert server.applied_sequence == 3
         assert any(attempt["sequence"] == 3 for attempt in server.attempts)
-        assert sub2.report_channel_broken is False
+        assert sub2.report_channel_broken is True
 
         # An unrelated unknown target that was NEVER tombstoned still raises RuntimeError.
         unknown_obs = _report(
@@ -2041,3 +2043,158 @@ async def test_skip_endpoint_non_2xx_redirect_marks_channel_broken_and_does_not_
         assert server.acknowledged == 0
         assert subscriber.dead_lettered_count == 0
         assert subscriber.report_channel_broken is True
+
+
+@pytest.mark.asyncio
+async def test_dead_letter_keeps_report_channel_broken_and_notifies_support() -> None:
+    """Dead-lettering marks report_channel_broken permanently while contiguity still advances."""
+    from types import SimpleNamespace
+
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    server = _ReportServer()
+    server.enforce_contiguity = True
+    server.reports = [
+        _report(
+            1,
+            "association.patch",
+            {
+                "session_id": _CHILD_NATIVE,
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "worker"},
+            },
+            ingress_sequence=1,
+        ),
+        _report(
+            2,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "idle"}}},
+            ingress_sequence=2,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+    ]
+    original_server = server.server_request
+
+    async def reject_seq1(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "code": "forbidden",
+                        "message": "Detached child origin context is unavailable.",
+                        "diagnostics": {"reason": "missing_origin"},
+                    }
+                },
+                request=request,
+            )
+        return await original_server(request)
+
+    server.server_request = reject_seq1  # type: ignore[method-assign]
+    events: list[tuple[str, bool, str | None]] = []
+    subscribers: dict[str, Any] = {}
+    fake_client = object()
+
+    async def _ensure_once(*_args: Any, **_kwargs: Any) -> object:
+        return fake_client
+
+    process_manager = SimpleNamespace(
+        get_session_report_subscriber_generation=lambda _sid: _GENERATION,
+    )
+    support = RunnerAcpReportSupport(
+        core=(_ensure_once, RuntimeError, process_manager),
+        tracking=({}, {}, lambda *_args: None),
+        session_state=(subscribers, {}, lambda *_a, **_k: None, set()),
+        wait_seconds=lambda: 5.0,
+    )
+
+    def _on_state(session_id: str, broken: bool, reason: str | None) -> None:
+        events.append((session_id, broken, reason))
+        if broken:
+            support.mark_report_channel_broken(session_id)
+        else:
+            support.clear_report_channel_broken(session_id)
+
+    async with _subscriber(server, report_channel_state_callback=_on_state) as subscriber:
+        subscribers[_PARENT_ID] = subscriber
+        await subscriber.start()
+        assert server.acknowledged == 2
+        assert server.applied_sequence == 2
+        assert subscriber.dead_lettered_count == 1
+        assert subscriber.report_channel_broken is True
+        assert support.has_broken_report_channel() is True
+        assert any(sid == _PARENT_ID and broken is True for sid, broken, _ in events)
+
+        # Subsequent clean poll after pending drains must NOT silently clear broken state.
+        await subscriber._read_available_reports(wait_ms=0)
+        assert subscriber.report_channel_broken is True
+        assert subscriber.is_busy is True
+        assert support.has_broken_report_channel() is True
+        assert all(broken is True for _, broken, _ in events)
+
+        with pytest.raises(RuntimeError, match="ACP session-report channel is broken"):
+            await support._ensure_subscriber_impl(
+                _PARENT_ID,
+                fake_client,  # type: ignore[arg-type]
+                {},
+                "claude-acp",
+            )
+
+    # A healthy replacement generation with transient 503 recovers and clears broken state.
+    healthy_server = _ReportServer()
+    healthy_events: list[tuple[str, bool, str | None]] = []
+    allow_poll_success = asyncio.Event()
+    entered_503 = asyncio.Event()
+    real_harness = healthy_server.harness_request
+
+    async def flaky_harness(request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "GET"
+            and request.url.path.endswith("/reports")
+            and not allow_poll_success.is_set()
+        ):
+            entered_503.set()
+            return httpx.Response(503, json={"error": "transient"}, request=request)
+        return await real_harness(request)
+
+    healthy_server.harness_request = flaky_harness  # type: ignore[method-assign]
+
+    def _on_healthy_state(session_id: str, broken: bool, reason: str | None) -> None:
+        healthy_events.append((session_id, broken, reason))
+        if broken:
+            support.mark_report_channel_broken(session_id)
+        else:
+            support.clear_report_channel_broken(session_id)
+
+    async with _subscriber(
+        healthy_server, report_channel_state_callback=_on_healthy_state
+    ) as healthy_sub:
+        subscribers[_PARENT_ID] = healthy_sub
+        await healthy_sub.start()
+        await asyncio.wait_for(entered_503.wait(), timeout=2.0)
+        for _ in range(50):
+            if healthy_sub.report_channel_broken:
+                break
+            await asyncio.sleep(0.01)
+        assert healthy_sub.dead_lettered_count == 0
+        assert healthy_sub.report_channel_broken is True
+        assert support.has_broken_report_channel() is True
+
+        allow_poll_success.set()
+        await healthy_sub._read_available_reports(wait_ms=0)
+        assert healthy_sub.dead_lettered_count == 0
+        assert healthy_sub.report_channel_broken is False
+        assert support.has_broken_report_channel() is False
+        assert healthy_events[-1] == (_PARENT_ID, False, None)
+        ensured = await support._ensure_subscriber_impl(
+            _PARENT_ID,
+            fake_client,  # type: ignore[arg-type]
+            {},
+            "claude-acp",
+        )
+        assert ensured is fake_client

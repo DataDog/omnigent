@@ -1760,6 +1760,18 @@ class ConversationStore(ABC):
         """Remove an origin after matching runner, generation, and principal settlement."""
 
     @abstractmethod
+    def get_released_session_action_origin(
+        self, conversation_id: str, token: str
+    ) -> dict[str, Any] | None:
+        """Return a copy of one bounded released-origin verification receipt, if present."""
+
+    @abstractmethod
+    def list_released_session_action_origins(
+        self, conversation_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Return bounded released-origin verification receipts for one parent session."""
+
+    @abstractmethod
     def set_session_usage(
         self,
         conversation_id: str,

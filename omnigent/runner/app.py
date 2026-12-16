@@ -3035,6 +3035,15 @@ def create_runner_app(
                 return harness_client
             self_spawn_env = dict(spawn_env)
             _acp_report_spawn_specs[session_id] = (harness_name, self_spawn_env)
+
+            def _on_acp_report_channel_state(
+                target_session_id: str, broken: bool, _reason: str | None
+            ) -> None:
+                if broken:
+                    _acp_r.mark_report_channel_broken(target_session_id)
+                else:
+                    _acp_r.clear_report_channel_broken(target_session_id)
+
             subscriber = AcpSessionReportSubscriber(
                 parent_id=session_id,
                 harness_client=harness_client,
@@ -3052,6 +3061,7 @@ def create_runner_app(
                 source_failure_callback=_recover_acp_failed_report_source,
                 # acp-ext: idle-exemption
                 extension_activity_callback=_acp_ext_idle.on_report_event,
+                report_channel_state_callback=_on_acp_report_channel_state,
             )
             try:
                 await subscriber.start()

@@ -1074,6 +1074,16 @@ async def test_root_association_uses_prompt_origin_at_response_boundary(
         "context-generation",
         response_id="response-active-turn",
     )
+    # Binding refreshes root_association.origin; set a distinct fallback origin here
+    # so the response-first vs notification-first branch selection stays observable.
+    assert executor._standard_associations["root-native"].origin is not None
+    assert executor._standard_associations["root-native"].origin[0] == "active-turn-token"
+    executor._standard_associations["root-native"].origin = (
+        "trusted-origin-token",
+        "root-agent",
+        "origin-generation",
+        "context-generation",
+    )
     executor._active_prompt_request_id = 41
     prompt_future = asyncio.get_running_loop().create_future()
     executor._pending[41] = prompt_future
@@ -1284,4 +1294,50 @@ async def test_vit_started_turn_omits_stale_origin_and_refreshes_on_next_turn(
         "agent": "lead-agent",
         "generation": "gen-2",
     }
+    await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_bind_session_action_origin_refreshes_root_origin_and_preserves_children(
+    tmp_path: Path,
+) -> None:
+    """Rebinding refreshes root_association.origin while existing children keep theirs."""
+    executor, _sink = _enabled_executor(tmp_path)
+    root_assoc = executor._standard_associations["root-native"]
+    assert root_assoc.origin is not None and root_assoc.origin[0] == "trusted-origin-token"
+
+    # Spawn child-1 under T1.
+    assert await executor._dispatch_session_report(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "root-native",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child-1",
+                    "title": "worker-1",
+                },
+            },
+        }
+    )
+    child_assoc = executor._standard_associations["child-1"]
+    assert child_assoc.origin is not None and child_assoc.origin[0] == "trusted-origin-token"
+
+    # Bind T2 directly without clear_session_action_origin(T1).
+    executor.bind_session_action_origin(
+        "t2-refreshed-token",
+        "lead-agent",
+        "gen-2",
+        "context-generation",
+        response_id="resp-2",
+    )
+    assert root_assoc.origin is not None and root_assoc.origin[0] == "t2-refreshed-token"
+    assert child_assoc.origin is not None and child_assoc.origin[0] == "trusted-origin-token"
+
+    # Unbinding with token=None on a childless executor also clears root_association.origin.
+    executor._standard_associations.pop("child-1")
+    executor.bind_session_action_origin(None, None)
+    assert executor._active_session_action_origin is None
+    assert root_assoc.origin is None
     await executor.close()

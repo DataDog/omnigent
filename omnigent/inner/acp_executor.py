@@ -57,7 +57,7 @@ import shlex
 import threading  # acp-ext: relay
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -258,7 +258,20 @@ _MAX_DETACHED_ACP_REQUESTS = 128
 _REPORT_SINK_BUSY_RETRY_DELAYS: tuple[float, ...] = (0.1, 0.25, 0.5)
 _BUFFERED_REPORT_FLUSH_BACKOFF_S: tuple[float, ...] = (0.5, 1.0, 2.0)
 _MAX_BUFFERED_REPORTS = 1024
+_RESERVED_CRITICAL_BUFFERED_REPORTS = 64
 _REPORT_DEGRADED_LOG_INTERVAL_S = 10.0
+
+
+def _is_critical_buffered_report(kind: str, operation: Mapping[str, Any]) -> bool:
+    """Return whether a buffered report carries lifecycle or run-state transitions."""
+    if kind == "association.patch":
+        return True
+    if kind != "observation.patch":
+        return False
+    observation = operation.get("observation")
+    return isinstance(observation, Mapping) and any(
+        key in observation for key in ("state", "transport", "extension_negotiation")
+    )
 
 
 class _DegradableLockedOp:
@@ -671,6 +684,7 @@ class AcpExecutor(Executor):
         self._report_sink_busy_retry_delays: tuple[float, ...] = _REPORT_SINK_BUSY_RETRY_DELAYS
         self._buffered_report_flush_backoff_s: tuple[float, ...] = _BUFFERED_REPORT_FLUSH_BACKOFF_S
         self._max_buffered_reports: int = _MAX_BUFFERED_REPORTS
+        self._reserved_critical_buffered_reports: int = _RESERVED_CRITICAL_BUFFERED_REPORTS
         self._buffered_reports: deque[SessionReport] = deque()
         self._dropped_buffered_reports: int = 0
         self._report_degraded_warning: str | None = None
@@ -806,6 +820,10 @@ class AcpExecutor(Executor):
                 )
             self._active_session_action_origin = None
             self._active_session_action_response_id = None
+            if self._session_id is not None:
+                root_association = self._standard_associations.get(self._session_id)
+                if root_association is not None:
+                    root_association.origin = None
             return
         if generation is None and self._session_report_sink is None:
             generation = "unbound"
@@ -839,7 +857,7 @@ class AcpExecutor(Executor):
             self._native_context_generation = context_generation
         if self._standard_subagents_enabled and self._session_id is not None:
             root_association = self._standard_associations.get(self._session_id)
-            if root_association is not None and root_association.origin is None:
+            if root_association is not None:
                 root_association.origin = self._active_session_action_origin
 
     def clear_session_action_origin(self, token: str | None) -> None:
@@ -1386,7 +1404,11 @@ class AcpExecutor(Executor):
             return await asyncio.to_thread(operation, *args)
         except SessionReportJournalBusy as exc:
             if callable(on_busy):
-                result = on_busy(exc)
+                try:
+                    result = on_busy(exc)
+                except Exception as busy_exc:
+                    self._fail_report_delivery(busy_exc)
+                    raise
                 self._schedule_buffered_report_flush()
                 return result
             self._fail_report_delivery(exc)
@@ -1769,9 +1791,17 @@ class AcpExecutor(Executor):
         action_origin: tuple[str, str | None, str, str] | None,
         exc: BaseException,
     ) -> str:
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalCapacity
+
+        critical = _is_critical_buffered_report(kind, operation)
+        capacity = (
+            self._max_buffered_reports + self._reserved_critical_buffered_reports
+            if critical
+            else self._max_buffered_reports
+        )
         source_id = ""
         if (
-            len(self._buffered_reports) < self._max_buffered_reports
+            len(self._buffered_reports) < capacity
             and self._report_event_count < _MAX_STANDARD_REPORTS
             and self._next_ingress_sequence < 2**63 - 1
         ):
@@ -1783,6 +1813,11 @@ class AcpExecutor(Executor):
             self._next_ingress_sequence = ingress_sequence + 1
             self._report_event_count += 1
             source_id = report.source_id
+        elif critical:
+            raise SessionReportJournalCapacity(
+                "ACP report buffer overflowed for critical session report; "
+                "cannot drop run_state or lifecycle update"
+            ) from exc
         else:
             self._dropped_buffered_reports += 1
         buffered_count = len(self._buffered_reports)

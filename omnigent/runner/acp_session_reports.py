@@ -135,6 +135,7 @@ AssociationLookupCallback = Callable[[str], Awaitable[list[dict[str, Any]]]]
 ChildTerminalCallback = Callable[[str], Awaitable[None]]
 SourceFailureCallback = Callable[[str, str, str], Awaitable[None]]
 ExtensionActivityCallback = Callable[[str, str], Awaitable[None]]
+ReportChannelStateCallback = Callable[[str, bool, str | None], None]
 
 
 def _accepts_can_clear(func: object) -> bool:
@@ -189,6 +190,7 @@ class AcpSessionReportSubscriber:
         child_terminal_callback: ChildTerminalCallback | None = None,
         source_failure_callback: SourceFailureCallback | None = None,
         extension_activity_callback: ExtensionActivityCallback | None = None,
+        report_channel_state_callback: ReportChannelStateCallback | None = None,
     ) -> None:
         self.parent_id = parent_id
         self._harness_client = harness_client
@@ -214,6 +216,7 @@ class AcpSessionReportSubscriber:
         self._child_terminal_callback = child_terminal_callback
         self._source_failure_callback = source_failure_callback
         self._extension_activity_callback = extension_activity_callback
+        self._report_channel_state_callback = report_channel_state_callback
         self._task: asyncio.Task[None] | None = None
         self._stopped = asyncio.Event()
         self._child_id_available = asyncio.Event()
@@ -1045,8 +1048,8 @@ class AcpSessionReportSubscriber:
                     fast_empty_delay = 0.0
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self._report_channel_broken = True
+            except Exception as exc:
+                self._mark_report_channel_broken(str(exc) or type(exc).__name__)
                 consecutive_fast_empty = 0
                 fast_empty_delay = 0.0
                 _logger.exception(
@@ -1116,8 +1119,12 @@ class AcpSessionReportSubscriber:
                             self.generation,
                             self._source_failure_reason or "ACP report source failed.",
                         )
-                if not self._source_failed and not self._pending:
-                    self._report_channel_broken = False
+                if (
+                    not self._source_failed
+                    and not self._pending
+                    and self._dead_lettered_count == 0
+                ):
+                    self._clear_report_channel_broken()
                 return had_activity
             wait_ms = 0
 
@@ -1251,7 +1258,9 @@ class AcpSessionReportSubscriber:
                         and self._is_delivery_owner_current(owner_admission_id, owner_incarnation)
                     )
                     if not owner_still_current:
-                        self._report_channel_broken = True
+                        self._mark_report_channel_broken(
+                            "delivery owner is no longer current for dependent skip"
+                        )
                         raise RuntimeError(
                             "ACP report delivery owner is no longer current for dependent skip"
                         )
@@ -1302,7 +1311,9 @@ class AcpSessionReportSubscriber:
                         and "reason=dead_lettered_target" in body_summary
                     ):
                         if not owner_still_current:
-                            self._report_channel_broken = True
+                            self._mark_report_channel_broken(
+                                "delivery owner is no longer current for dependent skip"
+                            )
                             raise RuntimeError(
                                 "ACP report delivery owner is no longer current for dependent skip"
                             )
@@ -1330,7 +1341,7 @@ class AcpSessionReportSubscriber:
                         body_summary=body_summary,
                     )
                     return
-                self._report_channel_broken = True
+                self._mark_report_channel_broken(f"HTTP {response.status_code}: {body_summary}")
                 _logger.warning(
                     "ACP session-report delivery rejected (HTTP %d, not dead-lettered): "
                     "session=%s seq=%d kind=%s target_session_id=%s native_epoch=%s "
@@ -1571,8 +1582,8 @@ class AcpSessionReportSubscriber:
                 or skip_result.get("skipped") is not True
             ):
                 raise RuntimeError("server did not durably record the ACP report tombstone")
-        except Exception:
-            self._report_channel_broken = True
+        except Exception as exc:
+            self._mark_report_channel_broken(f"tombstone submission failed: {exc}")
             raise
 
         _logger.warning(
@@ -1597,6 +1608,7 @@ class AcpSessionReportSubscriber:
             if isinstance(target_session_id, str) and target_session_id:
                 self._dead_lettered_targets.add((native_epoch, target_session_id))
         self._processed.add(sequence)
+        self._mark_report_channel_broken(f"dead-lettered seq {sequence} ({kind}): {body_summary}")
 
     async def _ack_ready_prefix(self) -> None:
         through = self._acknowledged
@@ -1657,12 +1669,38 @@ class AcpSessionReportSubscriber:
     async def _publish_activity(self, _running: bool) -> None:
         await self._activity_callback(self.parent_id, bool(self._active_children))
 
+    def _mark_report_channel_broken(self, reason: str) -> None:
+        self._report_channel_broken = True
+        callback = self._report_channel_state_callback
+        if callback is not None:
+            try:
+                callback(self.parent_id, True, reason)
+            except Exception:
+                _logger.exception(
+                    "ACP report channel state callback failed",
+                    extra={"session_id": self.parent_id},
+                )
+
+    def _clear_report_channel_broken(self) -> None:
+        was_broken = self._report_channel_broken
+        self._report_channel_broken = False
+        callback = self._report_channel_state_callback
+        if was_broken and callback is not None:
+            try:
+                callback(self.parent_id, False, None)
+            except Exception:
+                _logger.exception(
+                    "ACP report channel state callback failed",
+                    extra={"session_id": self.parent_id},
+                )
+
     def _mark_source_failed(self, reason: object) -> None:
         self._source_failed = True
-        self._report_channel_broken = True
-        self._source_failure_reason = (
+        resolved_reason = (
             reason if isinstance(reason, str) and reason else "ACP report source failed."
         )
+        self._source_failure_reason = resolved_reason
+        self._mark_report_channel_broken(resolved_reason)
 
 
 def _positive_int(value: object, name: str) -> int:

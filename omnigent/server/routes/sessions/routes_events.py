@@ -4262,10 +4262,13 @@ def register_events_routes(
             # behind a visible but unassociated child.
             action_runner_id: str | None = None
             action_origin_record: dict[str, Any] | None = None
+            effective_action_origin: dict[str, Any] | None = action_origin
+            degraded_origin_verified = False
             if action_origin is not None and not explicit_root_tool_references:
                 from omnigent.server.session_action_origins import (
                     bind_action_origin_request,
                     validate_action_origin_request,
+                    verify_journal_bound_association_origin,
                 )
 
                 token = action_origin["token"]
@@ -4273,27 +4276,66 @@ def register_events_routes(
                 origin = await asyncio.to_thread(
                     conversation_store.get_session_action_origin, root_id, token
                 )
-                action_origin_record = validate_action_origin_request(
-                    request,
-                    conversation=conv,
-                    origin=origin,
-                    token=token,
-                    generation=origin_generation,
-                    credential_principal=user_id,
-                )
-                if action_origin_record.get("bound_context_generation") != context_generation:
-                    report_context.log_403("action_origin", conv, report, action_origin_record)
-                    raise OmnigentError(
-                        "ACP report context does not match its bound action origin.",
-                        code=ErrorCode.FORBIDDEN,
+                try:
+                    action_origin_record = validate_action_origin_request(
+                        request,
+                        conversation=conv,
+                        origin=origin,
+                        token=token,
+                        generation=origin_generation,
+                        credential_principal=user_id,
                     )
-                action_runner_id = bind_action_origin_request(
-                    request,
-                    conversation=conv,
-                    credential_principal=user_id,
-                )
+                except OmnigentError as origin_exc:
+                    failure_reason = (
+                        origin_exc.diagnostics.get("reason")
+                        if isinstance(origin_exc.diagnostics, dict)
+                        else None
+                    )
+                    if kind == "association.patch" and await asyncio.to_thread(
+                        verify_journal_bound_association_origin,
+                        request,
+                        conversation=conv,
+                        conversation_store=conversation_store,
+                        origin=origin,
+                        token=token,
+                        generation=origin_generation,
+                        context_generation=context_generation,
+                        credential_principal=user_id,
+                        journal_id=journal_id,
+                        epoch_ordinal=epoch_ordinal,
+                        native_epoch=native_epoch,
+                        root_native_session_id=root_native_session_id,
+                        failure_reason=failure_reason,
+                    ):
+                        effective_action_origin = None
+                        degraded_origin_verified = True
+                        _logger.info(
+                            "Accepting journal-bound ACP association replay without "
+                            "detached privileges (reason=%s): session=%s seq=%d "
+                            "target_session_id=%s native_epoch=%s",
+                            failure_reason,
+                            session_id,
+                            sequence,
+                            target_session_id,
+                            native_epoch,
+                            extra={"session_id": session_id},
+                        )
+                    else:
+                        raise
+                else:
+                    if action_origin_record.get("bound_context_generation") != context_generation:
+                        report_context.log_403("action_origin", conv, report, action_origin_record)
+                        raise OmnigentError(
+                            "ACP report context does not match its bound action origin.",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+                    action_runner_id = bind_action_origin_request(
+                        request,
+                        conversation=conv,
+                        credential_principal=user_id,
+                    )
 
-            if not explicit_root_tool_references:
+            if not explicit_root_tool_references and not degraded_origin_verified:
                 active_origins = await asyncio.to_thread(
                     conversation_store.list_session_action_origins, root_id
                 )
@@ -4304,6 +4346,23 @@ def register_events_routes(
                     and origin_record.get("bound_credential_principal") == user_id
                     and isinstance(origin_record.get("bound_context_generation"), str)
                 }
+                released_origins: dict[str, dict[str, Any]] | None = None
+                if trusted_context_generations:
+                    from omnigent.db.db_models import current_workspace_id
+
+                    workspace_id = current_workspace_id()
+                    released_origins = await asyncio.to_thread(
+                        conversation_store.list_released_session_action_origins, root_id
+                    )
+                    trusted_context_generations |= {
+                        origin_record.get("bound_context_generation")
+                        for origin_record in released_origins.values()
+                        if origin_record.get("session_id") == root_id
+                        and origin_record.get("workspace_id") == workspace_id
+                        and origin_record.get("bound_runner_id") == conv.runner_id
+                        and origin_record.get("bound_credential_principal") == user_id
+                        and isinstance(origin_record.get("bound_context_generation"), str)
+                    }
                 if (
                     trusted_context_generations
                     and context_generation not in trusted_context_generations
@@ -4314,6 +4373,7 @@ def register_events_routes(
                         trusted_context_generations,
                         credential_principal=user_id,
                         active_origins=active_origins,
+                        released_origins=released_origins,
                     )
                 ):
                     raise OmnigentError(
@@ -4377,7 +4437,7 @@ def register_events_routes(
                             code=ErrorCode.CONFLICT,
                         )
                 child_key = acp_standard_child_key(root_id, native_epoch, target_session_id)
-                if action_origin is not None:
+                if effective_action_origin is not None:
                     if action_runner_id is None:
                         report_context.log_403("child_origin_unbound_runner", conv, report)
                         raise OmnigentError(
@@ -4423,7 +4483,7 @@ def register_events_routes(
                         root_native_session_id=root_native_session_id,
                         target_session_id=target_session_id,
                         parent_session_id=parent_session_id,
-                        action_origin=action_origin,
+                        action_origin=effective_action_origin,
                     )
                 except (TypeError, ValueError) as exc:
                     raise OmnigentError(
@@ -4541,7 +4601,7 @@ def register_events_routes(
                     conversation_id=child_id,
                     kind=kind,
                     operation=operation,
-                    action_origin=action_origin,
+                    action_origin=effective_action_origin,
                 )
             except (TypeError, ValueError) as exc:
                 raise OmnigentError(
@@ -4559,12 +4619,16 @@ def register_events_routes(
                     harness=None,
                 )
 
-            origin_bound: bool | None = None
-            if child_key is not None and child_id is not None and action_origin is not None:
+            origin_bound: bool | None = False if degraded_origin_verified else None
+            if (
+                child_key is not None
+                and child_id is not None
+                and effective_action_origin is not None
+            ):
                 assert action_runner_id is not None
                 assert isinstance(user_id, str) and user_id
-                token = action_origin["token"]
-                origin_generation = action_origin["generation"]
+                token = effective_action_origin["token"]
+                origin_generation = effective_action_origin["generation"]
                 bound = await asyncio.to_thread(
                     conversation_store.bind_session_action_origin_child,
                     root_id,

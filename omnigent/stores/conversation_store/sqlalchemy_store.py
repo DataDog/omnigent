@@ -234,6 +234,7 @@ _FAMILY_READ_BATCH_SIZE = 10
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _SESSION_ACTION_ORIGINS_KEY = "_omnigent_private_session_action_origins_v1"
 _SESSION_ACTION_ORIGINS_MAX_COUNT = 128
+_SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT = 64
 _SESSION_ACTION_ORIGIN_MAX_BYTES = 8_192
 _SESSION_ACTION_ORIGINS_MAX_BYTES = 8_192
 _RUNNER_BINDING_LIMIT = 200
@@ -291,6 +292,7 @@ def _decode_session_state(
     state.pop(_acp_ext.ACP_SESSION_SETTINGS_STATE_KEY, None)  # acp-ext: session-settings
     state.pop(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY, None)
     state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
+    state.pop(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY, None)
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
@@ -2486,6 +2488,40 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or bound_principal != credential_principal
             ):
                 return False
+            if runner_generation is not None:
+                bound_context_generation = origin.get("bound_context_generation")
+                if isinstance(bound_context_generation, str) and bound_context_generation:
+                    origin_session_id = origin.get("session_id")
+                    origin_workspace_id = origin.get("workspace_id")
+                    receipt = {
+                        "session_id": (
+                            origin_session_id
+                            if isinstance(origin_session_id, str) and origin_session_id
+                            else conversation_id
+                        ),
+                        "workspace_id": (
+                            origin_workspace_id
+                            if isinstance(origin_workspace_id, int)
+                            and not isinstance(origin_workspace_id, bool)
+                            else current_workspace_id()
+                        ),
+                        "bound_runner_id": bound_runner,
+                        "bound_harness_generation": bound_generation,
+                        "bound_credential_principal": bound_principal,
+                        "bound_context_generation": bound_context_generation,
+                    }
+                    raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+                    released: dict[str, dict[str, Any]] = {}
+                    if isinstance(raw_released, dict):
+                        for rel_token, rel_record in raw_released.items():
+                            if isinstance(rel_token, str) and isinstance(rel_record, dict):
+                                released[rel_token] = dict(rel_record)
+                    released.pop(token, None)
+                    released[token] = receipt
+                    while len(released) > _SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT:
+                        oldest_token = next(iter(released))
+                        released.pop(oldest_token, None)
+                    state[_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY] = released
             del origins[token]
             meta.session_state = _encode_session_state(state, todos, origins)
             return True
@@ -2493,6 +2529,39 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(
             self._session_immediate, "release_session_action_origin", write
         )
+
+    def get_released_session_action_origin(
+        self, conversation_id: str, token: str
+    ) -> dict[str, Any] | None:
+        """Read one bounded released-origin verification receipt."""
+        with self._session("get_released_session_action_origin") as session:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            if meta is None or not meta.session_state:
+                return None
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+            if not isinstance(raw_released, dict):
+                return None
+            record = raw_released.get(token)
+            return dict(record) if isinstance(record, dict) else None
+
+    def list_released_session_action_origins(
+        self, conversation_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Return detached copies of all bounded released-origin receipts for one session."""
+        with self._session("list_released_session_action_origins") as session:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            if meta is None or not meta.session_state:
+                return {}
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+            if not isinstance(raw_released, dict):
+                return {}
+            return {
+                rel_token: dict(rel_record)
+                for rel_token, rel_record in raw_released.items()
+                if isinstance(rel_token, str) and isinstance(rel_record, dict)
+            }
 
     def set_session_usage(
         self,
