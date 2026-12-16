@@ -3385,6 +3385,45 @@ async def test_child_origin_bind_failure_after_commit_withholds_permissions_with
     origins = conversation_store.list_session_action_origins(root_id)
     assert not origins[tok].get("children")
 
+    # Simulate the runner losing the 202 and replaying seq 2 after the origin was released.
+    assert conversation_store.release_session_action_origin(
+        root_id, tok, _RUNNER_ID, "gen-1", _OWNER
+    )
+    seq2_replay = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 2,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 2,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 2),
+                "kind": "association.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "child-bind-fail",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "session_id": "child-bind-fail",
+                    "parent_session_id": _ROOT_NATIVE,
+                    "patch": {"title": "bind-fail-worker"},
+                },
+                "_omnigent_action_origin": {"token": tok, "agent": None, "generation": "gen-1"},
+            },
+        },
+    )
+    assert seq2_replay.status_code == 202, seq2_replay.text
+    seq2_replay_body = seq2_replay.json()
+    assert seq2_replay_body["durable"] is True
+    assert seq2_replay_body["duplicate"] is True
+    assert seq2_replay_body["origin_bound"] is False
+    assert seq2_replay_body["child_session_id"] == seq2_body["child_session_id"]
+    assert conversation_store.list_session_action_origins(root_id) == {}
+
     # Seq 3 applies contiguously without any 409 wedge.
     seq3 = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
@@ -3611,3 +3650,277 @@ async def test_tombstone_racing_pending_association_reservation_leaves_no_orphan
         conversation_store.list_conversations(parent_conversation_id=root_id, kind=None).data == []
     )
     assert conversation_store.get_acp_session_association(root_id, epoch, "child-race-b") is None
+
+    # Case C: Pre-existing child adopted during pending reservation survives when skipped.
+    preexisting_key = acp_standard_child_key(root_id, epoch, "child-preexisting")
+    preexisting_conv = conversation_store.create_conversation(
+        title=f"preexisting:{preexisting_key}",
+        kind="sub_agent",
+        parent_conversation_id=root_id,
+        agent_id=root_conv.agent_id,
+        runner_id=root_conv.runner_id,
+        labels={"omnigent.acp.subagent_id": preexisting_key},
+    )
+    seq4_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 4)
+    seq4_hash = "c" * 64
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=root_id,
+        connection_admission_id=delivery["connection_admission_id"],
+        runtime_incarnation=delivery["runtime_incarnation"],
+        journal_id=delivery["journal_id"],
+        journal_sequence=4,
+        epoch_ordinal=delivery["epoch_ordinal"],
+        native_epoch=epoch,
+        ingress_sequence=4,
+        source_id=seq4_source,
+        payload_hash=seq4_hash,
+        context_generation=cg,
+        root_native_session_id=_ROOT_NATIVE,
+        target_session_id="child-preexisting",
+        parent_session_id=_ROOT_NATIVE,
+    )
+    adopted_child_id, created_new_c = (
+        conversation_store.create_acp_subagent_conversation_if_reserved(
+            root_conversation_id=root_id,
+            parent_conversation_id=root_id,
+            journal_id=delivery["journal_id"],
+            journal_sequence=4,
+            source_id=seq4_source,
+            payload_hash=seq4_hash,
+            subagent_id=preexisting_key,
+            title_raw="preexisting",
+            description="",
+            agent_id=root_conv.agent_id,
+            runner_id=root_conv.runner_id,
+        )
+    )
+    assert adopted_child_id == preexisting_conv.id
+    assert created_new_c is False
+
+    skip4 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_report_skip",
+            "data": {
+                "sequence": 4,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 4,
+                "source_id": seq4_source,
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "kind": "association.patch",
+                "target_session_id": "child-preexisting",
+                "status_code": 409,
+                "reason": "race test case C",
+            },
+        },
+    )
+    assert skip4.status_code == 202, skip4.text
+    assert conversation_store.get_conversation(preexisting_conv.id) is not None
+
+
+@pytest.mark.asyncio
+async def test_active_epoch_skipped_targets_not_evicted_beyond_512(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Over 512 skips in one active epoch keep the oldest target recoverable across restart."""
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    assert conversation_store.set_runner_id(root_id, _RUNNER_ID)
+
+    epoch = "epoch-many-skips-1"
+    delivery = _admit_report_source(
+        conversation_store, root_id, runner_id=_RUNNER_ID, native_epoch=epoch
+    )
+    headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
+
+    tok = "d" * 32
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/many-skips-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": _RUNNER_ID,
+            "turn_id": "turn-many-skips",
+            "permission_mode": "acceptEdits",
+            "created_at": 1,
+        },
+    )
+    bind_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok}/bind",
+        headers=headers,
+        json={"generation": "gen-1"},
+    )
+    assert bind_res.status_code == 200, bind_res.text
+    cg = bind_res.json()["context_generation"]
+
+    # Record 515 skipped association targets in one active epoch (exceeds old 512 cap).
+    skip_count = 515
+    for seq in range(1, skip_count + 1):
+        conversation_store.skip_acp_session_report(
+            root_conversation_id=root_id,
+            connection_admission_id=delivery["connection_admission_id"],
+            runtime_incarnation=delivery["runtime_incarnation"],
+            journal_id=delivery["journal_id"],
+            journal_sequence=seq,
+            epoch_ordinal=delivery["epoch_ordinal"],
+            native_epoch=epoch,
+            ingress_sequence=seq,
+            source_id=acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, seq),
+            kind="association.patch",
+            target_session_id=f"skipped-child-{seq}",
+        )
+
+    assert conversation_store.is_skipped_acp_association_target(root_id, epoch, "skipped-child-1")
+
+    # Recreated subscriber starts at acknowledged=515 with empty in-memory dead-letter set
+    # and drains seq 516 (dependent on oldest skipped-child-1) and seq 517 (root observation).
+    acknowledged = skip_count
+    dependent_seq = skip_count + 1
+    root_seq = skip_count + 2
+    harness_reports = [
+        {
+            "sequence": dependent_seq,
+            "journal_id": delivery["journal_id"],
+            "epoch_ordinal": delivery["epoch_ordinal"],
+            "native_epoch": epoch,
+            "ingress_sequence": dependent_seq,
+            "source_id": acp_standard_report_source_id(
+                _SERVER_IDENTITY, root_id, epoch, dependent_seq
+            ),
+            "kind": "observation.patch",
+            "data": {
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "skipped-child-1",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+        {
+            "sequence": root_seq,
+            "journal_id": delivery["journal_id"],
+            "epoch_ordinal": delivery["epoch_ordinal"],
+            "native_epoch": epoch,
+            "ingress_sequence": root_seq,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, root_seq),
+            "kind": "observation.patch",
+            "data": {
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                },
+            },
+        },
+    ]
+
+    from omnigent.inner.acp_standard_subagents import ACTION_FEATURES, REPORT_FEATURES
+
+    def _caps() -> dict[str, Any]:
+        return {
+            "protocol": "acp-session-reports",
+            "version": 3,
+            "features": sorted(REPORT_FEATURES | ACTION_FEATURES),
+            "subscriber_generation": "gen-1",
+            "journal_id": delivery["journal_id"],
+            "acknowledged_sequence": acknowledged,
+            "highest_sequence": root_seq,
+            "native_epoch": epoch,
+            "epoch_ordinal": delivery["epoch_ordinal"],
+            "source_status": {"state": "initialized", "prompt_started": False},
+        }
+
+    async def harness_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal acknowledged
+        if request.method == "GET" and request.url.path.endswith("/reports/capabilities"):
+            return httpx.Response(200, json=_caps(), request=request)
+        if request.method == "GET" and request.url.path.endswith("/reports"):
+            after = int(request.url.params.get("after", "0"))
+            records = [r for r in harness_reports if r["sequence"] > after]
+            return httpx.Response(
+                200,
+                json={**_caps(), "records": records, "more": False},
+                request=request,
+            )
+        if request.method == "POST" and request.url.path.endswith("/reports/ack"):
+            body = json.loads(request.content)
+            acknowledged = max(acknowledged, int(body["through_sequence"]))
+            return httpx.Response(
+                200, json={"acknowledged_sequence": acknowledged}, request=request
+            )
+        return httpx.Response(404, request=request)
+
+    async def server_proxy(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") in {
+            "external_acp_report_owner_admit",
+            "external_acp_report_epoch_activate",
+        }:
+            return httpx.Response(200, json={"accepted": True}, request=request)
+        proxied_headers = dict(headers)
+        if "content-type" in request.headers:
+            proxied_headers["content-type"] = request.headers["content-type"]
+        return await auth_client.request(
+            request.method,
+            request.url.path,
+            params=request.url.params,
+            content=request.content,
+            headers=proxied_headers,
+        )
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(harness_handler), base_url="http://harness"
+        ) as harness_client,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(server_proxy), base_url="http://server"
+        ) as server_client,
+    ):
+        subscriber = AcpSessionReportSubscriber(
+            parent_id=root_id,
+            harness_client=harness_client,
+            server_client=server_client,
+            generation="gen-1",
+            connection_admission_id=delivery["connection_admission_id"],
+            runtime_incarnation=delivery["runtime_incarnation"],
+            activity_callback=lambda _parent_id, _running: asyncio.sleep(0),
+            lease_callback=lambda _parent_id, _child_key, _running: asyncio.sleep(0),
+            note_activity=lambda _parent_id: None,
+            lookup_children=lambda _parent_id: asyncio.sleep(0, result={}),
+            lookup_associations=lambda _parent_id: asyncio.sleep(0, result=[]),
+            recover_open_child=lambda _key, _child_id, _reason: asyncio.sleep(0),
+        )
+        try:
+            await subscriber.start()
+            assert acknowledged == root_seq
+            assert subscriber.dead_lettered_count == 1
+            assert subscriber.report_channel_broken is False
+        finally:
+            await subscriber.stop(settle=False)

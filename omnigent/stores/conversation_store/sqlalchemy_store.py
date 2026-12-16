@@ -119,7 +119,6 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner.acp_standard_subagents import (
     acp_standard_canonical_tool_item_id,
-    acp_standard_child_key,
     acp_standard_tool_entity_id,
     acp_standard_tool_output_entity_id,
     validate_acp_association_patch,
@@ -6237,14 +6236,53 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "delete_orphan_acp_child_metadata", write)
 
+    _ACP_PENDING_RECEIPT_LABEL_KEY = "omnigent.acp.pending_receipt"
+
+    def is_applied_acp_session_report_replay(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        payload_hash: str,
+    ) -> bool:
+        """Return whether this exact report tuple already has an applied receipt."""
+        self._require_acp_reporting_ready()
+        with self._conv_session("check_applied_acp_session_report_replay") as session:
+            try:
+                receipt, _origin_is_active = self._validate_acp_report_delivery_origin(
+                    session,
+                    root_conversation_id=root_conversation_id,
+                    connection_admission_id=connection_admission_id,
+                    runtime_incarnation=runtime_incarnation,
+                    journal_id=journal_id,
+                    journal_sequence=journal_sequence,
+                    epoch_ordinal=epoch_ordinal,
+                    native_epoch=native_epoch,
+                    ingress_sequence=ingress_sequence,
+                    source_id=source_id,
+                    payload_hash=payload_hash,
+                )
+            except (TypeError, ValueError):
+                return False
+            return receipt is not None and bool(receipt.applied)
+
     def _record_skipped_acp_association_target(
         self,
         root_conversation_id: str,
         native_epoch: str,
         target_session_id: str,
+        *,
+        active_native_epoch: str | None = None,
     ) -> None:
-        """Persist a tombstoned association target so replacement subscribers recover it."""
-        max_targets = 512
+        """Persist a tombstoned association target for the active native epoch."""
+        max_superseded_epochs = 2
 
         def write(meta_sess: Session) -> None:
             q = select(SqlConversationMetadata).where(
@@ -6258,25 +6296,41 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return
             state, todos, origins = _decode_session_state_private(meta.session_state)
             raw_targets = state.get(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY)
-            targets: list[list[str]] = (
-                [
-                    [entry[0], entry[1]]
-                    for entry in raw_targets
-                    if isinstance(entry, list)
-                    and len(entry) == 2
-                    and isinstance(entry[0], str)
-                    and isinstance(entry[1], str)
-                ]
-                if isinstance(raw_targets, list)
-                else []
-            )
-            pair = [native_epoch, target_session_id]
-            if pair in targets:
-                return
-            targets.append(pair)
-            if len(targets) > max_targets:
-                targets = targets[-max_targets:]
-            state[_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY] = targets
+            targets_by_epoch: dict[str, list[str]] = {}
+            if isinstance(raw_targets, dict):
+                for epoch_key, epoch_targets in raw_targets.items():
+                    if isinstance(epoch_key, str) and isinstance(epoch_targets, list):
+                        targets_by_epoch[epoch_key] = [
+                            entry for entry in epoch_targets if isinstance(entry, str)
+                        ]
+            elif isinstance(raw_targets, list):
+                for entry in raw_targets:
+                    if (
+                        isinstance(entry, list)
+                        and len(entry) == 2
+                        and isinstance(entry[0], str)
+                        and isinstance(entry[1], str)
+                    ):
+                        bucket = targets_by_epoch.setdefault(entry[0], [])
+                        if entry[1] not in bucket:
+                            bucket.append(entry[1])
+
+            bucket = targets_by_epoch.setdefault(native_epoch, [])
+            if target_session_id not in bucket:
+                bucket.append(target_session_id)
+
+            # Never evict entries from the active epoch; prune only superseded epochs.
+            keep_epochs = {native_epoch}
+            if isinstance(active_native_epoch, str) and active_native_epoch:
+                keep_epochs.add(active_native_epoch)
+            superseded_epochs = [
+                epoch_key for epoch_key in targets_by_epoch if epoch_key not in keep_epochs
+            ]
+            if len(superseded_epochs) > max_superseded_epochs:
+                for old_epoch in superseded_epochs[:-max_superseded_epochs]:
+                    targets_by_epoch.pop(old_epoch, None)
+
+            state[_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY] = targets_by_epoch
             meta.session_state = _encode_session_state(state, todos, origins)
 
         run_write_transaction(
@@ -6298,9 +6352,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return False
             state, _todos, _origins = _decode_session_state_private(meta.session_state)
             raw_targets = state.get(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY)
-            if not isinstance(raw_targets, list):
-                return False
-            return [native_epoch, target_session_id] in raw_targets
+            if isinstance(raw_targets, dict):
+                epoch_targets = raw_targets.get(native_epoch)
+                return isinstance(epoch_targets, list) and target_session_id in epoch_targets
+            if isinstance(raw_targets, list):
+                return [native_epoch, target_session_id] in raw_targets
+            return False
 
     def clear_acp_session_association_origin(
         self,
@@ -6435,7 +6492,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session_overrides=encoded_overrides,
             )
             ap_sess.add(row)
-            _upsert_prepared_labels(ap_sess, new_id, prepared_labels, now)
+            new_child_labels = {
+                **prepared_labels,
+                self._ACP_PENDING_RECEIPT_LABEL_KEY: source_id,
+            }
+            _upsert_prepared_labels(ap_sess, new_id, new_child_labels, now)
             return new_id, True
 
         child_id, created_new = run_write_transaction(
@@ -6515,8 +6576,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).encode("utf-8")
         ).hexdigest()
         orphan_child_ids: list[str] = []
+        active_native_epoch: str | None = None
 
         def write(session: Session) -> dict[str, Any]:
+            nonlocal active_native_epoch
             workspace_id = current_workspace_id()
             self._lock_conversation(session, root_conversation_id)
             state = session.get(SqlAcpReportRootState, (workspace_id, root_conversation_id))
@@ -6526,6 +6589,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or state.current_journal_id != journal_id
             ):
                 raise ValueError("ACP report skip requires the exact current owner")
+            active_native_epoch = state.current_native_epoch
             receipt, _origin_is_active = self._validate_acp_report_delivery_origin(
                 session,
                 root_conversation_id=root_conversation_id,
@@ -6547,58 +6611,40 @@ class SqlAlchemyConversationStore(ConversationStore):
                 receipt.connection_admission_id = connection_admission_id
                 receipt.runtime_incarnation = runtime_incarnation
                 receipt.applied = True
-                if (
-                    kind == "association.patch"
-                    and isinstance(target_session_id, str)
-                    and target_session_id
-                ):
-                    existing_assoc = session.get(
-                        SqlAcpSessionAssociation,
-                        (
-                            workspace_id,
-                            root_conversation_id,
-                            native_epoch,
-                            target_session_id,
-                        ),
+                # Only remove child rows newly minted for this exact pending reservation.
+                found_orphans = list(
+                    session.scalars(
+                        select(SqlConversation.id)
+                        .join(
+                            SqlConversationLabel,
+                            and_(
+                                SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                                SqlConversationLabel.conversation_id == SqlConversation.id,
+                            ),
+                        )
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.root_conversation_id == root_conversation_id,
+                            SqlConversation.id != root_conversation_id,
+                            SqlConversationLabel.key == self._ACP_PENDING_RECEIPT_LABEL_KEY,
+                            SqlConversationLabel.value == receipt.source_id,
+                        )
                     )
-                    if existing_assoc is None:
-                        child_key = acp_standard_child_key(
-                            root_conversation_id, native_epoch, target_session_id
+                )
+                if found_orphans:
+                    session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == workspace_id,
+                            SqlConversationLabel.conversation_id.in_(found_orphans),
                         )
-                        found_orphans = list(
-                            session.scalars(
-                                select(SqlConversation.id)
-                                .join(
-                                    SqlConversationLabel,
-                                    and_(
-                                        SqlConversationLabel.workspace_id
-                                        == SqlConversation.workspace_id,
-                                        SqlConversationLabel.conversation_id == SqlConversation.id,
-                                    ),
-                                )
-                                .where(
-                                    SqlConversation.workspace_id == workspace_id,
-                                    SqlConversation.root_conversation_id == root_conversation_id,
-                                    SqlConversation.id != root_conversation_id,
-                                    SqlConversationLabel.key == ACP_SUBAGENT_ID_LABEL_KEY,
-                                    SqlConversationLabel.value == child_key,
-                                )
-                            )
+                    )
+                    session.execute(
+                        delete(SqlConversation).where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(found_orphans),
                         )
-                        if found_orphans:
-                            session.execute(
-                                delete(SqlConversationLabel).where(
-                                    SqlConversationLabel.workspace_id == workspace_id,
-                                    SqlConversationLabel.conversation_id.in_(found_orphans),
-                                )
-                            )
-                            session.execute(
-                                delete(SqlConversation).where(
-                                    SqlConversation.workspace_id == workspace_id,
-                                    SqlConversation.id.in_(found_orphans),
-                                )
-                            )
-                            orphan_child_ids.extend(found_orphans)
+                    )
+                    orphan_child_ids.extend(found_orphans)
                 return {"duplicate": False, "skipped": True}
             session.add(
                 SqlAcpSessionReportReceipt(
@@ -6629,7 +6675,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             and target_session_id
         ):
             self._record_skipped_acp_association_target(
-                root_conversation_id, native_epoch, target_session_id
+                root_conversation_id,
+                native_epoch,
+                target_session_id,
+                active_native_epoch=active_native_epoch,
             )
         return result
 
@@ -7095,6 +7144,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             else:
                 receipt.applied = True
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == self._ACP_PENDING_RECEIPT_LABEL_KEY,
+                    )
+                )
             return _acp_ext.report_res(association, item, ext)  # acp-ext: relay
 
         with (

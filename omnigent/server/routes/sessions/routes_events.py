@@ -4124,6 +4124,53 @@ def register_events_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
 
+            # Short-circuit exact authorized replays of already-applied receipts so
+            # losing a 202 response after origin release returns idempotent 202 without
+            # revalidating the released origin or granting detached permissions.
+            if await asyncio.to_thread(
+                conversation_store.is_applied_acp_session_report_replay,
+                root_conversation_id=root_id,
+                connection_admission_id=connection_admission_id,
+                runtime_incarnation=runtime_incarnation,
+                journal_id=journal_id,
+                journal_sequence=sequence,
+                epoch_ordinal=epoch_ordinal,
+                native_epoch=native_epoch,
+                ingress_sequence=ingress_sequence,
+                source_id=source_id,
+                payload_hash=payload_hash,
+            ):
+                replay_child_id: str | None = None
+                replay_origin_bound_false = False
+                if target_session_id == root_native_session_id:
+                    replay_child_id = root_id
+                else:
+                    replay_assoc = await asyncio.to_thread(
+                        conversation_store.get_acp_session_association,
+                        root_id,
+                        native_epoch,
+                        target_session_id,
+                    )
+                    if isinstance(replay_assoc, dict):
+                        resolved = replay_assoc.get("conversation_id")
+                        if isinstance(resolved, str) and resolved:
+                            replay_child_id = resolved
+                        if kind == "association.patch" and action_origin is not None:
+                            replay_origin_bound_false = replay_assoc.get("action_origin") is None
+                    elif kind == "association.patch" and action_origin is not None:
+                        replay_origin_bound_false = True
+                return {
+                    "queued": False,
+                    "durable": True,
+                    "duplicate": True,
+                    **(
+                        {"child_session_id": replay_child_id}
+                        if replay_child_id is not None
+                        else {}
+                    ),
+                    **({"origin_bound": False} if replay_origin_bound_false else {}),
+                }
+
             # Authenticate action ownership before minting a child session. Child
             # creation is a durable write, so a rejected origin must not leave
             # behind a visible but unassociated child.

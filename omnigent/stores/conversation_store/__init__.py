@@ -1164,6 +1164,23 @@ class ConversationStore(ABC):
         """Record a durable tombstone receipt for a dead-lettered ACP report sequence."""
         raise NotImplementedError
 
+    def is_applied_acp_session_report_replay(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        payload_hash: str,
+    ) -> bool:
+        """Return whether this exact report tuple already has an applied receipt."""
+        raise NotImplementedError
+
     def is_skipped_acp_association_target(
         self,
         root_conversation_id: str,
