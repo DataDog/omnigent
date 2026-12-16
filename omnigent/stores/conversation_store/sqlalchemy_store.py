@@ -293,6 +293,7 @@ def _decode_session_state(
     state.pop(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY, None)
     state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
     state.pop(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY, None)
+    state.pop(_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY, None)
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
@@ -5603,8 +5604,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("ACP report epoch ordinal was reused")
             if by_native is not None and by_native.epoch_ordinal != epoch_ordinal:
                 raise ValueError("ACP report native epoch was rebound to another ordinal")
+            inserted_runner_id: str | None = None
             if historical_only:
                 if epoch is None:
+                    attempt = session.get(
+                        SqlAcpReportConnectionAttempt,
+                        (current_workspace_id(), connection_admission_id),
+                    )
+                    inserted_runner_id = (
+                        attempt.authenticated_runner_id if attempt is not None else None
+                    )
                     session.add(
                         SqlAcpReportEpoch(
                             workspace_id=current_workspace_id(),
@@ -5614,19 +5623,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                             native_epoch=native_epoch,
                         )
                     )
-                return {"bound": True, "selected": False, "selector_changed": False}
+                return (
+                    {"bound": True, "selected": False, "selector_changed": False},
+                    inserted_runner_id,
+                )
             if epoch is not None and by_native is not None:
                 if (
                     state.current_epoch_ordinal == epoch_ordinal
                     and state.current_native_epoch == native_epoch
                 ):
-                    return {"active": True, "selector_changed": False}
+                    return ({"active": True, "selector_changed": False}, None)
                 if epoch_ordinal < journal.highest_epoch_ordinal:
-                    return {"active": False, "selected": False, "selector_changed": False}
+                    return (
+                        {"active": False, "selected": False, "selector_changed": False},
+                        None,
+                    )
             elif epoch_ordinal <= journal.highest_epoch_ordinal:
                 raise ValueError("ACP report epoch ordinal is below the journal high-water")
 
             if epoch is None:
+                attempt = session.get(
+                    SqlAcpReportConnectionAttempt,
+                    (current_workspace_id(), connection_admission_id),
+                )
+                inserted_runner_id = (
+                    attempt.authenticated_runner_id if attempt is not None else None
+                )
                 session.add(
                     SqlAcpReportEpoch(
                         workspace_id=current_workspace_id(),
@@ -5644,13 +5666,89 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             state.current_epoch_ordinal = epoch_ordinal
             state.current_native_epoch = native_epoch
-            return {"active": True, "selector_changed": selector_changed}
+            return ({"active": True, "selector_changed": selector_changed}, inserted_runner_id)
 
-        return run_write_transaction(
+        result, inserted_runner_id = run_write_transaction(
             self._conv_session_immediate,
             "activate_acp_report_epoch",
             activate,
         )
+        if isinstance(inserted_runner_id, str) and inserted_runner_id:
+            self._record_acp_report_epoch_admission(
+                root_id,
+                native_epoch,
+                runner_id=inserted_runner_id,
+                connection_admission_id=connection_admission_id,
+                journal_id=journal_id,
+                epoch_ordinal=epoch_ordinal,
+                historical_only=historical_only,
+            )
+        return result
+
+    def _record_acp_report_epoch_admission(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        *,
+        runner_id: str,
+        connection_admission_id: str,
+        journal_id: str,
+        epoch_ordinal: int,
+        historical_only: bool,
+    ) -> None:
+        """Persist immutable activating runner lineage for one admitted native epoch."""
+        max_entries = 128
+
+        def write(meta_sess: Session) -> None:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = meta_sess.scalars(q).first()
+            if meta is None:
+                return
+            state, todos, origins = _decode_session_state_private(meta.session_state)
+            raw_admissions = state.get(_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY)
+            admissions: dict[str, dict[str, Any]] = {}
+            if isinstance(raw_admissions, dict):
+                for epoch_key, entry in raw_admissions.items():
+                    if isinstance(epoch_key, str) and isinstance(entry, dict):
+                        admissions[epoch_key] = dict(entry)
+            if native_epoch in admissions:
+                return
+            admissions[native_epoch] = {
+                "runner_id": runner_id,
+                "connection_admission_id": connection_admission_id,
+                "journal_id": journal_id,
+                "epoch_ordinal": epoch_ordinal,
+                "historical_only": historical_only,
+            }
+            while len(admissions) > max_entries:
+                oldest_epoch = next(iter(admissions))
+                admissions.pop(oldest_epoch, None)
+            state[_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY] = admissions
+            meta.session_state = _encode_session_state(state, todos, origins)
+
+        run_write_transaction(self._session_immediate, "record_acp_report_epoch_admission", write)
+
+    def get_acp_report_epoch_admission(
+        self, root_conversation_id: str, native_epoch: str
+    ) -> dict[str, Any] | None:
+        """Read persisted activation lineage for one admitted ACP native epoch."""
+        with self._session("get_acp_report_epoch_admission") as meta_sess:
+            meta = meta_sess.get(
+                SqlConversationMetadata, (current_workspace_id(), root_conversation_id)
+            )
+            if meta is None or not meta.session_state:
+                return None
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_admissions = state.get(_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY)
+            if not isinstance(raw_admissions, dict):
+                return None
+            entry = raw_admissions.get(native_epoch)
+            return dict(entry) if isinstance(entry, dict) else None
 
     def get_acp_session_observation(self, conversation_id: str) -> dict[str, Any] | None:
         """Read one observation through the shared bounded projection."""
@@ -7006,6 +7104,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         kind: str,
         operation: dict[str, Any],
         action_origin: dict[str, Any] | None = None,
+        clear_action_origin_token: str | None = None,
     ) -> dict[str, Any]:
         """Apply one normalized ACP mutation and its replay fence in one AP transaction."""
         self._require_acp_reporting_ready()
@@ -7325,6 +7424,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                         if stored_origin != action_origin:
                             raise ValueError("ACP child action origin cannot be retargeted")
+                    elif clear_action_origin_token is not None and target_row.action_origin_json:
+                        stored_origin = self._load_acp_payload_value(
+                            target_row.action_origin_json,
+                            workspace_id=target_row.workspace_id,
+                            root_conversation_id=root_conversation_id,
+                            row_identity=(
+                                target_row.native_epoch,
+                                target_row.native_session_id,
+                            ),
+                            field_name="action_origin",
+                        )
+                        if (
+                            isinstance(stored_origin, Mapping)
+                            and stored_origin.get("token") == clear_action_origin_token
+                        ):
+                            target_row.action_origin_json = None
                     target_row.association_json = association_reference
                     target_row.last_ingress_sequence = ingress_sequence
                 association = self._acp_association_dict(target_row)

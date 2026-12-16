@@ -1121,6 +1121,12 @@ class ConversationStore(ABC):
                 observations[conversation_id] = observation
         return observations
 
+    def get_acp_report_epoch_admission(
+        self, root_conversation_id: str, native_epoch: str
+    ) -> dict[str, Any] | None:
+        """Read persisted activation lineage for one admitted ACP native epoch."""
+        raise NotImplementedError
+
     def apply_acp_session_report(
         self,
         *,
@@ -1142,6 +1148,7 @@ class ConversationStore(ABC):
         kind: str,
         operation: dict[str, Any],
         action_origin: dict[str, Any] | None = None,
+        clear_action_origin_token: str | None = None,
     ) -> dict[str, Any]:
         """Apply one normalized ACP report and persist its replay fence atomically."""
         raise NotImplementedError

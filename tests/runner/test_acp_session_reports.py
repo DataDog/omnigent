@@ -2198,3 +2198,117 @@ async def test_dead_letter_keeps_report_channel_broken_and_notifies_support() ->
             "claude-acp",
         )
         assert ensured is fake_client
+
+
+@pytest.mark.asyncio
+async def test_session_delete_clears_broken_report_channel_after_dead_letter_drain() -> None:
+    """Deleting a session clears broken-channel state after stop(settle=True) finishes."""
+    from omnigent.runner.app import create_runner_app
+
+    session_id = _PARENT_ID
+    server = _ReportServer()
+    server.enforce_contiguity = True
+
+    class _DummyProcessManager:
+        async def forward_cancel(self, _session_id: str) -> None:
+            return None
+
+        async def release(self, _session_id: str) -> None:
+            return None
+
+        def note_activity(self, _session_id: str) -> None:
+            return None
+
+    async def _server_request(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            body = json.loads(request.content.decode()) if request.content else {}
+            if body.get("type") == "external_background_work":
+                return httpx.Response(202, json={}, request=request)
+            if body.get("type") == "external_acp_session_report" and body["data"]["sequence"] == 1:
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": {
+                            "code": "forbidden",
+                            "message": "Detached child origin context is unavailable.",
+                            "diagnostics": {"reason": "missing_origin"},
+                        }
+                    },
+                    request=request,
+                )
+            return await server.server_request(request)
+        return httpx.Response(200, json={}, request=request)
+
+    server_client = httpx.AsyncClient(
+        base_url="http://server.test",
+        transport=httpx.MockTransport(_server_request),
+    )
+    harness_client = httpx.AsyncClient(
+        base_url="http://harness.test",
+        transport=httpx.MockTransport(server.harness_request),
+    )
+    app = create_runner_app(
+        process_manager=_DummyProcessManager(),  # type: ignore[arg-type]
+        server_client=server_client,
+    )
+    callback_events: list[tuple[str, bool, str | None]] = []
+
+    def _on_state(target_session_id: str, broken: bool, reason: str | None) -> None:
+        callback_events.append((target_session_id, broken, reason))
+        if broken:
+            app.state.acp_report_support.mark_report_channel_broken(target_session_id)
+        else:
+            app.state.acp_report_support.clear_report_channel_broken(target_session_id)
+
+    async def _empty_children(_parent: str) -> list[dict[str, Any]]:
+        return []
+
+    async def _noop_recover(_child: str, _meta: dict[str, Any]) -> None:
+        return None
+
+    subscriber = AcpSessionReportSubscriber(
+        parent_id=session_id,
+        harness_client=harness_client,
+        server_client=server_client,
+        generation=_GENERATION,
+        connection_admission_id=_CONNECTION_ADMISSION_ID,
+        runtime_incarnation=_RUNTIME_INCARNATION,
+        activity_callback=lambda *_args: None,
+        lease_callback=lambda *_args: None,
+        note_activity=lambda _sid: None,
+        lookup_children=_empty_children,
+        recover_open_child=_noop_recover,
+        report_channel_state_callback=_on_state,
+    )
+    try:
+        await subscriber.start()
+        server.reports = [
+            _report(
+                1,
+                "association.patch",
+                {
+                    "session_id": _CHILD_NATIVE,
+                    "parent_session_id": _ROOT_NATIVE,
+                    "patch": {"title": "drain-dead-letter"},
+                },
+                target=_CHILD_NATIVE,
+                parent=_ROOT_NATIVE,
+            ),
+        ]
+        app.state.acp_session_report_subscribers[session_id] = subscriber
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://runner.test",
+        ) as client:
+            resp = await client.delete(f"/v1/sessions/{session_id}")
+            assert resp.status_code == 200, resp.text
+
+        assert subscriber.dead_lettered_count == 1
+        assert any(broken for _sid, broken, _reason in callback_events)
+        assert app.state.acp_report_support.has_broken_report_channel() is False
+        assert app.state.has_active_work() is False
+        assert app.state.has_sandbox_work() is False
+    finally:
+        await harness_client.aclose()
+        await server_client.aclose()

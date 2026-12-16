@@ -386,6 +386,7 @@ ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
 ACP_SKIPPED_TARGETS_STATE_KEY = "_omnigent_private_acp_skipped_targets_v1"
 ACP_PENDING_CHILDREN_STATE_KEY = "_omnigent_private_acp_pending_children_v1"
 ACP_RELEASED_ORIGINS_STATE_KEY = "_omnigent_private_acp_released_origins_v1"
+ACP_EPOCH_ADMISSIONS_STATE_KEY = "_omnigent_private_acp_epoch_admissions_v1"
 OPTED_SETTLEMENT_TOKEN_KEY = "optedSettlementToken"
 
 
@@ -570,6 +571,7 @@ def merge_acp_session_state(
         ACP_SKIPPED_TARGETS_STATE_KEY,
         ACP_PENDING_CHILDREN_STATE_KEY,
         ACP_RELEASED_ORIGINS_STATE_KEY,
+        ACP_EPOCH_ADMISSIONS_STATE_KEY,
     )
     merged = {k: v for k, v in new_state.items() if k not in private_keys}
     for key in private_keys:

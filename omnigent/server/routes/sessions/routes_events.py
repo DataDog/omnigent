@@ -4264,6 +4264,7 @@ def register_events_routes(
             action_origin_record: dict[str, Any] | None = None
             effective_action_origin: dict[str, Any] | None = action_origin
             degraded_origin_verified = False
+            clear_stale_action_origin_token: str | None = None
             if action_origin is not None and not explicit_root_tool_references:
                 from omnigent.server.session_action_origins import (
                     bind_action_origin_request,
@@ -4309,6 +4310,7 @@ def register_events_routes(
                     ):
                         effective_action_origin = None
                         degraded_origin_verified = True
+                        clear_stale_action_origin_token = token
                         _logger.info(
                             "Accepting journal-bound ACP association replay without "
                             "detached privileges (reason=%s): session=%s seq=%d "
@@ -4602,6 +4604,7 @@ def register_events_routes(
                     kind=kind,
                     operation=operation,
                     action_origin=effective_action_origin,
+                    clear_action_origin_token=clear_stale_action_origin_token,
                 )
             except (TypeError, ValueError) as exc:
                 raise OmnigentError(

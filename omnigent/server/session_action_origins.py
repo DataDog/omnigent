@@ -284,16 +284,22 @@ def _is_rebind_replay_epoch_allowed(
     native_epoch: str,
     root_native_session_id: str,
     context_generation: str,
+    origin_runner_id: str,
     current_runner_id: str,
     credential_principal: str,
 ) -> bool:
-    """Verify a prior runner's origin only replays on a historical or pre-rollover epoch."""
+    """Verify a prior runner's origin only replays on an epoch admitted prior to rebind."""
     session_maker: Any = getattr(conversation_store, "_conv_session", None)
     if not callable(session_maker):
         return False
     from sqlalchemy import func, select
 
-    from omnigent.db.db_models import SqlAcpReportEpoch, SqlAcpReportRootState
+    from omnigent.db.db_models import (
+        SqlAcpReportConnectionAttempt,
+        SqlAcpReportEpoch,
+        SqlAcpReportOwner,
+        SqlAcpReportRootState,
+    )
 
     workspace_id = current_workspace_id()
     with session_maker("check_acp_rebind_association_epoch") as session:
@@ -312,14 +318,34 @@ def _is_rebind_replay_epoch_allowed(
         if epoch_row is None:
             return False
         is_current_epoch = state.current_native_epoch == native_epoch
-        if not is_current_epoch:
-            if (
-                state.current_journal_id == journal_id
-                and state.current_epoch_ordinal is not None
-                and epoch_ordinal >= state.current_epoch_ordinal
-            ):
-                return False
-            return True
+        if not is_current_epoch and (
+            state.current_journal_id == journal_id
+            and state.current_epoch_ordinal is not None
+            and epoch_ordinal >= state.current_epoch_ordinal
+        ):
+            return False
+        origin_runner_owned_journal = (
+            session.scalar(
+                select(SqlAcpReportOwner.runtime_incarnation)
+                .join(
+                    SqlAcpReportConnectionAttempt,
+                    (SqlAcpReportConnectionAttempt.workspace_id == SqlAcpReportOwner.workspace_id)
+                    & (
+                        SqlAcpReportConnectionAttempt.attempt_id
+                        == SqlAcpReportOwner.connection_admission_id
+                    ),
+                )
+                .where(
+                    SqlAcpReportOwner.workspace_id == workspace_id,
+                    SqlAcpReportOwner.root_conversation_id == root_id,
+                    SqlAcpReportOwner.journal_id == journal_id,
+                    SqlAcpReportConnectionAttempt.authenticated_runner_id == origin_runner_id,
+                    SqlAcpReportConnectionAttempt.state == "admitted",
+                )
+                .limit(1)
+            )
+            is not None
+        )
         total_epochs = session.scalar(
             select(func.count())
             .select_from(SqlAcpReportEpoch)
@@ -329,6 +355,39 @@ def _is_rebind_replay_epoch_allowed(
             )
         )
 
+    admission_getter = getattr(conversation_store, "get_acp_report_epoch_admission", None)
+    admission = admission_getter(root_id, native_epoch) if callable(admission_getter) else None
+    if isinstance(admission, Mapping):
+        if (
+            admission.get("journal_id") != journal_id
+            or admission.get("epoch_ordinal") != epoch_ordinal
+        ):
+            return False
+        admitted_by_origin_runner = admission.get("runner_id") == origin_runner_id
+        if not is_current_epoch:
+            return admitted_by_origin_runner or (
+                admission.get("historical_only") is True and origin_runner_owned_journal
+            )
+        if not admitted_by_origin_runner or admission.get("historical_only") is True:
+            return False
+        assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
+        existing_root = (
+            assoc_getter(root_id, native_epoch, root_native_session_id)
+            if callable(assoc_getter)
+            else None
+        )
+        if isinstance(existing_root, Mapping):
+            return (
+                existing_root.get("parent_native_session_id") is None
+                and existing_root.get("context_generation") == context_generation
+            )
+        return True
+
+    # Legacy pre-upgrade epoch rows without persisted per-epoch admission lineage.
+    if not origin_runner_owned_journal:
+        return False
+    if not is_current_epoch:
+        return True
     assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
     existing_root = (
         assoc_getter(root_id, native_epoch, root_native_session_id)
@@ -428,6 +487,7 @@ def verify_journal_bound_association_origin(
             native_epoch=native_epoch,
             root_native_session_id=root_native_session_id,
             context_generation=context_generation,
+            origin_runner_id=candidate["bound_runner_id"],
             current_runner_id=current_runner_id,
             credential_principal=credential_principal,
         )

@@ -1226,34 +1226,8 @@ class AcpExecutor(Executor):
                 self._clear_report_degraded_locked("resynced with durable journal")
         return True
 
-    async def _append_diagnostic_with_retries(
-        self,
-        identity: AcpSessionReportIdentity,
-        operation: _AcpJsonObject,
-    ) -> None:
-        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
-
-        retry_delays = self._report_sink_busy_retry_delays
-        for delay in retry_delays:
-            try:
-                await self._append_standard_report(
-                    identity,
-                    "observation.patch",
-                    operation,
-                    latch_on_failure=False,
-                )
-                return
-            except SessionReportJournalBusy:
-                await asyncio.sleep(delay)
-        await self._append_standard_report(
-            identity,
-            "observation.patch",
-            operation,
-            latch_on_failure=False,
-        )
-
     async def _record_transport_diagnostic(self, state: str, reason: str) -> None:
-        """Persist transport uncertainty idempotently without failing run state on conflicts."""
+        """Persist transport uncertainty through critical buffering with conflict resync."""
         from omnigent.runtime.harnesses.session_reports import SessionReportJournalConflict
 
         with contextlib.suppress(Exception):
@@ -1272,14 +1246,24 @@ class AcpExecutor(Executor):
             try:
                 identity = self._report_identity(native_session_id, association.parent_session_id)
                 try:
-                    await self._append_diagnostic_with_retries(identity, operation)
+                    await self._append_standard_report(
+                        identity,
+                        "observation.patch",
+                        operation,
+                        raise_on_conflict=True,
+                    )
                 except SessionReportJournalConflict:
                     resynced = await asyncio.to_thread(
                         self._resync_ingress_sequence_from_sink_sync
                     )
                     if not resynced:
                         raise
-                    await self._append_diagnostic_with_retries(identity, operation)
+                    await self._append_standard_report(
+                        identity,
+                        "observation.patch",
+                        operation,
+                        raise_on_conflict=True,
+                    )
                 self._recorded_transport_diagnostics.add(diag_key)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -1378,9 +1362,17 @@ class AcpExecutor(Executor):
         except asyncio.CancelledError:
             return
 
-    async def _call_report_sink(self, operation: Callable[..., Any], *args: Any) -> Any:
+    async def _call_report_sink(
+        self,
+        operation: Callable[..., Any],
+        *args: Any,
+        raise_on_conflict: bool = False,
+    ) -> Any:
         """Run a journal mutation, retrying busy errors and degrading when configured."""
-        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+        from omnigent.runtime.harnesses.session_reports import (
+            SessionReportJournalBusy,
+            SessionReportJournalConflict,
+        )
 
         on_busy = getattr(operation, "_on_report_busy", None)
         already_buffering = callable(on_busy) and bool(self._buffered_reports)
@@ -1397,6 +1389,11 @@ class AcpExecutor(Executor):
                     delay,
                 )
                 await asyncio.sleep(delay)
+            except SessionReportJournalConflict as exc:
+                if raise_on_conflict:
+                    raise
+                self._fail_report_delivery(exc)
+                raise
             except Exception as exc:
                 self._fail_report_delivery(exc)
                 raise
@@ -1411,6 +1408,11 @@ class AcpExecutor(Executor):
                     raise
                 self._schedule_buffered_report_flush()
                 return result
+            self._fail_report_delivery(exc)
+            raise
+        except SessionReportJournalConflict as exc:
+            if raise_on_conflict:
+                raise
             self._fail_report_delivery(exc)
             raise
         except Exception as exc:
@@ -1688,6 +1690,7 @@ class AcpExecutor(Executor):
         *,
         action_origin: tuple[str, str | None, str, str] | None = None,
         latch_on_failure: bool = True,  # acp-ext: port
+        raise_on_conflict: bool = False,
         config_options_seq: int | None = None,
     ) -> str:
         def _locked() -> str:  # acp-ext: relay
@@ -1712,7 +1715,10 @@ class AcpExecutor(Executor):
                         identity, kind, operation, action_origin, exc
                     )
 
-            return await self._call_report_sink(_DegradableLockedOp(_locked, _buffer_on_busy))
+            return await self._call_report_sink(
+                _DegradableLockedOp(_locked, _buffer_on_busy),
+                raise_on_conflict=raise_on_conflict,
+            )
         return await asyncio.to_thread(_locked)
 
     def _build_standard_report_sync(

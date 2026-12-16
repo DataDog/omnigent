@@ -1982,3 +1982,106 @@ async def test_acp_executor_reserves_buffer_for_critical_reports_and_fails_close
     finally:
         await executor.close()
         journal.close()
+
+
+@pytest.mark.asyncio
+async def test_record_transport_diagnostic_uses_critical_buffer_and_fails_closed_on_overflow(
+    tmp_path: Path,
+) -> None:
+    """Transport-loss state invalidations use critical reserve and fail closed on overflow."""
+    from omnigent.inner.acp_executor import (
+        AcpSessionReportIdentity,
+        _StandardSessionAssociation,
+    )
+    from omnigent.runtime.harnesses.session_reports import (
+        SessionReportJournalBusy,
+        SessionReportJournalCapacity,
+    )
+
+    journal = _journal(tmp_path)
+    journal.acquire_owner()
+    journal.begin_native_epoch(_NATIVE_EPOCH)
+    journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+
+    executor = AcpExecutor(AcpAgentConfig(command="true"))
+    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.set_session_report_sink(journal)
+    executor._session_reports_negotiated = True
+    executor._native_epoch = _NATIVE_EPOCH
+    executor._session_id = _ROOT_NATIVE_SESSION_ID
+    executor._native_context_generation = _CONTEXT_GENERATION
+    executor._report_sink_busy_retry_delays = (0.0,)
+    executor._max_buffered_reports = 1
+    executor._reserved_critical_buffered_reports = 1
+    executor._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
+        parent_session_id=None,
+        association_source_id=None,
+        origin=None,
+    )
+
+    busy = True
+    real_append = journal.append
+
+    def _gated_append(report: SessionReport) -> None:
+        if busy:
+            raise SessionReportJournalBusy("journal locked")
+        real_append(report)
+
+    journal.append = _gated_append  # type: ignore[method-assign]
+    identity = AcpSessionReportIdentity(
+        server_identity=_SERVER_IDENTITY,
+        root_conversation_id=_PARENT_SESSION_ID,
+        native_epoch=_NATIVE_EPOCH,
+        context_generation=_CONTEXT_GENERATION,
+        root_native_session_id=_ROOT_NATIVE_SESSION_ID,
+        target_session_id=_ROOT_NATIVE_SESSION_ID,
+        parent_session_id=None,
+    )
+
+    try:
+        # Fill normal buffer capacity with a non-critical report.
+        assert await executor._append_standard_report(
+            identity,
+            "observation.patch",
+            {"observation": {"title": {"present": True, "value": "fill"}}},
+        )
+        # Real transport-loss producer must be admitted to critical reserve while busy.
+        await executor._record_transport_diagnostic("disconnected", "stdout_eof")
+        assert executor._report_failure is None
+        assert len(executor._buffered_reports) == 2
+        assert executor._buffered_reports[-1].data["operation"]["observation"]["state"] == {
+            "present": False
+        }
+
+        # Unblocking flushes the buffered transport-loss state invalidation durably.
+        busy = False
+        assert executor._flush_buffered_reports_sync() is True
+        page = journal.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert [rec.ingress_sequence for rec in page.records] == [1, 2]
+        assert page.records[1].data["operation"]["observation"] == {
+            "state": {"present": False},
+            "transport": {"state": "disconnected", "reason": "stdout_eof"},
+        }
+
+        # If critical reserve itself overflows during transport-loss recording, latch failure.
+        busy = True
+        failure_fired = asyncio.Event()
+
+        async def _on_failure() -> None:
+            failure_fired.set()
+
+        executor._session_action_failure_handler = _on_failure
+        for step in range(2):
+            assert await executor._append_standard_report(
+                identity,
+                "observation.patch",
+                {"observation": {"state": {"present": True, "value": {"state": f"s-{step}"}}}},
+            )
+        await executor._record_transport_diagnostic("unconfirmed", "stdout_reader_error")
+        assert isinstance(executor._report_failure, SessionReportJournalCapacity)
+        status = executor.session_report_status()
+        assert status is not None and status.state == "failed"
+        await asyncio.wait_for(failure_fired.wait(), timeout=2.0)
+    finally:
+        await executor.close()
+        journal.close()
