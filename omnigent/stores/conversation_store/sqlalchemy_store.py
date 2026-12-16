@@ -5610,6 +5610,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             attempt_runner_id = attempt.authenticated_runner_id if attempt is not None else None
             if historical_only:
+                created_runner_id: str | None = None
                 if epoch is None:
                     session.add(
                         SqlAcpReportEpoch(
@@ -5620,33 +5621,39 @@ class SqlAlchemyConversationStore(ConversationStore):
                             native_epoch=native_epoch,
                         )
                     )
-                    if (
-                        self._conv_engine is self._engine
-                        and isinstance(attempt_runner_id, str)
-                        and attempt_runner_id
-                    ):
-                        self._write_acp_report_epoch_admission_in_session(
-                            session,
-                            root_id,
-                            native_epoch,
-                            runner_id=attempt_runner_id,
-                            connection_admission_id=connection_admission_id,
-                            journal_id=journal_id,
-                            epoch_ordinal=epoch_ordinal,
-                            historical_only=True,
-                        )
-                return {"bound": True, "selected": False, "selector_changed": False}
+                    if isinstance(attempt_runner_id, str) and attempt_runner_id:
+                        if self._conv_engine is self._engine:
+                            self._write_acp_report_epoch_admission_in_session(
+                                session,
+                                root_id,
+                                native_epoch,
+                                runner_id=attempt_runner_id,
+                                connection_admission_id=connection_admission_id,
+                                journal_id=journal_id,
+                                epoch_ordinal=epoch_ordinal,
+                                historical_only=True,
+                            )
+                        else:
+                            created_runner_id = attempt_runner_id
+                return (
+                    {"bound": True, "selected": False, "selector_changed": False},
+                    created_runner_id,
+                )
             if epoch is not None and by_native is not None:
                 if (
                     state.current_epoch_ordinal == epoch_ordinal
                     and state.current_native_epoch == native_epoch
                 ):
-                    return {"active": True, "selector_changed": False}
+                    return ({"active": True, "selector_changed": False}, None)
                 if epoch_ordinal < journal.highest_epoch_ordinal:
-                    return {"active": False, "selected": False, "selector_changed": False}
+                    return (
+                        {"active": False, "selected": False, "selector_changed": False},
+                        None,
+                    )
             elif epoch_ordinal <= journal.highest_epoch_ordinal:
                 raise ValueError("ACP report epoch ordinal is below the journal high-water")
 
+            created_runner_id = None
             if epoch is None:
                 session.add(
                     SqlAcpReportEpoch(
@@ -5657,21 +5664,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                         native_epoch=native_epoch,
                     )
                 )
-                if (
-                    self._conv_engine is self._engine
-                    and isinstance(attempt_runner_id, str)
-                    and attempt_runner_id
-                ):
-                    self._write_acp_report_epoch_admission_in_session(
-                        session,
-                        root_id,
-                        native_epoch,
-                        runner_id=attempt_runner_id,
-                        connection_admission_id=connection_admission_id,
-                        journal_id=journal_id,
-                        epoch_ordinal=epoch_ordinal,
-                        historical_only=False,
-                    )
+                if isinstance(attempt_runner_id, str) and attempt_runner_id:
+                    if self._conv_engine is self._engine:
+                        self._write_acp_report_epoch_admission_in_session(
+                            session,
+                            root_id,
+                            native_epoch,
+                            runner_id=attempt_runner_id,
+                            connection_admission_id=connection_admission_id,
+                            journal_id=journal_id,
+                            epoch_ordinal=epoch_ordinal,
+                            historical_only=False,
+                        )
+                    else:
+                        created_runner_id = attempt_runner_id
             journal.highest_epoch_ordinal = max(journal.highest_epoch_ordinal, epoch_ordinal)
             selector_changed = (
                 state.current_journal_id != journal_id
@@ -5680,11 +5686,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             state.current_epoch_ordinal = epoch_ordinal
             state.current_native_epoch = native_epoch
-            return {"active": True, "selector_changed": selector_changed}
+            return ({"active": True, "selector_changed": selector_changed}, created_runner_id)
 
-        # In split-DB mode, persist activating runner lineage BEFORE committing
-        # a brand-new epoch so no committed epoch lacks lineage and a later retry
-        # by a different runner can never mislabel it.
+        # In split-DB mode, pre-write lineage ONLY when no epoch row exists yet,
+        # overwriting any orphaned entry left by an interrupted prior attempt.
         if self._conv_engine is not self._engine:
             pre_runner_id = self._preflight_new_acp_report_epoch_runner(
                 root_id,
@@ -5704,13 +5709,36 @@ class SqlAlchemyConversationStore(ConversationStore):
                     journal_id=journal_id,
                     epoch_ordinal=epoch_ordinal,
                     historical_only=historical_only,
+                    overwrite_orphaned=True,
                 )
 
-        return run_write_transaction(
+        result, created_runner_id = run_write_transaction(
             self._conv_session_immediate,
             "activate_acp_report_epoch",
             activate,
         )
+        # Reconcile if a concurrent losing runner overwrote the pre-write
+        # before the unique PK insert committed in split-DB mode.
+        if isinstance(created_runner_id, str) and created_runner_id:
+            current = self.get_acp_report_epoch_admission(root_id, native_epoch)
+            if (
+                not isinstance(current, dict)
+                or current.get("runner_id") != created_runner_id
+                or current.get("connection_admission_id") != connection_admission_id
+                or current.get("journal_id") != journal_id
+                or current.get("epoch_ordinal") != epoch_ordinal
+            ):
+                self._record_acp_report_epoch_admission(
+                    root_id,
+                    native_epoch,
+                    runner_id=created_runner_id,
+                    connection_admission_id=connection_admission_id,
+                    journal_id=journal_id,
+                    epoch_ordinal=epoch_ordinal,
+                    historical_only=historical_only,
+                    overwrite_orphaned=True,
+                )
+        return result
 
     def _preflight_new_acp_report_epoch_runner(
         self,
@@ -5780,8 +5808,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         journal_id: str,
         epoch_ordinal: int,
         historical_only: bool,
+        overwrite_orphaned: bool = False,
     ) -> None:
-        """Write immutable activating runner lineage into an open metadata session."""
+        """Write activating runner lineage into an open metadata session."""
         max_entries = 128
         q = select(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -5799,7 +5828,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             for epoch_key, entry in raw_admissions.items():
                 if isinstance(epoch_key, str) and isinstance(entry, dict):
                     admissions[epoch_key] = dict(entry)
-        if native_epoch in admissions:
+        if native_epoch in admissions and not overwrite_orphaned:
             return
         admissions[native_epoch] = {
             "runner_id": runner_id,
@@ -5824,8 +5853,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         journal_id: str,
         epoch_ordinal: int,
         historical_only: bool,
+        overwrite_orphaned: bool = False,
     ) -> None:
-        """Persist immutable activating runner lineage for one admitted native epoch."""
+        """Persist activating runner lineage for one admitted native epoch."""
 
         def write(meta_sess: Session) -> None:
             self._write_acp_report_epoch_admission_in_session(
@@ -5837,6 +5867,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 journal_id=journal_id,
                 epoch_ordinal=epoch_ordinal,
                 historical_only=historical_only,
+                overwrite_orphaned=overwrite_orphaned,
             )
 
         run_write_transaction(self._session_immediate, "record_acp_report_epoch_admission", write)

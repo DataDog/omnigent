@@ -5747,72 +5747,233 @@ async def test_runner_rebind_accepts_historical_and_prerollover_association_reje
     assert conversation_store.get_acp_report_epoch_admission(root_id, "epoch-rebind-2") is None
 
     # 6. Split-DB mode: lineage is persisted BEFORE committing a new epoch, so an
-    # interrupted lineage write never commits an unattributed epoch row, and a later
-    # retry by a different runner cannot overwrite the original activating runner.
-    orig_conv_engine = conversation_store._conv_engine
-    orig_record_lineage = conversation_store._record_acp_report_epoch_admission
-    conversation_store._conv_engine = object()  # type: ignore[assignment]
+    # Real two-SQLite-database split-DB verification: an interrupted lineage write
+    # never commits an unattributed epoch row, an orphaned pre-write left when R1
+    # crashes between the two DB commits is overwritten when R2 creates the epoch,
+    # and stale R1-origin replay against R2's epoch is rejected with 403.
+    import uuid
+
+    from fastapi import FastAPI
+
+    from omnigent.server.session_action_origins import (
+        verify_journal_bound_association_origin,
+    )
+
+    split_meta_uri = f"sqlite:///{tmp_path / 'split_meta.db'}"
+    split_conv_uri = f"sqlite:///{tmp_path / 'split_conv.db'}"
+    split_store = SqlAlchemyConversationStore(
+        split_meta_uri,
+        split_conv_uri,
+        artifact_store=LocalArtifactStore(str(tmp_path / "split_artifacts")),
+    )
+    assert split_store._conv_engine is not split_store._engine
     try:
+        split_root_id = split_store.create_conversation(
+            kind="default",
+            title="split-db rebind race",
+            runner_id=runner1_id,
+        ).id
+        split_journal_id = uuid.uuid4().hex
+        split_conn_r1 = _server_connection_id(f"split-r1:{split_root_id}")
+        split_attempt_r1 = split_store.prepare_acp_report_connection_attempt(
+            split_root_id, runner1_id, _OWNER, split_conn_r1
+        )
+        split_store.admit_acp_report_connection(
+            split_attempt_r1,
+            SimpleNamespace(
+                runner_id=runner1_id,
+                owner=_OWNER,
+                server_connection_id=split_conn_r1,
+                superseded=False,
+            ),
+        )
+        split_store.admit_acp_report_owner(split_root_id, split_attempt_r1, 1, split_journal_id)
+        split_store.activate_acp_report_epoch(
+            split_root_id, split_attempt_r1, 1, split_journal_id, "epoch-split-1", 1
+        )
+        split_tok_r1 = uuid.uuid4().hex
+        split_store.register_session_action_origin(
+            split_root_id,
+            split_tok_r1,
+            {
+                "session_id": split_root_id,
+                "workspace_id": current_workspace_id(),
+                "agent_id": agent["id"],
+                "bundle_location": "/tmp/split-rebind-bundle",
+                "agent_provenance": "tenant",
+                "operator_authored": False,
+                "operator_environment_digest": "env-digest",
+                "policy_scope_digest": "policy-digest",
+                "mcp_selection_snapshot": {},
+                "effective_spec_digest": "spec-digest",
+                "actor": _OWNER,
+                "runner_id": runner1_id,
+                "turn_id": "turn-split-r1",
+            },
+        )
+        assert (
+            split_store.bind_session_action_origin(
+                split_root_id,
+                split_tok_r1,
+                runner1_id,
+                "gen-split-1",
+                _OWNER,
+                context_generation="cg-split-1",
+            )
+            is not None
+        )
+
+        # Phase 1 failure: lineage DB outage prevents committing the epoch row.
+        orig_split_record = split_store._record_acp_report_epoch_admission
 
         def _fail_split_lineage(*_args: Any, **_kwargs: Any) -> None:
             raise RuntimeError("simulated split-db lineage outage")
 
-        conversation_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
+        split_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
             _fail_split_lineage
         )
-        with pytest.raises(RuntimeError, match="simulated split-db lineage outage"):
-            conversation_store.activate_acp_report_epoch(
-                root_id, attempt_r1_retry, 3, journal_id, "epoch-rebind-split", 3
+        try:
+            with pytest.raises(RuntimeError, match="simulated split-db lineage outage"):
+                split_store.activate_acp_report_epoch(
+                    split_root_id, split_attempt_r1, 1, split_journal_id, "epoch-split-outage", 2
+                )
+        finally:
+            split_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
+                orig_split_record
             )
-        with conversation_store._conv_session("verify_split_not_committed") as sess:
+        with split_store._conv_session("verify_split_outage_not_committed") as sess:
             assert (
                 sess.scalar(
                     select(SqlAcpReportEpoch).where(
                         SqlAcpReportEpoch.workspace_id == current_workspace_id(),
-                        SqlAcpReportEpoch.root_conversation_id == root_id,
-                        SqlAcpReportEpoch.native_epoch == "epoch-rebind-split",
+                        SqlAcpReportEpoch.root_conversation_id == split_root_id,
+                        SqlAcpReportEpoch.native_epoch == "epoch-split-outage",
                     )
                 )
                 is None
             )
 
-        # Restore split-DB lineage write: R1 activates epoch-rebind-split, then R2 retries
-        # on the same epoch; persisted lineage stays R1.
-        conversation_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
-            orig_record_lineage
+        # Two-phase crash race: R1 commits lineage to meta DB, then crashes before
+        # committing SqlAcpReportEpoch in the conversation DB.
+        orig_conv_immediate = split_store._conv_session_immediate
+
+        class _CrashingSessionMaker:
+            engine = orig_conv_immediate.engine
+            query_name_prefix = orig_conv_immediate.query_name_prefix
+
+            def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise RuntimeError("simulated crash before epoch DB commit")
+
+        split_store._conv_session_immediate = (  # type: ignore[assignment]
+            _CrashingSessionMaker()
         )
-        conversation_store.activate_acp_report_epoch(
-            root_id, attempt_r1_retry, 3, journal_id, "epoch-rebind-split", 3
+        try:
+            with pytest.raises(RuntimeError, match="simulated crash before epoch DB commit"):
+                split_store.activate_acp_report_epoch(
+                    split_root_id, split_attempt_r1, 1, split_journal_id, "epoch-split-race", 2
+                )
+        finally:
+            split_store._conv_session_immediate = (  # type: ignore[method-assign]
+                orig_conv_immediate
+            )
+        orphaned_adm = split_store.get_acp_report_epoch_admission(
+            split_root_id, "epoch-split-race"
         )
-        assert conversation_store.replace_runner_id(
-            root_id, runner2_id, expected_runner_id=runner1_id
+        assert orphaned_adm is not None and orphaned_adm["runner_id"] == runner1_id
+        with split_store._conv_session("verify_split_race_epoch_uncommitted") as sess:
+            assert (
+                sess.scalar(
+                    select(SqlAcpReportEpoch).where(
+                        SqlAcpReportEpoch.workspace_id == current_workspace_id(),
+                        SqlAcpReportEpoch.root_conversation_id == split_root_id,
+                        SqlAcpReportEpoch.native_epoch == "epoch-split-race",
+                    )
+                )
+                is None
+            )
+
+        # Runner B takes ownership and activates epoch-split-race: B's creation must
+        # overwrite A's orphaned pre-write entry so stale A-origin replay fails closed.
+        assert split_store.replace_runner_id(
+            split_root_id, runner2_id, expected_runner_id=runner1_id
         )
-        conn_id_r2_retry = _server_connection_id(f"rebind-r2-retry:{root_id}")
-        attempt_r2_retry = conversation_store.prepare_acp_report_connection_attempt(
-            root_id, runner2_id, _OWNER, conn_id_r2_retry
+        split_conn_r2 = _server_connection_id(f"split-r2:{split_root_id}")
+        split_attempt_r2 = split_store.prepare_acp_report_connection_attempt(
+            split_root_id, runner2_id, _OWNER, split_conn_r2
         )
-        conversation_store.admit_acp_report_connection(
-            attempt_r2_retry,
+        split_store.admit_acp_report_connection(
+            split_attempt_r2,
             SimpleNamespace(
                 runner_id=runner2_id,
                 owner=_OWNER,
-                server_connection_id=conn_id_r2_retry,
+                server_connection_id=split_conn_r2,
                 superseded=False,
             ),
         )
-        conversation_store.admit_acp_report_owner(root_id, attempt_r2_retry, 4, journal_id)
-        conversation_store.activate_acp_report_epoch(
-            root_id, attempt_r2_retry, 4, journal_id, "epoch-rebind-split", 3
+        split_store.admit_acp_report_owner(split_root_id, split_attempt_r2, 2, split_journal_id)
+        split_store.activate_acp_report_epoch(
+            split_root_id, split_attempt_r2, 2, split_journal_id, "epoch-split-race", 2
         )
-        split_adm = conversation_store.get_acp_report_epoch_admission(
-            root_id, "epoch-rebind-split"
+        r2_adm = split_store.get_acp_report_epoch_admission(split_root_id, "epoch-split-race")
+        assert r2_adm is not None and r2_adm["runner_id"] == runner2_id
+        split_conv = split_store.get_conversation(split_root_id)
+        assert split_conv is not None
+        split_r1_origin = split_store.get_session_action_origin(split_root_id, split_tok_r1)
+        assert split_r1_origin is not None
+        fake_req = SimpleNamespace(
+            app=FastAPI(),
+            state=SimpleNamespace(runner_id=runner2_id, runner_connection_id=split_conn_r2),
         )
-        assert split_adm is not None and split_adm["runner_id"] == runner1_id
+        assert (
+            verify_journal_bound_association_origin(
+                fake_req,
+                conversation=split_conv,
+                conversation_store=split_store,
+                origin=split_r1_origin,
+                token=split_tok_r1,
+                generation="gen-split-1",
+                context_generation="cg-split-1",
+                credential_principal=_OWNER,
+                journal_id=split_journal_id,
+                epoch_ordinal=2,
+                native_epoch="epoch-split-race",
+                root_native_session_id="root-native-split",
+                failure_reason="origin_bound_runner_mismatch",
+            )
+            is False
+        )
+
+        # Also verify that once an epoch IS committed, a later retry by another runner
+        # cannot overwrite its persisted lineage.
+        assert split_store.replace_runner_id(
+            split_root_id, runner1_id, expected_runner_id=runner2_id
+        )
+        split_conn_r1_retry = _server_connection_id(f"split-r1-retry:{split_root_id}")
+        split_attempt_r1_retry = split_store.prepare_acp_report_connection_attempt(
+            split_root_id, runner1_id, _OWNER, split_conn_r1_retry
+        )
+        split_store.admit_acp_report_connection(
+            split_attempt_r1_retry,
+            SimpleNamespace(
+                runner_id=runner1_id,
+                owner=_OWNER,
+                server_connection_id=split_conn_r1_retry,
+                superseded=False,
+            ),
+        )
+        split_store.admit_acp_report_owner(
+            split_root_id, split_attempt_r1_retry, 3, split_journal_id
+        )
+        split_store.activate_acp_report_epoch(
+            split_root_id, split_attempt_r1_retry, 3, split_journal_id, "epoch-split-race", 2
+        )
+        r2_adm_after_retry = split_store.get_acp_report_epoch_admission(
+            split_root_id, "epoch-split-race"
+        )
+        assert r2_adm_after_retry is not None and r2_adm_after_retry["runner_id"] == runner2_id
     finally:
-        conversation_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
-            orig_record_lineage
-        )
-        conversation_store._conv_engine = orig_conv_engine
+        split_store._engine.dispose()
+        split_store._conv_engine.dispose()
 
 
 @pytest.mark.asyncio

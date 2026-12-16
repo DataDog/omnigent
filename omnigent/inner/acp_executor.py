@@ -57,7 +57,7 @@ import shlex
 import threading  # acp-ext: relay
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -684,6 +684,7 @@ class AcpExecutor(Executor):
         self._report_sink_busy_retry_delays: tuple[float, ...] = _REPORT_SINK_BUSY_RETRY_DELAYS
         self._buffered_report_flush_backoff_s: tuple[float, ...] = _BUFFERED_REPORT_FLUSH_BACKOFF_S
         self._shutdown_report_drain_timeout_s: float = 2.0
+        self._background_flush_lock_timeout_s: float = 0.25
         self._max_buffered_reports: int = _MAX_BUFFERED_REPORTS
         self._reserved_critical_buffered_reports: int = _RESERVED_CRITICAL_BUFFERED_REPORTS
         self._buffered_reports: deque[SessionReport] = deque()
@@ -1091,6 +1092,11 @@ class AcpExecutor(Executor):
                     # run_turn fails fast instead of blocking until idle timeout.
                     _acp_relay.abandon_router_elicitations(self._agent_request_router)
                     if self._session_reports_negotiated:
+                        if (
+                            self._buffered_report_flush_task is not None
+                            and not self._buffered_report_flush_task.done()
+                        ):
+                            self._buffered_report_flush_task.cancel()
                         drain_deadline = time.monotonic() + max(
                             0.0, self._shutdown_report_drain_timeout_s
                         )
@@ -1177,6 +1183,11 @@ class AcpExecutor(Executor):
             logger.exception("acp[%s] stdout reader error: %s", self._config.name, exc)
             _acp_relay.abandon_router_elicitations(self._agent_request_router)
             if self._session_reports_negotiated:
+                if (
+                    self._buffered_report_flush_task is not None
+                    and not self._buffered_report_flush_task.done()
+                ):
+                    self._buffered_report_flush_task.cancel()
                 drain_deadline = time.monotonic() + max(0.0, self._shutdown_report_drain_timeout_s)
                 await self._record_transport_diagnostic(
                     "unconfirmed",
@@ -1229,7 +1240,7 @@ class AcpExecutor(Executor):
                     durable_next = bound[3]
         if durable_next is None or durable_next < 1:
             return False
-        with self._report_append_lock:
+        with self._acquire_report_append_lock(deadline_monotonic):
             while (
                 self._buffered_reports
                 and self._buffered_reports[0].ingress_sequence < durable_next
@@ -1264,13 +1275,24 @@ class AcpExecutor(Executor):
         """Persist transport uncertainty through critical buffering with conflict resync."""
         from omnigent.runtime.harnesses.session_reports import SessionReportJournalConflict
 
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(
-                self._flush_buffered_reports_sync,
-                deadline_monotonic=deadline_monotonic,
-            )
+        if deadline_monotonic is None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._flush_buffered_reports_sync)
+        else:
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining > 0:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self._flush_buffered_reports_sync,
+                            deadline_monotonic=deadline_monotonic,
+                        ),
+                        timeout=remaining,
+                    )
         native_epoch = self._native_epoch
         for native_session_id, association in tuple(self._standard_associations.items()):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             diag_key = (native_epoch, native_session_id, state, reason)
             if diag_key in self._recorded_transport_diagnostics:
                 continue
@@ -1366,8 +1388,28 @@ class AcpExecutor(Executor):
                 name=f"acp-report-buffer-flush:{self._config.name}",
             )
 
+    @contextlib.contextmanager
+    def _acquire_report_append_lock(
+        self, deadline_monotonic: float | None = None
+    ) -> Iterator[None]:
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+        if deadline_monotonic is None:
+            with self._report_append_lock:
+                yield
+            return
+        remaining = max(0.0, deadline_monotonic - time.monotonic())
+        if not self._report_append_lock.acquire(timeout=remaining):
+            raise SessionReportJournalBusy(
+                "timed out waiting for report append lock before deadline"
+            )
+        try:
+            yield
+        finally:
+            self._report_append_lock.release()
+
     def _flush_buffered_reports_sync(self, *, deadline_monotonic: float | None = None) -> bool:
-        with self._report_append_lock:
+        with self._acquire_report_append_lock(deadline_monotonic):
             if not self._buffered_reports:
                 self._clear_report_degraded_locked("buffer is empty")
                 return True
@@ -1383,11 +1425,11 @@ class AcpExecutor(Executor):
         """Attempt a bounded drain of buffered reports before latching terminal failure."""
         from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
 
-        with self._report_append_lock:
-            if not self._buffered_reports:
-                return True
-            if self._report_failure is not None:
-                return False
+        if (
+            self._buffered_report_flush_task is not None
+            and not self._buffered_report_flush_task.done()
+        ):
+            self._buffered_report_flush_task.cancel()
         deadline = (
             deadline_monotonic
             if deadline_monotonic is not None
@@ -1396,12 +1438,33 @@ class AcpExecutor(Executor):
         backoff = self._buffered_report_flush_backoff_s or (0.05,)
         step = 0
         while True:
-            try:
-                drained = await asyncio.to_thread(
-                    self._flush_buffered_reports_sync,
-                    deadline_monotonic=deadline,
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                undelivered: int | None = None
+                if self._report_append_lock.acquire(blocking=False):
+                    try:
+                        undelivered = len(self._buffered_reports)
+                    finally:
+                        self._report_append_lock.release()
+                if undelivered == 0:
+                    return True
+                logger.warning(
+                    "acp[%s] could not drain %s buffered session report(s) before shutdown",
+                    self._config.name,
+                    undelivered if undelivered is not None else "pending",
                 )
-            except SessionReportJournalBusy:
+                return False
+            if self._report_failure is not None:
+                return False
+            try:
+                drained = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._flush_buffered_reports_sync,
+                        deadline_monotonic=deadline,
+                    ),
+                    timeout=remaining,
+                )
+            except (SessionReportJournalBusy, TimeoutError):
                 drained = False
             except Exception as exc:  # noqa: BLE001
                 self._fail_report_delivery(exc)
@@ -1410,14 +1473,7 @@ class AcpExecutor(Executor):
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                with self._report_append_lock:
-                    undelivered = len(self._buffered_reports)
-                logger.warning(
-                    "acp[%s] could not drain %d buffered session report(s) before shutdown",
-                    self._config.name,
-                    undelivered,
-                )
-                return False
+                continue
             delay = backoff[min(step, len(backoff) - 1)]
             step += 1
             await asyncio.sleep(min(delay, remaining))
@@ -1435,8 +1491,12 @@ class AcpExecutor(Executor):
                 delay = backoff[min(step, len(backoff) - 1)]
                 await asyncio.sleep(delay)
                 step += 1
+                flush_deadline = time.monotonic() + max(0.0, self._background_flush_lock_timeout_s)
                 try:
-                    drained = await asyncio.to_thread(self._flush_buffered_reports_sync)
+                    drained = await asyncio.to_thread(
+                        self._flush_buffered_reports_sync,
+                        deadline_monotonic=flush_deadline,
+                    )
                 except SessionReportJournalBusy:
                     continue
                 except Exception as exc:  # noqa: BLE001
@@ -1473,11 +1533,14 @@ class AcpExecutor(Executor):
                     if remaining <= 0:
                         if callable(on_busy):
                             try:
-                                result = on_busy(exc)
+                                result = await asyncio.to_thread(on_busy, exc)
+                            except SessionReportJournalBusy:
+                                raise
                             except Exception as busy_exc:
                                 self._fail_report_delivery(busy_exc)
                                 raise
-                            self._schedule_buffered_report_flush()
+                            if time.monotonic() < deadline_monotonic:
+                                self._schedule_buffered_report_flush()
                             return result
                         self._fail_report_delivery(exc)
                         raise
@@ -1503,11 +1566,17 @@ class AcpExecutor(Executor):
         except SessionReportJournalBusy as exc:
             if callable(on_busy):
                 try:
-                    result = on_busy(exc)
+                    result = await asyncio.to_thread(on_busy, exc)
+                except SessionReportJournalBusy:
+                    if deadline_monotonic is not None:
+                        raise
+                    self._fail_report_delivery(exc)
+                    raise
                 except Exception as busy_exc:
                     self._fail_report_delivery(busy_exc)
                     raise
-                self._schedule_buffered_report_flush()
+                if deadline_monotonic is None or time.monotonic() < deadline_monotonic:
+                    self._schedule_buffered_report_flush()
                 return result
             self._fail_report_delivery(exc)
             raise
@@ -1796,7 +1865,7 @@ class AcpExecutor(Executor):
         config_options_seq: int | None = None,
     ) -> str:
         def _locked() -> str:  # acp-ext: relay
-            with self._report_append_lock:
+            with self._acquire_report_append_lock(deadline_monotonic):
                 if (
                     config_options_seq is not None
                     and config_options_seq < self._observed_config_options_seq
@@ -1813,7 +1882,7 @@ class AcpExecutor(Executor):
         if latch_on_failure:
 
             def _buffer_on_busy(exc: BaseException) -> str:
-                with self._report_append_lock:
+                with self._acquire_report_append_lock(deadline_monotonic):
                     if (
                         config_options_seq is not None
                         and config_options_seq < self._observed_config_options_seq

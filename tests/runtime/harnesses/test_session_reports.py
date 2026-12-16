@@ -2103,6 +2103,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     class _FakeProc:
         def __init__(self) -> None:
             self.stdout = _EofStdout()
+            self.returncode = 1
 
         def poll(self) -> int:
             return 1
@@ -2248,3 +2249,72 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
         executor_c._proc = None
         await executor_c.close()
         journal_c.close()
+
+    # Case D: Background flush is already in flight holding _report_append_lock while
+    # blocked on a real FileLock when EOF arrives; EOF still completes within its
+    # bounded drain deadline and latches failure.
+    journal_d = _journal(tmp_path / "case_d")
+    journal_d.acquire_owner()
+    journal_d.begin_native_epoch(_NATIVE_EPOCH)
+    journal_d.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    executor_d = AcpExecutor(AcpAgentConfig(command="true"))
+    executor_d.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_d.set_session_report_sink(journal_d)
+    executor_d._session_reports_negotiated = True
+    executor_d._native_epoch = _NATIVE_EPOCH
+    executor_d._session_id = _ROOT_NATIVE_SESSION_ID
+    executor_d._native_context_generation = _CONTEXT_GENERATION
+    executor_d._report_sink_busy_retry_delays = (0.05, 0.5, 1.0)
+    executor_d._buffered_report_flush_backoff_s = (0.01,)
+    executor_d._background_flush_lock_timeout_s = 2.0
+    executor_d._shutdown_report_drain_timeout_s = 0.15
+    executor_d._proc = _FakeProc()  # type: ignore[assignment]
+    executor_d._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
+        parent_session_id=None,
+        association_source_id=None,
+        origin=None,
+    )
+    failure_fired_d = asyncio.Event()
+
+    async def _on_failure_d() -> None:
+        failure_fired_d.set()
+
+    executor_d._session_action_failure_handler = _on_failure_d
+    contending_lock_d = FileLock(str(journal_d.path) + ".lock")
+    contending_lock_d.acquire(timeout=1.0)
+    try:
+        with executor_d._report_append_lock:
+            executor_d._enqueue_buffered_report_locked(
+                executor_d._report_identity(_ROOT_NATIVE_SESSION_ID, None),
+                "observation.patch",
+                {"observation": {"state": {"present": True, "value": "idle"}}},
+                None,
+                SessionReportJournalBusy("seed buffered report"),
+            )
+        executor_d._schedule_buffered_report_flush()
+        # Wait until the background flush worker actually holds _report_append_lock
+        # while waiting on the contended real FileLock.
+        wait_deadline = time.monotonic() + 2.0
+        while time.monotonic() < wait_deadline:
+            if not executor_d._report_append_lock.acquire(blocking=False):
+                break
+            executor_d._report_append_lock.release()
+            await asyncio.sleep(0.01)
+        assert not executor_d._report_append_lock.acquire(blocking=False), (
+            "expected background flush worker to hold _report_append_lock"
+        )
+        started_d = time.monotonic()
+        await asyncio.wait_for(executor_d._read_stdout(), timeout=1.5)
+        elapsed_d = time.monotonic() - started_d
+        assert elapsed_d < 0.8, (
+            f"EOF drain blocked on in-flight background flush: {elapsed_d:.2f}s"
+        )
+        assert isinstance(executor_d._report_failure, _acp_relay.AcpTransportEofError)
+        status_d = executor_d.session_report_status()
+        assert status_d is not None and status_d.state == "failed"
+        await asyncio.wait_for(failure_fired_d.wait(), timeout=2.0)
+    finally:
+        contending_lock_d.release()
+        executor_d._proc = None
+        await executor_d.close()
+        journal_d.close()
