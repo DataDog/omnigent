@@ -2198,3 +2198,53 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
         executor_b._proc = None
         await executor_b.close()
         journal_b.close()
+
+    # Case C: Real journal FileLock held past the EOF drain deadline bounds promptly
+    # instead of waiting for the 5s default journal lock timeout.
+    import time
+
+    from filelock import FileLock
+
+    journal_c = _journal(tmp_path / "case_c")
+    journal_c.acquire_owner()
+    journal_c.begin_native_epoch(_NATIVE_EPOCH)
+    journal_c.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    executor_c = AcpExecutor(AcpAgentConfig(command="true"))
+    executor_c.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_c.set_session_report_sink(journal_c)
+    executor_c._session_reports_negotiated = True
+    executor_c._native_epoch = _NATIVE_EPOCH
+    executor_c._session_id = _ROOT_NATIVE_SESSION_ID
+    executor_c._native_context_generation = _CONTEXT_GENERATION
+    executor_c._report_sink_busy_retry_delays = (0.05, 0.5, 1.0)
+    executor_c._buffered_report_flush_backoff_s = (0.02,)
+    executor_c._shutdown_report_drain_timeout_s = 0.12
+    executor_c._proc = _FakeProc()  # type: ignore[assignment]
+    executor_c._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
+        parent_session_id=None,
+        association_source_id=None,
+        origin=None,
+    )
+    failure_fired_c = asyncio.Event()
+
+    async def _on_failure_c() -> None:
+        failure_fired_c.set()
+
+    executor_c._session_action_failure_handler = _on_failure_c
+    contending_lock = FileLock(str(journal_c.path) + ".lock")
+    contending_lock.acquire(timeout=1.0)
+    try:
+        started = time.monotonic()
+        await asyncio.wait_for(executor_c._read_stdout(), timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5, f"EOF drain exceeded bounded deadline: {elapsed:.2f}s"
+        assert len(executor_c._buffered_reports) == 1
+        assert isinstance(executor_c._report_failure, _acp_relay.AcpTransportEofError)
+        status_c = executor_c.session_report_status()
+        assert status_c is not None and status_c.state == "failed"
+        await asyncio.wait_for(failure_fired_c.wait(), timeout=2.0)
+    finally:
+        contending_lock.release()
+        executor_c._proc = None
+        await executor_c.close()
+        journal_c.close()

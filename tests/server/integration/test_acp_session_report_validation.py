@@ -5678,9 +5678,9 @@ async def test_runner_rebind_accepts_historical_and_prerollover_association_reje
             is None
         )
 
-    # 5. Even if an epoch row exists without lineage (e.g. interrupted split-DB activation),
-    # cross-runner replay on the current epoch fails closed (403) and retrying activation
-    # idempotently repairs the missing lineage.
+    # 5. If an epoch row exists without lineage, cross-runner replay on the current epoch
+    # fails closed (403) and retrying activation from a different runner NEVER backfills
+    # or mislabels the already-created epoch's activating runner.
     with conversation_store._session_immediate("drop_epoch2_lineage") as meta_sess:
         meta = meta_sess.get(SqlConversationMetadata, (current_workspace_id(), root_id))
         assert meta is not None
@@ -5724,16 +5724,95 @@ async def test_runner_rebind_accepts_historical_and_prerollover_association_reje
     )
     assert missing_lineage_rejected.status_code == 403, missing_lineage_rejected.text
 
-    conversation_store.activate_acp_report_epoch(
-        root_id,
-        connection_admission_id=attempt_r2,
-        runtime_incarnation=2,
-        journal_id=journal_id,
-        epoch_ordinal=2,
-        native_epoch="epoch-rebind-2",
+    # Re-admit R1 on the journal and retry activation on already-created epoch-rebind-2:
+    # lineage must NOT be mislabeled as R1.
+    assert conversation_store.replace_runner_id(root_id, runner1_id, expected_runner_id=runner2_id)
+    conn_id_r1_retry = _server_connection_id(f"rebind-r1-retry:{root_id}")
+    attempt_r1_retry = conversation_store.prepare_acp_report_connection_attempt(
+        root_id, runner1_id, _OWNER, conn_id_r1_retry
     )
-    repaired_adm2 = conversation_store.get_acp_report_epoch_admission(root_id, "epoch-rebind-2")
-    assert repaired_adm2 is not None and repaired_adm2["runner_id"] == runner2_id
+    conversation_store.admit_acp_report_connection(
+        attempt_r1_retry,
+        SimpleNamespace(
+            runner_id=runner1_id,
+            owner=_OWNER,
+            server_connection_id=conn_id_r1_retry,
+            superseded=False,
+        ),
+    )
+    conversation_store.admit_acp_report_owner(root_id, attempt_r1_retry, 3, journal_id)
+    conversation_store.activate_acp_report_epoch(
+        root_id, attempt_r1_retry, 3, journal_id, "epoch-rebind-2", 2
+    )
+    assert conversation_store.get_acp_report_epoch_admission(root_id, "epoch-rebind-2") is None
+
+    # 6. Split-DB mode: lineage is persisted BEFORE committing a new epoch, so an
+    # interrupted lineage write never commits an unattributed epoch row, and a later
+    # retry by a different runner cannot overwrite the original activating runner.
+    orig_conv_engine = conversation_store._conv_engine
+    orig_record_lineage = conversation_store._record_acp_report_epoch_admission
+    conversation_store._conv_engine = object()  # type: ignore[assignment]
+    try:
+
+        def _fail_split_lineage(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("simulated split-db lineage outage")
+
+        conversation_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
+            _fail_split_lineage
+        )
+        with pytest.raises(RuntimeError, match="simulated split-db lineage outage"):
+            conversation_store.activate_acp_report_epoch(
+                root_id, attempt_r1_retry, 3, journal_id, "epoch-rebind-split", 3
+            )
+        with conversation_store._conv_session("verify_split_not_committed") as sess:
+            assert (
+                sess.scalar(
+                    select(SqlAcpReportEpoch).where(
+                        SqlAcpReportEpoch.workspace_id == current_workspace_id(),
+                        SqlAcpReportEpoch.root_conversation_id == root_id,
+                        SqlAcpReportEpoch.native_epoch == "epoch-rebind-split",
+                    )
+                )
+                is None
+            )
+
+        # Restore split-DB lineage write: R1 activates epoch-rebind-split, then R2 retries
+        # on the same epoch; persisted lineage stays R1.
+        conversation_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
+            orig_record_lineage
+        )
+        conversation_store.activate_acp_report_epoch(
+            root_id, attempt_r1_retry, 3, journal_id, "epoch-rebind-split", 3
+        )
+        assert conversation_store.replace_runner_id(
+            root_id, runner2_id, expected_runner_id=runner1_id
+        )
+        conn_id_r2_retry = _server_connection_id(f"rebind-r2-retry:{root_id}")
+        attempt_r2_retry = conversation_store.prepare_acp_report_connection_attempt(
+            root_id, runner2_id, _OWNER, conn_id_r2_retry
+        )
+        conversation_store.admit_acp_report_connection(
+            attempt_r2_retry,
+            SimpleNamespace(
+                runner_id=runner2_id,
+                owner=_OWNER,
+                server_connection_id=conn_id_r2_retry,
+                superseded=False,
+            ),
+        )
+        conversation_store.admit_acp_report_owner(root_id, attempt_r2_retry, 4, journal_id)
+        conversation_store.activate_acp_report_epoch(
+            root_id, attempt_r2_retry, 4, journal_id, "epoch-rebind-split", 3
+        )
+        split_adm = conversation_store.get_acp_report_epoch_admission(
+            root_id, "epoch-rebind-split"
+        )
+        assert split_adm is not None and split_adm["runner_id"] == runner1_id
+    finally:
+        conversation_store._record_acp_report_epoch_admission = (  # type: ignore[method-assign]
+            orig_record_lineage
+        )
+        conversation_store._conv_engine = orig_conv_engine
 
 
 @pytest.mark.asyncio
