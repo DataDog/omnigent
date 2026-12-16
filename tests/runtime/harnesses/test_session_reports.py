@@ -1875,7 +1875,7 @@ async def test_acp_executor_reserves_buffer_for_critical_reports_and_fails_close
     journal.append = _gated_append  # type: ignore[method-assign]
 
     executor = AcpExecutor(AcpAgentConfig(command="true"))
-    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.enable_standard_subagents(tuple(REPORT_FEATURES), tuple(ACTION_FEATURES))
     executor.set_session_report_sink(journal)
     executor._session_reports_negotiated = True
     executor._native_epoch = _NATIVE_EPOCH
@@ -2004,7 +2004,7 @@ async def test_record_transport_diagnostic_uses_critical_buffer_and_fails_closed
     journal.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
 
     executor = AcpExecutor(AcpAgentConfig(command="true"))
-    executor.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor.enable_standard_subagents(tuple(REPORT_FEATURES), tuple(ACTION_FEATURES))
     executor.set_session_report_sink(journal)
     executor._session_reports_negotiated = True
     executor._native_epoch = _NATIVE_EPOCH
@@ -2015,7 +2015,7 @@ async def test_record_transport_diagnostic_uses_critical_buffer_and_fails_closed
     executor._reserved_critical_buffered_reports = 1
     executor._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
         parent_session_id=None,
-        association_source_id=None,
+        association_source_id="",
         origin=None,
     )
 
@@ -2114,7 +2114,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     journal_a.begin_native_epoch(_NATIVE_EPOCH)
     journal_a.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
     executor_a = AcpExecutor(AcpAgentConfig(command="true"))
-    executor_a.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_a.enable_standard_subagents(tuple(REPORT_FEATURES), tuple(ACTION_FEATURES))
     executor_a.set_session_report_sink(journal_a)
     executor_a._session_reports_negotiated = True
     executor_a._native_epoch = _NATIVE_EPOCH
@@ -2126,7 +2126,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     executor_a._proc = _FakeProc()  # type: ignore[assignment]
     executor_a._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
         parent_session_id=None,
-        association_source_id=None,
+        association_source_id="",
         origin=None,
     )
     attempts_a = 0
@@ -2162,7 +2162,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     journal_b.begin_native_epoch(_NATIVE_EPOCH)
     journal_b.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
     executor_b = AcpExecutor(AcpAgentConfig(command="true"))
-    executor_b.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_b.enable_standard_subagents(tuple(REPORT_FEATURES), tuple(ACTION_FEATURES))
     executor_b.set_session_report_sink(journal_b)
     executor_b._session_reports_negotiated = True
     executor_b._native_epoch = _NATIVE_EPOCH
@@ -2174,7 +2174,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     executor_b._proc = _FakeProc()  # type: ignore[assignment]
     executor_b._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
         parent_session_id=None,
-        association_source_id=None,
+        association_source_id="",
         origin=None,
     )
     failure_fired = asyncio.Event()
@@ -2211,7 +2211,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     journal_c.begin_native_epoch(_NATIVE_EPOCH)
     journal_c.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
     executor_c = AcpExecutor(AcpAgentConfig(command="true"))
-    executor_c.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_c.enable_standard_subagents(tuple(REPORT_FEATURES), tuple(ACTION_FEATURES))
     executor_c.set_session_report_sink(journal_c)
     executor_c._session_reports_negotiated = True
     executor_c._native_epoch = _NATIVE_EPOCH
@@ -2223,7 +2223,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     executor_c._proc = _FakeProc()  # type: ignore[assignment]
     executor_c._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
         parent_session_id=None,
-        association_source_id=None,
+        association_source_id="",
         origin=None,
     )
     failure_fired_c = asyncio.Event()
@@ -2258,7 +2258,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     journal_d.begin_native_epoch(_NATIVE_EPOCH)
     journal_d.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
     executor_d = AcpExecutor(AcpAgentConfig(command="true"))
-    executor_d.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_d.enable_standard_subagents(tuple(REPORT_FEATURES), tuple(ACTION_FEATURES))
     executor_d.set_session_report_sink(journal_d)
     executor_d._session_reports_negotiated = True
     executor_d._native_epoch = _NATIVE_EPOCH
@@ -2271,7 +2271,7 @@ async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure
     executor_d._proc = _FakeProc()  # type: ignore[assignment]
     executor_d._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
         parent_session_id=None,
-        association_source_id=None,
+        association_source_id="",
         origin=None,
     )
     failure_fired_d = asyncio.Event()

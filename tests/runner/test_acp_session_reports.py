@@ -2260,10 +2260,16 @@ async def test_session_delete_clears_broken_report_channel_after_dead_letter_dra
         else:
             app.state.acp_report_support.clear_report_channel_broken(target_session_id)
 
-    async def _empty_children(_parent: str) -> list[dict[str, Any]]:
-        return []
+    async def _noop_activity(_sid: str, _active: bool) -> None:
+        return None
 
-    async def _noop_recover(_child: str, _meta: dict[str, Any]) -> None:
+    async def _noop_lease(*_args: Any) -> bool | None:
+        return True
+
+    async def _empty_children(_parent: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    async def _noop_recover(_parent: str, _child: str, _native_session_id: str) -> None:
         return None
 
     subscriber = AcpSessionReportSubscriber(
@@ -2273,8 +2279,8 @@ async def test_session_delete_clears_broken_report_channel_after_dead_letter_dra
         generation=_GENERATION,
         connection_admission_id=_CONNECTION_ADMISSION_ID,
         runtime_incarnation=_RUNTIME_INCARNATION,
-        activity_callback=lambda *_args: None,
-        lease_callback=lambda *_args: None,
+        activity_callback=_noop_activity,
+        lease_callback=_noop_lease,
         note_activity=lambda _sid: None,
         lookup_children=_empty_children,
         recover_open_child=_noop_recover,
