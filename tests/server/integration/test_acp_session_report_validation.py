@@ -4729,18 +4729,76 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
     assert skip5_res.status_code == 202, skip5_res.text
     assert conversation_store.get_conversation(preexisting_conv.id) is not None
 
-    # Seq 6 applies contiguously.
-    seq6 = await auth_client.post(
+    # Lost commit response followed by identical association.patch retry:
+    # child row committed without metadata; retry completes metadata and runner
+    # binding idempotently and returns durable 202 for that exact child.
+    seq6_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 6)
+    seq6_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 6,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 6,
+            "source_id": seq6_source,
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-lost-commit-retry",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-lost-commit-retry",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "child-lost-commit-retry", "state": {"state": "running"}},
+            },
+        },
+    }
+
+    monkeypatch.setattr(sa_store_mod, "run_write_transaction", lose_commit_response)
+    with pytest.raises(ConnectionError, match="simulated lost commit response after child commit"):
+        await auth_client.post(
+            f"/v1/sessions/{root_id}/events", headers=headers, json=seq6_payload
+        )
+    monkeypatch.setattr(sa_store_mod, "run_write_transaction", orig_run_write)
+
+    retry_pending_children = conversation_store._get_pending_acp_children(root_id, seq6_source)
+    assert len(retry_pending_children) == 1
+    retry_child_id = retry_pending_children[0]
+    assert conversation_store.get_conversation(retry_child_id) is not None
+    assert conversation_store._get_meta(retry_child_id) is None
+
+    retry_assoc_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq6_payload
+    )
+    assert retry_assoc_res.status_code == 202, retry_assoc_res.text
+    retry_assoc_body = retry_assoc_res.json()
+    assert retry_assoc_body["durable"] is True
+    assert retry_assoc_body["child_session_id"] == retry_child_id
+
+    initialized_meta = conversation_store._get_meta(retry_child_id)
+    assert initialized_meta is not None
+    assert initialized_meta.runner_id == _RUNNER_ID
+    assert initialized_meta.sub_agent_name == "child-lost-commit-retry"
+    initialized_child = conversation_store.get_conversation(retry_child_id)
+    assert initialized_child is not None
+    assert initialized_child.kind == "sub_agent"
+    assert initialized_child.runner_id == _RUNNER_ID
+    assert conversation_store._get_pending_acp_children(root_id, seq6_source) == []
+
+    # Seq 7 applies contiguously.
+    seq7 = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
         headers=headers,
         json={
             "type": "external_acp_session_report",
             "data": {
-                "sequence": 6,
+                "sequence": 7,
                 **delivery,
                 "native_epoch": epoch,
-                "ingress_sequence": 6,
-                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 6),
+                "ingress_sequence": 7,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 7),
                 "kind": "observation.patch",
                 "server_identity": _SERVER_IDENTITY,
                 "root_conversation_id": root_id,
@@ -4754,4 +4812,4 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
             },
         },
     )
-    assert seq6.status_code == 202, seq6.text
+    assert seq7.status_code == 202, seq7.text

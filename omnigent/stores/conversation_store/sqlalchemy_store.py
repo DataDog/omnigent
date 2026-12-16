@@ -6675,13 +6675,27 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._clear_pending_acp_child(
                 root_conversation_id, source_id, expected_child_id=new_id
             )
-            return child_id, False
+            # Only complete metadata/runner initialization when the matched row
+            # belongs to this pending reservation; genuinely pre-existing adopted
+            # children are never marked pending and return unchanged.
+            if child_id not in self._get_pending_acp_children(root_conversation_id, source_id):
+                return child_id, False
 
         parent_meta = self._get_meta(parent_conversation_id)
         encoded_inference_snapshot = parent_meta.inference_snapshot if parent_meta else None
         encoded_kind = encode_conversation_kind("sub_agent")
 
-        def insert_metadata(meta_sess: Session) -> None:
+        def insert_metadata(meta_sess: Session) -> bool:
+            workspace_id = current_workspace_id()
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == workspace_id,
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta_sess.scalars(q).first()
+            if meta_sess.get(SqlConversationMetadata, (workspace_id, child_id)) is not None:
+                return False
             meta_sess.add(
                 SqlConversationMetadata(
                     id=child_id,
@@ -6691,9 +6705,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     inference_snapshot=encoded_inference_snapshot,
                 )
             )
+            return True
 
         try:
-            run_write_transaction(
+            inserted_metadata = run_write_transaction(
                 self._session_immediate,
                 "insert_acp_subagent_metadata",
                 insert_metadata,
@@ -6749,12 +6764,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             verify_or_cleanup,
         )
         if outcome == "pending":
-            return child_id, True
+            return child_id, inserted_metadata
         if outcome == "applied":
             self._clear_pending_acp_child(
                 root_conversation_id, source_id, expected_child_id=child_id
             )
-            return child_id, True
+            return child_id, inserted_metadata
         if outcome == "aborted":
             self._delete_conversation_metadata_rows([child_id])
             self._clear_pending_acp_child(
