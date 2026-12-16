@@ -3697,6 +3697,18 @@ async def test_tombstone_racing_pending_association_reservation_leaves_no_orphan
     assert adopted_child_id == preexisting_conv.id
     assert created_new_c is False
 
+    # Client PATCH cannot spoof a cleanup marker via public labels or session_state.
+    spoof_label_res = await auth_client.patch(
+        f"/v1/sessions/{preexisting_conv.id}",
+        headers={"X-Forwarded-Email": _OWNER},
+        json={"labels": {"omnigent.acp.pending_receipt": seq4_source}},
+    )
+    assert spoof_label_res.status_code in {200, 400, 403}, spoof_label_res.text
+    conversation_store.set_session_state(
+        root_id,
+        {"_omnigent_private_acp_pending_children_v1": {seq4_source: preexisting_conv.id}},
+    )
+
     skip4 = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
         headers=headers,
@@ -3924,3 +3936,227 @@ async def test_active_epoch_skipped_targets_not_evicted_beyond_512(
             assert subscriber.report_channel_broken is False
         finally:
             await subscriber.stop(settle=False)
+
+
+@pytest.mark.asyncio
+async def test_exact_replay_after_interrupted_child_bind_reconciles_private_binding(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay after interruption between receipt commit and child bind matches private state."""
+    from omnigent.db.db_models import current_workspace_id
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    assert conversation_store.set_runner_id(root_id, _RUNNER_ID)
+
+    epoch = "epoch-replay-bind-reconcile-1"
+    delivery = _admit_report_source(
+        conversation_store, root_id, runner_id=_RUNNER_ID, native_epoch=epoch
+    )
+    headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
+
+    tok = "e" * 32
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/replay-bind-reconcile-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": _RUNNER_ID,
+            "turn_id": "turn-replay-bind",
+            "permission_mode": "acceptEdits",
+            "created_at": 1,
+        },
+    )
+    bind_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok}/bind",
+        headers=headers,
+        json={"generation": "gen-1"},
+    )
+    assert bind_res.status_code == 200, bind_res.text
+    cg = bind_res.json()["context_generation"]
+
+    # Seq 1: root observation establishes root association.
+    seq1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 1,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 1,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 1),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert seq1.status_code == 202, seq1.text
+
+    # Subcase A: Interruption after receipt commit before child bind, then retry while origin live.
+    orig_bind = SqlAlchemyConversationStore.bind_session_action_origin_child
+
+    def fail_bind_with_crash(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("simulated crash before child bind")
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "bind_session_action_origin_child", fail_bind_with_crash
+    )
+    seq2_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 2,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 2,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 2),
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-live-recover",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-live-recover",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "live-recover"},
+            },
+            "_omnigent_action_origin": {"token": tok, "agent": None, "generation": "gen-1"},
+        },
+    }
+    with pytest.raises(RuntimeError, match="simulated crash before child bind"):
+        await auth_client.post(
+            f"/v1/sessions/{root_id}/events", headers=headers, json=seq2_payload
+        )
+
+    # Receipt and association are committed, but private child binding is missing.
+    live_assoc = conversation_store.get_acp_session_association(
+        root_id, epoch, "child-live-recover"
+    )
+    assert live_assoc is not None
+    assert live_assoc["action_origin"] is not None
+    assert not conversation_store.list_session_action_origins(root_id)[tok].get("children")
+
+    # Restore bind and retry seq 2 while origin is still live -> completes private child bind.
+    monkeypatch.setattr(SqlAlchemyConversationStore, "bind_session_action_origin_child", orig_bind)
+    seq2_retry = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq2_payload
+    )
+    assert seq2_retry.status_code == 202, seq2_retry.text
+    seq2_retry_body = seq2_retry.json()
+    assert seq2_retry_body["durable"] is True
+    assert seq2_retry_body["duplicate"] is True
+    assert "origin_bound" not in seq2_retry_body
+    live_child_key = acp_standard_child_key(root_id, epoch, "child-live-recover")
+    origins_after_live = conversation_store.list_session_action_origins(root_id)
+    assert origins_after_live[tok]["children"][live_child_key] == live_assoc["conversation_id"]
+
+    # Subcase B: Crash before child bind, then release origin before retry.
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "bind_session_action_origin_child", fail_bind_with_crash
+    )
+    seq3_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 3,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 3,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 3),
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-released-recover",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-released-recover",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "released-recover"},
+            },
+            "_omnigent_action_origin": {"token": tok, "agent": None, "generation": "gen-1"},
+        },
+    }
+    with pytest.raises(RuntimeError, match="simulated crash before child bind"):
+        await auth_client.post(
+            f"/v1/sessions/{root_id}/events", headers=headers, json=seq3_payload
+        )
+
+    released_assoc_before = conversation_store.get_acp_session_association(
+        root_id, epoch, "child-released-recover"
+    )
+    assert released_assoc_before is not None
+    assert released_assoc_before["action_origin"] is not None
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "bind_session_action_origin_child", orig_bind)
+    assert conversation_store.release_session_action_origin(
+        root_id, tok, _RUNNER_ID, "gen-1", _OWNER
+    )
+
+    seq3_retry = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq3_payload
+    )
+    assert seq3_retry.status_code == 202, seq3_retry.text
+    seq3_retry_body = seq3_retry.json()
+    assert seq3_retry_body["durable"] is True
+    assert seq3_retry_body["duplicate"] is True
+    assert seq3_retry_body["origin_bound"] is False
+    assert seq3_retry_body["child_session_id"] == released_assoc_before["conversation_id"]
+    released_assoc_after = conversation_store.get_acp_session_association(
+        root_id, epoch, "child-released-recover"
+    )
+    assert released_assoc_after is not None
+    assert released_assoc_after["action_origin"] is None
+    assert conversation_store.list_session_action_origins(root_id) == {}
+
+    # Seq 4 still applies contiguously without wedging.
+    seq4 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 4,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 4,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 4),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                },
+            },
+        },
+    )
+    assert seq4.status_code == 202, seq4.text

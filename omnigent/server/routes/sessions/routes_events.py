@@ -4124,9 +4124,11 @@ def register_events_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
 
-            # Short-circuit exact authorized replays of already-applied receipts so
-            # losing a 202 response after origin release returns idempotent 202 without
-            # revalidating the released origin or granting detached permissions.
+            # Short-circuit exact authorized replays of already-applied receipts.
+            # For association patches carrying an action origin, inspect the actual
+            # private child binding state: complete the bind only when the origin
+            # still validates; otherwise clear association origin metadata and return
+            # durable duplicate 202 with origin_bound=False.
             if await asyncio.to_thread(
                 conversation_store.is_applied_acp_session_report_replay,
                 root_conversation_id=root_id,
@@ -4155,10 +4157,94 @@ def register_events_routes(
                         resolved = replay_assoc.get("conversation_id")
                         if isinstance(resolved, str) and resolved:
                             replay_child_id = resolved
-                        if kind == "association.patch" and action_origin is not None:
-                            replay_origin_bound_false = replay_assoc.get("action_origin") is None
-                    elif kind == "association.patch" and action_origin is not None:
-                        replay_origin_bound_false = True
+                    if (
+                        kind == "association.patch"
+                        and action_origin is not None
+                        and not explicit_root_tool_references
+                    ):
+                        from omnigent.server.session_action_origins import (
+                            bind_action_origin_request,
+                            validate_action_origin_request,
+                        )
+
+                        replay_child_key = acp_standard_child_key(
+                            root_id, native_epoch, target_session_id
+                        )
+                        replay_token = action_origin["token"]
+                        replay_generation = action_origin["generation"]
+                        replay_origin = await asyncio.to_thread(
+                            conversation_store.get_session_action_origin,
+                            root_id,
+                            replay_token,
+                        )
+                        replay_children = (
+                            replay_origin.get("children")
+                            if isinstance(replay_origin, dict)
+                            else None
+                        )
+                        replay_contexts = (
+                            replay_origin.get("child_context_generations")
+                            if isinstance(replay_origin, dict)
+                            else None
+                        )
+                        already_bound = (
+                            replay_child_id is not None
+                            and isinstance(replay_children, dict)
+                            and replay_children.get(replay_child_key) == replay_child_id
+                            and isinstance(replay_contexts, dict)
+                            and replay_contexts.get(replay_child_key) == context_generation
+                        )
+                        if not already_bound:
+                            replay_bound = False
+                            if (
+                                replay_child_id is not None
+                                and isinstance(user_id, str)
+                                and user_id
+                            ):
+                                try:
+                                    validated_origin = validate_action_origin_request(
+                                        request,
+                                        conversation=conv,
+                                        origin=replay_origin,
+                                        token=replay_token,
+                                        generation=replay_generation,
+                                        credential_principal=user_id,
+                                    )
+                                    if (
+                                        validated_origin.get("bound_context_generation")
+                                        == context_generation
+                                    ):
+                                        replay_runner_id = bind_action_origin_request(
+                                            request,
+                                            conversation=conv,
+                                            credential_principal=user_id,
+                                        )
+                                        replay_bound = bool(
+                                            await asyncio.to_thread(
+                                                conversation_store.bind_session_action_origin_child,
+                                                root_id,
+                                                replay_token,
+                                                replay_runner_id,
+                                                replay_generation,
+                                                user_id,
+                                                replay_child_key,
+                                                replay_child_id,
+                                                native_epoch=native_epoch,
+                                                native_session_id=target_session_id,
+                                                parent_native_session_id=parent_session_id,
+                                                context_generation=context_generation,
+                                            )
+                                        )
+                                except OmnigentError:
+                                    replay_bound = False
+                            if not replay_bound:
+                                await asyncio.to_thread(
+                                    conversation_store.clear_acp_session_association_origin,
+                                    root_id,
+                                    native_epoch,
+                                    target_session_id,
+                                )
+                                replay_origin_bound_false = True
                 return {
                     "queued": False,
                     "durable": True,

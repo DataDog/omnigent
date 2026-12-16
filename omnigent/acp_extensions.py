@@ -384,6 +384,7 @@ def cache_runner_acp_settings(
 
 ACP_SESSION_SETTINGS_STATE_KEY = "_omnigent_acp_session_settings_v1"
 ACP_SKIPPED_TARGETS_STATE_KEY = "_omnigent_private_acp_skipped_targets_v1"
+ACP_PENDING_CHILDREN_STATE_KEY = "_omnigent_private_acp_pending_children_v1"
 OPTED_SETTLEMENT_TOKEN_KEY = "optedSettlementToken"
 
 
@@ -563,7 +564,11 @@ def merge_acp_session_state(
     new_state: Mapping[str, Any], old_state: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Merge public session_state updates while preserving private ACP settings."""
-    private_keys = (ACP_SESSION_SETTINGS_STATE_KEY, ACP_SKIPPED_TARGETS_STATE_KEY)
+    private_keys = (
+        ACP_SESSION_SETTINGS_STATE_KEY,
+        ACP_SKIPPED_TARGETS_STATE_KEY,
+        ACP_PENDING_CHILDREN_STATE_KEY,
+    )
     merged = {k: v for k, v in new_state.items() if k not in private_keys}
     for key in private_keys:
         if key in old_state:

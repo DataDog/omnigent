@@ -290,6 +290,7 @@ def _decode_session_state(
     state.pop(_SESSION_ACTION_ORIGINS_KEY, None)
     state.pop(_acp_ext.ACP_SESSION_SETTINGS_STATE_KEY, None)  # acp-ext: session-settings
     state.pop(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY, None)
+    state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
@@ -6236,8 +6237,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "delete_orphan_acp_child_metadata", write)
 
-    _ACP_PENDING_RECEIPT_LABEL_KEY = "omnigent.acp.pending_receipt"
-
     def is_applied_acp_session_report_replay(
         self,
         *,
@@ -6254,7 +6253,24 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> bool:
         """Return whether this exact report tuple already has an applied receipt."""
         self._require_acp_reporting_ready()
+        if (
+            isinstance(journal_sequence, bool)
+            or not isinstance(journal_sequence, int)
+            or not 1 <= journal_sequence <= 2**63 - 1
+            or not isinstance(journal_id, str)
+            or not journal_id
+        ):
+            return False
         with self._conv_session("check_applied_acp_session_report_replay") as session:
+            try:
+                existing = session.get(
+                    SqlAcpSessionReportReceipt,
+                    (current_workspace_id(), root_conversation_id, journal_id, journal_sequence),
+                )
+            except (TypeError, ValueError):
+                return False
+            if existing is None or not existing.applied:
+                return False
             try:
                 receipt, _origin_is_active = self._validate_acp_report_delivery_origin(
                     session,
@@ -6272,6 +6288,38 @@ class SqlAlchemyConversationStore(ConversationStore):
             except (TypeError, ValueError):
                 return False
             return receipt is not None and bool(receipt.applied)
+
+    def _pop_pending_acp_child(self, root_conversation_id: str, source_id: str) -> str | None:
+        """Pop the child conversation ID newly minted for a pending report reservation."""
+
+        def write(meta_sess: Session) -> str | None:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = meta_sess.scalars(q).first()
+            if meta is None or not meta.session_state:
+                return None
+            state, todos, origins = _decode_session_state_private(meta.session_state)
+            raw_pending = state.get(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY)
+            if not isinstance(raw_pending, dict) or source_id not in raw_pending:
+                return None
+            pending = {
+                key: value
+                for key, value in raw_pending.items()
+                if isinstance(key, str) and isinstance(value, str)
+            }
+            child_id = pending.pop(source_id, None)
+            if pending:
+                state[_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY] = pending
+            else:
+                state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
+            meta.session_state = _encode_session_state(state, todos, origins)
+            return child_id
+
+        return run_write_transaction(self._session_immediate, "pop_pending_acp_child", write)
 
     def _record_skipped_acp_association_target(
         self,
@@ -6492,11 +6540,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session_overrides=encoded_overrides,
             )
             ap_sess.add(row)
-            new_child_labels = {
-                **prepared_labels,
-                self._ACP_PENDING_RECEIPT_LABEL_KEY: source_id,
-            }
-            _upsert_prepared_labels(ap_sess, new_id, new_child_labels, now)
+            _upsert_prepared_labels(ap_sess, new_id, prepared_labels, now)
             return new_id, True
 
         child_id, created_new = run_write_transaction(
@@ -6512,6 +6556,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_kind = encode_conversation_kind("sub_agent")
 
         def insert_metadata(meta_sess: Session) -> None:
+            workspace_id = current_workspace_id()
             meta_sess.add(
                 SqlConversationMetadata(
                     id=child_id,
@@ -6521,6 +6566,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                     inference_snapshot=encoded_inference_snapshot,
                 )
             )
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == workspace_id,
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            root_meta = meta_sess.scalars(q).first()
+            if root_meta is not None:
+                state, todos, origins = _decode_session_state_private(root_meta.session_state)
+                raw_pending = state.get(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY)
+                pending = (
+                    {
+                        key: value
+                        for key, value in raw_pending.items()
+                        if isinstance(key, str) and isinstance(value, str)
+                    }
+                    if isinstance(raw_pending, dict)
+                    else {}
+                )
+                pending[source_id] = child_id
+                state[_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY] = pending
+                root_meta.session_state = _encode_session_state(state, todos, origins)
 
         try:
             run_write_transaction(
@@ -6533,10 +6600,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise
 
         with self._conv_session("verify_reserved_acp_subagent_exists") as ap_sess:
-            still_exists = (
-                ap_sess.get(SqlConversation, (current_workspace_id(), child_id)) is not None
+            workspace_id = current_workspace_id()
+            receipt = ap_sess.get(
+                SqlAcpSessionReportReceipt,
+                (workspace_id, root_conversation_id, journal_id, journal_sequence),
             )
-        if not still_exists:
+            still_pending = (
+                receipt is not None
+                and not receipt.applied
+                and receipt.payload_hash == payload_hash
+                and receipt.source_id == source_id
+            )
+            still_exists = ap_sess.get(SqlConversation, (workspace_id, child_id)) is not None
+        if not still_pending or not still_exists:
+            self._pop_pending_acp_child(root_conversation_id, source_id)
+            if still_exists:
+                self._discard_unbound_conversation(child_id)
             self._delete_conversation_metadata_rows([child_id])
             raise ValueError("ACP report reservation is no longer pending")
         return child_id, True
@@ -6575,11 +6654,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 allow_nan=False,
             ).encode("utf-8")
         ).hexdigest()
-        orphan_child_ids: list[str] = []
+        promoted_pending = False
         active_native_epoch: str | None = None
 
         def write(session: Session) -> dict[str, Any]:
-            nonlocal active_native_epoch
+            nonlocal promoted_pending, active_native_epoch
             workspace_id = current_workspace_id()
             self._lock_conversation(session, root_conversation_id)
             state = session.get(SqlAcpReportRootState, (workspace_id, root_conversation_id))
@@ -6611,40 +6690,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 receipt.connection_admission_id = connection_admission_id
                 receipt.runtime_incarnation = runtime_incarnation
                 receipt.applied = True
-                # Only remove child rows newly minted for this exact pending reservation.
-                found_orphans = list(
-                    session.scalars(
-                        select(SqlConversation.id)
-                        .join(
-                            SqlConversationLabel,
-                            and_(
-                                SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
-                                SqlConversationLabel.conversation_id == SqlConversation.id,
-                            ),
-                        )
-                        .where(
-                            SqlConversation.workspace_id == workspace_id,
-                            SqlConversation.root_conversation_id == root_conversation_id,
-                            SqlConversation.id != root_conversation_id,
-                            SqlConversationLabel.key == self._ACP_PENDING_RECEIPT_LABEL_KEY,
-                            SqlConversationLabel.value == receipt.source_id,
-                        )
-                    )
-                )
-                if found_orphans:
-                    session.execute(
-                        delete(SqlConversationLabel).where(
-                            SqlConversationLabel.workspace_id == workspace_id,
-                            SqlConversationLabel.conversation_id.in_(found_orphans),
-                        )
-                    )
-                    session.execute(
-                        delete(SqlConversation).where(
-                            SqlConversation.workspace_id == workspace_id,
-                            SqlConversation.id.in_(found_orphans),
-                        )
-                    )
-                    orphan_child_ids.extend(found_orphans)
+                promoted_pending = True
                 return {"duplicate": False, "skipped": True}
             session.add(
                 SqlAcpSessionReportReceipt(
@@ -6667,8 +6713,36 @@ class SqlAlchemyConversationStore(ConversationStore):
         result = run_write_transaction(
             self._conv_session_immediate, "skip_acp_session_report", write
         )
-        if orphan_child_ids:
-            self._delete_conversation_metadata_rows(orphan_child_ids)
+        if promoted_pending:
+            orphan_child_id = self._pop_pending_acp_child(root_conversation_id, source_id)
+            if orphan_child_id is not None and orphan_child_id != root_conversation_id:
+
+                def delete_orphan_child(session: Session) -> bool:
+                    workspace_id = current_workspace_id()
+                    child = session.get(SqlConversation, (workspace_id, orphan_child_id))
+                    if child is None or child.root_conversation_id != root_conversation_id:
+                        return False
+                    session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == workspace_id,
+                            SqlConversationLabel.conversation_id == orphan_child_id,
+                        )
+                    )
+                    session.execute(
+                        delete(SqlConversation).where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id == orphan_child_id,
+                        )
+                    )
+                    return True
+
+                deleted = run_write_transaction(
+                    self._conv_session_immediate,
+                    "delete_orphan_pending_acp_child",
+                    delete_orphan_child,
+                )
+                if deleted:
+                    self._delete_conversation_metadata_rows([orphan_child_id])
         if (
             kind == "association.patch"
             and isinstance(target_session_id, str)
@@ -7144,13 +7218,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             else:
                 receipt.applied = True
-                session.execute(
-                    delete(SqlConversationLabel).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key == self._ACP_PENDING_RECEIPT_LABEL_KEY,
-                    )
-                )
             return _acp_ext.report_res(association, item, ext)  # acp-ext: relay
 
         with (
@@ -7161,11 +7228,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else None
             ),  # acp-ext: relay
         ):
-            return run_write_transaction(
+            applied_result = run_write_transaction(
                 self._conv_session_immediate,
                 "apply_acp_session_report",
                 write,
             )
+        if kind == "association.patch":
+            self._pop_pending_acp_child(root_conversation_id, source_id)
+        return applied_result
 
     def _acp_report_materialized_item(
         self,
