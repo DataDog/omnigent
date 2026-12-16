@@ -300,7 +300,8 @@ def _is_rebind_replay_epoch_allowed(
     )
 
     workspace_id = current_workspace_id()
-    with session_maker("check_acp_rebind_association_epoch") as session:
+    session_ctx: Any = session_maker("check_acp_rebind_association_epoch")
+    with session_ctx as session:
         state = session.get(SqlAcpReportRootState, (workspace_id, root_id))
         if state is None:
             return False

@@ -5553,7 +5553,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not isinstance(historical_only, bool):
             raise ValueError("ACP report historical binding mode is invalid")
 
-        def activate(session: Session) -> dict[str, Any]:
+        def activate(session: Session) -> tuple[dict[str, Any], str | None]:
             self._lock_conversation(session, root_id)
             state = session.get(SqlAcpReportRootState, (current_workspace_id(), root_id))
             if state is None or (

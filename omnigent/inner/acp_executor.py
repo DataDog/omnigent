@@ -1968,11 +1968,15 @@ class AcpExecutor(Executor):
     ) -> Any:
         if deadline_monotonic is None:
             return sink.append(report)
-        lock_timeout_s = max(0.0, deadline_monotonic - time.monotonic())
-        try:
-            return sink.append(report, lock_timeout_s=lock_timeout_s)
-        except TypeError:
-            return sink.append(report)
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournal
+
+        if isinstance(sink, SessionReportJournal):
+            lock_timeout_s = max(0.0, deadline_monotonic - time.monotonic())
+            try:
+                return sink.append(report, lock_timeout_s=lock_timeout_s)
+            except TypeError:
+                return sink.append(report)
+        return sink.append(report)
 
     def _flush_buffered_reports_locked(
         self,

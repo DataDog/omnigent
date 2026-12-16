@@ -1829,9 +1829,9 @@ async def allow_report_ctx(
                         conversation_store, "list_released_session_action_origins", None
                     )
                     if callable(released_getter):
-                        effective_released_origins = await asyncio.to_thread(
-                            released_getter, root_id
-                        )
+                        raw_released = await asyncio.to_thread(released_getter, root_id)
+                        if isinstance(raw_released, Mapping):
+                            effective_released_origins = raw_released
                 has_prior_origin = _has_same_session_prior_origin(
                     active_origins,
                     workspace_id=current_workspace_id(),
