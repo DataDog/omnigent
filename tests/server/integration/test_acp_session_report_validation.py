@@ -4885,18 +4885,114 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
     ]
     assert delegated_after_seq7 == [retry_child_id, meta_child_id]
 
-    # Seq 8 applies contiguously.
-    seq8 = await auth_client.post(
+    # Case C: two identical reports start before either applies; pause the first
+    # after apply commits but before marker cleanup, let the duplicate finish,
+    # then resume the first -> both return 202 and publish once.
+    seq8_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 8)
+    seq8_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 8,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 8,
+            "source_id": seq8_source,
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-concurrent-dup-claim",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-concurrent-dup-claim",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "child-concurrent-dup-claim", "state": {"state": "running"}},
+            },
+        },
+    }
+
+    both_reserved = threading.Barrier(2, timeout=5)
+    first_paused_before_clear = threading.Event()
+    resume_first_clear = threading.Event()
+    orig_reserve = SqlAlchemyConversationStore.reserve_acp_session_report
+    orig_clear_pending = SqlAlchemyConversationStore._clear_pending_acp_child
+
+    def sync_reserve(self_store, *args: Any, **kwargs: Any) -> Any:
+        result = orig_reserve(self_store, *args, **kwargs)
+        if kwargs.get("source_id") == seq8_source:
+            both_reserved.wait()
+        return result
+
+    def pause_before_clear(
+        self_store,
+        root_conv_id: str,
+        src_id: str,
+        *,
+        expected_child_id: str | None = None,
+    ) -> list[str]:
+        if src_id == seq8_source and expected_child_id is None:
+            first_paused_before_clear.set()
+            assert resume_first_clear.wait(timeout=5)
+        return orig_clear_pending(
+            self_store, root_conv_id, src_id, expected_child_id=expected_child_id
+        )
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "reserve_acp_session_report", sync_reserve)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "_clear_pending_acp_child", pause_before_clear
+    )
+    req1_task = asyncio.create_task(
+        auth_client.post(f"/v1/sessions/{root_id}/events", headers=headers, json=seq8_payload)
+    )
+    req2_task = asyncio.create_task(
+        auth_client.post(f"/v1/sessions/{root_id}/events", headers=headers, json=seq8_payload)
+    )
+    assert await asyncio.to_thread(first_paused_before_clear.wait, 5)
+    # Wait for the duplicate request to finish while the winning apply is paused before clear.
+    done, pending = await asyncio.wait(
+        {req1_task, req2_task}, timeout=5, return_when=asyncio.FIRST_COMPLETED
+    )
+    assert len(done) == 1 and len(pending) == 1
+    dup_task = next(iter(done))
+    winner_task = next(iter(pending))
+    dup_res = await dup_task
+    assert dup_res.status_code == 202, dup_res.text
+    assert dup_res.json()["duplicate"] is True
+    dup_child_id = dup_res.json()["child_session_id"]
+
+    # Duplicate did not steal the pending marker.
+    assert conversation_store._get_pending_acp_children(root_id, seq8_source) == [dup_child_id]
+
+    resume_first_clear.set()
+    winner_res = await winner_task
+    monkeypatch.setattr(SqlAlchemyConversationStore, "reserve_acp_session_report", orig_reserve)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "_clear_pending_acp_child", orig_clear_pending
+    )
+    assert winner_res.status_code == 202, winner_res.text
+    assert winner_res.json()["child_session_id"] == dup_child_id
+    assert conversation_store._get_pending_acp_children(root_id, seq8_source) == []
+    assert session_created_events == [retry_child_id, meta_child_id, dup_child_id]
+    delegated_after_seq8 = [
+        item.data.resource_id
+        for item in conversation_store.list_items(root_id).data
+        if getattr(item.data, "event_type", None) == "session.subagent.delegated"
+    ]
+    assert delegated_after_seq8 == [retry_child_id, meta_child_id, dup_child_id]
+
+    # Seq 9 applies contiguously.
+    seq9 = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
         headers=headers,
         json={
             "type": "external_acp_session_report",
             "data": {
-                "sequence": 8,
+                "sequence": 9,
                 **delivery,
                 "native_epoch": epoch,
-                "ingress_sequence": 8,
-                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 8),
+                "ingress_sequence": 9,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 9),
                 "kind": "observation.patch",
                 "server_identity": _SERVER_IDENTITY,
                 "root_conversation_id": root_id,
@@ -4910,4 +5006,4 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
             },
         },
     )
-    assert seq8.status_code == 202, seq8.text
+    assert seq9.status_code == 202, seq9.text

@@ -7394,10 +7394,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 write,
             )
         created_pending_child = False
-        if kind == "association.patch":
+        if kind == "association.patch" and not applied_result.get("duplicate"):
             cleared = self._clear_pending_acp_child(root_conversation_id, source_id)
-            if not applied_result.get("duplicate"):
-                created_pending_child = conversation_id in cleared
+            created_pending_child = conversation_id in cleared
         applied_result["created_pending_child"] = created_pending_child
         return applied_result
 
