@@ -6664,7 +6664,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "create_acp_subagent_conversation_if_reserved",
                 write,
             )
-        except Exception:
+        except ValueError:
+            # Reservation validation failed before inserting any child row; keep
+            # the marker on any other exception whose commit outcome is unknown.
             self._clear_pending_acp_child(
                 root_conversation_id, source_id, expected_child_id=new_id
             )

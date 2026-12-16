@@ -4584,16 +4584,8 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
     assert conversation_store.get_conversation(pre_meta_child_id) is None
     assert conversation_store._get_pending_acp_children(root_id, seq3_source) == []
 
-    # Pre-existing adopted child still survives when its reservation is skipped.
-    adopted_key = acp_standard_child_key(root_id, epoch, "child-adopted-survives")
-    preexisting_conv = conversation_store.create_conversation(
-        title=f"child-adopted-survives:{adopted_key}",
-        agent_id=root_conv.agent_id,
-        parent_conversation_id=root_id,
-        runner_id=root_conv.runner_id,
-        kind="sub_agent",
-        labels={sa_store_mod.ACP_SUBAGENT_ID_LABEL_KEY: adopted_key},
-    )
+    # Lost commit response: child row commits, then ConnectionError raises
+    # before run_write_transaction returns; marker stays intact so skip removes it.
     seq4_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 4)
     seq4_hash = "d" * 64
     conversation_store.reserve_acp_session_report(
@@ -4609,10 +4601,20 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
         payload_hash=seq4_hash,
         context_generation=cg,
         root_native_session_id=_ROOT_NATIVE,
-        target_session_id="child-adopted-survives",
+        target_session_id="child-lost-commit-response",
         parent_session_id=_ROOT_NATIVE,
     )
-    adopted_id, adopted_created_new = (
+
+    def lose_commit_response(
+        session_maker: Any, name: str, fn: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = orig_run_write(session_maker, name, fn, *args, **kwargs)
+        if name == "create_acp_subagent_conversation_if_reserved":
+            raise ConnectionError("simulated lost commit response after child commit")
+        return result
+
+    monkeypatch.setattr(sa_store_mod, "run_write_transaction", lose_commit_response)
+    with pytest.raises(ConnectionError, match="simulated lost commit response after child commit"):
         conversation_store.create_acp_subagent_conversation_if_reserved(
             root_conversation_id=root_id,
             parent_conversation_id=root_id,
@@ -4620,16 +4622,18 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
             journal_sequence=4,
             source_id=seq4_source,
             payload_hash=seq4_hash,
-            subagent_id=adopted_key,
-            title_raw="child-adopted-survives",
+            subagent_id=acp_standard_child_key(root_id, epoch, "child-lost-commit-response"),
+            title_raw="child-lost-commit-response",
             description="",
             agent_id=root_conv.agent_id,
             runner_id=root_conv.runner_id,
         )
-    )
-    assert adopted_id == preexisting_conv.id
-    assert adopted_created_new is False
-    assert conversation_store._get_pending_acp_children(root_id, seq4_source) == []
+    monkeypatch.setattr(sa_store_mod, "run_write_transaction", orig_run_write)
+
+    lost_commit_children = conversation_store._get_pending_acp_children(root_id, seq4_source)
+    assert len(lost_commit_children) == 1
+    lost_commit_child_id = lost_commit_children[0]
+    assert conversation_store.get_conversation(lost_commit_child_id) is not None
 
     skip4_res = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
@@ -4645,27 +4649,98 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
                 "server_identity": _SERVER_IDENTITY,
                 "root_conversation_id": root_id,
                 "kind": "association.patch",
+                "target_session_id": "child-lost-commit-response",
+                "status_code": 409,
+                "reason": "lost_commit_response",
+            },
+        },
+    )
+    assert skip4_res.status_code == 202, skip4_res.text
+    assert conversation_store.get_conversation(lost_commit_child_id) is None
+    assert conversation_store._get_pending_acp_children(root_id, seq4_source) == []
+
+    # Pre-existing adopted child still survives when its reservation is skipped.
+    adopted_key = acp_standard_child_key(root_id, epoch, "child-adopted-survives")
+    preexisting_conv = conversation_store.create_conversation(
+        title=f"child-adopted-survives:{adopted_key}",
+        agent_id=root_conv.agent_id,
+        parent_conversation_id=root_id,
+        runner_id=root_conv.runner_id,
+        kind="sub_agent",
+        labels={sa_store_mod.ACP_SUBAGENT_ID_LABEL_KEY: adopted_key},
+    )
+    seq5_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 5)
+    seq5_hash = "e" * 64
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=root_id,
+        connection_admission_id=delivery["connection_admission_id"],
+        runtime_incarnation=delivery["runtime_incarnation"],
+        journal_id=delivery["journal_id"],
+        journal_sequence=5,
+        epoch_ordinal=delivery["epoch_ordinal"],
+        native_epoch=epoch,
+        ingress_sequence=5,
+        source_id=seq5_source,
+        payload_hash=seq5_hash,
+        context_generation=cg,
+        root_native_session_id=_ROOT_NATIVE,
+        target_session_id="child-adopted-survives",
+        parent_session_id=_ROOT_NATIVE,
+    )
+    adopted_id, adopted_created_new = (
+        conversation_store.create_acp_subagent_conversation_if_reserved(
+            root_conversation_id=root_id,
+            parent_conversation_id=root_id,
+            journal_id=delivery["journal_id"],
+            journal_sequence=5,
+            source_id=seq5_source,
+            payload_hash=seq5_hash,
+            subagent_id=adopted_key,
+            title_raw="child-adopted-survives",
+            description="",
+            agent_id=root_conv.agent_id,
+            runner_id=root_conv.runner_id,
+        )
+    )
+    assert adopted_id == preexisting_conv.id
+    assert adopted_created_new is False
+    assert conversation_store._get_pending_acp_children(root_id, seq5_source) == []
+
+    skip5_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_report_skip",
+            "data": {
+                "sequence": 5,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 5,
+                "source_id": seq5_source,
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "kind": "association.patch",
                 "target_session_id": "child-adopted-survives",
                 "status_code": 409,
                 "reason": "adopted_child_survives",
             },
         },
     )
-    assert skip4_res.status_code == 202, skip4_res.text
+    assert skip5_res.status_code == 202, skip5_res.text
     assert conversation_store.get_conversation(preexisting_conv.id) is not None
 
-    # Seq 5 applies contiguously.
-    seq5 = await auth_client.post(
+    # Seq 6 applies contiguously.
+    seq6 = await auth_client.post(
         f"/v1/sessions/{root_id}/events",
         headers=headers,
         json={
             "type": "external_acp_session_report",
             "data": {
-                "sequence": 5,
+                "sequence": 6,
                 **delivery,
                 "native_epoch": epoch,
-                "ingress_sequence": 5,
-                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 5),
+                "ingress_sequence": 6,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 6),
                 "kind": "observation.patch",
                 "server_identity": _SERVER_IDENTITY,
                 "root_conversation_id": root_id,
@@ -4679,4 +4754,4 @@ async def test_skip_retry_completes_orphan_cleanup_after_interruption_post_promo
             },
         },
     )
-    assert seq5.status_code == 202, seq5.text
+    assert seq6.status_code == 202, seq6.text
