@@ -182,6 +182,7 @@ from omnigent.server.routes._sessions.common import (
     _EXTERNAL_ACP_REPORT_CONNECTION_ADMIT_TYPE,
     _EXTERNAL_ACP_REPORT_EPOCH_ACTIVATE_TYPE,
     _EXTERNAL_ACP_REPORT_OWNER_ADMIT_TYPE,
+    _EXTERNAL_ACP_REPORT_SKIP_TYPE,
     _EXTERNAL_ACP_SESSION_REPORT_TYPE,
     _EXTERNAL_ACP_SUBAGENT_START_TYPE,
     _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
@@ -1009,6 +1010,7 @@ _RUNNER_EVENT_TYPES = frozenset(
     {
         _EXTERNAL_CONVERSATION_ITEM_TYPE,
         _EXTERNAL_ACP_SESSION_REPORT_TYPE,
+        _EXTERNAL_ACP_REPORT_SKIP_TYPE,
         _EXTERNAL_ACP_REPORT_CONNECTION_ADMIT_TYPE,
         _EXTERNAL_ACP_REPORT_OWNER_ADMIT_TYPE,
         _EXTERNAL_ACP_REPORT_EPOCH_ACTIVATE_TYPE,
@@ -1707,16 +1709,17 @@ def register_events_routes(
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
             runner_report=(
-                body.type == _EXTERNAL_ACP_SESSION_REPORT_TYPE
+                body.type in (_EXTERNAL_ACP_SESSION_REPORT_TYPE, _EXTERNAL_ACP_REPORT_SKIP_TYPE)
                 or (
                     body.type == _EXTERNAL_ACP_SUBAGENT_START_TYPE
                     and body.data.get("require_durable") is True
                 )
             ),
         )
-        if body.type == _EXTERNAL_ACP_SESSION_REPORT_TYPE and not _has_bound_runner_authority(
-            request, conv
-        ):
+        if body.type in (
+            _EXTERNAL_ACP_SESSION_REPORT_TYPE,
+            _EXTERNAL_ACP_REPORT_SKIP_TYPE,
+        ) and not _has_bound_runner_authority(request, conv):
             report_context.log_403("bound_runner_authority", conv, body.data)
             raise OmnigentError(
                 "ACP session reports require the session's bound runner.",
@@ -1924,6 +1927,7 @@ def register_events_routes(
             _EXTERNAL_SUBAGENT_START_TYPE,
             _EXTERNAL_ACP_SUBAGENT_START_TYPE,
             _EXTERNAL_ACP_SESSION_REPORT_TYPE,
+            _EXTERNAL_ACP_REPORT_SKIP_TYPE,
             _EXTERNAL_CODEX_SUBAGENT_START_TYPE,
             _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
             _EXTERNAL_DEVIN_SUBAGENT_START_TYPE,
@@ -3723,6 +3727,164 @@ def register_events_routes(
             # Returned to the devin-native forwarder so it can post the
             # reconstructed sub-agent transcript into the child id.
             return {"queued": False, "child_session_id": child_id}
+        if body.type == _EXTERNAL_ACP_REPORT_SKIP_TYPE:
+            skip_data = body.data
+            if not set(skip_data).issubset(
+                {
+                    "sequence",
+                    "connection_admission_id",
+                    "runtime_incarnation",
+                    "journal_id",
+                    "epoch_ordinal",
+                    "native_epoch",
+                    "ingress_sequence",
+                    "source_id",
+                    "server_identity",
+                    "root_conversation_id",
+                    "kind",
+                    "target_session_id",
+                    "status_code",
+                    "reason",
+                }
+            ):
+                raise OmnigentError(
+                    "external_acp_report_skip contains unsupported fields.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            sequence = skip_data.get("sequence")
+            connection_admission_id = skip_data.get("connection_admission_id")
+            runtime_incarnation = skip_data.get("runtime_incarnation")
+            journal_id = skip_data.get("journal_id")
+            epoch_ordinal = skip_data.get("epoch_ordinal")
+            ingress_sequence = skip_data.get("ingress_sequence")
+            native_epoch = skip_data.get("native_epoch")
+            source_id = skip_data.get("source_id")
+            server_identity = skip_data.get("server_identity")
+            root_id = skip_data.get("root_conversation_id")
+            kind = skip_data.get("kind")
+            target_session_id = skip_data.get("target_session_id")
+            status_code = skip_data.get("status_code")
+            reason = skip_data.get("reason")
+            if (
+                isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or not 1 <= sequence <= 2**63 - 1
+                or not isinstance(connection_admission_id, str)
+                or not connection_admission_id
+                or len(connection_admission_id) > 128
+                or isinstance(runtime_incarnation, bool)
+                or not isinstance(runtime_incarnation, int)
+                or not 1 <= runtime_incarnation <= 2**63 - 1
+                or not isinstance(journal_id, str)
+                or not journal_id
+                or len(journal_id) > 128
+                or isinstance(epoch_ordinal, bool)
+                or not isinstance(epoch_ordinal, int)
+                or not 1 <= epoch_ordinal <= 2**63 - 1
+                or isinstance(ingress_sequence, bool)
+                or not isinstance(ingress_sequence, int)
+                or not 1 <= ingress_sequence <= 2**63 - 1
+                or not isinstance(native_epoch, str)
+                or not native_epoch
+                or len(native_epoch) > 128
+                or not isinstance(source_id, str)
+                or len(source_id) != 69
+                or not isinstance(server_identity, str)
+                or not server_identity
+                or len(server_identity) > 512
+                or not isinstance(root_id, str)
+                or root_id != session_id
+                or kind
+                not in {
+                    "association.patch",
+                    "observation.patch",
+                    "entity.upsert",
+                    "entity.patch",
+                    "entity.append",
+                    "tool.references",
+                }
+                or (
+                    target_session_id is not None
+                    and (
+                        not isinstance(target_session_id, str)
+                        or not target_session_id
+                        or len(target_session_id) > 512
+                    )
+                )
+                or (
+                    status_code is not None
+                    and (
+                        isinstance(status_code, bool)
+                        or not isinstance(status_code, int)
+                        or not 100 <= status_code <= 599
+                    )
+                )
+                or (reason is not None and (not isinstance(reason, str) or len(reason) > 512))
+            ):
+                raise OmnigentError(
+                    "external_acp_report_skip has malformed identity or metadata.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            try:
+                if target_session_id is not None:
+                    validate_acp_native_identity(native_epoch, target_session_id)
+                else:
+                    validate_acp_native_identity(native_epoch)
+            except (TypeError, ValueError, UnicodeError) as exc:
+                raise OmnigentError(
+                    f"external_acp_report_skip identity exceeds its storage limit: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            expected_source_id = acp_standard_report_source_id(
+                server_identity, root_id, native_epoch, ingress_sequence
+            )
+            if source_id != expected_source_id:
+                raise OmnigentError(
+                    "external_acp_report_skip source identity is invalid.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            try:
+                result = await asyncio.to_thread(
+                    conversation_store.skip_acp_session_report,
+                    root_conversation_id=root_id,
+                    connection_admission_id=connection_admission_id,
+                    runtime_incarnation=runtime_incarnation,
+                    journal_id=journal_id,
+                    journal_sequence=sequence,
+                    epoch_ordinal=epoch_ordinal,
+                    native_epoch=native_epoch,
+                    ingress_sequence=ingress_sequence,
+                    source_id=source_id,
+                    kind=kind,
+                    target_session_id=target_session_id,
+                )
+            except (TypeError, ValueError) as exc:
+                raise OmnigentError(
+                    f"ACP session report skip was rejected: {exc}",
+                    code=ErrorCode.CONFLICT,
+                ) from exc
+            _logger.warning(
+                "Recorded ACP session-report tombstone: session=%s seq=%d kind=%s "
+                "native_epoch=%s epoch_ordinal=%d ingress_seq=%d source_id=%s "
+                "target_session_id=%s status_code=%s duplicate=%s",
+                session_id,
+                sequence,
+                kind,
+                native_epoch,
+                epoch_ordinal,
+                ingress_sequence,
+                source_id,
+                target_session_id,
+                status_code,
+                bool(result.get("duplicate")),
+                extra={"session_id": session_id},
+            )
+            return {
+                "queued": False,
+                "durable": True,
+                "skipped": True,
+                "duplicate": bool(result.get("duplicate")),
+            }
         if body.type == _EXTERNAL_ACP_SESSION_REPORT_TYPE:
             report = body.data
             sequence = report.get("sequence")
@@ -4082,6 +4244,19 @@ def register_events_routes(
                             code=ErrorCode.CONFLICT,
                         )
                 child_key = acp_standard_child_key(root_id, native_epoch, target_session_id)
+                if action_origin is not None:
+                    if action_runner_id is None:
+                        report_context.log_403("child_origin_unbound_runner", conv, report)
+                        raise OmnigentError(
+                            "ACP child origin is not bound to the session runner.",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+                    if not isinstance(user_id, str) or not user_id:
+                        report_context.log_403("child_origin_missing_principal", conv, report)
+                        raise OmnigentError(
+                            "ACP child origin has no authenticated principal.",
+                            code=ErrorCode.FORBIDDEN,
+                        )
                 existing_association = await asyncio.to_thread(
                     conversation_store.get_acp_session_association,
                     root_id,
@@ -4121,37 +4296,54 @@ def register_events_routes(
                     raise OmnigentError(
                         f"ACP session report was rejected: {exc}", code=ErrorCode.CONFLICT
                     ) from exc
+                created_new_child = False
                 if existing_association is None:
+                    if parent_conversation.agent_id is None:
+                        raise OmnigentError(
+                            f"parent session {parent_conversation_id!r} has no agent_id; "
+                            "cannot create an ACP sub-agent child",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
                     patch = operation["patch"]
                     initial_title = patch.get("title")
                     initial_description = patch.get("description")
-                    start = SessionEventInput(
-                        type=_EXTERNAL_ACP_SUBAGENT_START_TYPE,
-                        data={
-                            "subagent_id": child_key,
-                            "title": (
-                                initial_title
-                                if isinstance(initial_title, str) and initial_title
-                                else "ACP sub-agent"
-                            ),
-                            "description": (
-                                initial_description if isinstance(initial_description, str) else ""
-                            ),
-                        },
+                    title_raw = (
+                        initial_title
+                        if isinstance(initial_title, str) and initial_title
+                        else "ACP sub-agent"
                     )
-                    child_id = await _persist_external_acp_subagent_start(
-                        parent_conversation_id,
-                        parent_conversation,
-                        start,
-                        conversation_store,
-                        publish_if_adopted=False,
+                    description_raw = (
+                        initial_description if isinstance(initial_description, str) else ""
                     )
+                    try:
+                        child_id, created_new_child = await asyncio.to_thread(
+                            conversation_store.create_acp_subagent_conversation_if_reserved,
+                            root_conversation_id=root_id,
+                            parent_conversation_id=parent_conversation_id,
+                            journal_id=journal_id,
+                            journal_sequence=sequence,
+                            source_id=source_id,
+                            payload_hash=payload_hash,
+                            subagent_id=child_key,
+                            title_raw=title_raw,
+                            description=description_raw,
+                            agent_id=parent_conversation.agent_id,
+                            runner_id=parent_conversation.runner_id,
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise OmnigentError(
+                            f"ACP session report was rejected: {exc}",
+                            code=ErrorCode.CONFLICT,
+                        ) from exc
                 if not isinstance(child_id, str) or not child_id:
                     raise OmnigentError(
                         "ACP association did not resolve to a child conversation.",
                         code=ErrorCode.CONFLICT,
                     )
             elif target_session_id == root_native_session_id:
+                created_new_child = False
+                parent_conversation_id = root_id
+                parent_conversation = conv
                 if parent_session_id is not None:
                     raise OmnigentError(
                         "ACP root report has an unexpected parent session.",
@@ -4159,15 +4351,33 @@ def register_events_routes(
                     )
                 child_id = root_id
             else:
+                created_new_child = False
+                parent_conversation_id = root_id
+                parent_conversation = conv
                 target_association = await asyncio.to_thread(
                     conversation_store.get_acp_session_association,
                     root_id,
                     native_epoch,
                     target_session_id,
                 )
+                if target_association is None:
+                    if await asyncio.to_thread(
+                        conversation_store.is_skipped_acp_association_target,
+                        root_id,
+                        native_epoch,
+                        target_session_id,
+                    ):
+                        raise OmnigentError(
+                            "ACP report target association was dead-lettered.",
+                            code=ErrorCode.CONFLICT,
+                            diagnostics={"reason": "dead_lettered_target"},
+                        )
+                    raise OmnigentError(
+                        "ACP report target has no matching validated association.",
+                        code=ErrorCode.CONFLICT,
+                    )
                 if (
-                    target_association is None
-                    or target_association.get("context_generation") != context_generation
+                    target_association.get("context_generation") != context_generation
                     or target_association.get("parent_native_session_id") != parent_session_id
                 ):
                     raise OmnigentError(
@@ -4208,21 +4418,23 @@ def register_events_routes(
                     f"ACP session report was rejected: {exc}", code=ErrorCode.CONFLICT
                 ) from exc
 
+            if created_new_child and child_id is not None:
+                from omnigent.server.routes._sessions import helpers as _session_helpers
+
+                await _session_helpers._publish_session_created(
+                    parent_conversation_id,
+                    child_id,
+                    parent_conversation.agent_id,
+                    conversation_store,
+                    harness=None,
+                )
+
+            origin_bound: bool | None = None
             if child_key is not None and child_id is not None and action_origin is not None:
+                assert action_runner_id is not None
+                assert isinstance(user_id, str) and user_id
                 token = action_origin["token"]
                 origin_generation = action_origin["generation"]
-                if action_runner_id is None:
-                    report_context.log_403("child_origin_unbound_runner", conv, report)
-                    raise OmnigentError(
-                        "ACP child origin is not bound to the session runner.",
-                        code=ErrorCode.FORBIDDEN,
-                    )
-                if not isinstance(user_id, str) or not user_id:
-                    report_context.log_403("child_origin_missing_principal", conv, report)
-                    raise OmnigentError(
-                        "ACP child origin has no authenticated principal.",
-                        code=ErrorCode.FORBIDDEN,
-                    )
                 bound = await asyncio.to_thread(
                     conversation_store.bind_session_action_origin_child,
                     root_id,
@@ -4237,10 +4449,29 @@ def register_events_routes(
                     parent_native_session_id=parent_session_id,
                     context_generation=context_generation,
                 )
+                origin_bound = bool(bound)
                 if not bound:
-                    raise OmnigentError(
-                        "ACP child origin could not be bound to its association.",
-                        code=ErrorCode.CONFLICT,
+                    # Receipt is already committed; clear stored origin metadata so the child
+                    # receives zero detached-action permissions without wedging journal contiguity.
+                    await asyncio.to_thread(
+                        conversation_store.clear_acp_session_association_origin,
+                        root_id,
+                        native_epoch,
+                        target_session_id,
+                    )
+                    committed_assoc = result.get("association")
+                    if isinstance(committed_assoc, dict):
+                        committed_assoc["action_origin"] = None
+                    _logger.warning(
+                        "ACP child origin could not be bound after association commit; "
+                        "detached child permissions withheld: session=%s seq=%d "
+                        "target_session_id=%s child_id=%s native_epoch=%s",
+                        session_id,
+                        sequence,
+                        target_session_id,
+                        child_id,
+                        native_epoch,
+                        extra={"session_id": session_id},
                     )
 
             association = result.get("association")
@@ -4277,6 +4508,7 @@ def register_events_routes(
                     "durable": True,
                     "duplicate": True,
                     **({"child_session_id": child_id} if child_id is not None else {}),
+                    **({"origin_bound": False} if origin_bound is False else {}),
                 }
 
             persisted_item = result.get("item")
@@ -4384,6 +4616,7 @@ def register_events_routes(
                 "durable": True,
                 "duplicate": bool(result.get("duplicate")),
                 **({"child_session_id": child_id} if child_id is not None else {}),
+                **({"origin_bound": False} if origin_bound is False else {}),
             }
         if body.type == _EXTERNAL_ACP_SUBAGENT_START_TYPE:
             require_durable = body.data.get("require_durable", False)

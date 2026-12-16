@@ -1146,6 +1146,60 @@ class ConversationStore(ABC):
         """Apply one normalized ACP report and persist its replay fence atomically."""
         raise NotImplementedError
 
+    def skip_acp_session_report(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        kind: str | None = None,
+        target_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a durable tombstone receipt for a dead-lettered ACP report sequence."""
+        raise NotImplementedError
+
+    def is_skipped_acp_association_target(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        target_session_id: str,
+    ) -> bool:
+        """Return whether an association target was durably tombstoned."""
+        raise NotImplementedError
+
+    def clear_acp_session_association_origin(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        native_session_id: str,
+    ) -> bool:
+        """Clear stored action-origin metadata on an ACP session association."""
+        raise NotImplementedError
+
+    def create_acp_subagent_conversation_if_reserved(
+        self,
+        *,
+        root_conversation_id: str,
+        parent_conversation_id: str,
+        journal_id: str,
+        journal_sequence: int,
+        source_id: str,
+        payload_hash: str,
+        subagent_id: str,
+        title_raw: str,
+        description: str,
+        agent_id: str,
+        runner_id: str | None = None,
+    ) -> tuple[str, bool]:
+        """Create or adopt a child conversation while its report reservation is pending."""
+        raise NotImplementedError
+
     @abstractmethod
     def list_conversations(
         self,

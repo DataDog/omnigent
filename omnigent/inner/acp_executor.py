@@ -848,6 +848,14 @@ class AcpExecutor(Executor):
         if current is not None and current[0] == token:
             self._active_session_action_origin = None
             self._active_session_action_response_id = None
+        if self._session_id is not None:
+            root_association = self._standard_associations.get(self._session_id)
+            if (
+                root_association is not None
+                and root_association.origin is not None
+                and root_association.origin[0] == token
+            ):
+                root_association.origin = None
 
     def set_session_report_sink(self, sink: SessionReportSink) -> None:
         """Attach the trusted runtime journal before ACP session setup begins."""
@@ -1440,7 +1448,7 @@ class AcpExecutor(Executor):
                     if previous is not None
                     else self._association_action_origin(parent_id)
                 )
-                if origin is None:
+                if origin is None and self._native_context_generation is None:
                     raise RuntimeError(
                         "standard ACP association has no inherited trusted action origin"
                     )

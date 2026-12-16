@@ -204,6 +204,9 @@ class RunnerAcpReportSupport:
                 and reporter.generation == generation_after
                 and reporter.is_ready
             ):
+                if getattr(reporter, "report_channel_broken", False):
+                    self.mark_report_channel_broken(session_id)
+                    raise RuntimeError("ACP session-report channel is broken")
                 self.clear_report_channel_broken(session_id)
                 return result
             if expected_generation is None and generation_after != generation_before:
@@ -220,7 +223,12 @@ class RunnerAcpReportSupport:
         *,
         expected_generation: str | None = None,
     ) -> httpx.AsyncClient:
-        if expected_generation is None and self._pop_verified_handoff(session_id, harness_client):
+        reporter = self._subscribers.get(session_id)
+        if (
+            expected_generation is None
+            and not (reporter is not None and getattr(reporter, "report_channel_broken", False))
+            and self._pop_verified_handoff(session_id, harness_client)
+        ):
             return harness_client
         return await self._ensure_subscriber_impl(
             session_id,

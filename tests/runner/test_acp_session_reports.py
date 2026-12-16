@@ -39,6 +39,10 @@ class _ReportServer:
     def __init__(self) -> None:
         self.reports: list[dict[str, Any]] = []
         self.attempts: list[dict[str, Any]] = []
+        self.skips: list[dict[str, Any]] = []
+        self.enforce_contiguity: bool = False
+        self.applied_sequence: int = 0
+        self.applied_ingress: dict[str, int] = {}
         self.persisted: dict[str, dict[str, Any]] = {}
         self.events: list[tuple[str, Any]] = []
         self.children: dict[str, dict[str, Any]] = {}
@@ -49,6 +53,7 @@ class _ReportServer:
         self.report_page_size: int | None = None
         self.fail_reports_after: int | None = None
         self.associations: dict[str, dict[str, Any]] = {}
+        self.skipped_targets: set[tuple[str, str]] = set()
         self.native_epoch = _EPOCH
         self.epoch_ordinal = 1
         self.source_events: list[dict[str, Any]] = []
@@ -116,10 +121,113 @@ class _ReportServer:
                     )
             self.accepted_source_events.append(payload)
             return httpx.Response(200, json={"accepted": True}, request=request)
+        if payload.get("type") == "external_acp_report_skip":
+            skip = payload["data"]
+            assert skip["connection_admission_id"] == _CONNECTION_ADMISSION_ID
+            assert skip["runtime_incarnation"] == _RUNTIME_INCARNATION
+            seq = skip["sequence"]
+            epoch = skip["native_epoch"]
+            ingress = skip["ingress_sequence"]
+            if self.enforce_contiguity:
+                if seq != self.applied_sequence + 1:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": {
+                                "code": "conflict",
+                                "message": "ACP report journal sequence is not contiguous",
+                            }
+                        },
+                        request=request,
+                    )
+                if ingress != self.applied_ingress.get(epoch, 0) + 1:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": {
+                                "code": "conflict",
+                                "message": "ACP report ingress sequence is not contiguous",
+                            }
+                        },
+                        request=request,
+                    )
+            self.skips.append(skip)
+            if skip.get("kind") == "association.patch" and isinstance(
+                skip.get("target_session_id"), str
+            ):
+                self.skipped_targets.add((epoch, skip["target_session_id"]))
+            self.applied_sequence = max(self.applied_sequence, seq)
+            self.applied_ingress[epoch] = max(self.applied_ingress.get(epoch, 0), ingress)
+            self.events.append(("skip", seq))
+            return httpx.Response(
+                200,
+                json={"queued": False, "durable": True, "skipped": True, "duplicate": False},
+                request=request,
+            )
         assert payload["type"] == "external_acp_session_report"
         report = payload["data"]
         assert report["connection_admission_id"] == _CONNECTION_ADMISSION_ID
         assert report["runtime_incarnation"] == _RUNTIME_INCARNATION
+        if (
+            report["kind"] != "association.patch"
+            and report["target_session_id"] != report["root_native_session_id"]
+        ):
+            child_key = acp_session_child_key(
+                report["root_conversation_id"],
+                report["native_epoch"],
+                report["target_session_id"],
+            )
+            if child_key not in self.associations:
+                if (report["native_epoch"], report["target_session_id"]) in self.skipped_targets:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": {
+                                "code": "conflict",
+                                "message": "ACP report target association was dead-lettered.",
+                                "diagnostics": {"reason": "dead_lettered_target"},
+                            }
+                        },
+                        request=request,
+                    )
+                return httpx.Response(
+                    409,
+                    json={
+                        "error": {
+                            "code": "conflict",
+                            "message": "ACP report target has no matching validated association.",
+                        }
+                    },
+                    request=request,
+                )
+        if self.enforce_contiguity:
+            seq = report["sequence"]
+            epoch = report["native_epoch"]
+            ingress = report["ingress_sequence"]
+            if seq != self.applied_sequence + 1:
+                return httpx.Response(
+                    409,
+                    json={
+                        "error": {
+                            "code": "conflict",
+                            "message": "ACP report journal sequence is not contiguous",
+                        }
+                    },
+                    request=request,
+                )
+            if ingress != self.applied_ingress.get(epoch, 0) + 1:
+                return httpx.Response(
+                    409,
+                    json={
+                        "error": {
+                            "code": "conflict",
+                            "message": "ACP report ingress sequence is not contiguous",
+                        }
+                    },
+                    request=request,
+                )
+            self.applied_sequence = max(self.applied_sequence, seq)
+            self.applied_ingress[epoch] = max(self.applied_ingress.get(epoch, 0), ingress)
         source_id = report["source_id"]
         self.attempts.append(report)
         self.persisted.setdefault(source_id, report)
@@ -1496,6 +1604,30 @@ async def test_permanent_record_4xx_dead_letters_with_redacted_warning_and_advan
                 }
             },
         ),
+        (
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": (
+                        "ACP session report was rejected: "
+                        "ACP report journal sequence is not contiguous"
+                    ),
+                }
+            },
+        ),
+        (
+            409,
+            {
+                "error": {
+                    "code": "conflict",
+                    "message": (
+                        "ACP session report was rejected: "
+                        "ACP report ingress sequence is not contiguous"
+                    ),
+                }
+            },
+        ),
     ],
 )
 async def test_transient_and_fencing_errors_are_never_dead_lettered(
@@ -1535,15 +1667,21 @@ async def test_transient_and_fencing_errors_are_never_dead_lettered(
         assert exc_info.value.response.status_code == status_code
         assert server.acknowledged == 0
         assert subscriber.dead_lettered_count == 0
+        assert server.skips == []
+        if 400 <= status_code < 500:
+            assert subscriber.report_channel_broken is True
         if status_code == 403:
             warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
             assert any("require the session's bound runner" in m for m in warns), warns
 
 
 @pytest.mark.asyncio
-async def test_dead_lettered_association_skips_promotion_and_dead_letters_dependents() -> None:
-    """Dead-lettered association.patch skips promotion and dead-letters dependent child records."""
+async def test_dead_lettered_association_skips_promotion_and_dead_letters_dependents(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Dead-lettered association.patch tombstones seq N and dependents so seq N+2 applies."""
     server = _ReportServer()
+    server.enforce_contiguity = True
     assoc = _association(sequence=1, ingress_sequence=1)
     dependent_obs = _report(
         2,
@@ -1571,7 +1709,13 @@ async def test_dead_lettered_association_skips_promotion_and_dead_letters_depend
         ):
             return httpx.Response(
                 403,
-                json={"error": {"code": "forbidden", "message": "stale action origin"}},
+                json={
+                    "error": {
+                        "code": "forbidden",
+                        "message": "Detached child origin context is unavailable.",
+                        "diagnostics": {"reason": "missing_origin"},
+                    }
+                },
                 request=request,
             )
         return await real_server(request)
@@ -1579,12 +1723,19 @@ async def test_dead_lettered_association_skips_promotion_and_dead_letters_depend
     server.server_request = _reject_assoc_403  # type: ignore[method-assign]
 
     async with _subscriber(server) as subscriber:
-        await subscriber.start()
+        with caplog.at_level("WARNING", logger="omnigent.runner.app"):
+            await subscriber.start()
         assert server.acknowledged == 3
         assert subscriber.dead_lettered_count == 2
+        assert [skip["sequence"] for skip in server.skips] == [1, 2]
         assert assoc["source_id"] not in subscriber._associations_by_source
         assert (_EPOCH, _CHILD_NATIVE) not in subscriber._native_child_keys
         assert [attempt["sequence"] for attempt in server.attempts] == [3]
+        warns = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+        assert any(
+            f"target_session_id={_CHILD_NATIVE}" in m and "reason=missing_origin" in m
+            for m in warns
+        ), warns
 
         # An unrelated unknown child target that was NEVER dead-lettered still raises RuntimeError.
         unknown_child_obs = _report(
@@ -1630,3 +1781,263 @@ async def test_subscriber_marks_broken_report_channel_busy_until_recovery() -> N
         await subscriber._read_available_reports(wait_ms=0)
         assert subscriber.report_channel_broken is False
         assert subscriber.is_busy is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("skip_status", "skip_body"),
+    [
+        (500, {"error": {"code": "internal", "message": "db temporarily unavailable"}}),
+        (400, {"error": {"code": "invalid_input", "message": "unsupported event type"}}),
+    ],
+)
+async def test_dead_letter_skip_failure_marks_channel_broken_without_advancing_ack(
+    skip_status: int,
+    skip_body: dict[str, Any],
+) -> None:
+    """When server tombstone recording fails, keep ACK unadvanced and mark channel broken."""
+    server = _ReportServer()
+    server.reports = [
+        _report(
+            1,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=1,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+        _report(
+            2,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "idle"}}},
+            ingress_sequence=2,
+            target=_ROOT_NATIVE,
+            parent=None,
+        ),
+    ]
+    real_server = server.server_request
+
+    async def _reject_report_and_fail_skip(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "code": "forbidden",
+                        "message": "Detached child origin context is unavailable.",
+                        "diagnostics": {"reason": "missing_origin"},
+                    }
+                },
+                request=request,
+            )
+        if payload.get("type") == "external_acp_report_skip":
+            return httpx.Response(skip_status, json=skip_body, request=request)
+        return await real_server(request)
+
+    server.server_request = _reject_report_and_fail_skip  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await subscriber.start()
+        assert exc_info.value.response.status_code == skip_status
+        assert server.acknowledged == 0
+        assert subscriber.dead_lettered_count == 0
+        assert subscriber.report_channel_broken is True
+
+
+@pytest.mark.asyncio
+async def test_resume_support_preserves_broken_report_channel_flag() -> None:
+    """RunnerAcpReportSupport keeps report_channel_broken set when a ready subscriber is broken."""
+    from types import SimpleNamespace
+
+    from omnigent.runner.acp_resume_support import RunnerAcpReportSupport
+
+    session_id = "sess-broken-check"
+    broken_reporter = SimpleNamespace(
+        generation="gen-1",
+        is_ready=True,
+        report_channel_broken=True,
+    )
+    fake_client = object()
+
+    async def _ensure_once(*_args: Any, **_kwargs: Any) -> object:
+        return fake_client
+
+    process_manager = SimpleNamespace(
+        get_session_report_subscriber_generation=lambda _sid: "gen-1",
+    )
+    support = RunnerAcpReportSupport(
+        core=(_ensure_once, RuntimeError, process_manager),
+        tracking=({}, {}, lambda *_args: None),
+        session_state=({session_id: broken_reporter}, {}, lambda *_a, **_k: None, set()),
+        wait_seconds=lambda: 5.0,
+    )
+    support.mark_report_channel_broken(session_id)
+
+    with pytest.raises(RuntimeError, match="ACP session-report channel is broken"):
+        await support._ensure_subscriber_impl(
+            session_id,
+            fake_client,  # type: ignore[arg-type]
+            {},
+            "claude-acp",
+        )
+    assert support.has_broken_report_channel() is True
+
+    # A prior verified handoff must not bypass the broken-channel check.
+    support._record_verified_handoff(session_id, fake_client)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="ACP session-report channel is broken"):
+        await support.ensure_subscriber(
+            session_id,
+            fake_client,  # type: ignore[arg-type]
+            {},
+            "claude-acp",
+        )
+    assert support.has_broken_report_channel() is True
+
+    broken_reporter.report_channel_broken = False
+    result = await support._ensure_subscriber_impl(
+        session_id,
+        fake_client,  # type: ignore[arg-type]
+        {},
+        "claude-acp",
+    )
+    assert result is fake_client
+    assert support.has_broken_report_channel() is False
+
+
+@pytest.mark.asyncio
+async def test_replacement_subscriber_skips_dependent_records_after_tombstoned_association() -> (
+    None
+):
+    """After a tombstoned association is ACKed and subscriber restarts, dependents skip."""
+    server = _ReportServer()
+    server.enforce_contiguity = True
+    bad_assoc = _report(
+        1,
+        "association.patch",
+        {
+            "session_id": _CHILD_NATIVE,
+            "parent_session_id": _ROOT_NATIVE,
+            "patch": {"title": "worker"},
+        },
+        ingress_sequence=1,
+    )
+    dependent_obs = _report(
+        2,
+        "observation.patch",
+        {"observation": {"state": {"present": True, "value": "running"}}},
+        ingress_sequence=2,
+        target=_CHILD_NATIVE,
+    )
+    root_obs = _report(
+        3,
+        "observation.patch",
+        {"observation": {"state": {"present": True, "value": "idle"}}},
+        ingress_sequence=3,
+        target=_ROOT_NATIVE,
+        parent=None,
+    )
+    server.reports = [bad_assoc]
+
+    original = server.server_request
+
+    async def reject_seq_1(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if (
+            payload.get("type") == "external_acp_session_report"
+            and payload["data"]["sequence"] == 1
+        ):
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "code": "forbidden",
+                        "message": "Detached child origin context is unavailable.",
+                        "diagnostics": {"reason": "missing_origin"},
+                    }
+                },
+                request=request,
+            )
+        return await original(request)
+
+    server.server_request = reject_seq_1  # type: ignore[method-assign]
+
+    # Subscriber 1 dead-letters seq 1, posts tombstone, and ACKs seq 1.
+    async with _subscriber(server) as sub1:
+        await sub1.start()
+        assert server.acknowledged == 1
+        assert sub1.dead_lettered_count == 1
+        assert [skip["sequence"] for skip in server.skips] == [1]
+
+    # Replacement subscriber starts from acknowledged=1 with empty _dead_lettered_targets.
+    server.reports.extend([dependent_obs, root_obs])
+    async with _subscriber(server) as sub2:
+        await sub2.start()
+        assert server.acknowledged == 3
+        assert sub2.dead_lettered_count == 1
+        assert [skip["sequence"] for skip in server.skips] == [1, 2]
+        assert server.applied_sequence == 3
+        assert any(attempt["sequence"] == 3 for attempt in server.attempts)
+        assert sub2.report_channel_broken is False
+
+        # An unrelated unknown target that was NEVER tombstoned still raises RuntimeError.
+        unknown_obs = _report(
+            4,
+            "observation.patch",
+            {"observation": {"state": {"present": True, "value": "running"}}},
+            ingress_sequence=4,
+            target="never-tombstoned-child",
+        )
+        server.reports.append(unknown_obs)
+        with pytest.raises(RuntimeError, match="ACP report target has no validated association"):
+            await sub2._read_available_reports(wait_ms=0)
+
+
+@pytest.mark.asyncio
+async def test_skip_endpoint_non_2xx_redirect_marks_channel_broken_and_does_not_ack() -> None:
+    """A non-2xx skip response (e.g. 302) with an ACK-shaped body must not advance ACK."""
+    server = _ReportServer()
+    server.reports = [
+        _report(
+            1,
+            "association.patch",
+            {
+                "session_id": _CHILD_NATIVE,
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "worker"},
+            },
+            ingress_sequence=1,
+        )
+    ]
+
+    original = server.server_request
+
+    async def redirect_skip(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload.get("type") == "external_acp_session_report":
+            return httpx.Response(
+                403,
+                json={"error": {"message": "Detached child origin context is unavailable."}},
+                request=request,
+            )
+        if payload.get("type") == "external_acp_report_skip":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://example.com/login"},
+                json={"queued": False, "durable": True, "skipped": True, "duplicate": False},
+                request=request,
+            )
+        return await original(request)
+
+    server.server_request = redirect_skip  # type: ignore[method-assign]
+
+    async with _subscriber(server) as subscriber:
+        with pytest.raises(RuntimeError, match="non-2xx HTTP 302"):
+            await subscriber.start()
+        assert server.acknowledged == 0
+        assert subscriber.dead_lettered_count == 0
+        assert subscriber.report_channel_broken is True

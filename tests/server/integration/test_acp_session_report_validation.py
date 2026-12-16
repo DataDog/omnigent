@@ -2904,3 +2904,710 @@ async def test_post_session_event_surfaces_503_session_lost_without_forwarding(
     assert body["error"]["code"] == ErrorCode.ACP_EXTENSION_SESSION_LOST
     assert "session/resume exhausted retries" in body["error"]["message"]
     assert recorded_paths == ["/v1/sessions"]
+
+
+@pytest.mark.asyncio
+async def test_report_skip_tombstone_advances_contiguity_and_vit_association_accepted(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Tombstoning a permanently 403-rejected seq advances contiguity for later reports."""
+    from omnigent.db.db_models import current_workspace_id
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    assert conversation_store.set_runner_id(root_id, _RUNNER_ID)
+
+    epoch = "epoch-skip-tombstone"
+    delivery = _admit_report_source(
+        conversation_store, root_id, runner_id=_RUNNER_ID, native_epoch=epoch
+    )
+    tok1 = "a" * 32
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok1,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/skip-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": _RUNNER_ID,
+            "turn_id": "turn-1",
+        },
+    )
+    headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
+    bind_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok1}/bind",
+        headers=headers,
+        json={"generation": "gen-1"},
+    )
+    assert bind_res.status_code == 200, bind_res.text
+    cg1 = bind_res.json()["context_generation"]
+
+    # Seq 1: normal root observation establishes root association.
+    seq1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 1,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 1,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 1),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert seq1.status_code == 202, seq1.text
+
+    # Turn 1 finishes and releases tok1 on the server.
+    conversation_store.release_session_action_origin(root_id, tok1, _RUNNER_ID, "gen-1", _OWNER)
+
+    # Seq 2: stale association.patch carrying released tok1 fails 403 with diagnostics.reason.
+    seq2_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 2)
+    seq2_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 2,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 2,
+            "source_id": seq2_source,
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg1,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-stale",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-stale",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "stale-worker"},
+            },
+            "_omnigent_action_origin": {"token": tok1, "agent": None, "generation": "gen-1"},
+        },
+    }
+    seq2_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq2_payload
+    )
+    assert seq2_res.status_code == 403, seq2_res.text
+    seq2_err = seq2_res.json()["error"]
+    assert seq2_err["message"] == "Detached child origin context is unavailable."
+    assert seq2_err["diagnostics"] == {"reason": "missing_origin"}
+
+    # Without tombstoning seq 2, seq 3 fails 409 as non-contiguous.
+    seq3_payload = {
+        "type": "external_acp_session_report",
+        "data": {
+            "sequence": 3,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 3,
+            "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 3),
+            "kind": "association.patch",
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "context_generation": cg1,
+            "root_native_session_id": _ROOT_NATIVE,
+            "target_session_id": "child-vit-started",
+            "parent_session_id": _ROOT_NATIVE,
+            "operation": {
+                "session_id": "child-vit-started",
+                "parent_session_id": _ROOT_NATIVE,
+                "patch": {"title": "vit-worker"},
+            },
+        },
+    }
+    seq3_before_skip = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq3_payload
+    )
+    assert seq3_before_skip.status_code == 409, seq3_before_skip.text
+    assert "sequence is not contiguous" in seq3_before_skip.text
+
+    # Unbound runner cannot record a tombstone (403).
+    skip2_payload = {
+        "type": "external_acp_report_skip",
+        "data": {
+            "sequence": 2,
+            **delivery,
+            "native_epoch": epoch,
+            "ingress_sequence": 2,
+            "source_id": seq2_source,
+            "server_identity": _SERVER_IDENTITY,
+            "root_conversation_id": root_id,
+            "kind": "association.patch",
+            "target_session_id": "child-stale",
+            "status_code": 403,
+            "reason": "reason=missing_origin",
+        },
+    }
+    unauth_skip = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers={"X-Forwarded-Email": _OWNER},
+        json=skip2_payload,
+    )
+    assert unauth_skip.status_code == 403, unauth_skip.text
+
+    # Non-contiguous skip (seq 3 before seq 2) is rejected 409.
+    non_contig_skip = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_report_skip",
+            "data": {
+                **skip2_payload["data"],
+                "sequence": 3,
+                "ingress_sequence": 3,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 3),
+            },
+        },
+    )
+    assert non_contig_skip.status_code == 409, non_contig_skip.text
+    assert "sequence is not contiguous" in non_contig_skip.text
+
+    # Bound runner records tombstone for seq 2, and idempotent replay returns duplicate=True.
+    skip2 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=skip2_payload
+    )
+    assert skip2.status_code == 202, skip2.text
+    assert skip2.json() == {"queued": False, "durable": True, "skipped": True, "duplicate": False}
+
+    skip2_dup = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=skip2_payload
+    )
+    assert skip2_dup.status_code == 202, skip2_dup.text
+    assert skip2_dup.json() == {
+        "queued": False,
+        "durable": True,
+        "skipped": True,
+        "duplicate": True,
+    }
+
+    # Replaying seq 2's report after tombstoning never mints an orphan child.
+    seq2_replay = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                key: value
+                for key, value in seq2_payload["data"].items()
+                if key != "_omnigent_action_origin"
+            },
+        },
+    )
+    assert seq2_replay.status_code == 409, seq2_replay.text
+    assert "source, position, or origin was reused" in seq2_replay.text
+    assert conversation_store.get_acp_session_association(root_id, epoch, "child-stale") is None
+
+    # Seq 3: vit-started turn's association.patch (no _omnigent_action_origin) applies cleanly!
+    seq3_after_skip = await auth_client.post(
+        f"/v1/sessions/{root_id}/events", headers=headers, json=seq3_payload
+    )
+    assert seq3_after_skip.status_code == 202, seq3_after_skip.text
+    vit_assoc = conversation_store.get_acp_session_association(root_id, epoch, "child-vit-started")
+    assert vit_assoc is not None
+    assert vit_assoc["action_origin"] is None
+
+    # Pending applied=False reservation at seq 4 can be promoted to a tombstone so seq 5 applies.
+    seq4_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 4)
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=root_id,
+        connection_admission_id=delivery["connection_admission_id"],
+        runtime_incarnation=delivery["runtime_incarnation"],
+        journal_id=delivery["journal_id"],
+        journal_sequence=4,
+        epoch_ordinal=delivery["epoch_ordinal"],
+        native_epoch=epoch,
+        ingress_sequence=4,
+        source_id=seq4_source,
+        payload_hash="f" * 64,
+        context_generation=cg1,
+        root_native_session_id=_ROOT_NATIVE,
+        target_session_id="child-pending",
+        parent_session_id=_ROOT_NATIVE,
+    )
+    skip4 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_report_skip",
+            "data": {
+                "sequence": 4,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 4,
+                "source_id": seq4_source,
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "kind": "association.patch",
+                "target_session_id": "child-pending",
+                "status_code": 409,
+                "reason": "pending promotion test",
+            },
+        },
+    )
+    assert skip4.status_code == 202, skip4.text
+    assert skip4.json() == {"queued": False, "durable": True, "skipped": True, "duplicate": False}
+
+    seq5 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 5,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 5,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 5),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                },
+            },
+        },
+    )
+    assert seq5.status_code == 202, seq5.text
+    obs = conversation_store.get_acp_session_observation(root_id)
+    assert obs is not None
+    assert obs["state"] == {"present": True, "value": {"state": "idle"}}
+
+    # Skipped association target is durably recorded (without leaking in public session_state)
+    # so a dependent record after subscriber restart gets reason=dead_lettered_target.
+    assert conversation_store.is_skipped_acp_association_target(root_id, epoch, "child-stale")
+    root_conv = conversation_store.get_conversation(root_id)
+    assert root_conv is not None
+    assert "_omnigent_private_acp_skipped_targets_v1" not in (root_conv.session_state or {})
+    dep_after_skip = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 6,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 6,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 6),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "child-stale",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert dep_after_skip.status_code == 409, dep_after_skip.text
+    assert dep_after_skip.json()["error"]["diagnostics"] == {"reason": "dead_lettered_target"}
+
+    # An unrelated unknown target that was never skipped does NOT get dead_lettered_target.
+    unknown_dep = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 6,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 6,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 6),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "never-skipped-child",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert unknown_dep.status_code == 409, unknown_dep.text
+    assert unknown_dep.json()["error"].get("diagnostics") is None
+
+
+@pytest.mark.asyncio
+async def test_child_origin_bind_failure_after_commit_withholds_permissions_without_wedging(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When child-origin bind fails after commit, return 202 with detached rights withheld."""
+    from omnigent.db.db_models import current_workspace_id
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    assert conversation_store.set_runner_id(root_id, _RUNNER_ID)
+
+    epoch = "epoch-bind-fail-1"
+    delivery = _admit_report_source(
+        conversation_store, root_id, runner_id=_RUNNER_ID, native_epoch=epoch
+    )
+    headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
+
+    tok = "b" * 32
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/bind-fail-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": _RUNNER_ID,
+            "turn_id": "turn-bind-fail",
+            "permission_mode": "acceptEdits",
+            "created_at": 1,
+        },
+    )
+    bind_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok}/bind",
+        headers=headers,
+        json={"generation": "gen-1"},
+    )
+    assert bind_res.status_code == 200, bind_res.text
+    cg = bind_res.json()["context_generation"]
+
+    # Seq 1: root observation establishes root association.
+    seq1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 1,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 1,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 1),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert seq1.status_code == 202, seq1.text
+
+    # Inject a bind failure after apply_acp_session_report commits seq 2.
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "bind_session_action_origin_child",
+        lambda *_args, **_kwargs: False,
+    )
+    seq2 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 2,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 2,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 2),
+                "kind": "association.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "child-bind-fail",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "session_id": "child-bind-fail",
+                    "parent_session_id": _ROOT_NATIVE,
+                    "patch": {"title": "bind-fail-worker"},
+                },
+                "_omnigent_action_origin": {"token": tok, "agent": None, "generation": "gen-1"},
+            },
+        },
+    )
+    assert seq2.status_code == 202, seq2.text
+    seq2_body = seq2.json()
+    assert seq2_body["durable"] is True
+    assert seq2_body["origin_bound"] is False
+
+    # Association exists, but stored action_origin is cleared and detached rights are withheld.
+    assoc = conversation_store.get_acp_session_association(root_id, epoch, "child-bind-fail")
+    assert assoc is not None
+    assert assoc["action_origin"] is None
+    origins = conversation_store.list_session_action_origins(root_id)
+    assert not origins[tok].get("children")
+
+    # Seq 3 applies contiguously without any 409 wedge.
+    seq3 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 3,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 3,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 3),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "idle"}}}
+                },
+            },
+        },
+    )
+    assert seq3.status_code == 202, seq3.text
+
+
+@pytest.mark.asyncio
+async def test_tombstone_racing_pending_association_reservation_leaves_no_orphan_child(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Tombstoning a pending reservation never leaves an orphan child conversation row."""
+    from omnigent.db.db_models import current_workspace_id
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    assert conversation_store.set_runner_id(root_id, _RUNNER_ID)
+
+    epoch = "epoch-race-orphan-1"
+    delivery = _admit_report_source(
+        conversation_store, root_id, runner_id=_RUNNER_ID, native_epoch=epoch
+    )
+    headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
+    tok = "c" * 32
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/race-orphan-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": _RUNNER_ID,
+            "turn_id": "turn-race",
+            "permission_mode": "acceptEdits",
+            "created_at": 1,
+        },
+    )
+    bind_res = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok}/bind",
+        headers=headers,
+        json={"generation": "gen-1"},
+    )
+    assert bind_res.status_code == 200, bind_res.text
+    cg = bind_res.json()["context_generation"]
+    root_conv = conversation_store.get_conversation(root_id)
+    assert root_conv is not None and root_conv.agent_id is not None
+
+    # Seq 1: root observation establishes root association.
+    seq1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 1,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 1,
+                "source_id": acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 1),
+                "kind": "observation.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": _ROOT_NATIVE,
+                "parent_session_id": None,
+                "operation": {
+                    "observation": {"state": {"present": True, "value": {"state": "running"}}}
+                },
+            },
+        },
+    )
+    assert seq1.status_code == 202, seq1.text
+
+    # Case A: Skip wins between reserve_acp_session_report and child creation -> creation refused.
+    seq2_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 2)
+    seq2_hash = "a" * 64
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=root_id,
+        connection_admission_id=delivery["connection_admission_id"],
+        runtime_incarnation=delivery["runtime_incarnation"],
+        journal_id=delivery["journal_id"],
+        journal_sequence=2,
+        epoch_ordinal=delivery["epoch_ordinal"],
+        native_epoch=epoch,
+        ingress_sequence=2,
+        source_id=seq2_source,
+        payload_hash=seq2_hash,
+        context_generation=cg,
+        root_native_session_id=_ROOT_NATIVE,
+        target_session_id="child-race-a",
+        parent_session_id=_ROOT_NATIVE,
+    )
+    skip2 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_report_skip",
+            "data": {
+                "sequence": 2,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 2,
+                "source_id": seq2_source,
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "kind": "association.patch",
+                "target_session_id": "child-race-a",
+                "status_code": 409,
+                "reason": "race test case A",
+            },
+        },
+    )
+    assert skip2.status_code == 202, skip2.text
+    with pytest.raises(ValueError, match="reservation is no longer pending"):
+        conversation_store.create_acp_subagent_conversation_if_reserved(
+            root_conversation_id=root_id,
+            parent_conversation_id=root_id,
+            journal_id=delivery["journal_id"],
+            journal_sequence=2,
+            source_id=seq2_source,
+            payload_hash=seq2_hash,
+            subagent_id=acp_standard_child_key(root_id, epoch, "child-race-a"),
+            title_raw="race-a",
+            description="",
+            agent_id=root_conv.agent_id,
+            runner_id=root_conv.runner_id,
+        )
+    assert (
+        conversation_store.list_conversations(parent_conversation_id=root_id, kind=None).data == []
+    )
+    assert conversation_store.get_acp_session_association(root_id, epoch, "child-race-a") is None
+
+    # Case B: Child row created while pending, then skip promotes reservation -> orphan deleted.
+    seq3_source = acp_standard_report_source_id(_SERVER_IDENTITY, root_id, epoch, 3)
+    seq3_hash = "b" * 64
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=root_id,
+        connection_admission_id=delivery["connection_admission_id"],
+        runtime_incarnation=delivery["runtime_incarnation"],
+        journal_id=delivery["journal_id"],
+        journal_sequence=3,
+        epoch_ordinal=delivery["epoch_ordinal"],
+        native_epoch=epoch,
+        ingress_sequence=3,
+        source_id=seq3_source,
+        payload_hash=seq3_hash,
+        context_generation=cg,
+        root_native_session_id=_ROOT_NATIVE,
+        target_session_id="child-race-b",
+        parent_session_id=_ROOT_NATIVE,
+    )
+    orphan_child_id, created_new = conversation_store.create_acp_subagent_conversation_if_reserved(
+        root_conversation_id=root_id,
+        parent_conversation_id=root_id,
+        journal_id=delivery["journal_id"],
+        journal_sequence=3,
+        source_id=seq3_source,
+        payload_hash=seq3_hash,
+        subagent_id=acp_standard_child_key(root_id, epoch, "child-race-b"),
+        title_raw="race-b",
+        description="",
+        agent_id=root_conv.agent_id,
+        runner_id=root_conv.runner_id,
+    )
+    assert created_new is True
+    assert conversation_store.get_conversation(orphan_child_id) is not None
+
+    skip3 = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=headers,
+        json={
+            "type": "external_acp_report_skip",
+            "data": {
+                "sequence": 3,
+                **delivery,
+                "native_epoch": epoch,
+                "ingress_sequence": 3,
+                "source_id": seq3_source,
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "kind": "association.patch",
+                "target_session_id": "child-race-b",
+                "status_code": 409,
+                "reason": "race test case B",
+            },
+        },
+    )
+    assert skip3.status_code == 202, skip3.text
+    assert conversation_store.get_conversation(orphan_child_id) is None
+    assert (
+        conversation_store.list_conversations(parent_conversation_id=root_id, kind=None).data == []
+    )
+    assert conversation_store.get_acp_session_association(root_id, epoch, "child-race-b") is None

@@ -56,7 +56,11 @@ def _forbidden(
         runner_id,
         extra={"session_id": session_id} if session_id else None,
     )
-    return OmnigentError("Detached child origin context is unavailable.", code=ErrorCode.FORBIDDEN)
+    return OmnigentError(
+        "Detached child origin context is unavailable.",
+        code=ErrorCode.FORBIDDEN,
+        diagnostics={"reason": reason},
+    )
 
 
 def action_context_fields(payload: object) -> tuple[str | None, str | None]:
