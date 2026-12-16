@@ -4243,6 +4243,7 @@ def register_events_routes(
                                     root_id,
                                     native_epoch,
                                     target_session_id,
+                                    expected_origin_token=replay_token,
                                 )
                                 replay_origin_bound_false = True
                 return {

@@ -683,6 +683,7 @@ class AcpExecutor(Executor):
         self._report_failure_shutdown_task: asyncio.Task[None] | None = None
         self._report_sink_busy_retry_delays: tuple[float, ...] = _REPORT_SINK_BUSY_RETRY_DELAYS
         self._buffered_report_flush_backoff_s: tuple[float, ...] = _BUFFERED_REPORT_FLUSH_BACKOFF_S
+        self._shutdown_report_drain_timeout_s: float = 2.0
         self._max_buffered_reports: int = _MAX_BUFFERED_REPORTS
         self._reserved_critical_buffered_reports: int = _RESERVED_CRITICAL_BUFFERED_REPORTS
         self._buffered_reports: deque[SessionReport] = deque()
@@ -1091,6 +1092,7 @@ class AcpExecutor(Executor):
                     _acp_relay.abandon_router_elicitations(self._agent_request_router)
                     if self._session_reports_negotiated:
                         await self._record_transport_diagnostic("disconnected", "stdout_eof")
+                        await self._drain_buffered_reports_before_shutdown()
                         self._fail_report_delivery(
                             _acp_relay.AcpTransportEofError(
                                 "ACP subprocess exited while session reporting was active"
@@ -1167,6 +1169,7 @@ class AcpExecutor(Executor):
             _acp_relay.abandon_router_elicitations(self._agent_request_router)
             if self._session_reports_negotiated:
                 await self._record_transport_diagnostic("unconfirmed", "stdout_reader_error")
+                await self._drain_buffered_reports_before_shutdown()
                 self._fail_report_delivery(exc)
             pending_futs = list(self._pending.values())
             self._pending.clear()
@@ -1336,6 +1339,43 @@ class AcpExecutor(Executor):
                 return True
             self._flush_buffered_reports_locked(sink)
             return not self._buffered_reports
+
+    async def _drain_buffered_reports_before_shutdown(self) -> bool:
+        """Attempt a bounded drain of buffered reports before latching terminal failure."""
+        from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+        with self._report_append_lock:
+            if not self._buffered_reports:
+                return True
+            if self._report_failure is not None:
+                return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, self._shutdown_report_drain_timeout_s)
+        backoff = self._buffered_report_flush_backoff_s or (0.05,)
+        step = 0
+        while True:
+            try:
+                drained = await asyncio.to_thread(self._flush_buffered_reports_sync)
+            except SessionReportJournalBusy:
+                drained = False
+            except Exception as exc:  # noqa: BLE001
+                self._fail_report_delivery(exc)
+                return False
+            if drained:
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                with self._report_append_lock:
+                    undelivered = len(self._buffered_reports)
+                logger.warning(
+                    "acp[%s] could not drain %d buffered session report(s) before shutdown",
+                    self._config.name,
+                    undelivered,
+                )
+                return False
+            delay = backoff[min(step, len(backoff) - 1)]
+            step += 1
+            await asyncio.sleep(min(delay, remaining))
 
     async def _buffered_report_flush_loop(self) -> None:
         from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy

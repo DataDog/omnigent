@@ -2085,3 +2085,116 @@ async def test_record_transport_diagnostic_uses_critical_buffer_and_fails_closed
     finally:
         await executor.close()
         journal.close()
+
+
+@pytest.mark.asyncio
+async def test_stdout_eof_drains_buffered_transport_loss_before_latching_failure(
+    tmp_path: Path,
+) -> None:
+    """Stdout EOF drains critical transport-loss state while busy, or fails closed at timeout."""
+    from omnigent.inner import acp_extension_relay as _acp_relay
+    from omnigent.inner.acp_executor import _StandardSessionAssociation
+    from omnigent.runtime.harnesses.session_reports import SessionReportJournalBusy
+
+    class _EofStdout:
+        async def readline(self) -> bytes:
+            return b""
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = _EofStdout()
+
+        def poll(self) -> int:
+            return 1
+
+    # Case A: Sink is busy when EOF arrives, then unblocks within the bounded drain window.
+    journal_a = _journal(tmp_path / "case_a")
+    journal_a.acquire_owner()
+    journal_a.begin_native_epoch(_NATIVE_EPOCH)
+    journal_a.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    executor_a = AcpExecutor(AcpAgentConfig(command="true"))
+    executor_a.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_a.set_session_report_sink(journal_a)
+    executor_a._session_reports_negotiated = True
+    executor_a._native_epoch = _NATIVE_EPOCH
+    executor_a._session_id = _ROOT_NATIVE_SESSION_ID
+    executor_a._native_context_generation = _CONTEXT_GENERATION
+    executor_a._report_sink_busy_retry_delays = (0.0,)
+    executor_a._buffered_report_flush_backoff_s = (0.01,)
+    executor_a._shutdown_report_drain_timeout_s = 0.5
+    executor_a._proc = _FakeProc()  # type: ignore[assignment]
+    executor_a._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
+        parent_session_id=None,
+        association_source_id=None,
+        origin=None,
+    )
+    attempts_a = 0
+    real_append_a = journal_a.append
+
+    def _unblocking_append(report: SessionReport) -> None:
+        nonlocal attempts_a
+        attempts_a += 1
+        if attempts_a <= 3:
+            raise SessionReportJournalBusy("temporarily locked")
+        real_append_a(report)
+
+    journal_a.append = _unblocking_append  # type: ignore[method-assign]
+    try:
+        await executor_a._read_stdout()
+        assert attempts_a >= 4
+        assert not executor_a._buffered_reports
+        assert isinstance(executor_a._report_failure, _acp_relay.AcpTransportEofError)
+        page_a = journal_a.get_after(0, subscriber_generation=_SUBSCRIBER_GENERATION, limit=10)
+        assert len(page_a.records) == 1
+        assert page_a.records[0].data["operation"]["observation"] == {
+            "state": {"present": False},
+            "transport": {"state": "disconnected", "reason": "stdout_eof"},
+        }
+    finally:
+        executor_a._proc = None
+        await executor_a.close()
+        journal_a.close()
+
+    # Case B: Sink remains busy past the bounded drain window -> fail closed promptly.
+    journal_b = _journal(tmp_path / "case_b")
+    journal_b.acquire_owner()
+    journal_b.begin_native_epoch(_NATIVE_EPOCH)
+    journal_b.bind_native_session(_NATIVE_EPOCH, _ROOT_NATIVE_SESSION_ID)
+    executor_b = AcpExecutor(AcpAgentConfig(command="true"))
+    executor_b.enable_standard_subagents(REPORT_FEATURES, ACTION_FEATURES)
+    executor_b.set_session_report_sink(journal_b)
+    executor_b._session_reports_negotiated = True
+    executor_b._native_epoch = _NATIVE_EPOCH
+    executor_b._session_id = _ROOT_NATIVE_SESSION_ID
+    executor_b._native_context_generation = _CONTEXT_GENERATION
+    executor_b._report_sink_busy_retry_delays = (0.0,)
+    executor_b._buffered_report_flush_backoff_s = (0.01,)
+    executor_b._shutdown_report_drain_timeout_s = 0.04
+    executor_b._proc = _FakeProc()  # type: ignore[assignment]
+    executor_b._standard_associations[_ROOT_NATIVE_SESSION_ID] = _StandardSessionAssociation(
+        parent_session_id=None,
+        association_source_id=None,
+        origin=None,
+    )
+    failure_fired = asyncio.Event()
+
+    async def _on_failure_b() -> None:
+        failure_fired.set()
+
+    executor_b._session_action_failure_handler = _on_failure_b
+
+    def _always_busy(_report: SessionReport) -> None:
+        raise SessionReportJournalBusy("permanently locked")
+
+    journal_b.append = _always_busy  # type: ignore[method-assign]
+    try:
+        await asyncio.wait_for(executor_b._read_stdout(), timeout=2.0)
+        assert len(executor_b._buffered_reports) == 1
+        assert isinstance(executor_b._report_failure, _acp_relay.AcpTransportEofError)
+        status_b = executor_b.session_report_status()
+        assert status_b is not None and status_b.state == "failed"
+        await asyncio.wait_for(failure_fired.wait(), timeout=2.0)
+    finally:
+        executor_b._proc = None
+        await executor_b.close()
+        journal_b.close()

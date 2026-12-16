@@ -1202,6 +1202,8 @@ class ConversationStore(ABC):
         root_conversation_id: str,
         native_epoch: str,
         native_session_id: str,
+        *,
+        expected_origin_token: str | None = None,
     ) -> bool:
         """Clear stored action-origin metadata on an ACP session association."""
         raise NotImplementedError

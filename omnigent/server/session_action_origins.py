@@ -285,14 +285,12 @@ def _is_rebind_replay_epoch_allowed(
     root_native_session_id: str,
     context_generation: str,
     origin_runner_id: str,
-    current_runner_id: str,
-    credential_principal: str,
 ) -> bool:
     """Verify a prior runner's origin only replays on an epoch admitted prior to rebind."""
     session_maker: Any = getattr(conversation_store, "_conv_session", None)
     if not callable(session_maker):
         return False
-    from sqlalchemy import func, select
+    from sqlalchemy import select
 
     from omnigent.db.db_models import (
         SqlAcpReportConnectionAttempt,
@@ -346,14 +344,6 @@ def _is_rebind_replay_epoch_allowed(
             )
             is not None
         )
-        total_epochs = session.scalar(
-            select(func.count())
-            .select_from(SqlAcpReportEpoch)
-            .where(
-                SqlAcpReportEpoch.workspace_id == workspace_id,
-                SqlAcpReportEpoch.root_conversation_id == root_id,
-            )
-        )
 
     admission_getter = getattr(conversation_store, "get_acp_report_epoch_admission", None)
     admission = admission_getter(root_id, native_epoch) if callable(admission_getter) else None
@@ -383,38 +373,10 @@ def _is_rebind_replay_epoch_allowed(
             )
         return True
 
-    # Legacy pre-upgrade epoch rows without persisted per-epoch admission lineage.
-    if not origin_runner_owned_journal:
-        return False
-    if not is_current_epoch:
-        return True
-    assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
-    existing_root = (
-        assoc_getter(root_id, native_epoch, root_native_session_id)
-        if callable(assoc_getter)
-        else None
-    )
-    if isinstance(existing_root, Mapping):
-        return (
-            existing_root.get("parent_native_session_id") is None
-            and existing_root.get("context_generation") == context_generation
-        )
-    if epoch_ordinal != 1 or total_epochs != 1:
-        return False
-    list_origins = getattr(conversation_store, "list_session_action_origins", None)
-    active_origins = list_origins(root_id) if callable(list_origins) else {}
-    if isinstance(active_origins, Mapping):
-        for active_record in active_origins.values():
-            if not isinstance(active_record, Mapping):
-                continue
-            if (
-                active_record.get("bound_runner_id") == current_runner_id
-                and active_record.get("bound_credential_principal") == credential_principal
-                and isinstance(active_record.get("bound_context_generation"), str)
-                and active_record.get("bound_context_generation") != context_generation
-            ):
-                return False
-    return True
+    # Without persisted per-epoch admission lineage, only superseded epochs on a
+    # journal owned by the origin runner can be proved historical; fail closed on
+    # the current epoch.
+    return origin_runner_owned_journal and not is_current_epoch
 
 
 def verify_journal_bound_association_origin(
@@ -488,8 +450,6 @@ def verify_journal_bound_association_origin(
             root_native_session_id=root_native_session_id,
             context_generation=context_generation,
             origin_runner_id=candidate["bound_runner_id"],
-            current_runner_id=current_runner_id,
-            credential_principal=credential_principal,
         )
     return True
 

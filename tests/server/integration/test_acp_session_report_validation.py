@@ -5236,6 +5236,29 @@ async def test_released_origin_accepts_vit_background_and_backlog_associations_w
     )
     assert unrelated_assoc is not None and unrelated_assoc["action_origin"]["token"] == tok2
 
+    # Replaying that already-applied update (lost response) must still preserve live tok2.
+    seq5_unrelated_dup = await _post_report(
+        5,
+        "association.patch",
+        "child-unrelated-live",
+        _ROOT_NATIVE,
+        {
+            "session_id": "child-unrelated-live",
+            "parent_session_id": _ROOT_NATIVE,
+            "patch": {"title": "updated-with-tok1"},
+        },
+        _omnigent_action_origin=released_origin,
+    )
+    assert seq5_unrelated_dup.status_code == 202, seq5_unrelated_dup.text
+    assert seq5_unrelated_dup.json()["duplicate"] is True
+    unrelated_assoc_after_dup = conversation_store.get_acp_session_association(
+        root_id, epoch, "child-unrelated-live"
+    )
+    assert (
+        unrelated_assoc_after_dup is not None
+        and unrelated_assoc_after_dup["action_origin"]["token"] == tok2
+    )
+
     # (a) Vit-started originless association.patch succeeds.
     seq2 = await _post_report(
         6,
@@ -5609,6 +5632,108 @@ async def test_runner_rebind_accepts_historical_and_prerollover_association_reje
         },
     )
     assert new_epoch_rejected.status_code == 403, new_epoch_rejected.text
+
+    # 4. Atomic lineage write: if lineage persistence fails mid-activation, the epoch row
+    # itself rolls back rather than committing an epoch without runner lineage.
+    orig_write_lineage = conversation_store._write_acp_report_epoch_admission_in_session
+
+    def _fail_lineage(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("simulated lineage write crash")
+
+    conversation_store._write_acp_report_epoch_admission_in_session = (  # type: ignore[method-assign]
+        _fail_lineage
+    )
+    try:
+        with pytest.raises(RuntimeError, match="simulated lineage write crash"):
+            conversation_store.activate_acp_report_epoch(
+                root_id,
+                connection_admission_id=attempt_r2,
+                runtime_incarnation=2,
+                journal_id=journal_id,
+                epoch_ordinal=3,
+                native_epoch="epoch-rebind-3",
+            )
+    finally:
+        conversation_store._write_acp_report_epoch_admission_in_session = (  # type: ignore[method-assign]
+            orig_write_lineage
+        )
+    assert conversation_store.get_acp_report_epoch_admission(root_id, "epoch-rebind-3") is None
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlAcpReportEpoch, SqlConversationMetadata
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _decode_session_state_private,
+        _encode_session_state,
+    )
+
+    with conversation_store._conv_session("verify_epoch_rollback") as sess:
+        assert (
+            sess.scalar(
+                select(SqlAcpReportEpoch).where(
+                    SqlAcpReportEpoch.workspace_id == current_workspace_id(),
+                    SqlAcpReportEpoch.root_conversation_id == root_id,
+                    SqlAcpReportEpoch.native_epoch == "epoch-rebind-3",
+                )
+            )
+            is None
+        )
+
+    # 5. Even if an epoch row exists without lineage (e.g. interrupted split-DB activation),
+    # cross-runner replay on the current epoch fails closed (403) and retrying activation
+    # idempotently repairs the missing lineage.
+    with conversation_store._session_immediate("drop_epoch2_lineage") as meta_sess:
+        meta = meta_sess.get(SqlConversationMetadata, (current_workspace_id(), root_id))
+        assert meta is not None
+        st, todos, origins = _decode_session_state_private(meta.session_state)
+        admissions = dict(st.get(ACP_EPOCH_ADMISSIONS_STATE_KEY) or {})
+        admissions.pop("epoch-rebind-2", None)
+        st[ACP_EPOCH_ADMISSIONS_STATE_KEY] = admissions
+        meta.session_state = _encode_session_state(st, todos, origins)
+    assert conversation_store.get_acp_report_epoch_admission(root_id, "epoch-rebind-2") is None
+    missing_lineage_rejected = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=r2_headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 4,
+                "connection_admission_id": attempt_r2,
+                "runtime_incarnation": 2,
+                "journal_id": journal_id,
+                "epoch_ordinal": 2,
+                "native_epoch": "epoch-rebind-2",
+                "ingress_sequence": 2,
+                "source_id": acp_standard_report_source_id(
+                    _SERVER_IDENTITY, root_id, "epoch-rebind-2", 2
+                ),
+                "kind": "association.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "child-missing-lineage",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "session_id": "child-missing-lineage",
+                    "parent_session_id": _ROOT_NATIVE,
+                    "patch": {"title": "disallowed"},
+                },
+                "_omnigent_action_origin": r1_origin,
+            },
+        },
+    )
+    assert missing_lineage_rejected.status_code == 403, missing_lineage_rejected.text
+
+    conversation_store.activate_acp_report_epoch(
+        root_id,
+        connection_admission_id=attempt_r2,
+        runtime_incarnation=2,
+        journal_id=journal_id,
+        epoch_ordinal=2,
+        native_epoch="epoch-rebind-2",
+    )
+    repaired_adm2 = conversation_store.get_acp_report_epoch_admission(root_id, "epoch-rebind-2")
+    assert repaired_adm2 is not None and repaired_adm2["runner_id"] == runner2_id
 
 
 @pytest.mark.asyncio
