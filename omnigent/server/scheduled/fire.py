@@ -981,12 +981,9 @@ def _bound_session_skip_reason(
     """Return ``(reason, error_code)`` when a bound session should skip this firing."""
     if _session_status_from_cache(session_id, conv.live_status) == "running":
         return "the bound session is mid-turn", "session_busy"
-    if pending_elicitations.count_for(session_id) > 0:
-        return "the bound session is awaiting user input", "session_awaiting_input"
-    if (
-        conv.runner_id is not None
-        and bool(conv.pending_elicitation_count)
-        and _bound_session_runner_online(deps, conv)
+    online = _bound_session_runner_online(deps, conv)
+    if online and (
+        pending_elicitations.count_for(session_id) > 0 or bool(conv.pending_elicitation_count)
     ):
         return "the bound session is awaiting user input", "session_awaiting_input"
     return None

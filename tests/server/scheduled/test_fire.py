@@ -4619,6 +4619,7 @@ async def test_bound_session_skips_when_live_cache_reports_running(
     ("source", "should_skip"),
     [
         pytest.param("in_memory", True, id="in-memory-elicitation"),
+        pytest.param("in_memory_runner_offline", False, id="in-memory-offline-runner-resumes"),
         pytest.param("persisted_tunnel_online", True, id="persisted-tunnel-online"),
         pytest.param("persisted_heartbeat_fresh", True, id="persisted-heartbeat-fresh"),
         pytest.param("persisted_runner_offline", False, id="stale-offline-runner-resumes"),
@@ -4632,7 +4633,16 @@ async def test_bound_session_skips_when_awaiting_user_input(
     now = int(time.time())
     tunnel_registry: Any = None
     if source == "in_memory":
-        session = _continued_session(live_status="idle")
+        session = _continued_session(live_status="idle", runner_id="r_1")
+        tunnel_registry = SimpleNamespace(get=lambda rid: object() if rid == "r_1" else None)
+        pending_elicitations.record_publish(
+            "conv_prev", {"type": "response.elicitation_request", "elicitation_id": "el_1"}
+        )
+    elif source == "in_memory_runner_offline":
+        session = _continued_session(
+            live_status="idle", runner_id="r_1", runner_last_seen=now - 3600
+        )
+        tunnel_registry = SimpleNamespace(get=lambda _rid: None)
         pending_elicitations.record_publish(
             "conv_prev", {"type": "response.elicitation_request", "elicitation_id": "el_1"}
         )
