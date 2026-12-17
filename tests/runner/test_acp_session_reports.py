@@ -2219,6 +2219,9 @@ async def test_session_delete_clears_broken_report_channel_after_dead_letter_dra
         def note_activity(self, _session_id: str) -> None:
             return None
 
+        def has_active_turn(self, _session_id: str) -> bool:
+            return False
+
     async def _server_request(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/events"):
             body = json.loads(request.content.decode()) if request.content else {}

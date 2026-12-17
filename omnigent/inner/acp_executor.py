@@ -1892,11 +1892,14 @@ class AcpExecutor(Executor):
                         identity, kind, operation, action_origin, exc
                     )
 
-            return await self._call_report_sink(
-                _DegradableLockedOp(_locked, _buffer_on_busy),
-                raise_on_conflict=raise_on_conflict,
-                deadline_monotonic=deadline_monotonic,
-            )
+            degradable = _DegradableLockedOp(_locked, _buffer_on_busy)
+            if raise_on_conflict or deadline_monotonic is not None:
+                return await self._call_report_sink(
+                    degradable,
+                    raise_on_conflict=raise_on_conflict,
+                    deadline_monotonic=deadline_monotonic,
+                )
+            return await self._call_report_sink(degradable)
         return await asyncio.to_thread(_locked)
 
     def _build_standard_report_sync(
