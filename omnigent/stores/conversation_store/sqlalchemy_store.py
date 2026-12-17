@@ -6632,7 +6632,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         child = session.get(SqlConversation, (workspace_id, child_id))
         if child is None:
             return True
-        if child.root_conversation_id != root_conversation_id:
+        owner = session.get(SqlConversation, (workspace_id, root_conversation_id))
+        expected_tree_root_id = (
+            (owner.root_conversation_id or owner.id) if owner is not None else root_conversation_id
+        )
+        if child.root_conversation_id != expected_tree_root_id:
+            return False
+        ancestor_id = child.parent_conversation_id
+        visited: set[str] = {child_id}
+        while ancestor_id is not None and ancestor_id != root_conversation_id:
+            if ancestor_id in visited:
+                return False
+            visited.add(ancestor_id)
+            ancestor = session.get(SqlConversation, (workspace_id, ancestor_id))
+            if ancestor is None:
+                return False
+            ancestor_id = ancestor.parent_conversation_id
+        if ancestor_id != root_conversation_id:
             return False
         session.execute(
             delete(SqlConversationLabel).where(
@@ -6873,13 +6889,18 @@ class SqlAlchemyConversationStore(ConversationStore):
             if duplicate_id is not None:
                 _upsert_prepared_labels(ap_sess, duplicate_id, prepared_labels, now)
                 return duplicate_id, False
+            parent_row = ap_sess.get(SqlConversation, (workspace_id, parent_conversation_id))
+            if parent_row is None:
+                raise ConversationNotFoundError(
+                    f"parent conversation {parent_conversation_id!r} does not exist"
+                )
             row = SqlConversation(
                 id=new_id,
                 created_at=now,
                 updated_at=now,
                 title=title,
                 parent_conversation_id=parent_conversation_id,
-                root_conversation_id=root_conversation_id,
+                root_conversation_id=parent_row.root_conversation_id or parent_row.id,
                 agent_id=agent_id,
                 session_overrides=encoded_overrides,
             )
@@ -6897,7 +6918,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "create_acp_subagent_conversation_if_reserved",
                 write,
             )
-        except ValueError:
+        except (ValueError, ConversationNotFoundError):
             # Reservation validation failed before inserting any child row; keep
             # the marker on any other exception whose commit outcome is unknown.
             self._clear_pending_acp_child(
