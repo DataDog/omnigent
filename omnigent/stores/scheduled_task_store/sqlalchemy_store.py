@@ -586,6 +586,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if (
                 row is None
                 or row.state == encode_scheduled_task_state("deleted")
+                or row.session_mode != encode_scheduled_task_session_mode("continue")
                 or row.session_id != session_id
             ):
                 return False

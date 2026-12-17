@@ -127,7 +127,7 @@ def test_shipped_codes_are_stable() -> None:
         "connected_host": 1,
         "managed_sandbox": 2,
     }
-    assert ec.SCHEDULED_TASK_SESSION_MODE == {"new": 1, "continue": 2}
+    assert ec.SCHEDULED_TASK_SESSION_MODE == {"new": 1, "continue": 2, "bound": 3}
     assert ec.SCHEDULED_TASK_RUN_STATUS == {
         "scheduled": 1,
         "running": 2,

@@ -18,11 +18,12 @@ import { ScheduleTimePicker } from "./ScheduleTimePicker";
 import { useScheduleEscape } from "./useScheduleEscape";
 import { cn } from "@/lib/utils";
 import { commonTimezones, dateInTimezone, endOfDayInTimezone } from "@/lib/timezones";
+import type { ScheduledTaskSessionMode } from "@/lib/scheduledTasksApi";
 import {
   DEFAULT_SCHEDULE_MODEL,
   MAX_MINUTE_INTERVAL,
   minimumScheduleInterval,
-  MIN_SUBHOUR_MINUTE_INTERVAL,
+  MIN_HOURLY_MINUTE_INTERVAL,
   formatUntil,
   parseUntil,
   validateSchedule,
@@ -92,7 +93,7 @@ export function ScheduleFields({
 }: {
   model: ScheduleModel;
   anchoredScheduling: boolean;
-  sessionMode?: "new" | "continue";
+  sessionMode?: ScheduledTaskSessionMode;
   executionTarget?: "connected_host" | "managed_sandbox";
   subhourSupported?: boolean;
   onChange: (next: ScheduleModel) => void;
@@ -107,8 +108,8 @@ export function ScheduleFields({
   const errorId = useId();
   const endingErrorId = useId();
   const minuteSchedulesSupported =
-    minimumScheduleInterval("minutely", sessionMode, subhourSupported, executionTarget) ===
-    MIN_SUBHOUR_MINUTE_INTERVAL;
+    minimumScheduleInterval("minutely", sessionMode, subhourSupported, executionTarget) <
+    MIN_HOURLY_MINUTE_INTERVAL;
   // Both editors save the same minute recurrence; saved rules reopen as Interval.
   const [customMinutes, setCustomMinutes] = useState(false);
   const [timezoneOpen, setTimezoneOpen] = useState(false);

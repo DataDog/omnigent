@@ -24,8 +24,8 @@ export type ScheduledTaskState = "active" | "paused";
  */
 export type ScheduledTaskExecutionTarget = "connected_host" | "managed_sandbox";
 
-/** Whether each run starts a new session or continues one. */
-export type ScheduledTaskSessionMode = "new" | "continue";
+/** Whether each run starts a new session, continues one, or strictly targets a bound session. */
+export type ScheduledTaskSessionMode = "new" | "continue" | "bound";
 
 /** Terminal + in-flight statuses a single run can hold. */
 export type ScheduledTaskRunStatus =

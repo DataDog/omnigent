@@ -81,6 +81,7 @@ class _FakeConversation:
     archived: bool = False
     session_usage: dict[str, Any] = field(default_factory=dict)
     live_status: str | None = None
+    pending_elicitation_count: int | None = None
     runner_last_seen: int | None = None
     parent_conversation_id: str | None = None
     root_conversation_id: str = ""
@@ -591,6 +592,7 @@ def _deps(sched_store: FakeScheduledTaskStore, **overrides: Any) -> FireDeps:
         sandbox_config=overrides.get("sandbox_config"),
         managed_launches=overrides.get("managed_launches"),
         startup_inputs=overrides.get("startup_inputs"),
+        app_state=overrides.get("app_state"),
         project_store=overrides.get("project_store"),
         single_user_owner=overrides.get("single_user_owner", RESERVED_USER_LOCAL),
     )
@@ -4536,3 +4538,174 @@ async def test_an_idle_session_is_polled_two_quiet_minutes_after_its_last_change
     check = _busy_until_check("idle", due - 5 * 60, updated_at=due - seconds_since_change)
     task = _task(session_mode="continue", session_id="sess_busy_check", next_run_at=due)
     assert await check(task, due) == (None if wait_seconds is None else due + wait_seconds)
+
+
+def _bound_task(**overrides: Any) -> ScheduledTask:
+    return _task(
+        session_mode="bound", session_id="conv_prev", rrule="FREQ=MINUTELY;INTERVAL=1", **overrides
+    )
+
+
+@pytest.mark.asyncio
+async def test_bound_session_dispatches_into_existing_session_and_resumes_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import sessions as sessions_routes
+
+    session = _continued_session(live_status="idle")
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    woke: list[str] = []
+    sent: list[tuple[str, Any]] = []
+
+    async def _ensure_runner(**kwargs: Any) -> tuple[object, _FakeConversation]:
+        woke.append(kwargs["session_id"])
+        return object(), kwargs["conv"]
+
+    async def _send(deps: Any, conv: Any, runner: Any, task: Any) -> None:
+        sent.append((conv.id, task.id))
+
+    monkeypatch.setattr(sessions_routes, "ensure_runner_connected", _ensure_runner)
+    monkeypatch.setattr(fire_mod, "_send_prompt", _send)
+
+    on_fire = build_on_fire(_deps(store, conversation_store=conv_store))
+    assert await on_fire(0, "task_1") is True
+    await _drain()
+
+    assert woke == ["conv_prev"]
+    assert sent == [("conv_prev", "task_1")]
+    assert conv_store.created == []
+    assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
+        ("succeeded", "conv_prev")
+    ]
+    assert any(u.get("last_run_conversation_id") == "conv_prev" for u in store.updates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_status", ["running", "waiting"])
+async def test_bound_session_skips_when_mid_turn(live_status: str) -> None:
+    conv_store = _ExistingConversationStore(_continued_session(live_status=live_status))
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert launched == []
+    assert conv_store.created == []
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+        "skipped",
+        "conv_prev",
+        "session_busy",
+    )
+
+
+@pytest.mark.asyncio
+async def test_bound_session_skips_when_live_cache_reports_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conv_store = _ExistingConversationStore(_continued_session(live_status="idle"))
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    monkeypatch.setattr(fire_mod, "_session_status_from_cache", lambda _sid, _ls: "running")
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert launched == []
+    (run,) = store.runs
+    assert (run["status"], run.get("error_code")) == ("skipped", "session_busy")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "should_skip"),
+    [
+        pytest.param("in_memory", True, id="in-memory-elicitation"),
+        pytest.param("persisted_tunnel_online", True, id="persisted-tunnel-online"),
+        pytest.param("persisted_heartbeat_fresh", True, id="persisted-heartbeat-fresh"),
+        pytest.param("persisted_runner_offline", False, id="stale-offline-runner-resumes"),
+    ],
+)
+async def test_bound_session_skips_when_awaiting_user_input(
+    source: str, should_skip: bool
+) -> None:
+    from omnigent.runtime import pending_elicitations
+
+    now = int(time.time())
+    tunnel_registry: Any = None
+    if source == "in_memory":
+        session = _continued_session(live_status="idle")
+        pending_elicitations.record_publish(
+            "conv_prev", {"type": "response.elicitation_request", "elicitation_id": "el_1"}
+        )
+    elif source == "persisted_tunnel_online":
+        session = _continued_session(
+            live_status="idle", runner_id="r_1", pending_elicitation_count=1
+        )
+        tunnel_registry = SimpleNamespace(get=lambda rid: object() if rid == "r_1" else None)
+    elif source == "persisted_heartbeat_fresh":
+        session = _continued_session(
+            live_status="idle",
+            runner_id="r_1",
+            runner_last_seen=now,
+            pending_elicitation_count=1,
+        )
+        tunnel_registry = SimpleNamespace(get=lambda _rid: None)
+    else:
+        session = _continued_session(
+            live_status="idle",
+            runner_id="r_1",
+            runner_last_seen=now - 3600,
+            pending_elicitation_count=1,
+        )
+        tunnel_registry = SimpleNamespace(get=lambda _rid: None)
+
+    try:
+        conv_store = _ExistingConversationStore(session)
+        store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+        deps = _deps(store, conversation_store=conv_store, tunnel_registry=tunnel_registry)
+        launched = await _fire_once(deps)
+    finally:
+        pending_elicitations.resolve("conv_prev", "el_1")
+
+    (run,) = store.runs
+    if should_skip:
+        assert launched == []
+        assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+            "skipped",
+            "conv_prev",
+            "session_awaiting_input",
+        )
+    else:
+        assert [c.id for c in launched] == ["conv_prev"]
+        assert (run["status"], run["conversation_id"]) == ("succeeded", "conv_prev")
+
+
+@pytest.mark.asyncio
+async def test_bound_session_deleted_fails_and_pauses_without_spawning_new_session() -> None:
+    conv_store = _ExistingConversationStore()  # conv_prev was deleted
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    removed: list[str] = []
+    app_state = SimpleNamespace(scheduled_task_scheduler=SimpleNamespace(remove=removed.append))
+    launched: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        launched.append(conv)
+
+    deps = _deps(store, conversation_store=conv_store, app_state=app_state)
+    on_fire = build_on_fire(deps, launch_dispatch=_launch)
+    assert await on_fire(0, "task_1") is True
+    await _drain()
+
+    assert launched == []
+    assert conv_store.created == []
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+        "failed",
+        None,
+        "continued_session_missing",
+    )
+    assert {"id": "task_1", "state": "paused"} in store.updates
+    assert store.released == []
+    assert removed == ["task_1"]
+    # Once paused in the store, a subsequent tick returns False so the timer unregisters.
+    store._rows["task_1"] = replace(store._rows["task_1"], state="paused")
+    assert await on_fire(0, "task_1") is False

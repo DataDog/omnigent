@@ -3932,3 +3932,132 @@ async def test_concurrent_schedule_edits_reject_stale_validation(
     )
     assert retry.status_code == 400, retry.text
     assert "Minimum interval is 60 minutes" in retry.text
+
+
+async def test_bound_session_create_update_and_validation(
+    auth_client: httpx.AsyncClient, auth_app: Any, db_uri: str
+) -> None:
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    info = await auth_client.get("/v1/info", headers=_headers())
+    assert info.status_code == 200
+    assert info.json()["scheduled_task_bound_sessions"] is True
+
+    _make_user(db_uri, "bob@example.com")
+    session_id = _owned_session(db_uri)
+    second_session = _owned_session(db_uri)
+    bobs_session = _owned_session(db_uri, "bob@example.com")
+    archived_session = _owned_session(db_uri, archived=True)
+    other_workspace_session = _owned_session(db_uri, workspace="/elsewhere")
+
+    # Create with omitted host_id + workspace auto-pins host_id and accepts 1-minute RRULE.
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="bound",
+            session_id=session_id,
+            rrule="FREQ=MINUTELY;INTERVAL=1",
+            host_id=None,
+            workspace=None,
+        ),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert (body["session_mode"], body["session_id"], body["host_id"]) == (
+        "bound",
+        session_id,
+        _HOST_ID,
+    )
+    assert body["rrule"] == "FREQ=MINUTELY;INTERVAL=1"
+    task_url = f"/v1/scheduled-tasks/{body['id']}"
+
+    # Invalid create combinations.
+    create_rejections = [
+        ({"session_mode": "bound", "session_id": None}, 422),
+        (
+            {
+                "session_mode": "bound",
+                "session_id": session_id,
+                "execution_target": "managed_sandbox",
+                "host_id": None,
+                "workspace": None,
+            },
+            422,
+        ),
+        ({"session_mode": "bound", "session_id": session_id, "base_branch": "HEAD"}, 422),
+        ({"session_mode": "bound", "session_id": bobs_session}, 404),
+        ({"session_mode": "bound", "session_id": "ab" * 16}, 404),
+        ({"session_mode": "bound", "session_id": archived_session}, 400),
+        ({"session_mode": "bound", "session_id": other_workspace_session}, 400),
+        (
+            {
+                "session_mode": "bound",
+                "session_id": session_id,
+                "rrule": "FREQ=SECONDLY;INTERVAL=30",
+            },
+            400,
+        ),
+    ]
+    for overrides, expected_status in create_rejections:
+        resp = await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(**overrides),
+            headers=_headers(),
+        )
+        assert resp.status_code == expected_status, (overrides, resp.text)
+
+    # Invalid PATCH mutations against the bound task.
+    patch_rejections = [
+        ({"session_id": None}, 400),
+        ({"execution_target": "managed_sandbox"}, 400),
+        ({"base_branch": "HEAD"}, 400),
+        ({"workspace": "/other"}, 400),
+        ({"session_mode": "new"}, 400),  # 1-minute RRULE rejected for new mode
+        ({"session_mode": "continue"}, 400),  # 1-minute RRULE rejected for continue mode
+    ]
+    for patch_body, expected_status in patch_rejections:
+        resp = await auth_client.patch(task_url, json=patch_body, headers=_headers())
+        assert resp.status_code == expected_status, (patch_body, resp.text)
+
+    # Bound session_id is still intact after rejected workspace edit.
+    fetched = (await auth_client.get(task_url, headers=_headers())).json()
+    assert (fetched["session_mode"], fetched["session_id"]) == ("bound", session_id)
+
+    # Rebinding to another compatible owned session succeeds.
+    rebound = await auth_client.patch(
+        task_url, json={"session_id": second_session}, headers=_headers()
+    )
+    assert rebound.status_code == 200, rebound.text
+    assert rebound.json()["session_id"] == second_session
+
+    # Switching back to 'new' with an allowed RRULE clears session_id.
+    switched_new = await auth_client.patch(
+        task_url,
+        json={"session_mode": "new", "rrule": "FREQ=HOURLY"},
+        headers=_headers(),
+    )
+    assert switched_new.status_code == 200, switched_new.text
+    assert (switched_new.json()["session_mode"], switched_new.json()["session_id"]) == (
+        "new",
+        None,
+    )
+
+    # Switching 'new' -> 'bound' without session_id fails, with session_id succeeds.
+    missing_id = await auth_client.patch(
+        task_url, json={"session_mode": "bound"}, headers=_headers()
+    )
+    assert missing_id.status_code == 400, missing_id.text
+    re_bound = await auth_client.patch(
+        task_url,
+        json={
+            "session_mode": "bound",
+            "session_id": session_id,
+            "rrule": "FREQ=MINUTELY;INTERVAL=1",
+        },
+        headers=_headers(),
+    )
+    assert re_bound.status_code == 200, re_bound.text
+    assert (re_bound.json()["session_mode"], re_bound.json()["session_id"]) == (
+        "bound",
+        session_id,
+    )

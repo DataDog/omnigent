@@ -1,6 +1,9 @@
 // Visual recurrence model shared by the automation form and RRULE serialization.
 import { RRule } from "rrule";
-import type { ScheduledTaskExecutionTarget } from "@/lib/scheduledTasksApi";
+import type {
+  ScheduledTaskExecutionTarget,
+  ScheduledTaskSessionMode,
+} from "@/lib/scheduledTasksApi";
 
 /** The frequency dropdown's top-level options. */
 export type SchedulePreset = "hourly" | "daily" | "weekdays" | "weekly" | "custom";
@@ -38,16 +41,18 @@ export interface ScheduleModel {
 }
 
 export const MAX_MINUTE_INTERVAL = 366 * 60;
+export const MIN_BOUND_MINUTE_INTERVAL = 1;
 export const MIN_SUBHOUR_MINUTE_INTERVAL = 10;
 export const MIN_HOURLY_MINUTE_INTERVAL = 60;
 
 export function minimumScheduleInterval(
   frequency: CustomFreq,
-  sessionMode: "new" | "continue",
+  sessionMode: ScheduledTaskSessionMode,
   subhourSupported: boolean,
   executionTarget?: ScheduledTaskExecutionTarget,
 ): number {
   if (frequency !== "minutely") return 1;
+  if (subhourSupported && sessionMode === "bound") return MIN_BOUND_MINUTE_INTERVAL;
   return subhourSupported && (sessionMode === "continue" || executionTarget === "connected_host")
     ? MIN_SUBHOUR_MINUTE_INTERVAL
     : MIN_HOURLY_MINUTE_INTERVAL;
@@ -281,7 +286,7 @@ export function validateSchedule(
   }: {
     allowPastEnd?: boolean;
     now?: Date;
-    sessionMode?: "new" | "continue";
+    sessionMode?: ScheduledTaskSessionMode;
     executionTarget?: ScheduledTaskExecutionTarget;
     subhourSupported?: boolean;
   } = {},
@@ -313,7 +318,11 @@ export function validateSchedule(
     if (!Number.isInteger(model.interval) || model.interval < minimum || model.interval > maximum) {
       if (model.customFreq === "minutely" && model.interval < MIN_HOURLY_MINUTE_INTERVAL) {
         if (!subhourSupported) return "This server requires schedules of at least 60 minutes.";
-        if (sessionMode !== "continue" && executionTarget !== "connected_host")
+        if (
+          sessionMode !== "continue" &&
+          sessionMode !== "bound" &&
+          executionTarget !== "connected_host"
+        )
           return "New sandbox sessions require schedules of at least 60 minutes. Continue in the same session or use a connected host for shorter intervals.";
       }
       return `Interval must be a whole number of at least ${minimum} and at most ${maximum}.`;

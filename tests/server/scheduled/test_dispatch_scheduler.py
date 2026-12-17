@@ -2674,3 +2674,31 @@ async def test_without_a_busy_check_a_trigger_keeps_its_saved_schedule(store) ->
     await _drain(scheduler)
     fire.assert_awaited_once()
     assert store.get(task.id).next_run_at == task.next_run_at + 600
+
+
+async def test_bound_one_minute_task_advances_without_replaying_missed_occurrences(store) -> None:
+    task = _task(
+        store,
+        seed="bound-minutely",
+        rrule="FREQ=MINUTELY;INTERVAL=1",
+        session_mode="bound",
+        session_id=uuid.uuid4().hex,
+    )
+    # Jump 5 minutes past the first due occurrence to simulate downtime.
+    clock = FakeClock(task.next_run_at + 5 * 60 + 10)
+    fire = AsyncMock()
+    busy = AsyncMock(return_value=int(clock.now()) + 120)
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(return_value=None), now=clock.now, busy_until=busy
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    # Bound tasks bypass trigger busy-checks; one occurrence claims and jumps past now.
+    busy.assert_not_awaited()
+    fire.assert_awaited_once()
+    runs = store.list_runs(task.id)[0]
+    assert len(runs) == 1
+    updated = store.get(task.id)
+    assert updated.next_run_at is not None
+    assert updated.next_run_at > int(clock.now())
+    assert updated.next_run_at <= int(clock.now()) + 60

@@ -41,6 +41,8 @@ _MCP_SERVICES_PREVIOUS = "1ad1db53f99d"
 _MCP_SERVICES_REVISION = "f2c6a9d1b3e8"
 _COMMENT_ANCHOR_REVISION = "f9b3e6c2a401"
 _MCP_SERVICES_MERGE_REVISION = "a7d4c2e9f610"
+_BOUND_SESSION_PREVIOUS = "c2d4e6f8a0b2"
+_BOUND_SESSION_REVISION = "e3f5a7b9c1d3"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -304,7 +306,7 @@ def test_execution_target_check_rejects_bad_code(db_engine: Engine) -> None:
 
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
 def test_session_mode_check_rejects_bad_code(db_engine: Engine) -> None:
-    """Migrated and model-built ``session_mode`` CHECKs both reject codes outside 1-2."""
+    """Migrated and model-built ``session_mode`` CHECKs both reject codes outside 1-3."""
     tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
     # MySQL reports CHECK violations as OperationalError (3819).
     with pytest.raises((IntegrityError, sa.exc.OperationalError)), db_engine.begin() as conn:
@@ -316,10 +318,32 @@ def test_session_mode_check_rejects_bad_code(db_engine: Engine) -> None:
                 rrule="FREQ=DAILY;BYHOUR=9",
                 agent_id=b"g" * 16,
                 timezone="UTC",
-                session_mode=3,
+                session_mode=4,
                 created_at=1,
             )
         )
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_session_mode_accepts_a_bound_session(db_engine: Engine) -> None:
+    """Migrated and model-built schemas both store a bound session (code 3)."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    with db_engine.begin() as conn:
+        conn.execute(
+            tasks.insert().values(
+                id=b"b" * 16,
+                name="bound",
+                prompt=b"p",
+                rrule="FREQ=MINUTELY;INTERVAL=1",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                session_mode=3,
+                session_id=b"c" * 16,
+                created_at=1,
+            )
+        )
+        row = conn.execute(sa.select(tasks.c.session_mode, tasks.c.session_id)).one()
+    assert (row.session_mode, row.session_id) == (3, b"c" * 16)
 
 
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
@@ -1016,3 +1040,50 @@ def test_merge_reconciles_mcp_services_and_comment_anchor_branches(
             _COMMENT_ANCHOR_REVISION,
             *independent_revisions,
         }
+
+
+def test_bound_session_mode_downgrade_requires_live_connection() -> None:
+    config = _build_alembic_config("postgresql://")
+    config.output_buffer = StringIO()
+    with pytest.raises(RuntimeError, match="Downgrade requires a live connection"):
+        command.downgrade(config, f"{_BOUND_SESSION_REVISION}:{_BOUND_SESSION_PREVIOUS}", sql=True)
+    assert "ALTER TABLE" not in config.output_buffer.getvalue()
+
+
+def test_bound_session_mode_migration_round_trips(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'bound_mode.db'}"
+    engine = get_or_create_engine(uri)
+    try:
+        config = _build_alembic_config(uri)
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+        values = {
+            "name": "bound",
+            "prompt": b"p",
+            "rrule": "FREQ=MINUTELY;INTERVAL=1",
+            "agent_id": b"g" * 16,
+            "timezone": "UTC",
+            "created_at": 1,
+        }
+        with engine.begin() as conn:
+            conn.execute(
+                tasks.insert().values(id=b"a" * 16, session_mode=3, session_id=b"c" * 16, **values)
+            )
+            conn.execute(
+                tasks.insert().values(id=b"b" * 16, session_mode=2, session_id=b"d" * 16, **values)
+            )
+        with pytest.raises(RuntimeError, match="Reconcile bound"):
+            command.downgrade(config, _BOUND_SESSION_PREVIOUS)
+        # After reconciling bound rows, downgrade restores the narrower CHECK.
+        with engine.begin() as conn:
+            conn.execute(tasks.update().where(tasks.c.session_mode == 3).values(session_mode=2))
+        command.downgrade(config, _BOUND_SESSION_PREVIOUS)
+        with pytest.raises((IntegrityError, sa.exc.OperationalError)), engine.begin() as conn:
+            conn.execute(tasks.insert().values(id=b"e" * 16, session_mode=3, **values))
+        command.upgrade(config, _BOUND_SESSION_REVISION)
+        with engine.begin() as conn:
+            conn.execute(
+                tasks.insert().values(id=b"e" * 16, session_mode=3, session_id=b"f" * 16, **values)
+            )
+    finally:
+        engine.dispose()
+        clear_engine_cache()

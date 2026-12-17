@@ -70,10 +70,12 @@ class ScheduledTask:
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
     :param session_mode: ``"new"`` (default) starts a new session per firing;
-        ``"continue"`` sends each firing's prompt into ``session_id``.
-    :param session_id: The session a ``"continue"`` task sends its prompt to.
-        ``None`` until its first firing creates one, unless the owner picked an
-        existing session.
+        ``"continue"`` sends each firing's prompt into ``session_id`` (creating or
+        replacing it when absent); ``"bound"`` strictly targets one existing
+        ``session_id``, skipping while busy/awaiting input and pausing if deleted.
+    :param session_id: The session a ``"continue"`` or ``"bound"`` task sends its
+        prompt to. Required for ``"bound"``; for ``"continue"``, ``None`` until its
+        first firing creates one unless the owner picked an existing session.
     :param source_session_id: The session each firing copies. Every run starts a
         new session that begins with that session's history. ``None`` for a
         task whose runs start empty.
@@ -128,7 +130,12 @@ class ScheduledTask:
     @property
     def continues_session(self) -> bool:
         """Whether the next firing sends its prompt into an existing session."""
-        return self.session_mode == "continue" and self.session_id is not None
+        return self.session_mode in ("continue", "bound") and self.session_id is not None
+
+    @property
+    def is_session_bound(self) -> bool:
+        """Whether every firing strictly targets one bound session."""
+        return self.session_mode == "bound"
 
 
 @dataclass

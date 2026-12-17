@@ -82,7 +82,10 @@ _VALID_EXECUTION_TARGETS = frozenset({"connected_host", "managed_sandbox"})
 _MANAGED_SANDBOX_WITH_HOST_MSG = (
     "a managed_sandbox task runs in a fresh sandbox each fire; do not set host_id"
 )
-_SESSION_ID_WITHOUT_CONTINUE_MSG = "session_id requires session_mode 'continue'"
+_SESSION_ID_WITHOUT_CONTINUE_MSG = "session_id requires session_mode 'continue' or 'bound'"
+_BOUND_SESSION_ID_REQUIRED_MSG = "session_id is required when session_mode is 'bound'"
+_BOUND_SESSION_SANDBOX_MSG = "session_mode 'bound' requires execution_target 'connected_host'"
+_BOUND_SESSION_WORKTREE_MSG = "base_branch cannot be set when session_mode is 'bound'"
 _SOURCE_SESSION_CONTINUE_MSG = (
     "an automation with source_session_id starts each run in a new session; "
     "session_mode must be 'new'"
@@ -115,9 +118,9 @@ class CreateScheduledTaskRequest(BaseModel):
     # Native-harness permission or execution mode; validated against the agent.
     permission_mode: str | None = None
     max_cost_usd: float | None = Field(default=None, gt=0)
-    # "continue" sends every run's prompt into one session: ``session_id`` when
-    # given, else the session the first run creates.
-    session_mode: Literal["new", "continue"] = "new"
+    # "continue" sends every run's prompt into one session (creating or replacing it
+    # when absent); "bound" strictly targets one existing ``session_id``.
+    session_mode: Literal["new", "continue", "bound"] = "new"
     session_id: str | None = Field(default=None, min_length=1)
     # Unpinned connected-host tasks resolve an online host and its home at fire time.
     # Omission or null selects the default; empty strings are invalid.
@@ -139,7 +142,14 @@ class CreateScheduledTaskRequest(BaseModel):
             raise ValueError("execution_target must be 'connected_host' or 'managed_sandbox'")
         if self.execution_target == "managed_sandbox" and self.host_id is not None:
             raise ValueError(_MANAGED_SANDBOX_WITH_HOST_MSG)
-        if self.session_id is not None and self.session_mode != "continue":
+        if self.session_mode == "bound":
+            if self.session_id is None:
+                raise ValueError(_BOUND_SESSION_ID_REQUIRED_MSG)
+            if self.execution_target == "managed_sandbox":
+                raise ValueError(_BOUND_SESSION_SANDBOX_MSG)
+            if self.base_branch is not None:
+                raise ValueError(_BOUND_SESSION_WORKTREE_MSG)
+        if self.session_id is not None and self.session_mode not in ("continue", "bound"):
             raise ValueError(_SESSION_ID_WITHOUT_CONTINUE_MSG)
         if self.source_session_id is not None and self.session_mode != "new":
             raise ValueError(_SOURCE_SESSION_CONTINUE_MSG)
@@ -166,7 +176,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     reasoning_effort: str | None = None
     permission_mode: str | None = None
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
-    session_mode: Literal["new", "continue"] | None = None
+    session_mode: Literal["new", "continue", "bound"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
     workspace: str | None = Field(default=None, min_length=1)
@@ -1246,6 +1256,14 @@ def create_scheduled_tasks_router(
             if fields.get("session_id") is not None:
                 raise OmnigentError(_SESSION_ID_WITHOUT_CONTINUE_MSG, code=ErrorCode.INVALID_INPUT)
             fields["session_id"] = None
+        if target_session_mode == "bound":
+            if target_execution == "managed_sandbox":
+                raise OmnigentError(_BOUND_SESSION_SANDBOX_MSG, code=ErrorCode.INVALID_INPUT)
+            if fields.get("base_branch", existing.base_branch) is not None:
+                raise OmnigentError(_BOUND_SESSION_WORKTREE_MSG, code=ErrorCode.INVALID_INPUT)
+            effective_session_id = fields.get("session_id", existing.session_id)
+            if effective_session_id is None:
+                raise OmnigentError(_BOUND_SESSION_ID_REQUIRED_MSG, code=ErrorCode.INVALID_INPUT)
         target_agent_id = fields.get("agent_id") or existing.agent_id
         agent_changed = target_agent_id != existing.agent_id
         if existing.source_session_id is not None and target_session_mode != "new":
@@ -1343,17 +1361,22 @@ def create_scheduled_tasks_router(
                 fields["host_id"] = None
             if "workspace" in fields or target_changed:
                 fields["workspace"] = workspace
-            # A picked session keeps the agent it runs, so the task takes no copy.
-            if agent_changed and fields.get("session_id") is None:
+            # A picked or bound session keeps the agent it runs, so the task takes no copy.
+            if (
+                agent_changed
+                and fields.get("session_id") is None
+                and target_session_mode != "bound"
+            ):
                 bound = await _bind_agent(agent, owner_id)
                 fields["agent_id"] = bound.id
                 new_copy = bound if bound.id != agent.id else None
         if legacy_workspace:
             fields.setdefault("workspace", None)
-        if "session_id" not in fields and any(
+        session_bound_changed = any(
             name in fields and fields[name] != getattr(existing, name)
             for name in _SESSION_BOUND_FIELDS
-        ):
+        )
+        if target_session_mode != "bound" and "session_id" not in fields and session_bound_changed:
             fields["session_id"] = None
         # The task as this update leaves it, for checks against the session it continues.
         continuing = replace(
@@ -1373,7 +1396,10 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
-        if fields.get("session_id") is not None:
+        if fields.get("session_id") is not None or (
+            target_session_mode == "bound"
+            and (existing.session_mode != "bound" or session_bound_changed)
+        ):
             picked = await _require_continuable(request, continuing)
             # The session cannot move, so the task routes every run to its host.
             if (
