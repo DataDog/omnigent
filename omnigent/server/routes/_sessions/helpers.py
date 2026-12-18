@@ -9345,6 +9345,7 @@ async def _flush_relay_text(
     deny_reason: str | None = None,
     evaluate_response_phase: bool = False,
     turn_final: bool = False,
+    message_id: str | None = None,
 ) -> None:
     """
     Persist buffered assistant text as a message item and clear the buffer.
@@ -9456,6 +9457,7 @@ async def _flush_relay_text(
                     "role": "assistant",
                     "agent": model_id or "unknown",
                     "content": [{"type": "output_text", "text": text}],
+                    **({"stream_message_id": message_id} if message_id else {}),
                 },
             ),
         )
@@ -9483,7 +9485,10 @@ async def _flush_relay_text(
         type="response.output_item.done",
         item=persisted[0].to_api_dict(),
     )
-    session_stream.publish(session_id, done_event.model_dump())
+    payload = done_event.model_dump()
+    if message_id:
+        payload["message_id"] = message_id
+    session_stream.publish(session_id, payload)
 
 
 def _agent_provider_family(agent: Agent) -> str | None:
