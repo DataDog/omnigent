@@ -4897,7 +4897,8 @@ async def test_bound_session_skips_when_child_session_is_mid_turn(depth: str) ->
         "conv_prev",
         "session_busy",
     )
-    assert "child session" in str(run.get("error", ""))
+    expected_id = "conv_child" if depth == "child" else "conv_grandchild"
+    assert expected_id in str(run.get("error", ""))
 
 
 @pytest.mark.asyncio
@@ -4943,7 +4944,7 @@ async def test_bound_session_skips_when_child_session_is_awaiting_user_input(
         "conv_prev",
         "session_awaiting_input",
     )
-    assert "child session" in str(run.get("error", ""))
+    assert child_id in str(run.get("error", ""))
 
 
 @pytest.mark.asyncio
@@ -4982,3 +4983,164 @@ async def test_bound_session_reconciles_orphaned_running_child_when_child_runner
     assert [c.id for c in launched] == ["conv_prev"]
     (run,) = store.runs
     assert (run["status"], run["conversation_id"]) == ("succeeded", "conv_prev")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["archived_child", "archived_parent_with_live_grandchild"])
+async def test_bound_session_ignores_archived_child_and_archived_subtree(shape: str) -> None:
+    now = int(time.time())
+    parent = _continued_session(live_status="idle", runner_id="r_parent", runner_last_seen=now)
+    if shape == "archived_child":
+        tree = [
+            parent,
+            _continued_session(
+                id="conv_child_archived",
+                parent_conversation_id="conv_prev",
+                root_conversation_id="conv_prev",
+                live_status="running",
+                runner_id="r_parent",
+                archived=True,
+            ),
+        ]
+    else:
+        tree = [
+            parent,
+            _continued_session(
+                id="conv_child_archived",
+                parent_conversation_id="conv_prev",
+                root_conversation_id="conv_prev",
+                live_status="idle",
+                runner_id="r_child",
+                runner_last_seen=now,
+                archived=True,
+            ),
+            _continued_session(
+                id="conv_grandchild_live",
+                parent_conversation_id="conv_child_archived",
+                root_conversation_id="conv_prev",
+                live_status="running",
+                runner_id="r_grandchild",
+                runner_last_seen=now,
+                archived=False,
+            ),
+        ]
+    conv_store = _ExistingConversationStore(*tree)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    launched = await _fire_once(deps)
+
+    assert [c.id for c in launched] == ["conv_prev"]
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"]) == ("succeeded", "conv_prev")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["overflow_has_more", "no_list_spawn_tree"])
+@pytest.mark.parametrize("include_live_descendant", [False, True])
+async def test_bound_session_descendant_fallback_walks_live_and_skips_archived_subtrees(
+    mode: str, include_live_descendant: bool
+) -> None:
+    now = int(time.time())
+
+    class _FallbackStoreBase(FakeConversationStore):
+        def __init__(self, *conversations: _FakeConversation) -> None:
+            super().__init__()
+            self.existing = {conv.id: conv for conv in conversations}
+            self.child_lookup_batches: list[list[str]] = []
+
+        def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+            return self.existing.get(conversation_id)
+
+        def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
+            rows = [
+                c for c in self.existing.values() if c.root_conversation_id == root_conversation_id
+            ]
+            return SimpleNamespace(data=rows, has_more=False, last_id=None)
+
+        def list_child_conversation_ids_by_parent(
+            self, parent_ids: list[str]
+        ) -> dict[str, list[str]]:
+            self.child_lookup_batches.append(list(parent_ids))
+            parent_set = set(parent_ids)
+            grouped: dict[str, list[str]] = {}
+            for conv in self.existing.values():
+                if conv.parent_conversation_id in parent_set:
+                    grouped.setdefault(conv.parent_conversation_id, []).append(conv.id)
+            return grouped
+
+    class _OverflowSpawnTreeStore(_FallbackStoreBase):
+        def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> SimpleNamespace:
+            return SimpleNamespace(data=[], has_more=True, last_id=None)
+
+    tree = [
+        _continued_session(live_status="idle", runner_id="r_parent", runner_last_seen=now),
+        _continued_session(
+            id="conv_archived_branch",
+            parent_conversation_id="conv_prev",
+            root_conversation_id="conv_prev",
+            live_status="idle",
+            runner_id="r_arch",
+            runner_last_seen=now,
+            archived=True,
+        ),
+        _continued_session(
+            id="conv_archived_grandchild",
+            parent_conversation_id="conv_archived_branch",
+            root_conversation_id="conv_prev",
+            live_status="running",
+            runner_id="r_arch_gc",
+            runner_last_seen=now,
+            archived=False,
+        ),
+    ]
+    if include_live_descendant:
+        tree.extend(
+            [
+                _continued_session(
+                    id="conv_live_branch",
+                    parent_conversation_id="conv_prev",
+                    root_conversation_id="conv_prev",
+                    live_status="idle",
+                    runner_id="r_live",
+                    runner_last_seen=now,
+                ),
+                _continued_session(
+                    id="conv_live_grandchild",
+                    parent_conversation_id="conv_live_branch",
+                    root_conversation_id="conv_prev",
+                    live_status="running",
+                    runner_id="r_live_gc",
+                    runner_last_seen=now,
+                ),
+            ]
+        )
+
+    store_cls = _OverflowSpawnTreeStore if mode == "overflow_has_more" else _FallbackStoreBase
+    conv_store = store_cls(*tree)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    launched = await _fire_once(deps)
+
+    assert conv_store.child_lookup_batches, (
+        "expected _collect_descendant_conversation_ids fallback"
+    )
+    (run,) = store.runs
+    if include_live_descendant:
+        assert launched == []
+        assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+            "skipped",
+            "conv_prev",
+            "session_busy",
+        )
+        assert "conv_live_grandchild" in str(run.get("error", ""))
+    else:
+        assert [c.id for c in launched] == ["conv_prev"]
+        assert (run["status"], run["conversation_id"]) == ("succeeded", "conv_prev")
