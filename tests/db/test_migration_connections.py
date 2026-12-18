@@ -49,6 +49,7 @@ def test_single_alembic_head() -> None:
         "ab13c7d9e026",
         "m022dd1118a",
         "m023dd1121a",
+        "c2d4e6f8a0b2",
     ],
 )
 def test_upgrade_from_datadog_oidc_revision_to_merged_head(tmp_path: Path, revision: str) -> None:
@@ -60,7 +61,7 @@ def test_upgrade_from_datadog_oidc_revision_to_merged_head(tmp_path: Path, revis
 
     with engine.connect() as conn:
         versions = set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars())
-    assert versions == {"c2d4e6f8a0b2"}
+    assert versions == {"e3f5a7b9c1d3"}
     assert {"durable_elicitations", "acp_session_report_receipts"} <= set(
         sa.inspect(engine).get_table_names()
     )

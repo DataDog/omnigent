@@ -1087,3 +1087,38 @@ def test_bound_session_mode_migration_round_trips(tmp_path: Path) -> None:
     finally:
         engine.dispose()
         clear_engine_cache()
+
+
+def test_bound_session_mode_publishes_crdb_schema_and_supports_offline_upgrade() -> None:
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    migration = import_module(
+        "omnigent.db.migrations.versions.e3f5a7b9c1d3_add_scheduled_task_bound_session_mode"
+    )
+    events: list[str] = []
+
+    class _FakeBind:
+        def __init__(self, dialect_name: str) -> None:
+            self.dialect = SimpleNamespace(name=dialect_name)
+
+        def commit(self) -> None:
+            events.append(f"{self.dialect.name}:commit")
+
+        def execute(self, statement: object) -> None:
+            events.append(f"{self.dialect.name}:{statement}")
+
+    migration._publish_crdb_schema(_FakeBind("postgresql"))
+    assert events == []
+    migration._publish_crdb_schema(_FakeBind("cockroachdb"))
+    assert events == [
+        "cockroachdb:commit",
+        "cockroachdb:SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    ]
+
+    config = _build_alembic_config("postgresql://")
+    config.output_buffer = StringIO()
+    command.upgrade(config, f"{_BOUND_SESSION_PREVIOUS}:{_BOUND_SESSION_REVISION}", sql=True)
+    sql_out = config.output_buffer.getvalue()
+    assert "ck_scheduled_tasks_session_mode" in sql_out
+    assert "ck_scheduled_tasks_session_modes" in sql_out

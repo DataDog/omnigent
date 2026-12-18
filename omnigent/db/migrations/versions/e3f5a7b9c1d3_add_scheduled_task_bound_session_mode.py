@@ -21,8 +21,17 @@ depends_on: tuple[str, ...] | None = None
 _BOUND = 3
 
 
+def _publish_crdb_schema(bind: sa.Connection) -> None:
+    if bind.dialect.name == "cockroachdb":
+        # CRDB 23.2 cannot drop a check constraint added in the same transaction.
+        bind.commit()
+        bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
+
 def upgrade() -> None:
     """Replace the session_mode check so it also accepts bound tasks."""
+    if not context.is_offline_mode():
+        _publish_crdb_schema(op.get_bind())
     with op.batch_alter_table("scheduled_tasks") as batch:
         # A distinct name lets CockroachDB replace the check in one transaction.
         batch.drop_constraint("ck_scheduled_tasks_session_mode", type_="check")
@@ -42,3 +51,4 @@ def downgrade() -> None:
     with op.batch_alter_table("scheduled_tasks") as batch:
         batch.drop_constraint("ck_scheduled_tasks_session_modes", type_="check")
         batch.create_check_constraint("ck_scheduled_tasks_session_mode", "session_mode IN (1, 2)")
+    _publish_crdb_schema(op.get_bind())
