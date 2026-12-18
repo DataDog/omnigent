@@ -7046,6 +7046,9 @@ async def _ensure_native_terminal_ready(
     """
     display_name, _, harness = _native_terminal_runtime(conv)
     terminal_name = _native_terminal_name_for_harness(harness)
+    # Antigravity's runner-side ensure lock spans cold-start/resume model-catalog
+    # readiness (20s poll + 4s stabilization), exceeding the default 10s probe budget.
+    ensure_timeout_s = 30.0 if terminal_name == "antigravity" else 10.0
 
     async def _post_ensure() -> httpx.Response:
         if runner_router is not None:
@@ -7058,7 +7061,7 @@ async def _ensure_native_terminal_ready(
                 "ensure_native_terminal": True,
                 "persist_resource_event": persist_resource_event,
             },
-            timeout=10.0,
+            timeout=ensure_timeout_s,
         )
 
     def _is_tunnel_loss(exc: httpx.HTTPError | ConnectionError) -> bool:
