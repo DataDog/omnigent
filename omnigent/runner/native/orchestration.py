@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import errno
 import functools
+import inspect
 import json
 import logging
 import math
@@ -7595,39 +7596,100 @@ async def _wait_for_resumed_agy_ready(
         return None
 
     from omnigent.harnesses.antigravity_native.rpc import (
+        _PROBE_TIMEOUT_S,
+        _RPC_CALL_TIMEOUT_S,
         _conversation_matches,
         get_available_models,
         resolve_cold_start_agy_rpc_port,
     )
 
     deadline = time.monotonic() + timeout_s
+
+    def _remaining_budget() -> float:
+        return deadline - time.monotonic()
+
+    def _log_timeout() -> None:
+        _logger.warning(
+            "Antigravity resume: agy did not expose a ready model catalog and "
+            "conversation %s within %.0fs for session %s; proceeding with reader fallback.",
+            conversation_id,
+            timeout_s,
+            session_id,
+        )
+
+    def _probe_models(rpc_port: int, rpc_timeout_s: float) -> dict[str, object]:
+        if "timeout_s" in inspect.signature(get_available_models).parameters:
+            return get_available_models(rpc_port, timeout_s=rpc_timeout_s)
+        return get_available_models(rpc_port)
+
+    def _probe_conversation(rpc_port: int, rpc_timeout_s: float) -> bool:
+        if "timeout_s" in inspect.signature(_conversation_matches).parameters:
+            return _conversation_matches(rpc_port, conversation_id, timeout_s=rpc_timeout_s)
+        return _conversation_matches(rpc_port, conversation_id)
+
     port: int | None = None
     while True:
-        port = await asyncio.to_thread(resolve_cold_start_agy_rpc_port, tmux_socket, tmux_target)
+        remaining = _remaining_budget()
+        if remaining <= 0:
+            _log_timeout()
+            return None
+        try:
+            port = await asyncio.wait_for(
+                asyncio.to_thread(resolve_cold_start_agy_rpc_port, tmux_socket, tmux_target),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            _log_timeout()
+            return None
         if port is not None:
+            remaining = _remaining_budget()
+            if remaining <= 0:
+                _log_timeout()
+                return None
             try:
-                catalog = await asyncio.to_thread(get_available_models, port)
+                catalog = await asyncio.wait_for(
+                    asyncio.to_thread(_probe_models, port, min(_RPC_CALL_TIMEOUT_S, remaining)),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                _log_timeout()
+                return None
             except (httpx.HTTPError, ValueError):
                 catalog = {}
             models = catalog.get("models")
-            if (
-                isinstance(models, dict)
-                and models
-                and await asyncio.to_thread(_conversation_matches, port, conversation_id)
-            ):
-                break
-        if time.monotonic() >= deadline:
-            _logger.warning(
-                "Antigravity resume: agy did not expose a ready model catalog and "
-                "conversation %s within %.0fs for session %s; proceeding with reader fallback.",
-                conversation_id,
-                timeout_s,
-                session_id,
-            )
+            if isinstance(models, dict) and models:
+                remaining = _remaining_budget()
+                if remaining <= 0:
+                    _log_timeout()
+                    return None
+                try:
+                    matched = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _probe_conversation, port, min(_PROBE_TIMEOUT_S, remaining)
+                        ),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    _log_timeout()
+                    return None
+                if matched:
+                    break
+        remaining = _remaining_budget()
+        if remaining <= 0:
+            _log_timeout()
             return None
-        await _agy_cold_start_poll_sleep(_AGY_COLD_START_PORT_POLL_INTERVAL_S)
+        sleep_s = min(_AGY_COLD_START_PORT_POLL_INTERVAL_S, remaining)
+        try:
+            await asyncio.wait_for(_agy_cold_start_poll_sleep(sleep_s), timeout=remaining)
+        except TimeoutError:
+            _log_timeout()
+            return None
 
-    await _agy_cold_start_poll_sleep(_AGY_COLD_START_MODEL_STABILIZATION_S)
+    remaining = _remaining_budget()
+    if remaining > 0:
+        stabilize_s = min(_AGY_COLD_START_MODEL_STABILIZATION_S, remaining)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(_agy_cold_start_poll_sleep(stabilize_s), timeout=remaining)
     _logger.info(
         "Antigravity resume: conversation %s ready on port %s for session %s",
         conversation_id,

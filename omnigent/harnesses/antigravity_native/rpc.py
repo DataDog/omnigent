@@ -577,7 +577,12 @@ def _heartbeat_ok(port: int) -> bool:
     return response.status_code == 200
 
 
-def _conversation_matches(port: int, conversation_id: str) -> bool:
+def _conversation_matches(
+    port: int,
+    conversation_id: str,
+    *,
+    timeout_s: float = _PROBE_TIMEOUT_S,
+) -> bool:
     """
     Return whether the agy on ``port`` owns ``conversation_id``.
 
@@ -604,7 +609,7 @@ def _conversation_matches(port: int, conversation_id: str) -> bool:
     url = _rpc_url(port, _METHOD_GET_CONVERSATION_METADATA)
     _assert_loopback_url(url)
     try:
-        with _sync_client(_PROBE_TIMEOUT_S) as client:
+        with _sync_client(timeout_s) as client:
             response = client.post(
                 url,
                 headers=_rpc_headers(port),
@@ -871,7 +876,11 @@ def start_cascade(
     _post_rpc_raising(port, _METHOD_START_CASCADE, body)
 
 
-def get_available_models(port: int) -> dict[str, object]:
+def get_available_models(
+    port: int,
+    *,
+    timeout_s: float = _RPC_CALL_TIMEOUT_S,
+) -> dict[str, object]:
     """
     Return the agy model catalog from ``GetAvailableModels``.
 
@@ -924,7 +933,7 @@ def get_available_models(port: int) -> dict[str, object]:
     """
     url = _rpc_url(port, _METHOD_GET_AVAILABLE_MODELS)
     _assert_loopback_url(url)
-    with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
+    with _sync_client(timeout_s) as client:
         response = client.post(
             url,
             headers=_rpc_headers(port),
