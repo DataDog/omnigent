@@ -3416,11 +3416,13 @@ async def test_wait_for_resumed_agy_ready_waits_for_models_and_conversation_matc
     matches = iter([False, True])
     monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda *_args: 52548)
 
-    def _models(port: int) -> dict[str, object]:
+    def _models(port: int, *, timeout_s: float = 30.0) -> dict[str, object]:
+        del timeout_s
         events.append(("models", port))
         return next(catalogs)
 
-    def _matches(port: int, conversation_id: str) -> bool:
+    def _matches(port: int, conversation_id: str, *, timeout_s: float = 2.0) -> bool:
+        del timeout_s
         events.append(("match", (port, conversation_id)))
         return next(matches)
 
@@ -3487,7 +3489,9 @@ async def test_wait_for_resumed_agy_ready_waits_for_models_and_conversation_matc
     assert 0.0 < stabilize_sleeps[0] <= short_budget_s
 
     # Timeout remains best-effort and returns None rather than aborting resume.
-    monkeypatch.setattr(rpc_mod, "get_available_models", lambda _port: {"models": {}})
+    monkeypatch.setattr(
+        rpc_mod, "get_available_models", lambda _port, *, timeout_s=30.0: {"models": {}}
+    )
     assert (
         await runner_app_mod._wait_for_resumed_agy_ready(
             session_id,

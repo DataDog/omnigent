@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import errno
 import functools
-import inspect
 import json
 import logging
 import math
@@ -7617,16 +7616,6 @@ async def _wait_for_resumed_agy_ready(
             session_id,
         )
 
-    def _probe_models(rpc_port: int, rpc_timeout_s: float) -> dict[str, object]:
-        if "timeout_s" in inspect.signature(get_available_models).parameters:
-            return get_available_models(rpc_port, timeout_s=rpc_timeout_s)
-        return get_available_models(rpc_port)
-
-    def _probe_conversation(rpc_port: int, rpc_timeout_s: float) -> bool:
-        if "timeout_s" in inspect.signature(_conversation_matches).parameters:
-            return _conversation_matches(rpc_port, conversation_id, timeout_s=rpc_timeout_s)
-        return _conversation_matches(rpc_port, conversation_id)
-
     port: int | None = None
     while True:
         remaining = _remaining_budget()
@@ -7648,7 +7637,9 @@ async def _wait_for_resumed_agy_ready(
                 return None
             try:
                 catalog = await asyncio.wait_for(
-                    asyncio.to_thread(_probe_models, port, min(_RPC_CALL_TIMEOUT_S, remaining)),
+                    asyncio.to_thread(
+                        get_available_models, port, timeout_s=min(_RPC_CALL_TIMEOUT_S, remaining)
+                    ),
                     timeout=remaining,
                 )
             except TimeoutError:
@@ -7665,7 +7656,10 @@ async def _wait_for_resumed_agy_ready(
                 try:
                     matched = await asyncio.wait_for(
                         asyncio.to_thread(
-                            _probe_conversation, port, min(_PROBE_TIMEOUT_S, remaining)
+                            _conversation_matches,
+                            port,
+                            conversation_id,
+                            timeout_s=min(_PROBE_TIMEOUT_S, remaining),
                         ),
                         timeout=remaining,
                     )
