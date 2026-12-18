@@ -395,6 +395,28 @@ def test_runner_env_preserves_gcloud_adc_selectors() -> None:
     assert {name: env.get(name) for name in _GCLOUD_ADC_ENV} == _GCLOUD_ADC_ENV
 
 
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_host_daemon_and_runner_env_preserve_agy_disable_auto_update(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    """AGY_CLI_DISABLE_AUTO_UPDATE survives CLI→daemon→runner env filtering."""
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+
+    daemon_env = _build_host_daemon_env(server_url=server_url)
+    assert daemon_env.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
+
+    runner_env = _build_runner_env(
+        {"PATH": "/usr/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_agy_no_update",
+        binding_token="binding-agy-no-update",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+    assert runner_env.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
+
+
 # gcloud vars that hold live credentials, not selectors. They must NOT ride
 # the allowlists: a CLOUDSDK_ prefix entry would hand usable GCP tokens to the
 # runner (and transitively the agent-controlled harness).

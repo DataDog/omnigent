@@ -1121,6 +1121,12 @@ class ConversationStore(ABC):
                 observations[conversation_id] = observation
         return observations
 
+    def get_acp_report_epoch_admission(
+        self, root_conversation_id: str, native_epoch: str
+    ) -> dict[str, Any] | None:
+        """Read persisted activation lineage for one admitted ACP native epoch."""
+        raise NotImplementedError
+
     def apply_acp_session_report(
         self,
         *,
@@ -1142,8 +1148,82 @@ class ConversationStore(ABC):
         kind: str,
         operation: dict[str, Any],
         action_origin: dict[str, Any] | None = None,
+        clear_action_origin_token: str | None = None,
     ) -> dict[str, Any]:
         """Apply one normalized ACP report and persist its replay fence atomically."""
+        raise NotImplementedError
+
+    def skip_acp_session_report(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        kind: str | None = None,
+        target_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a durable tombstone receipt for a dead-lettered ACP report sequence."""
+        raise NotImplementedError
+
+    def is_applied_acp_session_report_replay(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        payload_hash: str,
+    ) -> bool:
+        """Return whether this exact report tuple already has an applied receipt."""
+        raise NotImplementedError
+
+    def is_skipped_acp_association_target(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        target_session_id: str,
+    ) -> bool:
+        """Return whether an association target was durably tombstoned."""
+        raise NotImplementedError
+
+    def clear_acp_session_association_origin(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        native_session_id: str,
+        *,
+        expected_origin_token: str | None = None,
+    ) -> bool:
+        """Clear stored action-origin metadata on an ACP session association."""
+        raise NotImplementedError
+
+    def create_acp_subagent_conversation_if_reserved(
+        self,
+        *,
+        root_conversation_id: str,
+        parent_conversation_id: str,
+        journal_id: str,
+        journal_sequence: int,
+        source_id: str,
+        payload_hash: str,
+        subagent_id: str,
+        title_raw: str,
+        description: str,
+        agent_id: str,
+        runner_id: str | None = None,
+    ) -> tuple[str, bool]:
+        """Create or adopt a child conversation while its report reservation is pending."""
         raise NotImplementedError
 
     @abstractmethod
@@ -1687,6 +1767,18 @@ class ConversationStore(ABC):
         credential_principal: str,
     ) -> bool:
         """Remove an origin after matching runner, generation, and principal settlement."""
+
+    @abstractmethod
+    def get_released_session_action_origin(
+        self, conversation_id: str, token: str
+    ) -> dict[str, Any] | None:
+        """Return a copy of one bounded released-origin verification receipt, if present."""
+
+    @abstractmethod
+    def list_released_session_action_origins(
+        self, conversation_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Return bounded released-origin verification receipts for one parent session."""
 
     @abstractmethod
     def set_session_usage(

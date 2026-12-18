@@ -386,3 +386,98 @@ def test_conversation_metadata_can_be_reloaded_after_store_recreation(
 
     after_restart = SqlAlchemyConversationStore(db_uri)
     assert after_restart.get_session_action_origin(conversation.id, _TOKEN) == _ORIGIN
+
+
+def test_released_origin_receipts_are_compact_bounded_private_and_bound_only(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Bound releases persist FIFO-bounded private verification receipts without leaking."""
+    from omnigent.acp_extensions import ACP_RELEASED_ORIGINS_STATE_KEY
+
+    conversation = conversation_store.create_conversation(title="Released receipts")
+
+    # Unbound discard (runner_generation=None) never writes a released receipt.
+    conversation_store.register_session_action_origin(conversation.id, "discarded-tok", _ORIGIN)
+    assert conversation_store.release_session_action_origin(
+        conversation.id, "discarded-tok", _RUNNER_ID, None, _PRINCIPAL
+    )
+    assert (
+        conversation_store.get_released_session_action_origin(conversation.id, "discarded-tok")
+        is None
+    )
+
+    # Bound release without bound_context_generation also writes no receipt.
+    conversation_store.register_session_action_origin(conversation.id, "no-cg-tok", _ORIGIN)
+    assert (
+        conversation_store.bind_session_action_origin(
+            conversation.id, "no-cg-tok", _RUNNER_ID, _GENERATION, _PRINCIPAL
+        )
+        is not None
+    )
+    assert conversation_store.release_session_action_origin(
+        conversation.id, "no-cg-tok", _RUNNER_ID, _GENERATION, _PRINCIPAL
+    )
+    assert (
+        conversation_store.get_released_session_action_origin(conversation.id, "no-cg-tok") is None
+    )
+
+    # Bound releases with bound_context_generation record compact FIFO-bounded receipts.
+    total_released = store_module._SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT + 5
+    for idx in range(total_released):
+        tok = f"{idx:032x}"
+        conversation_store.register_session_action_origin(
+            conversation.id,
+            tok,
+            {
+                **_ORIGIN,
+                "session_id": conversation.id,
+                "workspace_id": store_module.current_workspace_id(),
+            },
+        )
+        assert (
+            conversation_store.bind_session_action_origin(
+                conversation.id,
+                tok,
+                _RUNNER_ID,
+                _GENERATION,
+                _PRINCIPAL,
+                context_generation=f"cg-{idx}",
+            )
+            is not None
+        )
+        assert conversation_store.release_session_action_origin(
+            conversation.id, tok, _RUNNER_ID, _GENERATION, _PRINCIPAL
+        )
+
+    # Active origin map was freed and never returns released receipts.
+    assert conversation_store.list_session_action_origins(conversation.id) == {}
+    latest_tok = f"{total_released - 1:032x}"
+    assert conversation_store.get_session_action_origin(conversation.id, latest_tok) is None
+
+    # Released receipts are capped at 64 in FIFO order and contain only binding fields.
+    released = conversation_store.list_released_session_action_origins(conversation.id)
+    assert len(released) == store_module._SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT
+    for evicted_idx in range(5):
+        assert f"{evicted_idx:032x}" not in released
+    receipt = conversation_store.get_released_session_action_origin(conversation.id, latest_tok)
+    assert receipt == {
+        "session_id": conversation.id,
+        "workspace_id": store_module.current_workspace_id(),
+        "bound_runner_id": _RUNNER_ID,
+        "bound_harness_generation": _GENERATION,
+        "bound_credential_principal": _PRINCIPAL,
+        "bound_context_generation": f"cg-{total_released - 1}",
+    }
+
+    # Public Conversation reads strip the private key; public state writes preserve it.
+    public_conv = conversation_store.get_conversation(conversation.id)
+    assert public_conv is not None
+    assert ACP_RELEASED_ORIGINS_STATE_KEY not in (public_conv.session_state or {})
+    conversation_store.set_session_state(conversation.id, {"public_key": "value"})
+    assert (
+        conversation_store.get_released_session_action_origin(conversation.id, latest_tok)
+        == receipt
+    )
+    public_after = conversation_store.get_conversation(conversation.id)
+    assert public_after is not None
+    assert public_after.session_state == {"public_key": "value"}

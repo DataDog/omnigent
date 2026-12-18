@@ -234,6 +234,7 @@ _FAMILY_READ_BATCH_SIZE = 10
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _SESSION_ACTION_ORIGINS_KEY = "_omnigent_private_session_action_origins_v1"
 _SESSION_ACTION_ORIGINS_MAX_COUNT = 128
+_SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT = 64
 _SESSION_ACTION_ORIGIN_MAX_BYTES = 8_192
 _SESSION_ACTION_ORIGINS_MAX_BYTES = 8_192
 _RUNNER_BINDING_LIMIT = 200
@@ -289,6 +290,10 @@ def _decode_session_state(
     # They are decoded strictly only by their dedicated storage operations.
     state.pop(_SESSION_ACTION_ORIGINS_KEY, None)
     state.pop(_acp_ext.ACP_SESSION_SETTINGS_STATE_KEY, None)  # acp-ext: session-settings
+    state.pop(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY, None)
+    state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
+    state.pop(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY, None)
+    state.pop(_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY, None)
     todos: list[dict[str, Any]] = []
     if raw_todos is not None:
         with suppress(TypeError, ValueError):
@@ -2484,6 +2489,40 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or bound_principal != credential_principal
             ):
                 return False
+            if runner_generation is not None:
+                bound_context_generation = origin.get("bound_context_generation")
+                if isinstance(bound_context_generation, str) and bound_context_generation:
+                    origin_session_id = origin.get("session_id")
+                    origin_workspace_id = origin.get("workspace_id")
+                    receipt = {
+                        "session_id": (
+                            origin_session_id
+                            if isinstance(origin_session_id, str) and origin_session_id
+                            else conversation_id
+                        ),
+                        "workspace_id": (
+                            origin_workspace_id
+                            if isinstance(origin_workspace_id, int)
+                            and not isinstance(origin_workspace_id, bool)
+                            else current_workspace_id()
+                        ),
+                        "bound_runner_id": bound_runner,
+                        "bound_harness_generation": bound_generation,
+                        "bound_credential_principal": bound_principal,
+                        "bound_context_generation": bound_context_generation,
+                    }
+                    raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+                    released: dict[str, dict[str, Any]] = {}
+                    if isinstance(raw_released, dict):
+                        for rel_token, rel_record in raw_released.items():
+                            if isinstance(rel_token, str) and isinstance(rel_record, dict):
+                                released[rel_token] = dict(rel_record)
+                    released.pop(token, None)
+                    released[token] = receipt
+                    while len(released) > _SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT:
+                        oldest_token = next(iter(released))
+                        released.pop(oldest_token, None)
+                    state[_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY] = released
             del origins[token]
             meta.session_state = _encode_session_state(state, todos, origins)
             return True
@@ -2491,6 +2530,39 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(
             self._session_immediate, "release_session_action_origin", write
         )
+
+    def get_released_session_action_origin(
+        self, conversation_id: str, token: str
+    ) -> dict[str, Any] | None:
+        """Read one bounded released-origin verification receipt."""
+        with self._session("get_released_session_action_origin") as session:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            if meta is None or not meta.session_state:
+                return None
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+            if not isinstance(raw_released, dict):
+                return None
+            record = raw_released.get(token)
+            return dict(record) if isinstance(record, dict) else None
+
+    def list_released_session_action_origins(
+        self, conversation_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Return detached copies of all bounded released-origin receipts for one session."""
+        with self._session("list_released_session_action_origins") as session:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            if meta is None or not meta.session_state:
+                return {}
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+            if not isinstance(raw_released, dict):
+                return {}
+            return {
+                rel_token: dict(rel_record)
+                for rel_token, rel_record in raw_released.items()
+                if isinstance(rel_token, str) and isinstance(rel_record, dict)
+            }
 
     def set_session_usage(
         self,
@@ -5481,7 +5553,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not isinstance(historical_only, bool):
             raise ValueError("ACP report historical binding mode is invalid")
 
-        def activate(session: Session) -> dict[str, Any]:
+        def activate(session: Session) -> tuple[dict[str, Any], str | None]:
             self._lock_conversation(session, root_id)
             state = session.get(SqlAcpReportRootState, (current_workspace_id(), root_id))
             if state is None or (
@@ -5532,7 +5604,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("ACP report epoch ordinal was reused")
             if by_native is not None and by_native.epoch_ordinal != epoch_ordinal:
                 raise ValueError("ACP report native epoch was rebound to another ordinal")
+            attempt = session.get(
+                SqlAcpReportConnectionAttempt,
+                (current_workspace_id(), connection_admission_id),
+            )
+            attempt_runner_id = attempt.authenticated_runner_id if attempt is not None else None
             if historical_only:
+                created_runner_id: str | None = None
                 if epoch is None:
                     session.add(
                         SqlAcpReportEpoch(
@@ -5543,18 +5621,39 @@ class SqlAlchemyConversationStore(ConversationStore):
                             native_epoch=native_epoch,
                         )
                     )
-                return {"bound": True, "selected": False, "selector_changed": False}
+                    if isinstance(attempt_runner_id, str) and attempt_runner_id:
+                        if self._conv_engine is self._engine:
+                            self._write_acp_report_epoch_admission_in_session(
+                                session,
+                                root_id,
+                                native_epoch,
+                                runner_id=attempt_runner_id,
+                                connection_admission_id=connection_admission_id,
+                                journal_id=journal_id,
+                                epoch_ordinal=epoch_ordinal,
+                                historical_only=True,
+                            )
+                        else:
+                            created_runner_id = attempt_runner_id
+                return (
+                    {"bound": True, "selected": False, "selector_changed": False},
+                    created_runner_id,
+                )
             if epoch is not None and by_native is not None:
                 if (
                     state.current_epoch_ordinal == epoch_ordinal
                     and state.current_native_epoch == native_epoch
                 ):
-                    return {"active": True, "selector_changed": False}
+                    return ({"active": True, "selector_changed": False}, None)
                 if epoch_ordinal < journal.highest_epoch_ordinal:
-                    return {"active": False, "selected": False, "selector_changed": False}
+                    return (
+                        {"active": False, "selected": False, "selector_changed": False},
+                        None,
+                    )
             elif epoch_ordinal <= journal.highest_epoch_ordinal:
                 raise ValueError("ACP report epoch ordinal is below the journal high-water")
 
+            created_runner_id = None
             if epoch is None:
                 session.add(
                     SqlAcpReportEpoch(
@@ -5565,6 +5664,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                         native_epoch=native_epoch,
                     )
                 )
+                if isinstance(attempt_runner_id, str) and attempt_runner_id:
+                    if self._conv_engine is self._engine:
+                        self._write_acp_report_epoch_admission_in_session(
+                            session,
+                            root_id,
+                            native_epoch,
+                            runner_id=attempt_runner_id,
+                            connection_admission_id=connection_admission_id,
+                            journal_id=journal_id,
+                            epoch_ordinal=epoch_ordinal,
+                            historical_only=False,
+                        )
+                    else:
+                        created_runner_id = attempt_runner_id
             journal.highest_epoch_ordinal = max(journal.highest_epoch_ordinal, epoch_ordinal)
             selector_changed = (
                 state.current_journal_id != journal_id
@@ -5573,13 +5686,116 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             state.current_epoch_ordinal = epoch_ordinal
             state.current_native_epoch = native_epoch
-            return {"active": True, "selector_changed": selector_changed}
+            return ({"active": True, "selector_changed": selector_changed}, created_runner_id)
 
-        return run_write_transaction(
+        result, created_runner_id = run_write_transaction(
             self._conv_session_immediate,
             "activate_acp_report_epoch",
             activate,
         )
+        # In split-DB mode, ONLY the unique SqlAcpReportEpoch insert winner writes
+        # immutable lineage after commit; losing or retrying callers never touch
+        # metadata, and missing lineage fails closed on current-epoch replays.
+        if isinstance(created_runner_id, str) and created_runner_id:
+            self._record_acp_report_epoch_admission(
+                root_id,
+                native_epoch,
+                runner_id=created_runner_id,
+                connection_admission_id=connection_admission_id,
+                journal_id=journal_id,
+                epoch_ordinal=epoch_ordinal,
+                historical_only=historical_only,
+            )
+        return result
+
+    def _write_acp_report_epoch_admission_in_session(
+        self,
+        meta_sess: Session,
+        root_conversation_id: str,
+        native_epoch: str,
+        *,
+        runner_id: str,
+        connection_admission_id: str,
+        journal_id: str,
+        epoch_ordinal: int,
+        historical_only: bool,
+    ) -> None:
+        """Write immutable activating runner lineage into an open metadata session."""
+        max_entries = 128
+        q = select(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == root_conversation_id,
+        )
+        if self._meta_supports_for_update:
+            q = q.with_for_update()
+        meta = meta_sess.scalars(q).first()
+        if meta is None:
+            return
+        state, todos, origins = _decode_session_state_private(meta.session_state)
+        raw_admissions = state.get(_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY)
+        admissions: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_admissions, dict):
+            for epoch_key, entry in raw_admissions.items():
+                if isinstance(epoch_key, str) and isinstance(entry, dict):
+                    admissions[epoch_key] = dict(entry)
+        if native_epoch in admissions:
+            return
+        admissions[native_epoch] = {
+            "runner_id": runner_id,
+            "connection_admission_id": connection_admission_id,
+            "journal_id": journal_id,
+            "epoch_ordinal": epoch_ordinal,
+            "historical_only": historical_only,
+        }
+        while len(admissions) > max_entries:
+            oldest_epoch = next(iter(admissions))
+            admissions.pop(oldest_epoch, None)
+        state[_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY] = admissions
+        meta.session_state = _encode_session_state(state, todos, origins)
+
+    def _record_acp_report_epoch_admission(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        *,
+        runner_id: str,
+        connection_admission_id: str,
+        journal_id: str,
+        epoch_ordinal: int,
+        historical_only: bool,
+    ) -> None:
+        """Persist immutable activating runner lineage for one admitted native epoch."""
+
+        def write(meta_sess: Session) -> None:
+            self._write_acp_report_epoch_admission_in_session(
+                meta_sess,
+                root_conversation_id,
+                native_epoch,
+                runner_id=runner_id,
+                connection_admission_id=connection_admission_id,
+                journal_id=journal_id,
+                epoch_ordinal=epoch_ordinal,
+                historical_only=historical_only,
+            )
+
+        run_write_transaction(self._session_immediate, "record_acp_report_epoch_admission", write)
+
+    def get_acp_report_epoch_admission(
+        self, root_conversation_id: str, native_epoch: str
+    ) -> dict[str, Any] | None:
+        """Read persisted activation lineage for one admitted ACP native epoch."""
+        with self._session("get_acp_report_epoch_admission") as meta_sess:
+            meta = meta_sess.get(
+                SqlConversationMetadata, (current_workspace_id(), root_conversation_id)
+            )
+            if meta is None or not meta.session_state:
+                return None
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_admissions = state.get(_acp_ext.ACP_EPOCH_ADMISSIONS_STATE_KEY)
+            if not isinstance(raw_admissions, dict):
+                return None
+            entry = raw_admissions.get(native_epoch)
+            return dict(entry) if isinstance(entry, dict) else None
 
     def get_acp_session_observation(self, conversation_id: str) -> dict[str, Any] | None:
         """Read one observation through the shared bounded projection."""
@@ -5867,6 +6083,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         ingress_sequence: int,
         source_id: str,
         payload_hash: str,
+        allow_pending_payload_hash_mismatch: bool = False,
     ) -> tuple[SqlAcpSessionReportReceipt | None, bool]:
         """Validate owner, epoch, and the immutable position/source receipt tuple."""
         _validate_acp_report_owner_identity(
@@ -5950,7 +6167,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and receipt.native_epoch == native_epoch
                 and receipt.ingress_sequence == ingress_sequence
                 and receipt.source_id == source_id
-                and receipt.payload_hash == payload_hash
+                and (
+                    receipt.payload_hash == payload_hash
+                    or (allow_pending_payload_hash_mismatch and not receipt.applied)
+                )
             )
 
         for receipt in (position, source_receipt, ingress_receipt):
@@ -6216,6 +6436,738 @@ class SqlAlchemyConversationStore(ConversationStore):
                 self._conv_session_immediate, "reserve_acp_session_report", reserve
             )
 
+    def _delete_conversation_metadata_rows(self, conversation_ids: list[str]) -> None:
+        """Delete orphaned metadata rows for conversations removed during rollback."""
+        if not conversation_ids:
+            return
+
+        def write(meta_sess: Session) -> None:
+            meta_sess.execute(
+                delete(SqlConversationMetadata).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id.in_(conversation_ids),
+                )
+            )
+
+        run_write_transaction(self._session_immediate, "delete_orphan_acp_child_metadata", write)
+
+    def is_applied_acp_session_report_replay(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        payload_hash: str,
+    ) -> bool:
+        """Return whether this exact report tuple already has an applied receipt."""
+        self._require_acp_reporting_ready()
+        if (
+            isinstance(journal_sequence, bool)
+            or not isinstance(journal_sequence, int)
+            or not 1 <= journal_sequence <= 2**63 - 1
+            or not isinstance(journal_id, str)
+            or not journal_id
+        ):
+            return False
+        with self._conv_session("check_applied_acp_session_report_replay") as session:
+            try:
+                existing = session.get(
+                    SqlAcpSessionReportReceipt,
+                    (current_workspace_id(), root_conversation_id, journal_id, journal_sequence),
+                )
+            except (TypeError, ValueError):
+                return False
+            if existing is None or not existing.applied:
+                return False
+            try:
+                receipt, _origin_is_active = self._validate_acp_report_delivery_origin(
+                    session,
+                    root_conversation_id=root_conversation_id,
+                    connection_admission_id=connection_admission_id,
+                    runtime_incarnation=runtime_incarnation,
+                    journal_id=journal_id,
+                    journal_sequence=journal_sequence,
+                    epoch_ordinal=epoch_ordinal,
+                    native_epoch=native_epoch,
+                    ingress_sequence=ingress_sequence,
+                    source_id=source_id,
+                    payload_hash=payload_hash,
+                )
+            except (TypeError, ValueError):
+                return False
+            return receipt is not None and bool(receipt.applied)
+
+    @staticmethod
+    def _normalize_pending_acp_children(raw_pending: Any) -> dict[str, list[str]]:
+        if not isinstance(raw_pending, dict):
+            return {}
+        normalized: dict[str, list[str]] = {}
+        for key, value in raw_pending.items():
+            if not isinstance(key, str) or not key:
+                continue
+            if isinstance(value, str) and value:
+                normalized[key] = [value]
+            elif isinstance(value, list):
+                ids = list(dict.fromkeys(item for item in value if isinstance(item, str) and item))
+                if ids:
+                    normalized[key] = ids
+        return normalized
+
+    def _record_pending_acp_child(
+        self, root_conversation_id: str, source_id: str, child_id: str
+    ) -> None:
+        """Record a pre-generated child ID before inserting its conversation row."""
+
+        def write(meta_sess: Session) -> None:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            root_meta = meta_sess.scalars(q).first()
+            if root_meta is None:
+                return
+            state, todos, origins = _decode_session_state_private(root_meta.session_state)
+            pending = self._normalize_pending_acp_children(
+                state.get(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY)
+            )
+            entries = pending.setdefault(source_id, [])
+            if child_id not in entries:
+                entries.append(child_id)
+            state[_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY] = pending
+            root_meta.session_state = _encode_session_state(state, todos, origins)
+
+        run_write_transaction(self._session_immediate, "record_pending_acp_child", write)
+
+    def _get_pending_acp_children(self, root_conversation_id: str, source_id: str) -> list[str]:
+        """Read pending-reservation child IDs recorded for one report source."""
+        with self._session("get_pending_acp_child") as meta_sess:
+            meta = meta_sess.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), root_conversation_id),
+            )
+            if meta is None or not meta.session_state:
+                return []
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            pending = self._normalize_pending_acp_children(
+                state.get(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY)
+            )
+            return list(pending.get(source_id, ()))
+
+    def _clear_pending_acp_child(
+        self,
+        root_conversation_id: str,
+        source_id: str,
+        *,
+        expected_child_id: str | None = None,
+    ) -> list[str]:
+        """Clear a pending-reservation child marker and return removed child IDs."""
+
+        def write(meta_sess: Session) -> list[str]:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = meta_sess.scalars(q).first()
+            if meta is None or not meta.session_state:
+                return []
+            state, todos, origins = _decode_session_state_private(meta.session_state)
+            pending = self._normalize_pending_acp_children(
+                state.get(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY)
+            )
+            entries = pending.get(source_id)
+            if not entries:
+                return []
+            if expected_child_id is None:
+                removed = list(pending.pop(source_id, []))
+            else:
+                if expected_child_id not in entries:
+                    return []
+                removed = [expected_child_id]
+                remaining = [cid for cid in entries if cid != expected_child_id]
+                if remaining:
+                    pending[source_id] = remaining
+                else:
+                    pending.pop(source_id, None)
+            if pending:
+                state[_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY] = pending
+            else:
+                state.pop(_acp_ext.ACP_PENDING_CHILDREN_STATE_KEY, None)
+            meta.session_state = _encode_session_state(state, todos, origins)
+            return removed
+
+        return run_write_transaction(self._session_immediate, "clear_pending_acp_child", write)
+
+    @staticmethod
+    def _delete_unreferenced_acp_child_under_lock(
+        session: Session,
+        *,
+        root_conversation_id: str,
+        child_id: str,
+    ) -> bool:
+        """Delete an orphan child row under the root lock if no association references it."""
+        if not child_id or child_id == root_conversation_id:
+            return False
+        workspace_id = current_workspace_id()
+        referenced = session.scalar(
+            select(SqlAcpSessionAssociation.conversation_id)
+            .where(
+                SqlAcpSessionAssociation.workspace_id == workspace_id,
+                SqlAcpSessionAssociation.root_conversation_id == root_conversation_id,
+                SqlAcpSessionAssociation.conversation_id == child_id,
+            )
+            .limit(1)
+        )
+        if referenced is not None:
+            return False
+        child = session.get(SqlConversation, (workspace_id, child_id))
+        if child is None:
+            return True
+        owner = session.get(SqlConversation, (workspace_id, root_conversation_id))
+        expected_tree_root_id = (
+            (owner.root_conversation_id or owner.id) if owner is not None else root_conversation_id
+        )
+        if child.root_conversation_id != expected_tree_root_id:
+            return False
+        ancestor_id = child.parent_conversation_id
+        visited: set[str] = {child_id}
+        while ancestor_id is not None and ancestor_id != root_conversation_id:
+            if ancestor_id in visited:
+                return False
+            visited.add(ancestor_id)
+            ancestor = session.get(SqlConversation, (workspace_id, ancestor_id))
+            if ancestor is None:
+                return False
+            ancestor_id = ancestor.parent_conversation_id
+        if ancestor_id != root_conversation_id:
+            return False
+        session.execute(
+            delete(SqlConversationLabel).where(
+                SqlConversationLabel.workspace_id == workspace_id,
+                SqlConversationLabel.conversation_id == child_id,
+            )
+        )
+        session.execute(
+            delete(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == child_id,
+            )
+        )
+        return True
+
+    def _record_skipped_acp_association_target(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        target_session_id: str,
+        *,
+        active_native_epoch: str | None = None,
+    ) -> None:
+        """Persist a tombstoned association target for the active native epoch."""
+        max_superseded_epochs = 2
+
+        def write(meta_sess: Session) -> None:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = meta_sess.scalars(q).first()
+            if meta is None:
+                return
+            state, todos, origins = _decode_session_state_private(meta.session_state)
+            raw_targets = state.get(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY)
+            targets_by_epoch: dict[str, list[str]] = {}
+            if isinstance(raw_targets, dict):
+                for epoch_key, epoch_targets in raw_targets.items():
+                    if isinstance(epoch_key, str) and isinstance(epoch_targets, list):
+                        targets_by_epoch[epoch_key] = [
+                            entry for entry in epoch_targets if isinstance(entry, str)
+                        ]
+            elif isinstance(raw_targets, list):
+                for entry in raw_targets:
+                    if (
+                        isinstance(entry, list)
+                        and len(entry) == 2
+                        and isinstance(entry[0], str)
+                        and isinstance(entry[1], str)
+                    ):
+                        bucket = targets_by_epoch.setdefault(entry[0], [])
+                        if entry[1] not in bucket:
+                            bucket.append(entry[1])
+
+            bucket = targets_by_epoch.setdefault(native_epoch, [])
+            if target_session_id not in bucket:
+                bucket.append(target_session_id)
+
+            # Never evict entries from the active epoch; prune only superseded epochs.
+            keep_epochs = {native_epoch}
+            if isinstance(active_native_epoch, str) and active_native_epoch:
+                keep_epochs.add(active_native_epoch)
+            superseded_epochs = [
+                epoch_key for epoch_key in targets_by_epoch if epoch_key not in keep_epochs
+            ]
+            if len(superseded_epochs) > max_superseded_epochs:
+                for old_epoch in superseded_epochs[:-max_superseded_epochs]:
+                    targets_by_epoch.pop(old_epoch, None)
+
+            state[_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY] = targets_by_epoch
+            meta.session_state = _encode_session_state(state, todos, origins)
+
+        run_write_transaction(
+            self._session_immediate, "record_skipped_acp_association_target", write
+        )
+
+    def is_skipped_acp_association_target(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        target_session_id: str,
+    ) -> bool:
+        """Return whether an association target was durably tombstoned."""
+        with self._session("is_skipped_acp_association_target") as meta_sess:
+            meta = meta_sess.get(
+                SqlConversationMetadata, (current_workspace_id(), root_conversation_id)
+            )
+            if meta is None or not meta.session_state:
+                return False
+            state, _todos, _origins = _decode_session_state_private(meta.session_state)
+            raw_targets = state.get(_acp_ext.ACP_SKIPPED_TARGETS_STATE_KEY)
+            if isinstance(raw_targets, dict):
+                epoch_targets = raw_targets.get(native_epoch)
+                return isinstance(epoch_targets, list) and target_session_id in epoch_targets
+            if isinstance(raw_targets, list):
+                return [native_epoch, target_session_id] in raw_targets
+            return False
+
+    def clear_acp_session_association_origin(
+        self,
+        root_conversation_id: str,
+        native_epoch: str,
+        native_session_id: str,
+        *,
+        expected_origin_token: str | None = None,
+    ) -> bool:
+        """Clear stored action-origin metadata on an ACP session association."""
+        self._require_acp_reporting_ready()
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, root_conversation_id)
+            row = session.get(
+                SqlAcpSessionAssociation,
+                (
+                    current_workspace_id(),
+                    root_conversation_id,
+                    native_epoch,
+                    native_session_id,
+                ),
+            )
+            if row is None:
+                return False
+            if expected_origin_token is not None:
+                if not row.action_origin_json:
+                    return False
+                stored_origin = self._load_acp_payload_value(
+                    row.action_origin_json,
+                    workspace_id=row.workspace_id,
+                    root_conversation_id=root_conversation_id,
+                    row_identity=(row.native_epoch, row.native_session_id),
+                    field_name="action_origin",
+                )
+                if (
+                    not isinstance(stored_origin, Mapping)
+                    or stored_origin.get("token") != expected_origin_token
+                ):
+                    return False
+            row.action_origin_json = None
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "clear_acp_session_association_origin", write
+        )
+
+    def create_acp_subagent_conversation_if_reserved(
+        self,
+        *,
+        root_conversation_id: str,
+        parent_conversation_id: str,
+        journal_id: str,
+        journal_sequence: int,
+        source_id: str,
+        payload_hash: str,
+        subagent_id: str,
+        title_raw: str,
+        description: str,
+        agent_id: str,
+        runner_id: str | None = None,
+    ) -> tuple[str, bool]:
+        """Create or adopt a child conversation while its report reservation is pending."""
+        self._require_acp_reporting_ready()
+        now = now_epoch()
+        new_id = generate_conversation_id()
+        title = f"{title_raw}:{subagent_id}"
+        prepared_labels = _prepare_label_updates(
+            {
+                ACP_SUBAGENT_ID_LABEL_KEY: subagent_id,
+                "omnigent.acp.subagent_description": description,
+            }
+        )
+        encoded_overrides = _encode_session_overrides({})
+
+        def write(ap_sess: Session) -> tuple[str, bool]:
+            workspace_id = current_workspace_id()
+            self._lock_conversation(ap_sess, root_conversation_id)
+            receipt = ap_sess.get(
+                SqlAcpSessionReportReceipt,
+                (workspace_id, root_conversation_id, journal_id, journal_sequence),
+            )
+            if (
+                receipt is None
+                or receipt.payload_hash != payload_hash
+                or receipt.source_id != source_id
+            ):
+                raise ValueError("ACP report reservation is no longer pending")
+            if receipt.applied:
+                existing_applied_id = ap_sess.scalars(
+                    select(SqlConversation.id)
+                    .join(
+                        SqlConversationLabel,
+                        and_(
+                            SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                            SqlConversationLabel.conversation_id == SqlConversation.id,
+                        ),
+                    )
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.parent_conversation_id == parent_conversation_id,
+                        SqlConversationLabel.key == ACP_SUBAGENT_ID_LABEL_KEY,
+                        SqlConversationLabel.value == subagent_id,
+                    )
+                    .limit(1)
+                ).first()
+                if existing_applied_id is not None:
+                    return existing_applied_id, False
+                raise ValueError("ACP report reservation is no longer pending")
+            existing_id = ap_sess.scalars(
+                select(SqlConversation.id)
+                .join(
+                    SqlConversationLabel,
+                    and_(
+                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversation.id,
+                    ),
+                )
+                .where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.parent_conversation_id == parent_conversation_id,
+                    SqlConversationLabel.key == ACP_SUBAGENT_ID_LABEL_KEY,
+                    SqlConversationLabel.value == subagent_id,
+                )
+                .limit(1)
+            ).first()
+            if existing_id is not None:
+                return existing_id, False
+            duplicate_id = ap_sess.scalars(
+                select(SqlConversation.id)
+                .where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.parent_conversation_id == parent_conversation_id,
+                    SqlConversation.title == title,
+                )
+                .limit(1)
+            ).first()
+            if duplicate_id is not None:
+                _upsert_prepared_labels(ap_sess, duplicate_id, prepared_labels, now)
+                return duplicate_id, False
+            parent_row = ap_sess.get(SqlConversation, (workspace_id, parent_conversation_id))
+            if parent_row is None:
+                raise ConversationNotFoundError(
+                    f"parent conversation {parent_conversation_id!r} does not exist"
+                )
+            row = SqlConversation(
+                id=new_id,
+                created_at=now,
+                updated_at=now,
+                title=title,
+                parent_conversation_id=parent_conversation_id,
+                root_conversation_id=parent_row.root_conversation_id or parent_row.id,
+                agent_id=agent_id,
+                session_overrides=encoded_overrides,
+            )
+            ap_sess.add(row)
+            _upsert_prepared_labels(ap_sess, new_id, prepared_labels, now)
+            return new_id, True
+
+        # Record the pre-generated child ID before creating its row so an
+        # interruption immediately after child insertion is still discoverable
+        # by skip cleanup, while pre-existing adopted children are never marked.
+        self._record_pending_acp_child(root_conversation_id, source_id, new_id)
+        try:
+            child_id, created_new = run_write_transaction(
+                self._conv_session_immediate,
+                "create_acp_subagent_conversation_if_reserved",
+                write,
+            )
+        except (ValueError, ConversationNotFoundError):
+            # Reservation validation failed before inserting any child row; keep
+            # the marker on any other exception whose commit outcome is unknown.
+            self._clear_pending_acp_child(
+                root_conversation_id, source_id, expected_child_id=new_id
+            )
+            raise
+        if not created_new:
+            self._clear_pending_acp_child(
+                root_conversation_id, source_id, expected_child_id=new_id
+            )
+            # Only complete metadata/runner initialization when the matched row
+            # belongs to this pending reservation; genuinely pre-existing adopted
+            # children are never marked pending and return unchanged.
+            if child_id not in self._get_pending_acp_children(root_conversation_id, source_id):
+                return child_id, False
+
+        parent_meta = self._get_meta(parent_conversation_id)
+        encoded_inference_snapshot = parent_meta.inference_snapshot if parent_meta else None
+        encoded_kind = encode_conversation_kind("sub_agent")
+
+        def insert_metadata(meta_sess: Session) -> bool:
+            workspace_id = current_workspace_id()
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == workspace_id,
+                SqlConversationMetadata.id == root_conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta_sess.scalars(q).first()
+            if meta_sess.get(SqlConversationMetadata, (workspace_id, child_id)) is not None:
+                return False
+            meta_sess.add(
+                SqlConversationMetadata(
+                    id=child_id,
+                    kind=encoded_kind,
+                    runner_id=runner_id,
+                    sub_agent_name=title_raw,
+                    inference_snapshot=encoded_inference_snapshot,
+                )
+            )
+            return True
+
+        try:
+            inserted_metadata = run_write_transaction(
+                self._session_immediate,
+                "insert_acp_subagent_metadata",
+                insert_metadata,
+            )
+        except OmnigentError:
+
+            def discard_if_unreferenced(ap_sess: Session) -> bool:
+                self._lock_conversation(ap_sess, root_conversation_id)
+                return self._delete_unreferenced_acp_child_under_lock(
+                    ap_sess,
+                    root_conversation_id=root_conversation_id,
+                    child_id=child_id,
+                )
+
+            if run_write_transaction(
+                self._conv_session_immediate,
+                "discard_unreferenced_acp_subagent",
+                discard_if_unreferenced,
+            ):
+                self._clear_pending_acp_child(
+                    root_conversation_id, source_id, expected_child_id=child_id
+                )
+            raise
+
+        def verify_or_cleanup(ap_sess: Session) -> str:
+            workspace_id = current_workspace_id()
+            self._lock_conversation(ap_sess, root_conversation_id)
+            receipt = ap_sess.get(
+                SqlAcpSessionReportReceipt,
+                (workspace_id, root_conversation_id, journal_id, journal_sequence),
+            )
+            still_exists = ap_sess.get(SqlConversation, (workspace_id, child_id)) is not None
+            if (
+                receipt is not None
+                and receipt.payload_hash == payload_hash
+                and receipt.source_id == source_id
+                and still_exists
+            ):
+                if not receipt.applied:
+                    return "pending"
+                # A concurrent exact replay adopted and committed this child.
+                return "applied"
+            deleted_or_absent = self._delete_unreferenced_acp_child_under_lock(
+                ap_sess,
+                root_conversation_id=root_conversation_id,
+                child_id=child_id,
+            )
+            return "aborted" if deleted_or_absent else "referenced"
+
+        outcome = run_write_transaction(
+            self._conv_session_immediate,
+            "verify_or_cleanup_reserved_acp_subagent",
+            verify_or_cleanup,
+        )
+        if outcome in {"pending", "applied"}:
+            return child_id, inserted_metadata
+        if outcome == "aborted":
+            self._delete_conversation_metadata_rows([child_id])
+            self._clear_pending_acp_child(
+                root_conversation_id, source_id, expected_child_id=child_id
+            )
+        raise ValueError("ACP report reservation is no longer pending")
+
+    def skip_acp_session_report(
+        self,
+        *,
+        root_conversation_id: str,
+        connection_admission_id: str,
+        runtime_incarnation: int,
+        journal_id: str,
+        journal_sequence: int,
+        epoch_ordinal: int,
+        native_epoch: str,
+        ingress_sequence: int,
+        source_id: str,
+        kind: str | None = None,
+        target_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an applied tombstone receipt so contiguity advances past a dead-lettered seq."""
+        self._require_acp_reporting_ready()
+        skip_payload_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "skipped": True,
+                    "journal_id": journal_id,
+                    "journal_sequence": journal_sequence,
+                    "epoch_ordinal": epoch_ordinal,
+                    "native_epoch": native_epoch,
+                    "ingress_sequence": ingress_sequence,
+                    "source_id": source_id,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        active_native_epoch: str | None = None
+
+        def write(session: Session) -> dict[str, Any]:
+            nonlocal active_native_epoch
+            workspace_id = current_workspace_id()
+            self._lock_conversation(session, root_conversation_id)
+            state = session.get(SqlAcpReportRootState, (workspace_id, root_conversation_id))
+            if state is None or (
+                state.current_connection_admission_id != connection_admission_id
+                or state.current_runtime_incarnation != runtime_incarnation
+                or state.current_journal_id != journal_id
+            ):
+                raise ValueError("ACP report skip requires the exact current owner")
+            active_native_epoch = state.current_native_epoch
+            receipt, _origin_is_active = self._validate_acp_report_delivery_origin(
+                session,
+                root_conversation_id=root_conversation_id,
+                connection_admission_id=connection_admission_id,
+                runtime_incarnation=runtime_incarnation,
+                journal_id=journal_id,
+                journal_sequence=journal_sequence,
+                epoch_ordinal=epoch_ordinal,
+                native_epoch=native_epoch,
+                ingress_sequence=ingress_sequence,
+                source_id=source_id,
+                payload_hash=skip_payload_hash,
+                allow_pending_payload_hash_mismatch=True,
+            )
+            if receipt is not None:
+                if receipt.applied:
+                    return {"duplicate": True, "skipped": True}
+                receipt.payload_hash = skip_payload_hash
+                receipt.connection_admission_id = connection_admission_id
+                receipt.runtime_incarnation = runtime_incarnation
+                receipt.applied = True
+                return {"duplicate": False, "skipped": True}
+            session.add(
+                SqlAcpSessionReportReceipt(
+                    workspace_id=workspace_id,
+                    root_conversation_id=root_conversation_id,
+                    journal_id=journal_id,
+                    journal_sequence=journal_sequence,
+                    epoch_ordinal=epoch_ordinal,
+                    native_epoch=native_epoch,
+                    ingress_sequence=ingress_sequence,
+                    connection_admission_id=connection_admission_id,
+                    runtime_incarnation=runtime_incarnation,
+                    source_id=source_id,
+                    payload_hash=skip_payload_hash,
+                    applied=True,
+                )
+            )
+            return {"duplicate": False, "skipped": True}
+
+        result = run_write_transaction(
+            self._conv_session_immediate, "skip_acp_session_report", write
+        )
+        # Keep pending-child markers until orphan deletion finishes so a crash
+        # after child commit or receipt promotion is recovered by skip retry.
+        for orphan_child_id in self._get_pending_acp_children(root_conversation_id, source_id):
+            if orphan_child_id == root_conversation_id:
+                continue
+
+            def delete_orphan_child(
+                session: Session, target_child_id: str = orphan_child_id
+            ) -> bool:
+                workspace_id = current_workspace_id()
+                self._lock_conversation(session, root_conversation_id)
+                receipt = session.get(
+                    SqlAcpSessionReportReceipt,
+                    (workspace_id, root_conversation_id, journal_id, journal_sequence),
+                )
+                if (
+                    receipt is None
+                    or not receipt.applied
+                    or receipt.payload_hash != skip_payload_hash
+                    or receipt.source_id != source_id
+                ):
+                    return False
+                return self._delete_unreferenced_acp_child_under_lock(
+                    session,
+                    root_conversation_id=root_conversation_id,
+                    child_id=target_child_id,
+                )
+
+            cleaned = run_write_transaction(
+                self._conv_session_immediate,
+                "delete_orphan_pending_acp_child",
+                delete_orphan_child,
+            )
+            if cleaned:
+                self._delete_conversation_metadata_rows([orphan_child_id])
+                self._clear_pending_acp_child(
+                    root_conversation_id, source_id, expected_child_id=orphan_child_id
+                )
+        if (
+            kind == "association.patch"
+            and isinstance(target_session_id, str)
+            and target_session_id
+        ):
+            self._record_skipped_acp_association_target(
+                root_conversation_id,
+                native_epoch,
+                target_session_id,
+                active_native_epoch=active_native_epoch,
+            )
+        return result
+
     def apply_acp_session_report(
         self,
         *,
@@ -6237,6 +7189,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         kind: str,
         operation: dict[str, Any],
         action_origin: dict[str, Any] | None = None,
+        clear_action_origin_token: str | None = None,
     ) -> dict[str, Any]:
         """Apply one normalized ACP mutation and its replay fence in one AP transaction."""
         self._require_acp_reporting_ready()
@@ -6556,6 +7509,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                         if stored_origin != action_origin:
                             raise ValueError("ACP child action origin cannot be retargeted")
+                    elif clear_action_origin_token is not None and target_row.action_origin_json:
+                        stored_origin = self._load_acp_payload_value(
+                            target_row.action_origin_json,
+                            workspace_id=target_row.workspace_id,
+                            root_conversation_id=root_conversation_id,
+                            row_identity=(
+                                target_row.native_epoch,
+                                target_row.native_session_id,
+                            ),
+                            field_name="action_origin",
+                        )
+                        if (
+                            isinstance(stored_origin, Mapping)
+                            and stored_origin.get("token") == clear_action_origin_token
+                        ):
+                            target_row.action_origin_json = None
                     target_row.association_json = association_reference
                     target_row.last_ingress_sequence = ingress_sequence
                 association = self._acp_association_dict(target_row)
@@ -6688,11 +7657,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else None
             ),  # acp-ext: relay
         ):
-            return run_write_transaction(
+            applied_result = run_write_transaction(
                 self._conv_session_immediate,
                 "apply_acp_session_report",
                 write,
             )
+        if kind == "association.patch" and not applied_result.get("duplicate"):
+            cleared = self._clear_pending_acp_child(root_conversation_id, source_id)
+            if conversation_id in cleared:
+                applied_result["created_pending_child"] = True
+        return applied_result
 
     def _acp_report_materialized_item(
         self,

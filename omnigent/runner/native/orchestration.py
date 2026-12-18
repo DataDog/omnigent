@@ -7240,6 +7240,14 @@ async def _auto_create_antigravity_terminal(
             tmux_target=tmux_target,
             timeout_s=_AGY_COLD_START_PORT_TIMEOUT_S,
         )
+    elif external_session_id:
+        await _wait_for_resumed_agy_ready(
+            session_id,
+            external_session_id,
+            tmux_socket=tmux_socket,
+            tmux_target=tmux_target,
+            timeout_s=_AGY_COLD_START_PORT_TIMEOUT_S,
+        )
 
     # Start the RPC streaming reader + interaction bridge server-side (the read
     # path that replaced the retired transcript forwarder). It mirrors agy's
@@ -7561,6 +7569,128 @@ async def _cold_start_agy_conversation(
         session_id,
     )
     return cascade_id
+
+
+async def _wait_for_resumed_agy_ready(
+    session_id: str,
+    conversation_id: str,
+    *,
+    tmux_socket: Path | None = None,
+    tmux_target: str | None = None,
+    timeout_s: float = _AGY_COLD_START_PORT_TIMEOUT_S,
+) -> int | None:
+    """
+    Wait for a resumed agy process to expose its models and resumed conversation.
+
+    Resume launches skip StartCascade because the conversation already exists,
+    but agy still needs its connect-RPC listener, model catalog, and resumed
+    trajectory loaded before the TUI safely accepts a follow-up turn. Without
+    this gate, recovery returns immediately and a turn typed into the freshly
+    mounted composer can be dropped before the backend finishes initializing.
+
+    Best-effort and non-raising, mirroring :func:`_cold_start_agy_conversation`.
+    Returns ``None`` immediately when no local tmux pane is available.
+    """
+    if tmux_socket is None or tmux_target is None:
+        return None
+
+    from omnigent.harnesses.antigravity_native.rpc import (
+        _PROBE_TIMEOUT_S,
+        _RPC_CALL_TIMEOUT_S,
+        _conversation_matches,
+        get_available_models,
+        resolve_cold_start_agy_rpc_port,
+    )
+
+    deadline = time.monotonic() + timeout_s
+
+    def _remaining_budget() -> float:
+        return deadline - time.monotonic()
+
+    def _log_timeout() -> None:
+        _logger.warning(
+            "Antigravity resume: agy did not expose a ready model catalog and "
+            "conversation %s within %.0fs for session %s; proceeding with reader fallback.",
+            conversation_id,
+            timeout_s,
+            session_id,
+        )
+
+    port: int | None = None
+    while True:
+        remaining = _remaining_budget()
+        if remaining <= 0:
+            _log_timeout()
+            return None
+        try:
+            port = await asyncio.wait_for(
+                asyncio.to_thread(resolve_cold_start_agy_rpc_port, tmux_socket, tmux_target),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            _log_timeout()
+            return None
+        if port is not None:
+            remaining = _remaining_budget()
+            if remaining <= 0:
+                _log_timeout()
+                return None
+            try:
+                catalog = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        get_available_models, port, timeout_s=min(_RPC_CALL_TIMEOUT_S, remaining)
+                    ),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                _log_timeout()
+                return None
+            except (httpx.HTTPError, ValueError):
+                catalog = {}
+            models = catalog.get("models")
+            if isinstance(models, dict) and models:
+                remaining = _remaining_budget()
+                if remaining <= 0:
+                    _log_timeout()
+                    return None
+                try:
+                    matched = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _conversation_matches,
+                            port,
+                            conversation_id,
+                            timeout_s=min(_PROBE_TIMEOUT_S, remaining),
+                        ),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    _log_timeout()
+                    return None
+                if matched:
+                    break
+        remaining = _remaining_budget()
+        if remaining <= 0:
+            _log_timeout()
+            return None
+        sleep_s = min(_AGY_COLD_START_PORT_POLL_INTERVAL_S, remaining)
+        try:
+            await asyncio.wait_for(_agy_cold_start_poll_sleep(sleep_s), timeout=remaining)
+        except TimeoutError:
+            _log_timeout()
+            return None
+
+    remaining = _remaining_budget()
+    if remaining > 0:
+        stabilize_s = min(_AGY_COLD_START_MODEL_STABILIZATION_S, remaining)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(_agy_cold_start_poll_sleep(stabilize_s), timeout=remaining)
+    _logger.info(
+        "Antigravity resume: conversation %s ready on port %s for session %s",
+        conversation_id,
+        port,
+        session_id,
+    )
+    return port
 
 
 def _terminal_tmux_pane(
