@@ -1932,13 +1932,15 @@ class SqlScheduledTask(OmnigentBase):
         referenced conversation was deleted (application-owned SET-NULL cleanup;
         no DB foreign key).
     :param session_mode: Which session each firing uses — ``new`` (a new session
-        per firing) or ``continue`` (one session, ``session_id``, across
-        firings). Stored as a stable int code (see omnigent.db.enum_codecs
+        per firing), ``continue`` (one session, ``session_id``, across firings,
+        auto-replacing it if deleted), or ``bound`` (strictly targets one existing
+        ``session_id``, skipping while busy/awaiting input and pausing if deleted).
+        Stored as a stable int code (see omnigent.db.enum_codecs
         SCHEDULED_TASK_SESSION_MODE). Defaults to ``new``.
-    :param session_id: For ``session_mode=continue``, the session firings
-        continue (relates to ``conversations.id``; no DB foreign key, Rule R032).
-        ``None`` until the first such firing creates it, unless a session was
-        chosen.
+    :param session_id: For ``session_mode=continue`` or ``bound``, the session
+        firings target (relates to ``conversations.id``; no DB foreign key, Rule
+        R032). Required for ``bound``; for ``continue``, ``None`` until the first
+        firing creates it unless an existing session was chosen.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -2013,8 +2015,8 @@ class SqlScheduledTask(OmnigentBase):
     # application nulls this out when the referenced conversation is deleted.
     last_run_conversation_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
     # Stable int code (see omnigent.db.enum_codecs SCHEDULED_TASK_SESSION_MODE:
-    # new=1, continue=2). Defaults to new so existing tasks keep a new session
-    # per firing.
+    # new=1, continue=2, bound=3). Defaults to new so existing tasks keep a new
+    # session per firing.
     session_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     # Relates to conversations.id. No DB foreign key (Rule R032).
     session_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
@@ -2027,7 +2029,7 @@ class SqlScheduledTask(OmnigentBase):
     __table_args__ = (
         CheckConstraint("state IN (1, 2, 3, 4)", name="ck_scheduled_tasks_lifecycle_state"),
         CheckConstraint("execution_target IN (1, 2)", name="ck_scheduled_tasks_execution_target"),
-        CheckConstraint("session_mode IN (1, 2)", name="ck_scheduled_tasks_session_mode"),
+        CheckConstraint("session_mode IN (1, 2, 3)", name="ck_scheduled_tasks_session_modes"),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(

@@ -84,6 +84,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -107,8 +108,11 @@ from omnigent.server.routes._session_create_validation import (
 from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
+    _collect_descendant_conversation_ids,
     _session_status_from_cache,
+    reconcile_orphaned_running_status,
 )
+from omnigent.server.routes._sessions.orchestration import _session_is_starting
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentity,
     FireIdentityRevoked,
@@ -143,9 +147,11 @@ from omnigent.server.scheduled.telemetry import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    runner_seen_is_fresh,
 )
 
 if TYPE_CHECKING:
@@ -701,9 +707,9 @@ async def _run_fire_for_task(
         )
         return
 
-    if task.continues_session:
+    if task.continues_session and not task.is_session_bound:
         task = await _release_deleted_session(deps, task)
-    if task.continues_session:
+    if task.is_session_bound or task.continues_session:
         await _continue_session(
             deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
         )
@@ -955,22 +961,180 @@ async def _release_deleted_session(deps: FireDeps, task: ScheduledTask) -> Sched
     return replace(task, session_id=stored.session_id)
 
 
+async def _pause_bound_task(deps: FireDeps, task_id: str, expected_session_id: str | None) -> bool:
+    """Pause a bound task if it still targets *expected_session_id*, then disarm its timer."""
+    paused = await asyncio.to_thread(
+        deps.scheduled_task_store.pause_bound_task, task_id, expected_session_id
+    )
+    if not paused:
+        return False
+    scheduler = getattr(deps.app_state, "scheduled_task_scheduler", None)
+    remove = getattr(scheduler, "remove", None)
+    if callable(remove):
+        remove(task_id)
+    return True
+
+
+def _bound_session_runner_online(deps: FireDeps, conv: Conversation) -> bool:
+    """Whether *conv* currently has a live runner tunnel on this or another replica."""
+    if conv.runner_id is None:
+        return False
+    if deps.tunnel_registry is not None and deps.tunnel_registry.get(conv.runner_id) is not None:
+        return True
+    return runner_seen_is_fresh(conv.runner_last_seen)
+
+
+# +1 sentinel so trees larger than the cap report has_more instead of truncating.
+_BOUND_SPAWN_TREE_LIMIT = 2001
+
+
+async def _single_session_skip_reason(
+    deps: FireDeps,
+    target_id: str,
+    target_conv: Conversation,
+    *,
+    runner_online: bool,
+    busy_reason: str,
+    awaiting_reason: str,
+) -> tuple[str, str] | None:
+    """Check one session for active turn or pending user input, reconciling orphans."""
+    if _session_is_starting(target_id):
+        return busy_reason, "session_busy"
+    if _session_status_from_cache(target_id, target_conv.live_status) == "running":
+        if runner_online or target_conv.runner_id is None:
+            return busy_reason, "session_busy"
+        # Runner has no tunnel and an expired heartbeat; reconcile orphaned
+        # running/waiting state so dead runners do not wedge future ticks.
+        if hasattr(deps.conversation_store, "settle_orphaned_live_status"):
+            settled = await asyncio.to_thread(
+                reconcile_orphaned_running_status,
+                target_id,
+                deps.conversation_store,
+                int(time.time()) - RUNNER_LIVENESS_TTL_S,
+            )
+            if not settled:
+                fresh = await asyncio.to_thread(
+                    deps.conversation_store.get_conversation, target_id
+                )
+                if fresh is not None:
+                    target_conv = fresh
+                    runner_online = _bound_session_runner_online(deps, target_conv)
+                    if _session_status_from_cache(
+                        target_id, target_conv.live_status
+                    ) == "running" and (runner_online or target_conv.runner_id is None):
+                        return busy_reason, "session_busy"
+    if runner_online and (
+        pending_elicitations.count_for(target_id) > 0
+        or bool(target_conv.pending_elicitation_count)
+    ):
+        return awaiting_reason, "session_awaiting_input"
+    return None
+
+
+async def _bound_session_descendants(
+    deps: FireDeps, session_id: str, conv: Conversation
+) -> list[Conversation]:
+    """Return non-archived sub-agent descendants of *session_id* at any depth."""
+    if hasattr(deps.conversation_store, "list_spawn_tree"):
+        page = await asyncio.to_thread(
+            deps.conversation_store.list_spawn_tree,
+            conv.root_conversation_id or session_id,
+            limit=_BOUND_SPAWN_TREE_LIMIT,
+        )
+        if not page.has_more:
+            children_of: dict[str, list[Conversation]] = {}
+            for row in page.data:
+                if row.parent_conversation_id and not row.archived:
+                    children_of.setdefault(row.parent_conversation_id, []).append(row)
+            descendants: list[Conversation] = []
+            seen = {session_id}
+            frontier = [session_id]
+            while frontier:
+                next_frontier: list[str] = []
+                for parent_id in frontier:
+                    for child in children_of.get(parent_id, ()):
+                        if child.id not in seen:
+                            seen.add(child.id)
+                            descendants.append(child)
+                            next_frontier.append(child.id)
+                frontier = next_frontier
+            return descendants
+
+    if not hasattr(deps.conversation_store, "list_child_conversation_ids_by_parent"):
+        return []
+    descendant_ids = await _collect_descendant_conversation_ids(
+        deps.conversation_store, session_id
+    )
+    descendants = []
+    archived_ids: set[str] = set()
+    for child_id in descendant_ids:
+        child = await asyncio.to_thread(deps.conversation_store.get_conversation, child_id)
+        if child is None:
+            continue
+        if child.archived or child.parent_conversation_id in archived_ids:
+            archived_ids.add(child.id)
+            continue
+        descendants.append(child)
+    return descendants
+
+
+async def _bound_session_skip_reason(
+    deps: FireDeps, session_id: str, conv: Conversation
+) -> tuple[str, str] | None:
+    """Return ``(reason, error_code)`` when a bound session or child should skip."""
+    parent_online = _bound_session_runner_online(deps, conv)
+    own_skip = await _single_session_skip_reason(
+        deps,
+        session_id,
+        conv,
+        runner_online=parent_online,
+        busy_reason="the bound session is mid-turn",
+        awaiting_reason="the bound session is awaiting user input",
+    )
+    if own_skip is not None:
+        return own_skip
+
+    for child in await _bound_session_descendants(deps, session_id, conv):
+        child_online = _bound_session_runner_online(deps, child) or (
+            child.runner_id is not None and child.runner_id == conv.runner_id and parent_online
+        )
+        child_skip = await _single_session_skip_reason(
+            deps,
+            child.id,
+            child,
+            runner_online=child_online,
+            busy_reason=f"a child session {child.id} of the bound session is mid-turn",
+            awaiting_reason=(
+                f"a child session {child.id} of the bound session is awaiting user input"
+            ),
+        )
+        if child_skip is not None:
+            return child_skip
+    return None
+
+
 async def _continue_session(
     deps: FireDeps,
     task: ScheduledTask,
     dispatch: LaunchDispatch,
     recorder: _FireRecorder,
 ) -> None:
-    """Send the task's prompt into the session it continues.
+    """Send the task's prompt into the session it continues or is bound to.
 
-    The prompt goes in the way a user's message would, also while the session is
-    busy with an earlier turn, and the run succeeds once it is delivered. Never
-    falls back to a new session: one that cannot take the prompt records a
-    failed run telling the owner how to start a new one. (A session that was
-    deleted is dropped earlier, by :func:`_release_deleted_session`.)
+    Never falls back to a new session. A ``continue`` task sends into a busy
+    session and drops deleted sessions earlier via :func:`_release_deleted_session`.
+    A ``bound`` task skips when mid-turn or awaiting user input, and fails +
+    pauses when its bound session was deleted.
     """
     session_id = task.session_id
-    assert session_id is not None  # guarded by the caller
+    if session_id is None:
+        await recorder.finish(
+            "failed",
+            error="the bound session is missing, so the automation is paused",
+            error_code="continued_session_missing",
+        )
+        await _pause_bound_task(deps, task.id, None)
+        return
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     problem = await continued_session_problem(
@@ -979,11 +1143,42 @@ async def _continue_session(
     if problem is not None:
         reason, error_code = problem
         _logger.warning("scheduled fire: task %s cannot continue its session: %s", task.id, reason)
+        if task.is_session_bound:
+            error = (
+                "the bound session was deleted, so the automation is paused"
+                if error_code == "continued_session_missing"
+                else reason
+            )
+            conv_id = (
+                session_id
+                if conv is not None and error_code != "continued_session_forbidden"
+                else None
+            )
+            await recorder.finish(
+                "failed", conversation_id=conv_id, error=error, error_code=error_code
+            )
+            if error_code == "continued_session_missing":
+                await _pause_bound_task(deps, task.id, session_id)
+            return
         await recorder.finish(
             "failed", error=f"{reason}; {_NEW_SESSION_HINT}", error_code=error_code
         )
         return
     assert conv is not None
+    if task.is_session_bound:
+        skip = await _bound_session_skip_reason(deps, session_id, conv)
+        if skip is not None:
+            reason, error_code = skip
+            _logger.info(
+                "scheduled fire: bound task %s skipped (%s) for session %s",
+                task.id,
+                error_code,
+                session_id,
+            )
+            await recorder.finish(
+                "skipped", conversation_id=session_id, error=reason, error_code=error_code
+            )
+            return
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
     if inherited is not None:

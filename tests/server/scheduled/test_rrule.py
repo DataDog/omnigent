@@ -459,3 +459,24 @@ def test_continued_session_checks_actual_gaps(rule, allowed):
     else:
         with pytest.raises(RRuleValidationError, match="Minimum interval is 10 minutes"):
             validate_rrule(rule, session_mode="continue")
+
+
+@pytest.mark.parametrize(
+    "rule,allowed",
+    [
+        ("FREQ=MINUTELY;INTERVAL=1", True),
+        ("FREQ=MINUTELY;INTERVAL=5", True),
+        ("FREQ=SECONDLY;INTERVAL=60", True),
+        ("FREQ=SECONDLY;INTERVAL=59", False),
+        ("FREQ=SECONDLY;INTERVAL=30", False),
+    ],
+)
+def test_bound_session_allows_one_minute_floor(rule: str, allowed: bool) -> None:
+    if allowed:
+        assert (
+            validate_rrule(rule, session_mode="bound", execution_target="connected_host").rule
+            == rule
+        )
+    else:
+        with pytest.raises(RRuleValidationError, match="Minimum interval is 1 minute"):
+            validate_rrule(rule, session_mode="bound", execution_target="connected_host")

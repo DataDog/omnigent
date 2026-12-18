@@ -32,9 +32,11 @@ from dateutil.rrule import rrule, rrulestr  # type: ignore[import-untyped]
 
 from omnigent.server.scheduled._bounded_rrule import RRuleSearchLimitError, iter_bounded
 
-# Connected hosts and continued sessions avoid provisioning a sandbox per fire.
+# Connected hosts and continued sessions avoid provisioning a sandbox per fire;
+# session-bound tasks reuse one existing session and permit 1-minute cadences.
 MIN_INTERVAL_SECONDS = 60 * 60
 MIN_SUBHOUR_INTERVAL_SECONDS = 10 * 60
+MIN_BOUND_INTERVAL_SECONDS = 60
 
 _UTC = ZoneInfo("UTC")
 
@@ -277,9 +279,9 @@ def validate_rrule(
     """Parse and validate an RRULE string for use as a recurring trigger.
 
     Beyond syntax, enforces that the rule (a) fires at least twice within the
-    search window and (b) has a minimum gap of at least
-    ten minutes for connected hosts or continued sessions, and one hour for
-    new sandbox sessions, between sampled consecutive fires.
+    search window and (b) has a minimum gap of at least one minute for
+    session-bound tasks, ten minutes for connected hosts or continued sessions,
+    and one hour for new sandbox sessions, between sampled consecutive fires.
 
     The interval check samples fires from a fixed UTC anchor, so the verdict is
     deterministic (independent of the wall-clock instant it runs at) and immune
@@ -288,7 +290,8 @@ def validate_rrule(
     :param rule_str: The RFC 5545 recurrence rule string.
     :param tz: Accepted for API compatibility but not used by the interval
         check, which is timezone-agnostic for the cadences we allow.
-    :param session_mode: Continued sessions permit the ten-minute minimum.
+    :param session_mode: Bound sessions permit the one-minute minimum;
+        continued sessions permit the ten-minute minimum.
     :param execution_target: Connected hosts also permit ten-minute new sessions.
         Omit to retain the conservative new-session hourly floor.
     :returns: An :class:`RRuleTrigger`.
@@ -321,13 +324,16 @@ def validate_rrule(
         raise RRuleValidationError("RRULE never fires")
     if count == 1:
         raise RRuleValidationError("RRULE fires only once")
-    minimum = (
-        MIN_SUBHOUR_INTERVAL_SECONDS
-        if session_mode == "continue" or execution_target == "connected_host"
-        else MIN_INTERVAL_SECONDS
-    )
+    if session_mode == "bound":
+        minimum = MIN_BOUND_INTERVAL_SECONDS
+    elif session_mode == "continue" or execution_target == "connected_host":
+        minimum = MIN_SUBHOUR_INTERVAL_SECONDS
+    else:
+        minimum = MIN_INTERVAL_SECONDS
     if min_gap < minimum:
+        minutes = minimum // 60
+        unit = "minute" if minutes == 1 else "minutes"
         raise RRuleValidationError(
-            f"Minimum interval is {minimum // 60} minutes (this rule fires every {int(min_gap)}s)"
+            f"Minimum interval is {minutes} {unit} (this rule fires every {int(min_gap)}s)"
         )
     return RRuleTrigger(rule=rule_str)

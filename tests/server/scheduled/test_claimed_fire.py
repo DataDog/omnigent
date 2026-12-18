@@ -1687,3 +1687,50 @@ async def test_failed_run_releases_its_binding_without_deleting_a_peers_sandbox(
     assert launcher.terminated == ([] if shared else ["sb-failed"])
     if shared:
         assert conversations.get_conversation(peer.id).host_id == host.host_id
+
+
+@pytest.mark.parametrize(
+    ("session_state", "expected_status", "expected_code", "expected_task_state"),
+    [
+        ("idle", "succeeded", None, "active"),
+        ("busy", "skipped", "session_busy", "active"),
+        ("deleted", "failed", "continued_session_missing", "paused"),
+    ],
+)
+async def test_claimed_bound_session_fire_handles_idle_busy_and_deleted(
+    store, session_state, expected_status, expected_code, expected_task_state
+) -> None:
+    conv_id = uuid.uuid4().hex
+    claimed = _claim(
+        store,
+        session_mode="bound",
+        session_id=conv_id,
+    )
+    task = claimed.task
+    if session_state == "deleted":
+        conversations = _ExistingConversationStore()
+    else:
+        conversations = _ExistingConversationStore(
+            _FakeConversation(
+                id=conv_id,
+                agent_id=_AGENT_ID,
+                host_id=_HOST_ID,
+                workspace="/repo",
+                live_status="running" if session_state == "busy" else "idle",
+            )
+        )
+    dispatched: list[str] = []
+
+    async def _dispatch(conv: Any, _task: ScheduledTask) -> None:
+        dispatched.append(conv.id)
+
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations), launch_dispatch=_dispatch
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, task)
+    assert (run.status, run.error_code) == (expected_status, expected_code)
+    assert dispatched == ([conv_id] if session_state == "idle" else [])
+    assert conversations.created == []
+    assert store.get(task.id).state == expected_task_state
