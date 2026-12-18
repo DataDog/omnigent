@@ -2718,6 +2718,12 @@ class _ExistingConversationStore(FakeConversationStore):
         ]
         return SimpleNamespace(data=tree, has_more=False, last_id=None)
 
+    def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> SimpleNamespace:
+        tree = [
+            c for c in self.existing.values() if c.root_conversation_id == root_conversation_id
+        ]
+        return SimpleNamespace(data=tree[:limit], has_more=len(tree) > limit, last_id=None)
+
 
 def _continuing_task(**overrides: Any) -> ScheduledTask:
     return _task(session_mode="continue", session_id="conv_prev", **overrides)
@@ -4835,3 +4841,144 @@ async def test_bound_session_concurrent_rebind_prevents_stale_pause_and_timer_re
     assert store.get("task_1").state == "active"
     assert store.get("task_1").session_id == "conv_replacement"
     assert removed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", ["child", "grandchild"])
+async def test_bound_session_skips_when_child_session_is_mid_turn(depth: str) -> None:
+    now = int(time.time())
+    parent = _continued_session(live_status="idle", runner_id="r_parent", runner_last_seen=now)
+    if depth == "child":
+        # ACP sub-agents inherit the parent's runner_id and may not yet have a
+        # separate runner_last_seen stamp before the next heartbeat sweep.
+        tree = [
+            parent,
+            _continued_session(
+                id="conv_child",
+                parent_conversation_id="conv_prev",
+                root_conversation_id="conv_prev",
+                live_status="running",
+                runner_id="r_parent",
+            ),
+        ]
+    else:
+        tree = [
+            parent,
+            _continued_session(
+                id="conv_child",
+                parent_conversation_id="conv_prev",
+                root_conversation_id="conv_prev",
+                live_status="idle",
+                runner_id="r_child",
+                runner_last_seen=now,
+            ),
+            _continued_session(
+                id="conv_grandchild",
+                parent_conversation_id="conv_child",
+                root_conversation_id="conv_prev",
+                live_status="waiting",
+                runner_id="r_grandchild",
+                runner_last_seen=now,
+            ),
+        ]
+    conv_store = _ExistingConversationStore(*tree)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    launched = await _fire_once(deps)
+
+    assert launched == []
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+        "skipped",
+        "conv_prev",
+        "session_busy",
+    )
+    assert "child session" in str(run.get("error", ""))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["in_memory", "persisted"])
+async def test_bound_session_skips_when_child_session_is_awaiting_user_input(
+    source: str,
+) -> None:
+    from omnigent.runtime import pending_elicitations
+
+    now = int(time.time())
+    parent = _continued_session(live_status="idle", runner_id="r_parent", runner_last_seen=now)
+    child_id = f"conv_child_elicit_{source}"
+    child = _continued_session(
+        id=child_id,
+        parent_conversation_id="conv_prev",
+        root_conversation_id="conv_prev",
+        live_status="idle",
+        runner_id="r_child",
+        runner_last_seen=now,
+        pending_elicitation_count=1 if source == "persisted" else 0,
+    )
+    conv_store = _ExistingConversationStore(parent, child)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    if source == "in_memory":
+        pending_elicitations.record_publish(
+            child_id, {"type": "response.elicitation_request", "elicitation_id": "el_child_1"}
+        )
+    try:
+        launched = await _fire_once(deps)
+    finally:
+        if source == "in_memory":
+            pending_elicitations.resolve(child_id, "el_child_1")
+
+    assert launched == []
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+        "skipped",
+        "conv_prev",
+        "session_awaiting_input",
+    )
+    assert "child session" in str(run.get("error", ""))
+
+
+@pytest.mark.asyncio
+async def test_bound_session_reconciles_orphaned_running_child_when_child_runner_offline() -> None:
+    now = int(time.time())
+    settled_calls: list[tuple[str, int]] = []
+
+    class _SettlingStore(_ExistingConversationStore):
+        def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
+            settled_calls.append((conversation_id, stale_before))
+            row = self.existing.get(conversation_id)
+            if row is not None and row.live_status in ("running", "waiting"):
+                self.existing[conversation_id] = replace(row, live_status="idle")
+                return True
+            return False
+
+    parent = _continued_session(live_status="idle", runner_id="r_parent", runner_last_seen=now)
+    orphan_child = _continued_session(
+        id="conv_child_orphan",
+        parent_conversation_id="conv_prev",
+        root_conversation_id="conv_prev",
+        live_status="running",
+        runner_id="r_child_dead",
+        runner_last_seen=now - 3600,
+    )
+    conv_store = _SettlingStore(parent, orphan_child)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    launched = await _fire_once(deps)
+
+    assert len(settled_calls) == 1 and settled_calls[0][0] == "conv_child_orphan"
+    assert [c.id for c in launched] == ["conv_prev"]
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"]) == ("succeeded", "conv_prev")

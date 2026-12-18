@@ -108,6 +108,7 @@ from omnigent.server.routes._session_create_validation import (
 from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
+    _collect_descendant_conversation_ids,
     _session_status_from_cache,
     reconcile_orphaned_running_status,
 )
@@ -983,39 +984,129 @@ def _bound_session_runner_online(deps: FireDeps, conv: Conversation) -> bool:
     return runner_seen_is_fresh(conv.runner_last_seen)
 
 
-async def _bound_session_skip_reason(
-    deps: FireDeps, session_id: str, conv: Conversation
+_BOUND_SPAWN_TREE_LIMIT = 2001
+
+
+async def _single_session_skip_reason(
+    deps: FireDeps,
+    target_id: str,
+    target_conv: Conversation,
+    *,
+    runner_online: bool,
+    busy_reason: str,
+    awaiting_reason: str,
 ) -> tuple[str, str] | None:
-    """Return ``(reason, error_code)`` when a bound session should skip this firing."""
-    if _session_is_starting(session_id):
-        return "the bound session is mid-turn", "session_busy"
-    online = _bound_session_runner_online(deps, conv)
-    if _session_status_from_cache(session_id, conv.live_status) == "running":
-        if online or conv.runner_id is None:
-            return "the bound session is mid-turn", "session_busy"
+    """Check one session for active turn or pending user input, reconciling orphans."""
+    if _session_is_starting(target_id):
+        return busy_reason, "session_busy"
+    if _session_status_from_cache(target_id, target_conv.live_status) == "running":
+        if runner_online or target_conv.runner_id is None:
+            return busy_reason, "session_busy"
         # Runner has no tunnel and an expired heartbeat; reconcile orphaned
-        # running/waiting state so dead runners fall through to resume.
+        # running/waiting state so dead runners do not wedge future ticks.
         if hasattr(deps.conversation_store, "settle_orphaned_live_status"):
             settled = await asyncio.to_thread(
                 reconcile_orphaned_running_status,
-                session_id,
+                target_id,
                 deps.conversation_store,
                 int(time.time()) - RUNNER_LIVENESS_TTL_S,
             )
-            if settled:
-                return None
-            fresh = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
-            if fresh is not None:
-                conv = fresh
-                online = _bound_session_runner_online(deps, conv)
-                if _session_status_from_cache(session_id, conv.live_status) == "running" and (
-                    online or conv.runner_id is None
-                ):
-                    return "the bound session is mid-turn", "session_busy"
-    if online and (
-        pending_elicitations.count_for(session_id) > 0 or bool(conv.pending_elicitation_count)
+            if not settled:
+                fresh = await asyncio.to_thread(
+                    deps.conversation_store.get_conversation, target_id
+                )
+                if fresh is not None:
+                    target_conv = fresh
+                    runner_online = _bound_session_runner_online(deps, target_conv)
+                    if _session_status_from_cache(
+                        target_id, target_conv.live_status
+                    ) == "running" and (runner_online or target_conv.runner_id is None):
+                        return busy_reason, "session_busy"
+    if runner_online and (
+        pending_elicitations.count_for(target_id) > 0
+        or bool(target_conv.pending_elicitation_count)
     ):
-        return "the bound session is awaiting user input", "session_awaiting_input"
+        return awaiting_reason, "session_awaiting_input"
+    return None
+
+
+async def _bound_session_descendants(
+    deps: FireDeps, session_id: str, conv: Conversation
+) -> list[Conversation]:
+    """Return non-archived sub-agent descendants of *session_id* at any depth."""
+    if hasattr(deps.conversation_store, "list_spawn_tree"):
+        page = await asyncio.to_thread(
+            deps.conversation_store.list_spawn_tree,
+            conv.root_conversation_id or session_id,
+            limit=_BOUND_SPAWN_TREE_LIMIT,
+        )
+        if not page.has_more:
+            children_of: dict[str, list[Conversation]] = {}
+            for row in page.data:
+                if row.parent_conversation_id and not row.archived:
+                    children_of.setdefault(row.parent_conversation_id, []).append(row)
+            descendants: list[Conversation] = []
+            seen = {session_id}
+            frontier = [session_id]
+            while frontier:
+                next_frontier: list[str] = []
+                for parent_id in frontier:
+                    for child in children_of.get(parent_id, ()):
+                        if child.id not in seen:
+                            seen.add(child.id)
+                            descendants.append(child)
+                            next_frontier.append(child.id)
+                frontier = next_frontier
+            return descendants
+
+    if not hasattr(deps.conversation_store, "list_child_conversation_ids_by_parent"):
+        return []
+    descendant_ids = await _collect_descendant_conversation_ids(
+        deps.conversation_store, session_id
+    )
+    descendants = []
+    archived_ids: set[str] = set()
+    for child_id in descendant_ids:
+        child = await asyncio.to_thread(deps.conversation_store.get_conversation, child_id)
+        if child is None:
+            continue
+        if child.archived or child.parent_conversation_id in archived_ids:
+            archived_ids.add(child.id)
+            continue
+        descendants.append(child)
+    return descendants
+
+
+async def _bound_session_skip_reason(
+    deps: FireDeps, session_id: str, conv: Conversation
+) -> tuple[str, str] | None:
+    """Return ``(reason, error_code)`` when a bound session or child should skip."""
+    parent_online = _bound_session_runner_online(deps, conv)
+    own_skip = await _single_session_skip_reason(
+        deps,
+        session_id,
+        conv,
+        runner_online=parent_online,
+        busy_reason="the bound session is mid-turn",
+        awaiting_reason="the bound session is awaiting user input",
+    )
+    if own_skip is not None:
+        return own_skip
+
+    for child in await _bound_session_descendants(deps, session_id, conv):
+        child_online = _bound_session_runner_online(deps, child) or (
+            child.runner_id is not None and child.runner_id == conv.runner_id and parent_online
+        )
+        child_skip = await _single_session_skip_reason(
+            deps,
+            child.id,
+            child,
+            runner_online=child_online,
+            busy_reason="a child session of the bound session is mid-turn",
+            awaiting_reason="a child session of the bound session is awaiting user input",
+        )
+        if child_skip is not None:
+            return child_skip
     return None
 
 
