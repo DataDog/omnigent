@@ -2351,6 +2351,32 @@ def test_release_session_clears_only_the_session_it_was_given(
     assert store.release_session(task.id, _uid("c2")) is False
 
 
+def test_pause_bound_task_pauses_only_matching_active_bound_session(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    bound = _session_task(store, "st_bound_pause", session_mode="bound", session_id=_uid("b1"))
+    cont = _session_task(store, "st_cont_pause", session_mode="continue", session_id=_uid("c1"))
+
+    # Non-bound modes, missing tasks, and stale session ids do not pause.
+    assert store.pause_bound_task(cont.id, _uid("c1")) is False
+    assert store.get(cont.id).state == "active"
+    assert store.pause_bound_task(_uid("missing"), _uid("b1")) is False
+    assert store.pause_bound_task(bound.id, _uid("stale")) is False
+    assert store.get(bound.id).state == "active"
+
+    # Matching active bound task transitions atomically to paused.
+    assert store.pause_bound_task(bound.id, _uid("b1")) is True
+    paused = store.get(bound.id)
+    assert paused is not None and paused.state == "paused"
+    # Already paused: second call is a no-op.
+    assert store.pause_bound_task(bound.id, _uid("b1")) is False
+
+    # Deleted tasks never transition to paused.
+    deleted = _session_task(store, "st_bound_del", session_mode="bound", session_id=_uid("b2"))
+    store.delete(deleted.id)
+    assert store.pause_bound_task(deleted.id, _uid("b2")) is False
+
+
 def test_adopt_session_records_only_an_unchanged_continue_task_without_one(
     store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

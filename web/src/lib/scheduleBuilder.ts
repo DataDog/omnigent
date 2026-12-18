@@ -176,7 +176,7 @@ export function parseRRuleToScheduleModel(rrule: string): ScheduleModel | null {
   }
   return validateSchedule(model, {
     allowPastEnd: true,
-    sessionMode: "continue",
+    sessionMode: "bound",
     subhourSupported: true,
   }) === null
     ? model

@@ -189,6 +189,7 @@ class FakeScheduledTaskStore:
         self.adopt_error: Exception | None = None
         self.adopt_commits = False
         self.released: list[tuple[str, str]] = []
+        self.paused_bound: list[tuple[str, str | None, bool]] = []
 
     def get(self, scheduled_task_id: str) -> ScheduledTask | None:
         self.get_workspace_ids.append(current_workspace_id())
@@ -253,6 +254,21 @@ class FakeScheduledTaskStore:
         self._rows[key] = replace(self._rows[key], session_id=None)
         self.released.append((scheduled_task_id, session_id))
         return True
+
+    def pause_bound_task(self, scheduled_task_id: str, expected_session_id: str | None) -> bool:
+        key = next((k for k, t in self._rows.items() if t.id == scheduled_task_id), None)
+        row = self._rows[key] if key is not None else None
+        paused = (
+            row is not None
+            and row.state == "active"
+            and row.session_mode == "bound"
+            and row.session_id == expected_session_id
+        )
+        self.paused_bound.append((scheduled_task_id, expected_session_id, paused))
+        if paused:
+            assert key is not None and row is not None
+            self._rows[key] = replace(row, state="paused")
+        return paused
 
     def get_running_run_by_conversation(self, conversation_id: str) -> Any:
         if conversation_id in self.running_runs:
@@ -4541,9 +4557,13 @@ async def test_an_idle_session_is_polled_two_quiet_minutes_after_its_last_change
 
 
 def _bound_task(**overrides: Any) -> ScheduledTask:
-    return _task(
-        session_mode="bound", session_id="conv_prev", rrule="FREQ=MINUTELY;INTERVAL=1", **overrides
-    )
+    params: dict[str, Any] = {
+        "session_mode": "bound",
+        "session_id": "conv_prev",
+        "rrule": "FREQ=MINUTELY;INTERVAL=1",
+        **overrides,
+    }
+    return _task(**params)
 
 
 @pytest.mark.asyncio
@@ -4713,9 +4733,105 @@ async def test_bound_session_deleted_fails_and_pauses_without_spawning_new_sessi
         None,
         "continued_session_missing",
     )
-    assert {"id": "task_1", "state": "paused"} in store.updates
+    assert store.paused_bound == [("task_1", "conv_prev", True)]
+    assert store.get("task_1").state == "paused"
     assert store.released == []
     assert removed == ["task_1"]
     # Once paused in the store, a subsequent tick returns False so the timer unregisters.
-    store._rows["task_1"] = replace(store._rows["task_1"], state="paused")
     assert await on_fire(0, "task_1") is False
+
+
+@pytest.mark.asyncio
+async def test_bound_session_orphaned_running_reconciles_and_resumes_when_runner_offline() -> None:
+    now = int(time.time())
+    settled_calls: list[tuple[str, int]] = []
+
+    class _SettlingStore(_ExistingConversationStore):
+        def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
+            settled_calls.append((conversation_id, stale_before))
+            row = self.existing.get(conversation_id)
+            if row is not None and row.live_status in ("running", "waiting"):
+                self.existing[conversation_id] = replace(row, live_status="idle")
+                return True
+            return False
+
+    orphan_id = "conv_orphan_bound"
+    session = _continued_session(
+        id=orphan_id, live_status="running", runner_id="r_1", runner_last_seen=now - 3600
+    )
+    conv_store = _SettlingStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task(session_id=orphan_id)})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    launched = await _fire_once(deps)
+
+    assert len(settled_calls) == 1 and settled_calls[0][0] == orphan_id
+    assert [c.id for c in launched] == [orphan_id]
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"]) == ("succeeded", orphan_id)
+
+
+@pytest.mark.asyncio
+async def test_bound_session_skips_when_runner_online_and_running() -> None:
+    session = _continued_session(
+        live_status="running", runner_id="r_1", runner_last_seen=int(time.time())
+    )
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        tunnel_registry=SimpleNamespace(get=lambda _rid: None),
+    )
+    launched = await _fire_once(deps)
+
+    assert launched == []
+    (run,) = store.runs
+    assert (run["status"], run.get("error_code")) == ("skipped", "session_busy")
+
+
+@pytest.mark.asyncio
+async def test_bound_session_skips_when_input_dispatch_is_starting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conv_store = _ExistingConversationStore(_continued_session(live_status="idle"))
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task()})
+    monkeypatch.setattr(fire_mod, "_session_is_starting", lambda sid: sid == "conv_prev")
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert launched == []
+    (run,) = store.runs
+    assert (run["status"], run["conversation_id"], run.get("error_code")) == (
+        "skipped",
+        "conv_prev",
+        "session_busy",
+    )
+
+
+@pytest.mark.asyncio
+async def test_bound_session_concurrent_rebind_prevents_stale_pause_and_timer_removal() -> None:
+    # The firing reads conv_prev, then a concurrent PATCH rebinds the task to
+    # conv_replacement before pause_bound_task runs.
+    store = FakeScheduledTaskStore(rows={"task_1": _bound_task(session_id="conv_prev")})
+    removed: list[str] = []
+    app_state = SimpleNamespace(scheduled_task_scheduler=SimpleNamespace(remove=removed.append))
+
+    class _RebindingConversationStore(_ExistingConversationStore):
+        def get_conversation(self, conversation_id: str) -> Any:
+            store._rows["task_1"] = replace(store._rows["task_1"], session_id="conv_replacement")
+            return super().get_conversation(conversation_id)
+
+    deps = _deps(store, conversation_store=_RebindingConversationStore(), app_state=app_state)
+    launched = await _fire_once(deps)
+
+    assert launched == []
+    (run,) = store.runs
+    assert (run["status"], run.get("error_code")) == ("failed", "continued_session_missing")
+    assert store.paused_bound == [("task_1", "conv_prev", False)]
+    assert store.get("task_1").state == "active"
+    assert store.get("task_1").session_id == "conv_replacement"
+    assert removed == []

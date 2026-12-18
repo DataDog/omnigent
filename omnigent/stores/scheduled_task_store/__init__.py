@@ -281,6 +281,21 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
+    def pause_bound_task(self, scheduled_task_id: str, expected_session_id: str | None) -> bool:
+        """
+        Pause an active ``"bound"`` task only while it still targets *expected_session_id*.
+
+        Prevents a stale firing that saw a deleted session from pausing a task
+        that a concurrent update has already rebound to a replacement session.
+
+        :param scheduled_task_id: Opaque task identifier.
+        :param expected_session_id: Bound session id observed by the firing (or ``None``).
+        :returns: ``True`` if this call transitioned the task from active to paused;
+            ``False`` if the task is missing, not active/bound, or already rebound.
+        """
+        ...
+
+    @abstractmethod
     def delete(self, scheduled_task_id: str) -> bool:
         """
         Delete a scheduled task. Idempotent.
