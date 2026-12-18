@@ -984,7 +984,7 @@ def _bound_session_runner_online(deps: FireDeps, conv: Conversation) -> bool:
     return runner_seen_is_fresh(conv.runner_last_seen)
 
 
-# +1 sentinel lets list_spawn_tree's has_more detect trees over 2000 rows without silent truncation.
+# +1 sentinel so trees larger than the cap report has_more instead of truncating.
 _BOUND_SPAWN_TREE_LIMIT = 2001
 
 
@@ -1104,7 +1104,9 @@ async def _bound_session_skip_reason(
             child,
             runner_online=child_online,
             busy_reason=f"a child session {child.id} of the bound session is mid-turn",
-            awaiting_reason=f"a child session {child.id} of the bound session is awaiting user input",
+            awaiting_reason=(
+                f"a child session {child.id} of the bound session is awaiting user input"
+            ),
         )
         if child_skip is not None:
             return child_skip
