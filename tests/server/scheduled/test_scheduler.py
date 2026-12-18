@@ -465,3 +465,28 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
             assert seam.live()[-1].delay == 600
     finally:
         scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_bound_one_minute_timer_fires_without_replay_or_overlap() -> None:
+    task = replace(
+        _task("one_minute", "FREQ=MINUTELY;INTERVAL=1"),
+        session_mode="bound",
+        execution_target="connected_host",
+    )
+    scheduler, clock, seam, fired = _make([task])
+    await scheduler.start()
+    try:
+        assert len(seam.live()) == 1
+        assert 0 < seam.live()[-1].delay <= 60
+        clock.advance(seam.live()[-1].delay)
+        await seam.fire_latest()
+        assert fired.calls == [(0, task.id)]
+        assert seam.live()[-1].delay == 60
+        # Jumping past missed minutes skips the late tick and re-arms in the future.
+        clock.advance(600)
+        await seam.fire_latest()
+        assert fired.calls == [(0, task.id)]
+        assert 0 < seam.live()[-1].delay <= 60
+    finally:
+        scheduler.stop()

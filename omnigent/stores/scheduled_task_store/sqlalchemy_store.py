@@ -586,6 +586,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if (
                 row is None
                 or row.state == encode_scheduled_task_state("deleted")
+                or row.session_mode != encode_scheduled_task_session_mode("continue")
                 or row.session_id != session_id
             ):
                 return False
@@ -593,6 +594,28 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return True
 
         return run_write_transaction(self._session_immediate, "release_task_session", write)
+
+    def pause_bound_task(self, scheduled_task_id: str, expected_session_id: str | None) -> bool:
+        """Pause an active bound task only while it still targets *expected_session_id*."""
+
+        def write(session: Session) -> bool:
+            row = session.get(
+                SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
+            )
+            if (
+                row is None
+                or row.state != encode_scheduled_task_state("active")
+                or row.session_mode != encode_scheduled_task_session_mode("bound")
+                or row.session_id != expected_session_id
+            ):
+                return False
+            updated_at = now_epoch()
+            row.state = encode_scheduled_task_state("paused")
+            self._refresh_schedule(row, updated_at)
+            row.updated_at = updated_at
+            return True
+
+        return run_write_transaction(self._session_immediate, "pause_bound_task", write)
 
     def delete(self, scheduled_task_id: str) -> bool:
         """Hide the task, then remove history in bounded transactions, preserving live claims."""

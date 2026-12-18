@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildRRule,
   DEFAULT_SCHEDULE_MODEL,
+  minimumScheduleInterval,
   parseRRuleToScheduleModel,
   type ScheduleModel,
   validateSchedule,
@@ -244,4 +245,27 @@ describe("minute cadence policy", () => {
       );
     },
   );
+
+  it("supports 1-minute cadence for bound schedules in minimumScheduleInterval and parsing", () => {
+    expect(minimumScheduleInterval("minutely", "bound", true, "connected_host")).toBe(1);
+    expect(minimumScheduleInterval("minutely", "bound", false, "connected_host")).toBe(60);
+    expect(parseRRuleToScheduleModel("FREQ=MINUTELY;INTERVAL=1")).toMatchObject({
+      preset: "custom",
+      customFreq: "minutely",
+      interval: 1,
+    });
+    expect(parseRRuleToScheduleModel("FREQ=MINUTELY;INTERVAL=5")).toMatchObject({
+      preset: "custom",
+      customFreq: "minutely",
+      interval: 5,
+    });
+    const oneMinute = model({ preset: "custom", customFreq: "minutely", interval: 1 });
+    expect(
+      validateSchedule(oneMinute, {
+        sessionMode: "bound",
+        subhourSupported: true,
+        executionTarget: "connected_host",
+      }),
+    ).toBeNull();
+  });
 });

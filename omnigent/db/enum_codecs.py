@@ -123,6 +123,7 @@ SCHEDULED_TASK_EXECUTION_TARGET: dict[str, int] = {
 SCHEDULED_TASK_SESSION_MODE: dict[str, int] = {
     "new": 1,
     "continue": 2,
+    "bound": 3,
 }
 
 DURABLE_ELICITATION_STATE: dict[str, int] = {
