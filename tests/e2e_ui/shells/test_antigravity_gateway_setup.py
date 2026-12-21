@@ -207,6 +207,7 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
     session_id: str | None = None
     client: httpx.Client | None = None
     processes: list[psutil.Process] = []
+    tmux_sockets: set[str] = set()
 
     def cli(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -373,6 +374,7 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 / bridge_dir_for_bridge_id(session_id).name
             )
             assert tmux is not None
+            tmux_sockets.add(tmux["socket_path"])
             subprocess.run(
                 ["tmux", "-S", tmux["socket_path"], "kill-session", "-t", tmux["tmux_target"]],
                 check=True,
@@ -412,15 +414,83 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             response = client.get(f"/v1/sessions/{session_id}")
             response.raise_for_status()
             assert response.json()["status"] == "idle"
+        except BaseException:
+            if session_id is not None:
+                bridge_dir = (
+                    tmp_path
+                    / "data"
+                    / "antigravity-native"
+                    / bridge_dir_for_bridge_id(session_id).name
+                )
+                print(
+                    f"[agy-gateway-diag] session={session_id} captured={len(captured)}",
+                    file=sys.stderr,
+                )
+                if client is not None:
+                    with contextlib.suppress(httpx.HTTPError, ValueError):
+                        snap = client.get(f"/v1/sessions/{session_id}").json()
+                        print(
+                            f"[agy-gateway-diag] status={snap.get('status')} "
+                            f"ext_id={snap.get('external_session_id')} error={snap.get('error')}",
+                            file=sys.stderr,
+                        )
+                live_tmux = read_tmux_info(bridge_dir)
+                if live_tmux is not None:
+                    tmux_sockets.add(live_tmux["socket_path"])
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        pane = subprocess.run(
+                            [
+                                "tmux",
+                                "-S",
+                                live_tmux["socket_path"],
+                                "capture-pane",
+                                "-p",
+                                "-t",
+                                live_tmux["tmux_target"],
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
+                        pane_tail = pane.stdout[-1500:]
+                        print(
+                            f"[agy-gateway-diag] pane rc={pane.returncode}:\n{pane_tail}",
+                            file=sys.stderr,
+                        )
+                for agy_log in sorted(bridge_dir.glob("agy-*.log")):
+                    with contextlib.suppress(OSError):
+                        tail = agy_log.read_text(encoding="utf-8", errors="replace")[-1500:]
+                        tail = tail.replace("gateway-test-key", "<redacted>")
+                        print(f"[agy-gateway-diag] {agy_log.name}:\n{tail}", file=sys.stderr)
+            raise
         finally:
             # Finish the recording before deleting the session and its native stream.
             page.context.close()
             (tmp_path / "gateway-requests.json").write_text(json.dumps(captured, indent=2))
+            if session_id is not None:
+                bridge_dir = (
+                    tmp_path
+                    / "data"
+                    / "antigravity-native"
+                    / bridge_dir_for_bridge_id(session_id).name
+                )
+                live_tmux = read_tmux_info(bridge_dir)
+                if live_tmux is not None:
+                    tmux_sockets.add(live_tmux["socket_path"])
             if client is not None:
                 if session_id is not None:
                     with contextlib.suppress(httpx.HTTPError):
                         client.delete(f"/v1/sessions/{session_id}")
                 client.close()
+            for socket_path in sorted(tmux_sockets):
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(
+                        ["tmux", "-S", socket_path, "kill-server"],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
             with contextlib.suppress(subprocess.TimeoutExpired):
                 cli("host", "stop", "--all", "--force")
             for process in reversed(processes):
