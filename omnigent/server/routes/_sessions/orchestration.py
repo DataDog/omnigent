@@ -51,7 +51,12 @@ from omnigent.entities.conversation import (
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
-from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
+from omnigent.errors import (
+    ElicitationDeclinedError,
+    ErrorCode,
+    OmnigentError,
+    SessionActionOriginCapacityError,
+)
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
@@ -8369,6 +8374,7 @@ async def _forward_event_to_runner(
                 "mcp_selection_snapshot": origin_selection,
                 "effective_spec_digest": effective_spec_digest(base_spec),
                 "actor": caller_user_id,
+                "registered_at": int(time.time()),
             }
             await asyncio.to_thread(
                 conversation_store.register_session_action_origin,
@@ -8377,6 +8383,19 @@ async def _forward_event_to_runner(
                 origin_record,
             )
             runner_body["_omnigent_action_origin_token"] = action_origin_token
+        except SessionActionOriginCapacityError as exc:
+            action_origin_token = None
+            _logger.warning(
+                "ACP action origin storage capacity reached for session=%s: %s",
+                session_id,
+                exc,
+                extra={"session_id": session_id},
+            )
+            raise OmnigentError(
+                "This session reached its detached-action origin capacity limit. "
+                "Wait for active background tasks to settle or start a new session.",
+                code=ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED,
+            ) from exc
         except Exception as exc:
             action_origin_token = None
             _logger.warning(
