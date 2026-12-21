@@ -1764,6 +1764,7 @@ def create_runner_app(
     _acp_report_spawn_specs: dict[str, tuple[str, dict[str, str]]] = {}
     app.state.acp_session_action_subscribers = _acp_session_action_subscribers
     app.state.acp_session_action_contexts = _acp_session_action_contexts
+    app.state.acp_session_report_subscribers = _acp_session_report_subscribers
 
     async def _server_supports_acp_session_reporting() -> bool:
         """Probe optional v3 report support once, defaulting to parent-only."""
@@ -3035,6 +3036,15 @@ def create_runner_app(
                 return harness_client
             self_spawn_env = dict(spawn_env)
             _acp_report_spawn_specs[session_id] = (harness_name, self_spawn_env)
+
+            def _on_acp_report_channel_state(
+                target_session_id: str, broken: bool, _reason: str | None
+            ) -> None:
+                if broken:
+                    _acp_r.mark_report_channel_broken(target_session_id)
+                else:
+                    _acp_r.clear_report_channel_broken(target_session_id)
+
             subscriber = AcpSessionReportSubscriber(
                 parent_id=session_id,
                 harness_client=harness_client,
@@ -3052,6 +3062,7 @@ def create_runner_app(
                 source_failure_callback=_recover_acp_failed_report_source,
                 # acp-ext: idle-exemption
                 extension_activity_callback=_acp_ext_idle.on_report_event,
+                report_channel_state_callback=_on_acp_report_channel_state,
             )
             try:
                 await subscriber.start()
@@ -5518,10 +5529,12 @@ def create_runner_app(
         if queue is not None:
             queue.put_nowait(None)
 
-        _acp_r.clear_report_channel_broken(session_id)
-        if process_manager is not None:
-            await _stop_acp_report_subscriber(session_id, settle=True)
-            await process_manager.release(session_id)
+        try:
+            if process_manager is not None:
+                await _stop_acp_report_subscriber(session_id, settle=True)
+                await process_manager.release(session_id)
+        finally:
+            _acp_r.clear_report_channel_broken(session_id)
 
         await resource_registry.cleanup_session(session_id)
 
@@ -6587,6 +6600,7 @@ def create_runner_app(
     if process_manager is not None and hasattr(process_manager, "set_process_exit_hook"):
         process_manager.set_process_exit_hook(_recover_acp_harness_exit)
     _acp_r, _ensure_acp_report_subscriber, _set_acp_child_lease = _acp.report_ctl(locals())
+    app.state.acp_report_support = _acp_r
 
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""

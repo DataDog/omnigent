@@ -2075,6 +2075,7 @@ class _ReportContextHelper:
         *,
         credential_principal: str | None = None,
         active_origins: Mapping[str, Mapping[str, Any]] | None = None,
+        released_origins: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> bool:
         return await allow_report_ctx(
             conversation_store,
@@ -2083,6 +2084,7 @@ class _ReportContextHelper:
             trusted_context_generations,
             credential_principal=credential_principal,
             active_origins=active_origins,
+            released_origins=released_origins,
         )
 
     @staticmethod

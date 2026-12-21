@@ -8110,6 +8110,62 @@ async def test_native_dispatch_host_bound_non_timeout_failure_stays_durable() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("use_antigravity", "expected_timeout"),
+    [
+        (True, 30.0),
+        (False, 10.0),
+    ],
+)
+async def test_ensure_native_terminal_ready_timeout_by_harness(
+    use_antigravity: bool,
+    expected_timeout: float,
+) -> None:
+    """Antigravity gets an extended ensure timeout to cover cold-start/resume readiness."""
+    import dataclasses
+
+    from omnigent._wrapper_labels import (
+        ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
+        UI_MODE_LABEL_KEY,
+        UI_MODE_TERMINAL_VALUE,
+        WRAPPER_LABEL_KEY,
+    )
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    if use_antigravity:
+        conv = dataclasses.replace(
+            conv,
+            labels={
+                UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
+                WRAPPER_LABEL_KEY: ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
+            },
+        )
+    observed: list[float] = []
+
+    class _RecordingClient:
+        async def post(
+            self, path: str, *, json: dict[str, object], timeout: float
+        ) -> httpx.Response:
+            observed.append(timeout)
+            return httpx.Response(
+                200,
+                json={"id": "terminal_main"},
+                request=httpx.Request("POST", f"http://runner{path}"),
+            )
+
+    outcome = await _ensure_native_terminal_ready(
+        _RecordingClient(),  # type: ignore[arg-type]
+        conv.id,
+        conv,
+    )
+
+    assert outcome.error is None
+    assert observed == [expected_timeout]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["router", "runner_id"])
 async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel_loss(
     missing: str,

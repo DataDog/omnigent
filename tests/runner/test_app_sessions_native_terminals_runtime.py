@@ -3382,6 +3382,191 @@ async def test_cold_start_agy_conversation_model_timeout_keeps_placeholder(
 
 
 @pytest.mark.asyncio
+async def test_wait_for_resumed_agy_ready_waits_for_models_and_conversation_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resumed launches wait for models, resumed conversation ownership, and settle."""
+    import omnigent.harnesses.antigravity_native.rpc as rpc_mod
+    from omnigent.runner.native import orchestration as runner_app_mod
+
+    session_id = "6d4291408b0c46fd9402e7a340f20c95"
+    resume_id = "68caaeac-2eaf-4e2c-9b95-721b022f4903"
+    events: list[tuple[str, object]] = []
+
+    # Without a local tmux pane, return immediately without probing the host.
+    assert (
+        await runner_app_mod._wait_for_resumed_agy_ready(
+            session_id,
+            resume_id,
+            tmux_socket=None,
+            tmux_target=None,
+            timeout_s=1.0,
+        )
+        is None
+    )
+
+    catalogs = iter(
+        [
+            {"models": {}},
+            {"models": {"gemini": {"model": "MODEL_GEMINI"}}},
+            {"models": {"gemini": {"model": "MODEL_GEMINI"}}},
+        ]
+    )
+    matches = iter([False, True])
+    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", lambda *_args: 52548)
+
+    def _models(port: int, *, timeout_s: float = 30.0) -> dict[str, object]:
+        del timeout_s
+        events.append(("models", port))
+        return next(catalogs)
+
+    def _matches(port: int, conversation_id: str, *, timeout_s: float = 2.0) -> bool:
+        del timeout_s
+        events.append(("match", (port, conversation_id)))
+        return next(matches)
+
+    async def _sleep(seconds: float) -> None:
+        events.append(("sleep", seconds))
+
+    monkeypatch.setattr(rpc_mod, "get_available_models", _models)
+    monkeypatch.setattr(rpc_mod, "_conversation_matches", _matches)
+    monkeypatch.setattr(runner_app_mod, "_agy_cold_start_poll_sleep", _sleep)
+
+    port = await runner_app_mod._wait_for_resumed_agy_ready(
+        session_id,
+        resume_id,
+        tmux_socket=tmp_path / "tmux.sock",
+        tmux_target="main",
+        timeout_s=runner_app_mod._AGY_COLD_START_PORT_TIMEOUT_S,
+    )
+
+    assert port == 52548
+    assert events == [
+        ("models", 52548),
+        ("sleep", runner_app_mod._AGY_COLD_START_PORT_POLL_INTERVAL_S),
+        ("models", 52548),
+        ("match", (52548, resume_id)),
+        ("sleep", runner_app_mod._AGY_COLD_START_PORT_POLL_INTERVAL_S),
+        ("models", 52548),
+        ("match", (52548, resume_id)),
+        ("sleep", runner_app_mod._AGY_COLD_START_MODEL_STABILIZATION_S),
+    ]
+
+    # Stabilization and per-RPC probe timeouts stay capped to the remaining budget.
+    observed_timeouts: list[tuple[str, float]] = []
+    stabilize_sleeps: list[float] = []
+
+    def _bounded_models(port: int, *, timeout_s: float) -> dict[str, object]:
+        observed_timeouts.append(("models", timeout_s))
+        return {"models": {"gemini": {"model": "MODEL_GEMINI"}}}
+
+    def _bounded_match(port: int, conversation_id: str, *, timeout_s: float) -> bool:
+        observed_timeouts.append(("match", timeout_s))
+        return True
+
+    async def _record_sleep(seconds: float) -> None:
+        stabilize_sleeps.append(seconds)
+
+    monkeypatch.setattr(rpc_mod, "get_available_models", _bounded_models)
+    monkeypatch.setattr(rpc_mod, "_conversation_matches", _bounded_match)
+    monkeypatch.setattr(runner_app_mod, "_agy_cold_start_poll_sleep", _record_sleep)
+
+    short_budget_s = 1.0
+    assert (
+        await runner_app_mod._wait_for_resumed_agy_ready(
+            session_id,
+            resume_id,
+            tmux_socket=tmp_path / "tmux.sock",
+            tmux_target="main",
+            timeout_s=short_budget_s,
+        )
+        == 52548
+    )
+    assert [name for name, _ in observed_timeouts] == ["models", "match"]
+    assert all(0.0 < value <= short_budget_s for _, value in observed_timeouts)
+    assert len(stabilize_sleeps) == 1
+    assert 0.0 < stabilize_sleeps[0] <= short_budget_s
+
+    # Timeout remains best-effort and returns None rather than aborting resume.
+    monkeypatch.setattr(
+        rpc_mod, "get_available_models", lambda _port, *, timeout_s=30.0: {"models": {}}
+    )
+    assert (
+        await runner_app_mod._wait_for_resumed_agy_ready(
+            session_id,
+            resume_id,
+            tmux_socket=tmp_path / "tmux.sock",
+            tmux_target="main",
+            timeout_s=0.0,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled_stage", ["discovery", "models", "metadata"])
+async def test_wait_for_resumed_agy_ready_bounds_stalled_probes_to_deadline(
+    stalled_stage: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled discovery/model/metadata probe returns promptly at the deadline."""
+    import threading
+    import time
+
+    import omnigent.harnesses.antigravity_native.rpc as rpc_mod
+    from omnigent.runner.native import orchestration as runner_app_mod
+
+    session_id = "6d4291408b0c46fd9402e7a340f20c95"
+    resume_id = "68caaeac-2eaf-4e2c-9b95-721b022f4903"
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _stall() -> None:
+        entered.set()
+        release.wait(timeout=5.0)
+
+    def _discover(_sock: Path | None, _target: str | None) -> int:
+        if stalled_stage == "discovery":
+            _stall()
+        return 52548
+
+    def _models(_port: int, *, timeout_s: float = 30.0) -> dict[str, object]:
+        del timeout_s
+        if stalled_stage == "models":
+            _stall()
+        return {"models": {"gemini": {"model": "MODEL_GEMINI"}}}
+
+    def _matches(_port: int, _cid: str, *, timeout_s: float = 2.0) -> bool:
+        del timeout_s
+        if stalled_stage == "metadata":
+            _stall()
+        return True
+
+    monkeypatch.setattr(rpc_mod, "resolve_cold_start_agy_rpc_port", _discover)
+    monkeypatch.setattr(rpc_mod, "get_available_models", _models)
+    monkeypatch.setattr(rpc_mod, "_conversation_matches", _matches)
+
+    started = time.monotonic()
+    try:
+        result = await runner_app_mod._wait_for_resumed_agy_ready(
+            session_id,
+            resume_id,
+            tmux_socket=tmp_path / "tmux.sock",
+            tmux_target="main",
+            timeout_s=0.05,
+        )
+    finally:
+        release.set()
+    elapsed = time.monotonic() - started
+
+    assert entered.is_set()
+    assert result is None
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
 async def test_auto_create_antigravity_cold_start_port_timeout_keeps_placeholder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

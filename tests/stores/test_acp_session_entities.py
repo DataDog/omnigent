@@ -5177,3 +5177,127 @@ def test_nested_report_owner_keeps_its_own_current_observation_selector(
     assert singular_current is not None and singular_current["source_current"] is True
     assert singular_current["state"] is None
     assert bulk == {old_child.id: singular_old, current_child.id: singular_current}
+
+    # Report-created children under a nested subagent owner inherit the
+    # top-level spawn-tree root while keeping journal fencing on nested_root.
+    admission_id, journal_id, _ = _report_owner(conversation_store, nested_root.id)
+    seq6_source = acp_standard_report_source_id(_SERVER, nested_root.id, current_epoch, 3)
+    seq6_op: dict[str, object] = {
+        "session_id": "native-nested-report-created",
+        "parent_session_id": current_root_native,
+        "patch": {"title": "nested-report-worker"},
+    }
+    seq6_hash = hashlib.sha256(
+        json.dumps(seq6_op, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=nested_root.id,
+        connection_admission_id=admission_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=6,
+        epoch_ordinal=2,
+        native_epoch=current_epoch,
+        ingress_sequence=3,
+        source_id=seq6_source,
+        payload_hash=seq6_hash,
+        context_generation=_CONTEXT,
+        root_native_session_id=current_root_native,
+        target_session_id="native-nested-report-created",
+        parent_session_id=current_root_native,
+    )
+    report_child_id, created_new = conversation_store.create_acp_subagent_conversation_if_reserved(
+        root_conversation_id=nested_root.id,
+        parent_conversation_id=nested_root.id,
+        journal_id=journal_id,
+        journal_sequence=6,
+        source_id=seq6_source,
+        payload_hash=seq6_hash,
+        subagent_id="nested-report-subagent-key",
+        title_raw="nested-report-worker",
+        description="",
+        agent_id=nested_root.agent_id or "ag_0123456789abcdef0123456789abcdef",
+        runner_id=_RUNNER_ID,
+    )
+    assert created_new is True
+    conversation_store.apply_acp_session_report(
+        root_conversation_id=nested_root.id,
+        connection_admission_id=admission_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=6,
+        epoch_ordinal=2,
+        native_epoch=current_epoch,
+        ingress_sequence=3,
+        source_id=seq6_source,
+        payload_hash=seq6_hash,
+        context_generation=_CONTEXT,
+        root_native_session_id=current_root_native,
+        target_session_id="native-nested-report-created",
+        parent_session_id=current_root_native,
+        conversation_id=report_child_id,
+        kind="association.patch",
+        operation=seq6_op,
+    )
+    report_child = conversation_store.get_conversation(report_child_id)
+    assert report_child is not None
+    assert report_child.parent_conversation_id == nested_root.id
+    assert report_child.root_conversation_id == tree_root.id
+    spawn_tree_ids = {
+        conv.id for conv in conversation_store.list_spawn_tree(tree_root.id, limit=20).data
+    }
+    assert {tree_root.id, nested_root.id, report_child_id} <= spawn_tree_ids
+
+    # Orphan cleanup on skip still deletes unreferenced children of nested_root.
+    seq7_source = acp_standard_report_source_id(_SERVER, nested_root.id, current_epoch, 4)
+    seq7_hash = "d" * 64
+    conversation_store.reserve_acp_session_report(
+        root_conversation_id=nested_root.id,
+        connection_admission_id=admission_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=7,
+        epoch_ordinal=2,
+        native_epoch=current_epoch,
+        ingress_sequence=4,
+        source_id=seq7_source,
+        payload_hash=seq7_hash,
+        context_generation=_CONTEXT,
+        root_native_session_id=current_root_native,
+        target_session_id="native-nested-orphan",
+        parent_session_id=current_root_native,
+    )
+    orphan_child_id, orphan_created = (
+        conversation_store.create_acp_subagent_conversation_if_reserved(
+            root_conversation_id=nested_root.id,
+            parent_conversation_id=nested_root.id,
+            journal_id=journal_id,
+            journal_sequence=7,
+            source_id=seq7_source,
+            payload_hash=seq7_hash,
+            subagent_id="nested-orphan-subagent-key",
+            title_raw="nested-orphan",
+            description="",
+            agent_id=nested_root.agent_id or "ag_0123456789abcdef0123456789abcdef",
+            runner_id=_RUNNER_ID,
+        )
+    )
+    assert orphan_created is True
+    assert orphan_child_id in {
+        conv.id for conv in conversation_store.list_spawn_tree(tree_root.id, limit=20).data
+    }
+    conversation_store.skip_acp_session_report(
+        root_conversation_id=nested_root.id,
+        connection_admission_id=admission_id,
+        runtime_incarnation=1,
+        journal_id=journal_id,
+        journal_sequence=7,
+        epoch_ordinal=2,
+        native_epoch=current_epoch,
+        ingress_sequence=4,
+        source_id=seq7_source,
+        kind="association.patch",
+        target_session_id="native-nested-orphan",
+    )
+    assert conversation_store.get_conversation(orphan_child_id) is None
+    assert conversation_store.get_conversation(report_child_id) is not None

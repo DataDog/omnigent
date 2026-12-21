@@ -59,6 +59,7 @@ _FENCING_409_MARKERS = (
     "current connection admission",
     "was never admitted",
     "epoch was never activated",
+    "sequence is not contiguous",
 )
 _SECRET_VALUE_RE = re.compile(
     r"""(?i)(\b(?:bearer|basic)\s+)[^\s,;\"']+"""
@@ -87,6 +88,11 @@ def _sanitize_error_response_body(response: httpx.Response, *, max_len: int = 51
                 val = err.get(key)
                 if isinstance(val, str) and val.strip():
                     parts.append(f"{key}={val.strip()}")
+            diagnostics = err.get("diagnostics")
+            if isinstance(diagnostics, Mapping):
+                reason = diagnostics.get("reason")
+                if isinstance(reason, str) and reason.strip():
+                    parts.append(f"reason={reason.strip()}")
         elif isinstance(err, str) and err.strip():
             parts.append(f"error={err.strip()}")
         for key in ("code", "message", "detail"):
@@ -129,6 +135,7 @@ AssociationLookupCallback = Callable[[str], Awaitable[list[dict[str, Any]]]]
 ChildTerminalCallback = Callable[[str], Awaitable[None]]
 SourceFailureCallback = Callable[[str, str, str], Awaitable[None]]
 ExtensionActivityCallback = Callable[[str, str], Awaitable[None]]
+ReportChannelStateCallback = Callable[[str, bool, str | None], None]
 
 
 def _accepts_can_clear(func: object) -> bool:
@@ -183,6 +190,7 @@ class AcpSessionReportSubscriber:
         child_terminal_callback: ChildTerminalCallback | None = None,
         source_failure_callback: SourceFailureCallback | None = None,
         extension_activity_callback: ExtensionActivityCallback | None = None,
+        report_channel_state_callback: ReportChannelStateCallback | None = None,
     ) -> None:
         self.parent_id = parent_id
         self._harness_client = harness_client
@@ -208,6 +216,7 @@ class AcpSessionReportSubscriber:
         self._child_terminal_callback = child_terminal_callback
         self._source_failure_callback = source_failure_callback
         self._extension_activity_callback = extension_activity_callback
+        self._report_channel_state_callback = report_channel_state_callback
         self._task: asyncio.Task[None] | None = None
         self._stopped = asyncio.Event()
         self._child_id_available = asyncio.Event()
@@ -219,6 +228,7 @@ class AcpSessionReportSubscriber:
         self._dead_lettered: set[int] = set()
         self._dead_lettered_count = 0
         self._dead_lettered_targets: set[tuple[str, str]] = set()
+        self._recovered_from_acknowledged = False
         self._report_channel_broken = False
         self._read_through = 0
         self._acknowledged = 0
@@ -485,6 +495,7 @@ class AcpSessionReportSubscriber:
             self._mark_source_failed(source_status.get("error"))
         self._acknowledged = acknowledged
         self._read_through = acknowledged
+        self._recovered_from_acknowledged = bool(acknowledged)
         self._replaying_startup_prefix = True
 
         if acknowledged:
@@ -1037,8 +1048,8 @@ class AcpSessionReportSubscriber:
                     fast_empty_delay = 0.0
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self._report_channel_broken = True
+            except Exception as exc:
+                self._mark_report_channel_broken(str(exc) or type(exc).__name__)
                 consecutive_fast_empty = 0
                 fast_empty_delay = 0.0
                 _logger.exception(
@@ -1108,8 +1119,12 @@ class AcpSessionReportSubscriber:
                             self.generation,
                             self._source_failure_reason or "ACP report source failed.",
                         )
-                if not self._source_failed and not self._pending:
-                    self._report_channel_broken = False
+                if (
+                    not self._source_failed
+                    and not self._pending
+                    and self._dead_lettered_count == 0
+                ):
+                    self._clear_report_channel_broken()
                 return had_activity
             wait_ms = 0
 
@@ -1227,26 +1242,44 @@ class AcpSessionReportSubscriber:
         data = record["data"]
         target_session_id = data["target_session_id"]
         conversation_id = self.parent_id
+        owner_admission_id = self._connection_admission_id
+        owner_incarnation = self._runtime_incarnation
         child_key: str | None = None
+        probing_unknown_target = False
         if record["kind"] == "association.patch":
             child_key = acp_session_child_key(self.parent_id, native_epoch, target_session_id)
         elif target_session_id != data["root_native_session_id"]:
             child_key = self._native_child_keys.get((native_epoch, target_session_id))
             if child_key is None:
                 if (native_epoch, target_session_id) in self._dead_lettered_targets:
-                    self._dead_letter_record(
+                    owner_still_current = (
+                        owner_admission_id is not None
+                        and owner_incarnation is not None
+                        and self._is_delivery_owner_current(owner_admission_id, owner_incarnation)
+                    )
+                    if not owner_still_current:
+                        self._mark_report_channel_broken(
+                            "delivery owner is no longer current for dependent skip"
+                        )
+                        raise RuntimeError(
+                            "ACP report delivery owner is no longer current for dependent skip"
+                        )
+                    await self._dead_letter_record(
                         record,
+                        owner_admission_id=owner_admission_id,
+                        owner_incarnation=owner_incarnation,
                         status_code=None,
                         body_summary="dependent record for dead-lettered association target",
                     )
                     return
-                raise RuntimeError("ACP report target has no validated association")
-            conversation_id = self._child_ids.get(child_key, "")
-            if not conversation_id:
-                raise RuntimeError("ACP report target has no persisted child conversation")
+                if not self._recovered_from_acknowledged:
+                    raise RuntimeError("ACP report target has no validated association")
+                probing_unknown_target = True
+            else:
+                conversation_id = self._child_ids.get(child_key, "")
+                if not conversation_id:
+                    raise RuntimeError("ACP report target has no persisted child conversation")
 
-        owner_admission_id = self._connection_admission_id
-        owner_incarnation = self._runtime_incarnation
         report_payload = {
             "sequence": sequence,
             "journal_id": record["journal_id"],
@@ -1272,31 +1305,63 @@ class AcpSessionReportSubscriber:
                     and owner_incarnation is not None
                     and self._is_delivery_owner_current(owner_admission_id, owner_incarnation)
                 )
-                if owner_still_current and _is_permanent_report_rejection(response, body_summary):
-                    self._dead_letter_record(
+                if probing_unknown_target:
+                    if (
+                        response.status_code == 409
+                        and "reason=dead_lettered_target" in body_summary
+                    ):
+                        if not owner_still_current:
+                            self._mark_report_channel_broken(
+                                "delivery owner is no longer current for dependent skip"
+                            )
+                            raise RuntimeError(
+                                "ACP report delivery owner is no longer current for dependent skip"
+                            )
+                        self._dead_lettered_targets.add((native_epoch, target_session_id))
+                        await self._dead_letter_record(
+                            record,
+                            owner_admission_id=owner_admission_id,
+                            owner_incarnation=owner_incarnation,
+                            status_code=None,
+                            body_summary="dependent record for dead-lettered association target",
+                        )
+                        return
+                    if owner_still_current and _is_permanent_report_rejection(
+                        response, body_summary
+                    ):
+                        raise RuntimeError("ACP report target has no validated association")
+                elif owner_still_current and _is_permanent_report_rejection(
+                    response, body_summary
+                ):
+                    await self._dead_letter_record(
                         record,
+                        owner_admission_id=owner_admission_id,
+                        owner_incarnation=owner_incarnation,
                         status_code=response.status_code,
                         body_summary=body_summary,
                     )
                     return
-                if response.status_code == 403 or not owner_still_current:
-                    _logger.warning(
-                        "ACP session-report delivery rejected (HTTP %d, not dead-lettered): "
-                        "session=%s seq=%d kind=%s native_epoch=%s epoch_ordinal=%s "
-                        "source_id=%s report_cg=%s owner_current=%s response=%s",
-                        response.status_code,
-                        self.parent_id,
-                        sequence,
-                        record["kind"],
-                        native_epoch,
-                        record["epoch_ordinal"],
-                        record["source_id"],
-                        _cg_prefix(data.get("context_generation")),
-                        owner_still_current,
-                        body_summary,
-                        extra={"session_id": self.parent_id},
-                    )
+                self._mark_report_channel_broken(f"HTTP {response.status_code}: {body_summary}")
+                _logger.warning(
+                    "ACP session-report delivery rejected (HTTP %d, not dead-lettered): "
+                    "session=%s seq=%d kind=%s target_session_id=%s native_epoch=%s "
+                    "epoch_ordinal=%s source_id=%s report_cg=%s owner_current=%s response=%s",
+                    response.status_code,
+                    self.parent_id,
+                    sequence,
+                    record["kind"],
+                    target_session_id,
+                    native_epoch,
+                    record["epoch_ordinal"],
+                    record["source_id"],
+                    _cg_prefix(data.get("context_generation")),
+                    owner_still_current,
+                    body_summary,
+                    extra={"session_id": self.parent_id},
+                )
             response.raise_for_status()
+        if probing_unknown_target:
+            raise RuntimeError("ACP report target has no validated association")
         result = response.json()
         if not isinstance(result, dict) or result.get("durable") is not True:
             raise RuntimeError("server did not durably acknowledge the ACP report operation")
@@ -1308,6 +1373,10 @@ class AcpSessionReportSubscriber:
             existing_child_id = self._child_ids.get(child_key)
             if existing_child_id is not None and existing_child_id != persisted_child_id:
                 raise RuntimeError("server changed the child conversation for an ACP association")
+            if result.get("origin_bound") is False and "_omnigent_action_origin" in data:
+                sanitized_data = dict(data)
+                sanitized_data.pop("_omnigent_action_origin", None)
+                self._pending[sequence] = {**record, "data": sanitized_data}
             self._child_ids[child_key] = persisted_child_id
             self._native_child_keys[(native_epoch, target_session_id)] = child_key
             self._child_native_epochs[child_key] = native_epoch
@@ -1441,10 +1510,12 @@ class AcpSessionReportSubscriber:
         if self._extension_activity_callback is not None:
             await self._extension_activity_callback(self.parent_id, "release")
 
-    def _dead_letter_record(
+    async def _dead_letter_record(
         self,
         record: Mapping[str, Any],
         *,
+        owner_admission_id: str | None,
+        owner_incarnation: int | None,
         status_code: int | None,
         body_summary: str,
     ) -> None:
@@ -1452,14 +1523,78 @@ class AcpSessionReportSubscriber:
         data = record["data"]
         native_epoch = str(record["native_epoch"])
         kind = str(record["kind"])
+        target_session_id = data.get("target_session_id")
+        skip_payload = {
+            "sequence": sequence,
+            "connection_admission_id": owner_admission_id,
+            "runtime_incarnation": owner_incarnation,
+            "journal_id": record["journal_id"],
+            "epoch_ordinal": record["epoch_ordinal"],
+            "native_epoch": native_epoch,
+            "ingress_sequence": record["ingress_sequence"],
+            "source_id": record["source_id"],
+            "server_identity": data["server_identity"],
+            "root_conversation_id": data["root_conversation_id"],
+            "kind": kind,
+            "target_session_id": target_session_id,
+            "status_code": status_code,
+            "reason": body_summary[:512] if body_summary else None,
+        }
+        try:
+            skip_response = await self._server_client.post(
+                f"/v1/sessions/{quote(self.parent_id, safe='')}/events",
+                json={"type": "external_acp_report_skip", "data": skip_payload},
+                timeout=30.0,
+            )
+            if not skip_response.is_success:
+                skip_summary = _sanitize_error_response_body(skip_response)
+                _logger.warning(
+                    "Failed to record server tombstone for dead-lettered ACP session report "
+                    "(HTTP %d): status=%s session=%s seq=%d kind=%s target_session_id=%s "
+                    "native_epoch=%s epoch_ordinal=%s source_id=%s report_cg=%s "
+                    "rejection=%s skip_response=%s",
+                    skip_response.status_code,
+                    status_code if status_code is not None else "dependent",
+                    self.parent_id,
+                    sequence,
+                    kind,
+                    target_session_id,
+                    native_epoch,
+                    record.get("epoch_ordinal"),
+                    record.get("source_id"),
+                    _cg_prefix(data.get("context_generation")),
+                    body_summary,
+                    skip_summary,
+                    extra={"session_id": self.parent_id},
+                )
+                if skip_response.status_code >= 400:
+                    skip_response.raise_for_status()
+                raise RuntimeError(
+                    f"ACP report skip returned non-2xx HTTP {skip_response.status_code}"
+                )
+            try:
+                skip_result = skip_response.json()
+            except ValueError as exc:
+                raise RuntimeError("server returned invalid JSON for ACP report skip") from exc
+            if (
+                not isinstance(skip_result, dict)
+                or skip_result.get("durable") is not True
+                or skip_result.get("skipped") is not True
+            ):
+                raise RuntimeError("server did not durably record the ACP report tombstone")
+        except Exception as exc:
+            self._mark_report_channel_broken(f"tombstone submission failed: {exc}")
+            raise
+
         _logger.warning(
             "Dead-lettering permanently rejected ACP session report: "
-            "status=%s session=%s seq=%d kind=%s native_epoch=%s epoch_ordinal=%s "
-            "source_id=%s report_cg=%s response=%s",
+            "status=%s session=%s seq=%d kind=%s target_session_id=%s native_epoch=%s "
+            "epoch_ordinal=%s source_id=%s report_cg=%s response=%s",
             status_code if status_code is not None else "dependent",
             self.parent_id,
             sequence,
             kind,
+            target_session_id,
             native_epoch,
             record.get("epoch_ordinal"),
             record.get("source_id"),
@@ -1470,10 +1605,10 @@ class AcpSessionReportSubscriber:
         self._dead_lettered.add(sequence)
         self._dead_lettered_count += 1
         if kind == "association.patch":
-            target_session_id = data.get("target_session_id")
             if isinstance(target_session_id, str) and target_session_id:
                 self._dead_lettered_targets.add((native_epoch, target_session_id))
         self._processed.add(sequence)
+        self._mark_report_channel_broken(f"dead-lettered seq {sequence} ({kind}): {body_summary}")
 
     async def _ack_ready_prefix(self) -> None:
         through = self._acknowledged
@@ -1534,12 +1669,38 @@ class AcpSessionReportSubscriber:
     async def _publish_activity(self, _running: bool) -> None:
         await self._activity_callback(self.parent_id, bool(self._active_children))
 
+    def _mark_report_channel_broken(self, reason: str) -> None:
+        self._report_channel_broken = True
+        callback = self._report_channel_state_callback
+        if callback is not None:
+            try:
+                callback(self.parent_id, True, reason)
+            except Exception:
+                _logger.exception(
+                    "ACP report channel state callback failed",
+                    extra={"session_id": self.parent_id},
+                )
+
+    def _clear_report_channel_broken(self) -> None:
+        was_broken = self._report_channel_broken
+        self._report_channel_broken = False
+        callback = self._report_channel_state_callback
+        if was_broken and callback is not None:
+            try:
+                callback(self.parent_id, False, None)
+            except Exception:
+                _logger.exception(
+                    "ACP report channel state callback failed",
+                    extra={"session_id": self.parent_id},
+                )
+
     def _mark_source_failed(self, reason: object) -> None:
         self._source_failed = True
-        self._report_channel_broken = True
-        self._source_failure_reason = (
+        resolved_reason = (
             reason if isinstance(reason, str) and reason else "ACP report source failed."
         )
+        self._source_failure_reason = resolved_reason
+        self._mark_report_channel_broken(resolved_reason)
 
 
 def _positive_int(value: object, name: str) -> int:

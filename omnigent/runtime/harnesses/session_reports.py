@@ -335,10 +335,12 @@ class SessionReportJournal(SessionReportSink):
                 raise SessionReportJournalConflict("native epoch was not started")
             return binding.epoch_ordinal
 
-    def epoch_next_ingress_sequence(self, native_epoch: str) -> int:
+    def epoch_next_ingress_sequence(
+        self, native_epoch: str, *, lock_timeout_s: float | None = None
+    ) -> int:
         """Return the next expected ingress sequence for a started native epoch."""
         self._validate_native_epoch(native_epoch)
-        with self._locked() as state:
+        with self._locked(lock_timeout_s=lock_timeout_s) as state:
             binding = state.native_epochs.get(native_epoch)
             if binding is None:
                 raise SessionReportJournalConflict("native epoch was not started")
@@ -456,14 +458,16 @@ class SessionReportJournal(SessionReportSink):
             if not self._committed_epoch or binding.epoch_ordinal >= self._committed_epoch[2]:
                 self._committed_epoch = (state.journal_id, native_epoch, binding.epoch_ordinal)
 
-    def append(self, report: SessionReport) -> SessionReportAppendResult:
+    def append(
+        self, report: SessionReport, *, lock_timeout_s: float | None = None
+    ) -> SessionReportAppendResult:
         """Persist a report before it can be returned by the read route."""
         self._validate_report(report)
         canonical_data = self._canonical_json(report.data)
         if len(canonical_data) > _MAX_REPORT_DATA_BYTES:
             raise SessionReportJournalCapacity("report data exceeds the per-record limit")
         source_key = self._source_key(report.native_epoch, report.source_id)
-        with self._locked() as state:
+        with self._locked(lock_timeout_s=lock_timeout_s) as state:
             binding = state.native_epochs.get(report.native_epoch)
             if binding is None or binding.native_session_id is None:
                 raise SessionReportJournalConflict("report native epoch is not bound")

@@ -825,6 +825,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # CLOUDSDK_AUTH_REFRESH_TOKEN, which are live credentials and must not
         # ride an open-ended prefix into the runner/harness environment.
         "AGY_ADC_AUTH",
+        # Non-secret boolean opt-out read by agy to disable background binary self-updates.
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_CLOUD_QUOTA_PROJECT",

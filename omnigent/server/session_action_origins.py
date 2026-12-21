@@ -56,7 +56,11 @@ def _forbidden(
         runner_id,
         extra={"session_id": session_id} if session_id else None,
     )
-    return OmnigentError("Detached child origin context is unavailable.", code=ErrorCode.FORBIDDEN)
+    return OmnigentError(
+        "Detached child origin context is unavailable.",
+        code=ErrorCode.FORBIDDEN,
+        diagnostics={"reason": reason},
+    )
 
 
 def action_context_fields(payload: object) -> tuple[str | None, str | None]:
@@ -264,6 +268,191 @@ def validate_action_origin_request(
     if not isinstance(origin.get("agent_id"), str):
         raise _forbidden("origin_missing_agent_id", session_id=session_id, runner_id=runner_id)
     return origin
+
+
+_JOURNAL_BOUND_ASSOCIATION_REPLAY_REASONS = frozenset(
+    {"missing_origin", "origin_runner_mismatch", "origin_bound_runner_mismatch"}
+)
+
+
+def _is_rebind_replay_epoch_allowed(
+    conversation_store: Any,
+    *,
+    root_id: str,
+    journal_id: str,
+    epoch_ordinal: int,
+    native_epoch: str,
+    root_native_session_id: str,
+    context_generation: str,
+    origin_runner_id: str,
+) -> bool:
+    """Verify a prior runner's origin only replays on an epoch admitted prior to rebind."""
+    session_maker: Any = getattr(conversation_store, "_conv_session", None)
+    if not callable(session_maker):
+        return False
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlAcpReportConnectionAttempt,
+        SqlAcpReportEpoch,
+        SqlAcpReportOwner,
+        SqlAcpReportRootState,
+    )
+
+    workspace_id = current_workspace_id()
+    session_ctx: Any = session_maker("check_acp_rebind_association_epoch")
+    with session_ctx as session:
+        state = session.get(SqlAcpReportRootState, (workspace_id, root_id))
+        if state is None:
+            return False
+        epoch_row = session.scalar(
+            select(SqlAcpReportEpoch).where(
+                SqlAcpReportEpoch.workspace_id == workspace_id,
+                SqlAcpReportEpoch.root_conversation_id == root_id,
+                SqlAcpReportEpoch.journal_id == journal_id,
+                SqlAcpReportEpoch.epoch_ordinal == epoch_ordinal,
+                SqlAcpReportEpoch.native_epoch == native_epoch,
+            )
+        )
+        if epoch_row is None:
+            return False
+        is_current_epoch = state.current_native_epoch == native_epoch
+        if not is_current_epoch and (
+            state.current_journal_id == journal_id
+            and state.current_epoch_ordinal is not None
+            and epoch_ordinal >= state.current_epoch_ordinal
+        ):
+            return False
+        origin_runner_owned_journal = (
+            session.scalar(
+                select(SqlAcpReportOwner.runtime_incarnation)
+                .join(
+                    SqlAcpReportConnectionAttempt,
+                    (SqlAcpReportConnectionAttempt.workspace_id == SqlAcpReportOwner.workspace_id)
+                    & (
+                        SqlAcpReportConnectionAttempt.attempt_id
+                        == SqlAcpReportOwner.connection_admission_id
+                    ),
+                )
+                .where(
+                    SqlAcpReportOwner.workspace_id == workspace_id,
+                    SqlAcpReportOwner.root_conversation_id == root_id,
+                    SqlAcpReportOwner.journal_id == journal_id,
+                    SqlAcpReportConnectionAttempt.authenticated_runner_id == origin_runner_id,
+                    SqlAcpReportConnectionAttempt.state == "admitted",
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    admission_getter = getattr(conversation_store, "get_acp_report_epoch_admission", None)
+    admission = admission_getter(root_id, native_epoch) if callable(admission_getter) else None
+    if isinstance(admission, Mapping):
+        if (
+            admission.get("journal_id") != journal_id
+            or admission.get("epoch_ordinal") != epoch_ordinal
+        ):
+            return False
+        admitted_by_origin_runner = admission.get("runner_id") == origin_runner_id
+        if not is_current_epoch:
+            return admitted_by_origin_runner or (
+                admission.get("historical_only") is True and origin_runner_owned_journal
+            )
+        if not admitted_by_origin_runner or admission.get("historical_only") is True:
+            return False
+        assoc_getter = getattr(conversation_store, "get_acp_session_association", None)
+        existing_root = (
+            assoc_getter(root_id, native_epoch, root_native_session_id)
+            if callable(assoc_getter)
+            else None
+        )
+        if isinstance(existing_root, Mapping):
+            return (
+                existing_root.get("parent_native_session_id") is None
+                and existing_root.get("context_generation") == context_generation
+            )
+        return True
+
+    # Without persisted per-epoch admission lineage, only superseded epochs on a
+    # journal owned by the origin runner can be proved historical; fail closed on
+    # the current epoch.
+    return origin_runner_owned_journal and not is_current_epoch
+
+
+def verify_journal_bound_association_origin(
+    request: object,
+    *,
+    conversation: Conversation,
+    conversation_store: Any,
+    origin: dict[str, Any] | None,
+    token: str,
+    generation: str,
+    context_generation: str,
+    credential_principal: str | None,
+    journal_id: str,
+    epoch_ordinal: int,
+    native_epoch: str,
+    root_native_session_id: str,
+    failure_reason: str | None,
+) -> bool:
+    """Verify a released or prior-runner origin for degraded association.patch replay.
+
+    Returns True only when every immutable journal-time binding invariant matches.
+    Callers apply verified associations with origin_bound=False (zero detached privileges).
+    """
+    if failure_reason not in _JOURNAL_BOUND_ASSOCIATION_REPLAY_REASONS:
+        return False
+    if not isinstance(credential_principal, str) or not credential_principal:
+        return False
+    if re.fullmatch(r"[0-9a-f]{32}", token) is None:
+        return False
+    try:
+        current_runner_id = bound_runner_for_request(request, conversation=conversation)
+    except OmnigentError:
+        return False
+
+    candidate: Mapping[str, Any] | None = None
+    if failure_reason in {"origin_runner_mismatch", "origin_bound_runner_mismatch"}:
+        if (
+            isinstance(origin, Mapping)
+            and isinstance(origin.get("bound_runner_id"), str)
+            and origin["bound_runner_id"]
+            and origin["bound_runner_id"] != current_runner_id
+        ):
+            candidate = origin
+    elif failure_reason == "missing_origin":
+        released_getter = getattr(conversation_store, "get_released_session_action_origin", None)
+        if callable(released_getter):
+            fetched = released_getter(conversation.id, token)
+            if isinstance(fetched, Mapping):
+                candidate = fetched
+
+    if candidate is None:
+        return False
+    record_runner_id = candidate.get("bound_runner_id")
+    if (
+        candidate.get("session_id") != conversation.id
+        or candidate.get("workspace_id") != current_workspace_id()
+        or candidate.get("bound_credential_principal") != credential_principal
+        or candidate.get("bound_harness_generation") != generation
+        or candidate.get("bound_context_generation") != context_generation
+        or not isinstance(record_runner_id, str)
+        or not record_runner_id
+    ):
+        return False
+    if record_runner_id != current_runner_id:
+        return _is_rebind_replay_epoch_allowed(
+            conversation_store,
+            root_id=conversation.id,
+            journal_id=journal_id,
+            epoch_ordinal=epoch_ordinal,
+            native_epoch=native_epoch,
+            root_native_session_id=root_native_session_id,
+            context_generation=context_generation,
+            origin_runner_id=candidate["bound_runner_id"],
+        )
+    return True
 
 
 def bind_action_origin_request(
