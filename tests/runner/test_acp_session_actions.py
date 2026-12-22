@@ -4262,3 +4262,84 @@ async def test_duplicate_dropped_message_discards_unbound_origin_token(
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("control", "expect_discard"),
+    [
+        ("interrupt", True),
+        ("stop_session", True),
+        ("delete", False),
+    ],
+)
+async def test_prompt_waiter_buffer_clear_discards_on_control_and_untracks_on_delete(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    control: str,
+    expect_discard: bool,
+) -> None:
+    """Clearing buffered turns discards origins on interrupt/stop and only untracks on delete."""
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    conversation_id = f"conv_prompt_waiter_clear_{control}"
+    buffered_token = "8" * 32
+
+    harness = _ActionAppHarnessClient()
+    server = _MidturnOriginTrackingServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+
+    waiter_task = asyncio.create_task(asyncio.Event().wait())
+    async with _runner_client(app) as client:
+        try:
+            app.state.claude_prompt_waiters[conversation_id] = waiter_task
+            app.state.session_message_buffers[conversation_id] = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "_omnigent_action_origin_token": buffered_token,
+                }
+            ]
+            app.state.acp_pending_action_origin_tokens[conversation_id] = {buffered_token}
+
+            if control == "delete":
+                resp = await client.delete(f"/v1/sessions/{conversation_id}")
+                assert resp.status_code == 200, resp.text
+            else:
+                resp = await client.post(
+                    f"/v1/sessions/{conversation_id}/events",
+                    json={"type": control},
+                )
+                assert resp.status_code == 204, resp.text
+
+            with suppress(asyncio.CancelledError):
+                await waiter_task
+            assert conversation_id not in app.state.session_message_buffers
+            assert not app.state.acp_pending_action_origin_tokens.get(conversation_id)
+            if expect_discard:
+                await poll_until_async(
+                    lambda: server.discarded_tokens == [buffered_token],
+                    timeout_s=5.0,
+                    interval_s=0.01,
+                )
+                assert server.discarded_tokens == [buffered_token]
+            else:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert server.discarded_tokens == []
+        finally:
+            if not waiter_task.done():
+                waiter_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await waiter_task
+            app.state.claude_prompt_waiters.pop(conversation_id, None)
+            app.state.session_message_buffers.pop(conversation_id, None)
+            app.state.acp_pending_action_origin_tokens.pop(conversation_id, None)
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
