@@ -855,3 +855,154 @@ def test_already_oversized_legacy_row_decodes_prunes_and_recovers(
         assert conversation_store.get_session_action_origin(conversation.id, tok) is None
     assert conversation_store.get_session_action_origin(conversation.id, live_tok) is not None
     assert conversation_store.get_session_action_origin(conversation.id, new_tok) is not None
+
+
+def test_timestamp_tie_does_not_evict_live_generation_without_explicit_live_generation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Tied timestamps never guess by order; bind prunes retired gens via live_generation."""
+    now = int(time.time())
+    live_tok = "1" * 32
+    other_tok = "2" * 32
+
+    # 1. Equal bound_at tie and legacy no-timestamp tie with live generation seeded FIRST:
+    #    under_pressure=True without live_generation must preserve both generations.
+    for case_name, ts_fields in (
+        ("same_second", {"registered_at": now, "bound_at": now}),
+        ("legacy_no_timestamp", {}),
+    ):
+        state: dict[str, object] = {}
+        origins = {
+            live_tok: {
+                **_ORIGIN,
+                **ts_fields,
+                "bound_runner_id": _RUNNER_ID,
+                "bound_harness_generation": "gen-live",
+                "bound_credential_principal": _PRINCIPAL,
+                "bound_context_generation": "cg-live",
+            },
+            other_tok: {
+                **_ORIGIN,
+                **ts_fields,
+                "bound_runner_id": _RUNNER_ID,
+                "bound_harness_generation": "gen-other",
+                "bound_credential_principal": _PRINCIPAL,
+                "bound_context_generation": "cg-other",
+            },
+        }
+        pruned = store_module._prune_stale_session_action_origins(
+            state,
+            origins,
+            conversation_id=f"conv-tie-{case_name}",
+            active_runner_id=_RUNNER_ID,
+            now=now,
+            under_pressure=True,
+        )
+        assert pruned == 0, case_name
+        assert set(origins) == {live_tok, other_tok}, case_name
+
+    # 2. bind_session_action_origin under pressure with equal bound_at and known
+    #    runner_generation prunes the retired generation (archiving its receipt)
+    #    while preserving the live runner_generation token.
+    conversation = conversation_store.create_conversation(
+        title="Bind pressure timestamp tie", runner_id=_RUNNER_ID
+    )
+    chunk = "t" * 6_000
+    retired_tokens = [f"a{index:031x}" for index in range(9)]
+    live_existing_tok = "b" * 32
+    incoming_bind_tok = "c" * 32
+    with conversation_store._session("test_seed_bind_tie_pressure") as session:
+        row = session.get(
+            SqlConversationMetadata,
+            (store_module.current_workspace_id(), conversation.id),
+        )
+        assert row is not None
+        # Seed live_existing_tok FIRST with the exact same bound_at as retired_tokens.
+        origins_map: dict[str, dict[str, object]] = {
+            live_existing_tok: {
+                **_ORIGIN,
+                "session_id": conversation.id,
+                "workspace_id": store_module.current_workspace_id(),
+                "registered_at": now,
+                "bound_at": now,
+                "bound_runner_id": _RUNNER_ID,
+                "bound_harness_generation": "gen-live",
+                "bound_credential_principal": _PRINCIPAL,
+                "bound_context_generation": "cg-live-existing",
+            },
+        }
+        for tok in retired_tokens:
+            origins_map[tok] = {
+                **_ORIGIN,
+                "session_id": conversation.id,
+                "workspace_id": store_module.current_workspace_id(),
+                "payload": chunk,
+                "registered_at": now,
+                "bound_at": now,
+                "bound_runner_id": _RUNNER_ID,
+                "bound_harness_generation": "gen-retired",
+                "bound_credential_principal": _PRINCIPAL,
+                "bound_context_generation": f"cg-{tok}",
+            }
+        origins_map[incoming_bind_tok] = {
+            **_ORIGIN,
+            "session_id": conversation.id,
+            "workspace_id": store_module.current_workspace_id(),
+            "payload": chunk,
+            "registered_at": now,
+        }
+        row.session_state = store_module._encode_session_state(
+            {}, None, origins_map, validate_origin_limits=False
+        )
+
+    bound = conversation_store.bind_session_action_origin(
+        conversation.id,
+        incoming_bind_tok,
+        _RUNNER_ID,
+        "gen-live",
+        _PRINCIPAL,
+        context_generation="cg-live-incoming",
+    )
+    assert bound is not None
+    assert (
+        conversation_store.get_session_action_origin(conversation.id, live_existing_tok)
+        is not None
+    )
+    assert (
+        conversation_store.get_session_action_origin(conversation.id, incoming_bind_tok)
+        is not None
+    )
+    for tok in retired_tokens:
+        assert conversation_store.get_session_action_origin(conversation.id, tok) is None
+        assert (
+            conversation_store.get_released_session_action_origin(conversation.id, tok) is not None
+        )
+
+
+def test_register_prefers_locked_meta_runner_id_over_stale_origin_runner_id(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A concurrent stale-runner registration cannot prune the newly bound runner's origins."""
+    now = int(time.time())
+    conversation = conversation_store.create_conversation(
+        title="Locked meta runner precedence", runner_id="runner-new"
+    )
+    live_tok = "1" * 32
+    stale_tok = "2" * 32
+    conversation_store.register_session_action_origin(
+        conversation.id,
+        live_tok,
+        {**_ORIGIN, "runner_id": "runner-new", "registered_at": now},
+    )
+    assert (
+        conversation_store.bind_session_action_origin(
+            conversation.id, live_tok, "runner-new", "gen-new", _PRINCIPAL
+        )
+        is not None
+    )
+    conversation_store.register_session_action_origin(
+        conversation.id,
+        stale_tok,
+        {**_ORIGIN, "runner_id": "runner-old", "registered_at": now},
+    )
+    assert conversation_store.get_session_action_origin(conversation.id, live_tok) is not None

@@ -431,6 +431,7 @@ def _prune_stale_session_action_origins(
     conversation_id: str,
     active_runner_id: str | None,
     now: int,
+    live_generation: str | None = None,
     under_pressure: bool = False,
     allow_legacy_unbound_eviction: bool = False,
     protected_tokens: set[str] | None = None,
@@ -473,11 +474,10 @@ def _prune_stale_session_action_origins(
 
     # 3 & 4. Prune retired-generation bound origins for the active runner.
     if has_active_runner:
-        # Group by (bound_runner_id, bound_credential_principal) and rank each
-        # generation by (max timestamp, last insertion index) to preserve the newest.
-        gen_rank: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
+        has_live_generation = isinstance(live_generation, str) and bool(live_generation)
+        gen_max_ts: dict[tuple[str, str], dict[str, int]] = {}
         grouped_entries: list[tuple[str, dict[str, Any], tuple[str, str], str]] = []
-        for index, (token, origin) in enumerate(origins.items()):
+        for token, origin in origins.items():
             bound_runner = origin.get("bound_runner_id")
             bound_generation = origin.get("bound_harness_generation")
             bound_principal = origin.get("bound_credential_principal")
@@ -494,23 +494,41 @@ def _prune_stale_session_action_origins(
             entry_ts = _valid_origin_timestamp(origin.get("bound_at"))
             if entry_ts is None:
                 entry_ts = _valid_origin_timestamp(origin.get("registered_at"))
-            ts_rank = entry_ts if entry_ts is not None else -1
-            ranks = gen_rank.setdefault(group_key, {})
-            prev_ts, _prev_idx = ranks.get(bound_generation, (-1, -1))
-            ranks[bound_generation] = (max(prev_ts, ts_rank), index)
+            ts_val = entry_ts if entry_ts is not None else -1
+            max_by_gen = gen_max_ts.setdefault(group_key, {})
+            max_by_gen[bound_generation] = max(max_by_gen.get(bound_generation, -1), ts_val)
             grouped_entries.append((token, origin, group_key, bound_generation))
 
-        newest_gen_by_group = {
-            group_key: max(ranks.items(), key=lambda item: item[1])[0]
-            for group_key, ranks in gen_rank.items()
-            if len(ranks) > 1
-        }
+        # Without an explicit live_generation, skip generation-retirement pruning for
+        # any group whose top timestamps tie (same-second binds or legacy -1 records).
+        unique_top_by_group: dict[tuple[str, str], tuple[str, int]] = {}
+        if not has_live_generation:
+            for group_key, max_by_gen in gen_max_ts.items():
+                if len(max_by_gen) <= 1:
+                    continue
+                top_ts = max(max_by_gen.values())
+                if top_ts < 0:
+                    continue
+                top_gens = [gen for gen, ts in max_by_gen.items() if ts == top_ts]
+                if len(top_gens) == 1:
+                    unique_top_by_group[group_key] = (top_gens[0], top_ts)
+
         for token, origin, group_key, bound_generation in grouped_entries:
             if token in protected or token not in origins:
                 continue
-            newest_gen = newest_gen_by_group.get(group_key)
-            if newest_gen is None or bound_generation == newest_gen:
-                continue
+            if has_live_generation:
+                if bound_generation == live_generation:
+                    continue
+            else:
+                top_info = unique_top_by_group.get(group_key)
+                if top_info is None:
+                    continue
+                newest_gen, top_ts = top_info
+                if (
+                    bound_generation == newest_gen
+                    or gen_max_ts[group_key][bound_generation] >= top_ts
+                ):
+                    continue
             entry_ts = _valid_origin_timestamp(origin.get("bound_at"))
             if entry_ts is None:
                 entry_ts = _valid_origin_timestamp(origin.get("registered_at"))
@@ -2426,11 +2444,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return
             origin_runner = stable_origin.get("runner_id")
             active_runner_id = (
-                origin_runner
-                if isinstance(origin_runner, str) and origin_runner
-                else (
-                    meta.runner_id if isinstance(meta.runner_id, str) and meta.runner_id else None
-                )
+                meta.runner_id
+                if isinstance(meta.runner_id, str) and meta.runner_id
+                else (origin_runner if isinstance(origin_runner, str) and origin_runner else None)
             )
             now = int(time.time())
             _prune_stale_session_action_origins(
@@ -2536,6 +2552,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             conversation_id=conversation_id,
                             active_runner_id=runner_id,
                             now=int(time.time()),
+                            live_generation=runner_generation,
                             under_pressure=True,
                             allow_legacy_unbound_eviction=(
                                 _valid_origin_timestamp(origin.get("registered_at")) is not None
@@ -2563,6 +2580,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     conversation_id=conversation_id,
                     active_runner_id=runner_id,
                     now=now,
+                    live_generation=runner_generation,
                     under_pressure=True,
                     allow_legacy_unbound_eviction=(
                         _valid_origin_timestamp(origin.get("registered_at")) is not None
