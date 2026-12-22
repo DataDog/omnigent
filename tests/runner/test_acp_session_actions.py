@@ -3545,3 +3545,801 @@ async def test_origin_cleanup_bounds_release_and_retries_retired_tokens(
             server.release_held_request.set()
             retry_release.set()
             origins.pop(conversation_id, None)
+
+
+@pytest.mark.asyncio
+async def test_failed_settle_action_origin_and_failed_discard_schedule_background_retries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Failed turn-setup /settle and /discard calls retry in the background instead of leaking."""
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    harness = _ActionAppHarnessClient()
+    process_manager = _ActionAppProcessManager(harness)  # type: ignore[arg-type]
+
+    settle_token = "1" * 32
+    discard_token = "2" * 32
+
+    class FlakySettleAndDiscardServer(_ActionAppServer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settle_attempts: dict[str, int] = {}
+            self.discard_attempts: dict[str, int] = {}
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            body = kwargs.get("json")
+            request = httpx.Request("POST", f"http://server{url}")
+            if isinstance(body, dict) and body.get("type") in {
+                "external_acp_report_connection_admit",
+                "external_acp_report_owner_admit",
+                "external_acp_report_epoch_activate",
+                "external_acp_session_report",
+            }:
+                return await super().post(url, **kwargs)
+            if url.endswith(f"/{settle_token}/bind"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "bound": True,
+                        "agent_id": "agent-1",
+                        "bundle_location": "captured-bundle.tar.gz",
+                        "agent_provenance": "tenant",
+                        "operator_authored": False,
+                        "operator_environment_digest": "captured-environment-digest",
+                        "mcp_selection_snapshot": {},
+                        "effective_spec_digest": "captured-spec-digest",
+                        "actor": "alice@example.com",
+                    },
+                    request=request,
+                )
+            if url.endswith(f"/{discard_token}/bind"):
+                return httpx.Response(500, json={"error": "bind failed"}, request=request)
+            if url.endswith("/settle") and "/action-origins/" in url:
+                token = url.split("/action-origins/")[1].split("/")[0]
+                attempt = self.settle_attempts.get(token, 0) + 1
+                self.settle_attempts[token] = attempt
+                # Fail all 4 inline attempts in _settle_acp_action_origin so background retry runs.
+                if attempt <= 4:
+                    return httpx.Response(503, json={"error": "tunnel blip"}, request=request)
+                return httpx.Response(200, json={"settled": True}, request=request)
+            if url.endswith("/discard") and "/action-origins/" in url:
+                token = url.split("/action-origins/")[1].split("/")[0]
+                attempt = self.discard_attempts.get(token, 0) + 1
+                self.discard_attempts[token] = attempt
+                if attempt == 1:
+                    return httpx.Response(503, json={"error": "tunnel blip"}, request=request)
+                return httpx.Response(200, json={"settled": True}, request=request)
+            return httpx.Response(202, request=request)
+
+    server = FlakySettleAndDiscardServer()
+
+    async def resolve_spec(_agent_id: str, _session_id: str | None = None) -> ResolvedSpec:
+        return ResolvedSpec(
+            spec=AgentSpec(
+                spec_version=1,
+                name="current-agent",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "acp"}),
+            ),
+            workdir=None,
+            bundle_location="newer-bundle.tar.gz",
+            operator_authored=False,
+            effective_spec_digest="current-spec-digest",
+            operator_environment_digest="current-environment-digest",
+            mcp_selection_snapshot={},
+        )
+
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        spec_resolver=resolve_spec,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    retry_delays: list[float] = []
+
+    async def fast_retry_wait(delay: float) -> None:
+        retry_delays.append(delay)
+        await asyncio.sleep(0)
+
+    app.state.acp_action_origin_retry_wait = fast_retry_wait
+    conversation_id = "conv_flaky_settle_and_discard"
+
+    async with _runner_client(app) as client:
+        try:
+            await _initialize_report_session(client, server, conversation_id)
+
+            # 1. Spec mismatch invokes _settle_action_origin(); after 4 inline 503s,
+            #    background retry settles on attempt 5 and clears local tracking.
+            resp1 = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "current-agent",
+                    "content": [{"type": "input_text", "text": "trigger mismatch"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "_omnigent_action_origin_token": settle_token,
+                },
+            )
+            assert resp1.status_code == 202, resp1.text
+            await poll_until_async(
+                lambda: (
+                    server.settle_attempts.get(settle_token, 0) >= 5
+                    and settle_token
+                    not in app.state.acp_action_origin_generations.get(conversation_id, {})
+                ),
+                timeout_s=10.0,
+                interval_s=0.01,
+            )
+
+            # 2. Failed /bind triggers /discard; after initial 503, background discard
+            #    retry succeeds on attempt 2.
+            resp2 = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "current-agent",
+                    "content": [{"type": "input_text", "text": "trigger bind failure"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "_omnigent_action_origin_token": discard_token,
+                },
+            )
+            assert resp2.status_code == 202, resp2.text
+            await poll_until_async(
+                lambda: server.discard_attempts.get(discard_token, 0) >= 2,
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert retry_delays
+        finally:
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+@pytest.mark.asyncio
+async def test_superseded_turn_and_drain_failure_retry_settle_finished_origins(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Superseded turns still mark origins finished and drain failures retry cleanup."""
+    from omnigent.runner.acp_session_reports import AcpSessionReportSubscriber
+
+    conversation_id = "conv_superseded_and_drain_retry"
+    harness = _ActionAppHarnessClient()
+
+    class RecordingSettleServer(_ActionAppServer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settled_tokens: list[str] = []
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            body = kwargs.get("json")
+            request = httpx.Request("POST", f"http://server{url}")
+            if isinstance(body, dict) and body.get("type") in {
+                "external_acp_report_connection_admit",
+                "external_acp_report_owner_admit",
+                "external_acp_report_epoch_activate",
+                "external_acp_session_report",
+            }:
+                return await super().post(url, **kwargs)
+            if url.endswith("/settle") and "/action-origins/" in url:
+                token = url.split("/action-origins/")[1].split("/")[0]
+                self.settled_tokens.append(token)
+                return httpx.Response(200, json={"settled": True}, request=request)
+            return httpx.Response(202, request=request)
+
+    server = RecordingSettleServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+    retry_delays: list[float] = []
+
+    async def fast_retry_wait(delay: float) -> None:
+        retry_delays.append(delay)
+        await asyncio.sleep(0)
+
+    app.state.acp_action_origin_retry_wait = fast_retry_wait
+    superseded_token = "a" * 32
+    retry_drain_token = "b" * 32
+
+    async with _runner_client(app) as client:
+        try:
+            await _initialize_report_session(client, server, conversation_id)
+            origins = app.state.acp_action_origin_generations
+            origins[conversation_id] = {
+                superseded_token: (_GENERATION, False),
+                retry_drain_token: (_GENERATION, False),
+            }
+
+            # 1. Superseded response id takes the early-return path in _on_proxy_stream_end,
+            #    yet still marks its own origin finished and settles it without touching live ones.
+            app.state.on_proxy_stream_end(
+                conversation_id,
+                owner_response_id="resp-superseded-1",
+                owner_action_origin=(superseded_token, _GENERATION),
+            )
+            await poll_until_async(
+                lambda: (
+                    superseded_token in server.settled_tokens
+                    and superseded_token not in origins.get(conversation_id, {})
+                ),
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert origins[conversation_id][retry_drain_token] == (_GENERATION, False)
+
+            # 2. If report high-water drain fails once, cleanup reschedules and settles on retry.
+            drain_calls = 0
+            original_drain = AcpSessionReportSubscriber.drain_to_high_water
+
+            async def flaky_drain(
+                self: AcpSessionReportSubscriber, *, timeout_s: float = 10.0
+            ) -> bool:
+                nonlocal drain_calls
+                drain_calls += 1
+                if drain_calls == 1:
+                    return False
+                return await original_drain(self, timeout_s=timeout_s)
+
+            monkeypatch.setattr(AcpSessionReportSubscriber, "drain_to_high_water", flaky_drain)
+            app.state.on_proxy_stream_end(
+                conversation_id,
+                owner_response_id="resp-superseded-2",
+                owner_action_origin=(retry_drain_token, _GENERATION),
+            )
+            await poll_until_async(
+                lambda: (
+                    retry_drain_token in server.settled_tokens and conversation_id not in origins
+                ),
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert drain_calls >= 2
+            assert retry_delays
+        finally:
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+@pytest.mark.asyncio
+async def test_reclaim_discards_orphaned_unbound_tokens_and_retries_past_eight_attempts(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Inventory reclamation survives >8 retries and discards only orphaned unbound tokens."""
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    conversation_id = "conv_reclaim_orphans_past_8"
+    harness = _ActionAppHarnessClient()
+
+    retired_token = "1" * 32
+    orphan_unbound = "2" * 32
+    pending_unbound = "3" * 32
+    buffered_unbound = "4" * 32
+    tracked_bound = "5" * 32
+
+    class ExtendedRetryInventoryServer(_ActionAppServer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inventory_attempts = 0
+            self.settled_tokens: list[str] = []
+            self.discarded_tokens: list[str] = []
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            request = httpx.Request("GET", f"http://server{url}")
+            if url.endswith("/action-origins"):
+                self.inventory_attempts += 1
+                # Fail 10 attempts (> old 8-attempt cap / ~91.5s tunnel recycle) before recovering.
+                if self.inventory_attempts <= 10:
+                    return httpx.Response(503, json={"error": "tunnel recycle"}, request=request)
+                return httpx.Response(
+                    200,
+                    json={
+                        "origins": [
+                            {"token": retired_token, "generation": "retired-gen"},
+                            {"token": tracked_bound, "generation": _GENERATION},
+                        ],
+                        "unbound_tokens": [
+                            orphan_unbound,
+                            pending_unbound,
+                            buffered_unbound,
+                            tracked_bound,
+                        ],
+                    },
+                    request=request,
+                )
+            return await super().get(url, **kwargs)
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            body = kwargs.get("json")
+            request = httpx.Request("POST", f"http://server{url}")
+            if isinstance(body, dict) and body.get("type") in {
+                "external_acp_report_connection_admit",
+                "external_acp_report_owner_admit",
+                "external_acp_report_epoch_activate",
+                "external_acp_session_report",
+            }:
+                return await super().post(url, **kwargs)
+            if url.endswith("/settle") and "/action-origins/" in url:
+                token = url.split("/action-origins/")[1].split("/")[0]
+                self.settled_tokens.append(token)
+                return httpx.Response(200, json={"settled": True}, request=request)
+            if url.endswith("/discard") and "/action-origins/" in url:
+                token = url.split("/action-origins/")[1].split("/")[0]
+                self.discarded_tokens.append(token)
+                return httpx.Response(200, json={"settled": True}, request=request)
+            return httpx.Response(202, request=request)
+
+    server = ExtendedRetryInventoryServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+    retry_delays: list[float] = []
+
+    async def fast_retry_wait(delay: float) -> None:
+        retry_delays.append(delay)
+        await asyncio.sleep(0)
+
+    app.state.acp_action_origin_retry_wait = fast_retry_wait
+    app.state.acp_pending_action_origin_tokens[conversation_id] = {pending_unbound}
+    app.state.session_message_buffers[conversation_id] = [
+        {"_omnigent_action_origin_token": buffered_unbound}
+    ]
+    app.state.acp_action_origin_generations[conversation_id] = {
+        tracked_bound: (_GENERATION, False),
+    }
+
+    async with _runner_client(app) as client:
+        try:
+            await _initialize_report_session(client, server, conversation_id)
+            await poll_until_async(
+                lambda: (
+                    server.inventory_attempts >= 11
+                    and retired_token in server.settled_tokens
+                    and orphan_unbound in server.discarded_tokens
+                ),
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert server.inventory_attempts == 11
+            assert len(retry_delays) >= 10
+            assert max(retry_delays) == 30.0
+            assert server.settled_tokens == [retired_token]
+            assert server.discarded_tokens == [orphan_unbound]
+        finally:
+            app.state.acp_pending_action_origin_tokens.pop(conversation_id, None)
+            app.state.session_message_buffers.pop(conversation_id, None)
+            app.state.acp_action_origin_generations.pop(conversation_id, None)
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+class _MidturnOriginTrackingServer(_ActionAppServer):
+    """Track bind, settle, and discard calls across mid-turn runner flows."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bound_tokens: list[str] = []
+        self.settled_tokens: list[str] = []
+        self.discarded_tokens: list[str] = []
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        body = kwargs.get("json")
+        request = httpx.Request("POST", f"http://server{url}")
+        if isinstance(body, dict) and body.get("type") in {
+            "external_acp_report_connection_admit",
+            "external_acp_report_owner_admit",
+            "external_acp_report_epoch_activate",
+            "external_acp_session_report",
+        }:
+            return await super().post(url, **kwargs)
+        if url.endswith("/bind") and "/action-origins/" in url:
+            session_id = url.split("/v1/sessions/")[1].split("/action-origins/")[0]
+            token = url.split("/action-origins/")[1].split("/")[0]
+            self.bound_tokens.append(token)
+            return httpx.Response(
+                200,
+                json=_complete_action_origin_bind_result(session_id),
+                request=request,
+            )
+        if url.endswith("/settle") and "/action-origins/" in url:
+            token = url.split("/action-origins/")[1].split("/")[0]
+            self.settled_tokens.append(token)
+            return httpx.Response(200, json={"settled": True}, request=request)
+        if url.endswith("/discard") and "/action-origins/" in url:
+            token = url.split("/action-origins/")[1].split("/")[0]
+            self.discarded_tokens.append(token)
+            return httpx.Response(200, json={"settled": True}, request=request)
+        return httpx.Response(202, request=request)
+
+
+@pytest.mark.asyncio
+async def test_midturn_injection_consumed_discards_unbound_origin_token(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Consuming a mid-turn injection immediately discards and untracks its unbound token."""
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    conversation_id = "conv_midturn_injection_discard"
+    turn1_token = "1" * 32
+    injected_token = "2" * 32
+
+    class _InjectingHarness(_ActionAppHarnessClient):
+        def __init__(self) -> None:
+            super().__init__(held_prompt_turns={1})
+            self.consumed_injections: asyncio.Queue[str] = asyncio.Queue()
+
+        async def post(
+            self, url: str, *, json: dict[str, Any], timeout: Any = None
+        ) -> httpx.Response:
+            response = await super().post(url, json=json, timeout=timeout)
+            inj_id = json.get("injection_id")
+            if isinstance(inj_id, str):
+                await self.consumed_injections.put(inj_id)
+            return response
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            del method, url, timeout
+            self.prompt_bodies.append(json)
+            turn = len(self.prompt_bodies)
+            owner = self
+
+            class _Stream:
+                status_code = 200
+
+                async def __aenter__(self) -> Any:
+                    return self
+
+                async def __aexit__(self, *_: Any) -> None:
+                    return None
+
+                async def aiter_text(self):
+                    response_id = f"response-{turn}"
+                    yield _sse({"type": "response.created", "response": {"id": response_id}})
+                    if turn == 1:
+                        owner.first_turn_started.set()
+                        inj_id = await owner.consumed_injections.get()
+                        yield _sse({"type": "injection.consumed", "injection_id": inj_id})
+                        await owner.release_first_turn.wait()
+                    yield _sse({"type": "response.completed", "response": {"id": response_id}})
+                    owner.completed_turn_count += 1
+                    owner.completed_turn.set()
+
+            return _Stream()
+
+    harness = _InjectingHarness()
+    server = _MidturnOriginTrackingServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+
+    async with _runner_client(app) as client:
+        try:
+            await _initialize_report_session(client, server, conversation_id)
+            resp1 = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "agent-1",
+                    "content": [{"type": "input_text", "text": "turn 1"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "pending_id": "pend-turn-1",
+                    "_omnigent_action_origin_token": turn1_token,
+                },
+            )
+            assert resp1.status_code == 202, resp1.text
+            await asyncio.wait_for(harness.first_turn_started.wait(), timeout=5.0)
+
+            resp2 = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "agent-1",
+                    "content": [{"type": "input_text", "text": "mid-turn steer"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "pending_id": "pend-midturn-1",
+                    "_omnigent_action_origin_token": injected_token,
+                },
+            )
+            assert resp2.status_code == 202, resp2.text
+            assert resp2.json()["status"] == "buffered"
+
+            await poll_until_async(
+                lambda: injected_token in server.discarded_tokens,
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert injected_token not in server.bound_tokens
+            assert injected_token not in app.state.acp_pending_action_origin_tokens.get(
+                conversation_id, set()
+            )
+            assert not app.state.session_message_buffers.get(conversation_id)
+            assert turn1_token not in server.discarded_tokens
+
+            harness.release_first_turn.set()
+            await poll_until_async(
+                lambda: turn1_token in server.settled_tokens,
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert server.bound_tokens == [turn1_token]
+            assert server.discarded_tokens == [injected_token]
+        finally:
+            harness.release_first_turn.set()
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+@pytest.mark.asyncio
+async def test_coalesced_buffer_drain_discards_earlier_unbound_tokens_and_keeps_last(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Coalescing buffered messages discards all_bodies[:-1] tokens and binds all_bodies[-1]."""
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    conversation_id = "conv_coalesced_buffer_discard"
+    turn1_token = "3" * 32
+    coalesced_early_token = "4" * 32
+    coalesced_last_token = "5" * 32
+
+    harness = _ActionAppHarnessClient(held_prompt_turns={1})
+    server = _MidturnOriginTrackingServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+
+    async with _runner_client(app) as client:
+        try:
+            await _initialize_report_session(client, server, conversation_id)
+            resp1 = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "agent-1",
+                    "content": [{"type": "input_text", "text": "turn 1"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "pending_id": "pend-c1",
+                    "_omnigent_action_origin_token": turn1_token,
+                },
+            )
+            assert resp1.status_code == 202, resp1.text
+            await asyncio.wait_for(harness.first_turn_started.wait(), timeout=5.0)
+
+            for pending_id, text, token in (
+                ("pend-c2", "buffered 1", coalesced_early_token),
+                ("pend-c3", "buffered 2", coalesced_last_token),
+            ):
+                resp = await client.post(
+                    f"/v1/sessions/{conversation_id}/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "agent_id": "agent-1",
+                        "model": "agent-1",
+                        "content": [{"type": "input_text", "text": text}],
+                        "harness": "acp",
+                        "caller_user_id": "alice@example.com",
+                        "pending_id": pending_id,
+                        "_omnigent_action_origin_token": token,
+                    },
+                )
+                assert resp.status_code == 202, resp.text
+                assert resp.json()["status"] == "buffered"
+
+            # Neither buffered message is consumed during turn 1; both coalesce on turn 1 end.
+            harness.release_first_turn.set()
+            await poll_until_async(
+                lambda: (
+                    coalesced_early_token in server.discarded_tokens
+                    and coalesced_last_token in server.settled_tokens
+                ),
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert server.discarded_tokens == [coalesced_early_token]
+            assert coalesced_early_token not in server.bound_tokens
+            assert coalesced_last_token in server.bound_tokens
+            assert not app.state.acp_pending_action_origin_tokens.get(conversation_id)
+        finally:
+            harness.release_first_turn.set()
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+@pytest.mark.asyncio
+async def test_duplicate_dropped_message_discards_unbound_origin_token(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Dropping a duplicate forward discards its freshly minted unbound origin token."""
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    conversation_id = "conv_duplicate_drop_discard"
+    turn1_token = "6" * 32
+    dup_token = "7" * 32
+
+    harness = _ActionAppHarnessClient(held_prompt_turns={1})
+    server = _MidturnOriginTrackingServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+
+    async with _runner_client(app) as client:
+        try:
+            await _initialize_report_session(client, server, conversation_id)
+            resp1 = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "agent-1",
+                    "content": [{"type": "input_text", "text": "turn 1"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "pending_id": "pend-dup-1",
+                    "_omnigent_action_origin_token": turn1_token,
+                },
+            )
+            assert resp1.status_code == 202, resp1.text
+            await asyncio.wait_for(harness.first_turn_started.wait(), timeout=5.0)
+
+            resp_dup = await client.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "agent-1",
+                    "model": "agent-1",
+                    "content": [{"type": "input_text", "text": "turn 1"}],
+                    "harness": "acp",
+                    "caller_user_id": "alice@example.com",
+                    "pending_id": "pend-dup-1",
+                    "_omnigent_action_origin_token": dup_token,
+                },
+            )
+            assert resp_dup.status_code == 202, resp_dup.text
+            assert resp_dup.json()["status"] == "duplicate"
+
+            await poll_until_async(
+                lambda: dup_token in server.discarded_tokens,
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert dup_token not in server.bound_tokens
+            assert dup_token not in app.state.acp_pending_action_origin_tokens.get(
+                conversation_id, set()
+            )
+            assert turn1_token not in server.discarded_tokens
+
+            harness.release_first_turn.set()
+            await poll_until_async(
+                lambda: turn1_token in server.settled_tokens,
+                timeout_s=5.0,
+                interval_s=0.01,
+            )
+            assert server.discarded_tokens == [dup_token]
+        finally:
+            harness.release_first_turn.set()
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("control", "expect_discard"),
+    [
+        ("interrupt", True),
+        ("stop_session", True),
+        ("delete", False),
+    ],
+)
+async def test_prompt_waiter_buffer_clear_discards_on_control_and_untracks_on_delete(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    control: str,
+    expect_discard: bool,
+) -> None:
+    """Clearing buffered turns discards origins on interrupt/stop and only untracks on delete."""
+    caplog.set_level(logging.ERROR, logger="omnigent.runner.app")
+    conversation_id = f"conv_prompt_waiter_clear_{control}"
+    buffered_token = "8" * 32
+
+    harness = _ActionAppHarnessClient()
+    server = _MidturnOriginTrackingServer()
+    app, _process_manager = _build_acp_recovery_app(
+        tmp_path, monkeypatch, conversation_id, harness, server
+    )
+
+    waiter_task = asyncio.create_task(asyncio.Event().wait())
+    async with _runner_client(app) as client:
+        try:
+            app.state.claude_prompt_waiters[conversation_id] = waiter_task
+            app.state.session_message_buffers[conversation_id] = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "_omnigent_action_origin_token": buffered_token,
+                }
+            ]
+            app.state.acp_pending_action_origin_tokens[conversation_id] = {buffered_token}
+
+            if control == "delete":
+                resp = await client.delete(f"/v1/sessions/{conversation_id}")
+                assert resp.status_code == 200, resp.text
+            else:
+                resp = await client.post(
+                    f"/v1/sessions/{conversation_id}/events",
+                    json={"type": control},
+                )
+                assert resp.status_code == 204, resp.text
+
+            with suppress(asyncio.CancelledError):
+                await waiter_task
+            assert conversation_id not in app.state.session_message_buffers
+            assert not app.state.acp_pending_action_origin_tokens.get(conversation_id)
+            if expect_discard:
+                await poll_until_async(
+                    lambda: server.discarded_tokens == [buffered_token],
+                    timeout_s=5.0,
+                    interval_s=0.01,
+                )
+                assert server.discarded_tokens == [buffered_token]
+            else:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert server.discarded_tokens == []
+        finally:
+            if not waiter_task.done():
+                waiter_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await waiter_task
+            app.state.claude_prompt_waiters.pop(conversation_id, None)
+            app.state.session_message_buffers.pop(conversation_id, None)
+            app.state.acp_pending_action_origin_tokens.pop(conversation_id, None)
+            app.state.session_event_queues.pop(conversation_id, None)
+            for task in (harness.action_poll_task, harness.report_poll_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task

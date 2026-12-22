@@ -30,6 +30,10 @@ class HarnessTransportClosedError(RuntimeError):
         self.replay_safe = replay_safe
 
 
+class SessionActionOriginCapacityError(ValueError):
+    """Private session action-origin storage exceeded its configured cap."""
+
+
 class ErrorCategory(str, Enum):
     """Fault attribution for an error: who must change something to prevent it.
 
@@ -236,6 +240,11 @@ class ErrorCode:
         indistinguishable from a completed enumeration, so the caller
         silently loses the remaining rows. The caller's remedy is to
         restart the enumeration without the cursor.
+    :cvar SESSION_ACTION_ORIGIN_LIMIT_REACHED: The session's private
+        detached-action origin map is genuinely full with live origins
+        after pruning stale entries (HTTP 409). Distinct from
+        ``RUNNER_UNAVAILABLE`` so clients do not retry forever against a
+        healthy runner.
     """
 
     UNAUTHORIZED = "unauthorized"
@@ -260,6 +269,7 @@ class ErrorCode:
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
+    SESSION_ACTION_ORIGIN_LIMIT_REACHED = "session_action_origin_limit_reached"
     PROVIDER_IDENTITY_NOT_SUPPORTED = "provider_identity_not_supported"
     REAUTHENTICATION_REQUIRED = "reauthentication_required"
     # acp-ext: error-codes
@@ -326,6 +336,9 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # succeed — the fix is to restart the enumeration without the cursor. The
     # distinct code is what a paging client keys that restart off.
     ErrorCode.STALE_CURSOR: 400,
+    # 409 Conflict: well-formed request blocked by session resource capacity
+    # state; 4xx non-retryable so clients do not loop on runner_unavailable.
+    ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: 409,
     ErrorCode.PROVIDER_IDENTITY_NOT_SUPPORTED: 400,
     ErrorCode.REAUTHENTICATION_REQUIRED: 401,
 }
@@ -376,6 +389,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A stale reference: the cursor row was deleted (often by the same user
     # in another client) between two page fetches.
     ErrorCode.STALE_CURSOR: ErrorCategory.USER,
+    # Server-managed session-state capacity boundary.
+    ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: ErrorCategory.SERVER,
 }
 
 
@@ -424,6 +439,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
+    ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: ErrorImpact.BLOCKING,
 }
 
 
@@ -468,6 +484,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorPhase.UNKNOWN,
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
+    ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: ErrorPhase.REQUEST,
 }
 
 # acp-ext: error-codes

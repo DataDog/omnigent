@@ -7,6 +7,7 @@ import contextlib
 import json
 import math
 import re
+import time
 import weakref
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -22,7 +23,12 @@ from fastapi.responses import Response
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
-from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
+from omnigent.errors import (
+    ElicitationDeclinedError,
+    ErrorCode,
+    OmnigentError,
+    SessionActionOriginCapacityError,
+)
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
@@ -939,6 +945,18 @@ def register_hooks_routes(
                 credential_principal,
                 context_generation=context_generation,
             )
+        except SessionActionOriginCapacityError as exc:
+            _logger.warning(
+                "ACP action origin storage capacity reached during bind for session=%s: %s",
+                session_id,
+                exc,
+                extra={"session_id": session_id},
+            )
+            raise OmnigentError(
+                "This session reached its detached-action origin capacity limit. "
+                "Wait for active background tasks to settle or start a new session.",
+                code=ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED,
+            ) from exc
         except Exception as exc:
             _logger.warning(
                 "ACP action origin could not be bound",
@@ -979,10 +997,8 @@ def register_hooks_routes(
         include_in_schema=False,
         response_model=None,
     )
-    async def list_session_action_origins(
-        request: Request, session_id: str
-    ) -> dict[str, list[dict[str, str]]]:
-        """List bound generations for this authenticated runner and principal."""
+    async def list_session_action_origins(request: Request, session_id: str) -> dict[str, Any]:
+        """List bound generations and reclaimable unbound tokens for this runner."""
         credential_principal = _get_user_id(request, auth_provider)
         if credential_principal is None:
             raise OmnigentError(
@@ -998,22 +1014,42 @@ def register_hooks_routes(
         origins = await asyncio.to_thread(
             conversation_store.list_session_action_origins, session_id
         )
+        workspace_id = current_workspace_id()
+        now = int(time.time())
+        unbound_grace_seconds = 60
         bound_origins: list[dict[str, str]] = []
+        unbound_tokens: list[str] = []
         for token, origin in origins.items():
+            if (
+                re.fullmatch(r"[0-9a-f]{32}", token) is None
+                or origin.get("session_id") != session_id
+                or origin.get("workspace_id") != workspace_id
+                or origin.get("runner_id") != runner_id
+            ):
+                continue
             generation = origin.get("bound_harness_generation")
             if (
-                re.fullmatch(r"[0-9a-f]{32}", token) is not None
-                and origin.get("session_id") == session_id
-                and origin.get("workspace_id") == current_workspace_id()
-                and origin.get("runner_id") == runner_id
-                and origin.get("bound_runner_id") == runner_id
+                origin.get("bound_runner_id") == runner_id
                 and origin.get("bound_credential_principal") == credential_principal
                 and isinstance(generation, str)
                 and generation
                 and len(generation) <= 256
             ):
                 bound_origins.append({"token": token, "generation": generation})
-        return {"origins": bound_origins}
+            elif (
+                origin.get("bound_runner_id") is None
+                and generation is None
+                and origin.get("bound_credential_principal") is None
+            ):
+                registered_at = origin.get("registered_at")
+                has_timestamp = (
+                    isinstance(registered_at, int)
+                    and not isinstance(registered_at, bool)
+                    and registered_at >= 0
+                )
+                if not has_timestamp or (now - registered_at) >= unbound_grace_seconds:
+                    unbound_tokens.append(token)
+        return {"origins": bound_origins, "unbound_tokens": unbound_tokens}
 
     @router.post(
         "/sessions/{session_id}/action-origins/{token}/settle",

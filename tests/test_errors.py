@@ -17,6 +17,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    SessionActionOriginCapacityError,
     StaleCursorError,
     category_for_code,
     classify_exception,
@@ -82,6 +83,7 @@ def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
         (ErrorCode.INVALID_INPUT, 400),
         (ErrorCode.ALREADY_EXISTS, 409),
         (ErrorCode.CONFLICT, 409),
+        (ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED, 409),
         (ErrorCode.INTERNAL_ERROR, 500),
         (ErrorCode.HARNESS_PROTOCOL_VIOLATION, 500),
         (ErrorCode.HOST_OFFLINE, 503),
@@ -101,6 +103,20 @@ def test_all_error_codes_have_http_status_mapping(code: str, expected_status: in
     default.
     """
     assert _CODE_TO_HTTP_STATUS[code] == expected_status
+
+
+def test_session_action_origin_limit_reached_taxonomy_and_exception() -> None:
+    """Action-origin capacity errors surface as non-retryable HTTP 409, not 503."""
+    code = ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED
+    assert code == "session_action_origin_limit_reached"
+    err = OmnigentError("origin limit reached", code=code)
+    assert err.http_status == 409
+    assert _CODE_TO_HTTP_STATUS[code] == 409
+    assert category_for_code(code) is ErrorCategory.SERVER
+    assert impact_for_code(code) is ErrorImpact.BLOCKING
+    assert phase_for_code(code) is ErrorPhase.REQUEST
+    assert issubclass(SessionActionOriginCapacityError, ValueError)
+    assert isinstance(SessionActionOriginCapacityError("storage limit"), ValueError)
 
 
 def test_every_error_code_has_a_concrete_category() -> None:
@@ -124,6 +140,7 @@ def test_every_error_code_has_a_concrete_category() -> None:
         (ErrorCode.INTERNAL_ERROR, ErrorCategory.SERVER),
         (ErrorCode.HARNESS_PROTOCOL_VIOLATION, ErrorCategory.SERVER),
         (ErrorCode.WRONG_REPLICA, ErrorCategory.SERVER),
+        (ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED, ErrorCategory.SERVER),
         (ErrorCode.RUNNER_UNAVAILABLE, ErrorCategory.CONFIG),
         (ErrorCode.HOST_OFFLINE, ErrorCategory.USER),
         (ErrorCode.HARNESS_NOT_CONFIGURED, ErrorCategory.CONFIG),
