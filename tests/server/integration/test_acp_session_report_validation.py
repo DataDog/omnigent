@@ -6262,3 +6262,161 @@ async def test_originless_reports_accept_released_context_generation_alongside_n
         credential_principal=_OWNER,
         active_origins={},
     )
+
+
+@pytest.mark.asyncio
+async def test_prior_runner_pruning_preserves_rebind_replay_and_fails_closed_for_live_actions(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Pruning runner 1's origin on runner 2's next event keeps PR #90 replay fail-closed."""
+    import time
+    from types import SimpleNamespace
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.server.runner_tunnel_auth import token_bound_runner_id
+
+    conversation_store = _configured_conversation_store(db_uri, tmp_path)
+    agent = await create_test_agent(auth_client, user=_OWNER)
+    root_id = agent["_session_id"]
+    runner1_token = _RUNNER_TOKEN
+    runner1_id = _RUNNER_ID
+    runner2_token = "rebind-pruned-runner-2-tunnel-token"
+    runner2_id = token_bound_runner_id(runner2_token)
+    assert conversation_store.set_runner_id(root_id, runner1_id)
+
+    delivery_r1 = _admit_report_source(
+        conversation_store, root_id, runner_id=runner1_id, native_epoch="epoch-pruned-1"
+    )
+    tok1 = "11223344556677889900aabbccddeeff"
+    now = int(time.time())
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok1,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/rebind-pruned-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": runner1_id,
+            "turn_id": "turn-r1",
+            "registered_at": now,
+        },
+    )
+    r1_headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner1_token}
+    bind1 = await auth_client.post(
+        f"/v1/sessions/{root_id}/action-origins/{tok1}/bind",
+        headers=r1_headers,
+        json={"generation": "gen-r1"},
+    )
+    assert bind1.status_code == 200, bind1.text
+    cg1 = bind1.json()["context_generation"]
+
+    # Rebind to runner 2 and simulate runner 2's next event registering tok2,
+    # which prunes runner 1's active origin while archiving its released receipt.
+    conversation_store.replace_runner_id(root_id, runner2_id, expected_runner_id=runner1_id)
+    tok2 = "ffeeddccbbaa00998877665544332211"
+    conversation_store.register_session_action_origin(
+        root_id,
+        tok2,
+        {
+            "session_id": root_id,
+            "workspace_id": current_workspace_id(),
+            "agent_id": agent["id"],
+            "bundle_location": "/tmp/rebind-pruned-bundle",
+            "agent_provenance": "tenant",
+            "operator_authored": False,
+            "operator_environment_digest": "env-digest",
+            "policy_scope_digest": "policy-digest",
+            "mcp_selection_snapshot": {},
+            "effective_spec_digest": "spec-digest",
+            "actor": _OWNER,
+            "runner_id": runner2_id,
+            "turn_id": "turn-r2",
+            "registered_at": now,
+        },
+    )
+    assert conversation_store.get_session_action_origin(root_id, tok1) is None
+    assert conversation_store.get_released_session_action_origin(root_id, tok1) is not None
+
+    conn_id_r2 = _server_connection_id(f"rebind-pruned:{root_id}")
+    attempt_r2 = conversation_store.prepare_acp_report_connection_attempt(
+        root_id, runner2_id, _OWNER, conn_id_r2
+    )
+    conversation_store.admit_acp_report_connection(
+        attempt_r2,
+        SimpleNamespace(
+            runner_id=runner2_id,
+            owner=_OWNER,
+            server_connection_id=conn_id_r2,
+            superseded=False,
+        ),
+    )
+    journal_id = delivery_r1["journal_id"]
+    conversation_store.admit_acp_report_owner(root_id, attempt_r2, 2, journal_id)
+    conversation_store.activate_acp_report_epoch(
+        root_id, attempt_r2, 2, journal_id, "epoch-pruned-1", 1
+    )
+    r2_headers = {"X-Forwarded-Email": _OWNER, RUNNER_TUNNEL_TOKEN_HEADER: runner2_token}
+
+    # Degraded association.patch replay succeeds via the archived released receipt.
+    replayed = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=r2_headers,
+        json={
+            "type": "external_acp_session_report",
+            "data": {
+                "sequence": 1,
+                "connection_admission_id": attempt_r2,
+                "runtime_incarnation": 2,
+                "journal_id": journal_id,
+                "epoch_ordinal": 1,
+                "native_epoch": "epoch-pruned-1",
+                "ingress_sequence": 1,
+                "source_id": acp_standard_report_source_id(
+                    _SERVER_IDENTITY, root_id, "epoch-pruned-1", 1
+                ),
+                "kind": "association.patch",
+                "server_identity": _SERVER_IDENTITY,
+                "root_conversation_id": root_id,
+                "context_generation": cg1,
+                "root_native_session_id": _ROOT_NATIVE,
+                "target_session_id": "child-after-prune",
+                "parent_session_id": _ROOT_NATIVE,
+                "operation": {
+                    "session_id": "child-after-prune",
+                    "parent_session_id": _ROOT_NATIVE,
+                    "patch": {"title": "replayed-after-prune"},
+                },
+                "_omnigent_action_origin": {"token": tok1, "agent": None, "generation": "gen-r1"},
+            },
+        },
+    )
+    assert replayed.status_code == 202, replayed.text
+    assert replayed.json()["origin_bound"] is False
+
+    # Live detached action with the pruned origin fails closed.
+    detached_action = await auth_client.post(
+        f"/v1/sessions/{root_id}/events",
+        headers=r2_headers,
+        json={
+            "type": "external_acp_subagent_start",
+            "data": {
+                "subagent_id": "child-detached-pruned",
+                "title": "should fail closed",
+                "description": "pruned origin cannot authorize live detached actions",
+                "require_durable": True,
+                "_omnigent_action_context_token": tok1,
+                "_omnigent_action_context_generation": "gen-r1",
+            },
+        },
+    )
+    assert detached_action.status_code in {403, 409}, detached_action.text

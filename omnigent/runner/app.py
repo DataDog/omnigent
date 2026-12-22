@@ -20,7 +20,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
@@ -1745,10 +1745,13 @@ def create_runner_app(
     _acp_session_action_init_locks: dict[str, asyncio.Lock] = {}
     _acp_session_action_contexts: dict[str, dict[str, SessionActionMcpContext]] = {}
     _acp_action_origin_generations: dict[str, dict[str, tuple[str, bool]]] = {}
+    _acp_pending_action_origin_tokens: dict[str, set[str]] = {}
     _acp_action_origin_inventory_generations: dict[str, str] = {}
     _acp_action_origin_inventory_retry_tasks: dict[str, asyncio.Task[None]] = {}
     _acp_active_action_origin: dict[str, tuple[str, str]] = {}
-    _acp_origin_cleanup_tasks: dict[str, asyncio.Task[None]] = {}
+    _acp_origin_cleanup_tasks: dict[str, asyncio.Task[bool]] = {}
+    _acp_origin_cleanup_retry_tasks: dict[str, asyncio.Task[None]] = {}
+    _acp_origin_discard_retry_tasks: dict[str, dict[str, asyncio.Task[None]]] = {}
     _acp_action_origin_retry_tasks: dict[str, dict[tuple[str, str], asyncio.Task[None]]] = {}
     _acp_action_approval_ids: dict[str, OrderedDict[str, None]] = {}
     _acp_process_exit_recovery_locks: dict[str, asyncio.Lock] = {}
@@ -2525,6 +2528,217 @@ def create_runner_app(
                     handlers_drained=True,
                 )
 
+    def _extract_valid_action_origin_token(body: Mapping[str, Any]) -> str | None:
+        token = body.get("_omnigent_action_origin_token")
+        if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) is not None:
+            return token
+        return None
+
+    def _track_pending_action_origin_token(session_id: str, token: str | None) -> None:
+        if token is not None:
+            _acp_pending_action_origin_tokens.setdefault(session_id, set()).add(token)
+
+    def _untrack_pending_action_origin_token(session_id: str, token: str | None) -> None:
+        if token is None:
+            return
+        pending = _acp_pending_action_origin_tokens.get(session_id)
+        if pending is not None:
+            pending.discard(token)
+            if not pending:
+                _acp_pending_action_origin_tokens.pop(session_id, None)
+
+    def _mark_action_origin_finished(
+        session_id: str,
+        origin: tuple[str, str] | None,
+    ) -> None:
+        if origin is None:
+            return
+        origin_token, origin_generation = origin
+        if _acp_active_action_origin.get(session_id) == origin:
+            _acp_active_action_origin.pop(session_id, None)
+        origin_states = _acp_action_origin_generations.get(session_id)
+        if origin_states is None or origin_token not in origin_states:
+            return
+        bound_generation, _turn_finished = origin_states[origin_token]
+        if bound_generation == origin_generation:
+            origin_states[origin_token] = (origin_generation, True)
+            _schedule_finished_origin_cleanup(session_id)
+
+    async def _attempt_discard_acp_action_origin(
+        session_id: str,
+        token: str,
+        *,
+        generation: str | None = None,
+    ) -> str:
+        """Attempt one /discard call. Returns 'done', 'retry', or 'bound'."""
+        try:
+            response = await server_client.post(
+                f"/v1/sessions/{quote(session_id, safe='')}/action-origins/"
+                f"{quote(token, safe='')}/discard",
+                json={},
+                timeout=10.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _logger.warning(
+                "ACP action origin discard failed",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return "retry"
+        status_code = getattr(response, "status_code", 200)
+        if 200 <= status_code < 300 or status_code == 404:
+            return "done"
+        if status_code == 403:
+            return "bound" if generation is not None else "done"
+        if status_code >= 500 or status_code in (409, 429):
+            _logger.warning(
+                "Retryable HTTP %s discarding ACP action origin",
+                status_code,
+                extra={"session_id": session_id},
+            )
+            return "retry"
+        _logger.warning(
+            "Non-retryable HTTP %s discarding ACP action origin",
+            status_code,
+            extra={"session_id": session_id},
+        )
+        return "done"
+
+    def _schedule_acp_action_origin_discard_retry(
+        session_id: str,
+        token: str,
+        *,
+        generation: str | None = None,
+        immediate: bool = False,
+    ) -> None:
+        retries = _acp_origin_discard_retry_tasks.setdefault(session_id, {})
+        current = retries.get(token)
+        if current is not None and not current.done():
+            return
+
+        async def _retry_discard() -> None:
+            delay = 0.2
+            attempts = range(9) if immediate else range(1, 9)
+            for attempt in attempts:
+                if attempt > 0:
+                    retry_wait = getattr(app.state, "acp_action_origin_retry_wait", asyncio.sleep)
+                    await retry_wait(delay)
+                    delay = min(delay * 2.0, 30.0)
+                outcome = await _attempt_discard_acp_action_origin(
+                    session_id,
+                    token,
+                    generation=generation,
+                )
+                if outcome == "done":
+                    return
+                if outcome == "bound" and generation is not None:
+                    _acp_action_origin_generations.setdefault(session_id, {})[token] = (
+                        generation,
+                        True,
+                    )
+                    if not await _settle_acp_action_origin(
+                        session_id,
+                        token,
+                        generation,
+                        handlers_drained=True,
+                    ):
+                        _schedule_acp_action_origin_retry(
+                            session_id,
+                            token,
+                            generation,
+                            handlers_drained=True,
+                        )
+                    return
+
+        task = asyncio.create_task(
+            _retry_discard(),
+            name=f"acp-action-origin-discard-retry:{session_id}:{token[:8]}",
+        )
+        retries[token] = task
+
+        def _forget_discard_retry(done: asyncio.Task[None]) -> None:
+            if retries.get(token) is done:
+                retries.pop(token, None)
+                if not retries:
+                    _acp_origin_discard_retry_tasks.pop(session_id, None)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                _logger.warning(
+                    "ACP action-origin background discard retry failed",
+                    exc_info=(type(error), error, error.__traceback__),
+                    extra={"session_id": session_id},
+                )
+
+        task.add_done_callback(_forget_discard_retry)
+
+    async def _discard_acp_action_origin(
+        session_id: str,
+        token: str,
+        *,
+        generation: str | None = None,
+    ) -> bool:
+        """Discard an unbound origin immediately, scheduling bounded retry on failure."""
+        outcome = await _attempt_discard_acp_action_origin(
+            session_id,
+            token,
+            generation=generation,
+        )
+        if outcome == "done":
+            return True
+        if outcome == "bound" and generation is not None:
+            _acp_action_origin_generations.setdefault(session_id, {})[token] = (generation, True)
+            if await _settle_acp_action_origin(
+                session_id,
+                token,
+                generation,
+                handlers_drained=True,
+            ):
+                return True
+            _schedule_acp_action_origin_retry(
+                session_id,
+                token,
+                generation,
+                handlers_drained=True,
+            )
+            return False
+        _schedule_acp_action_origin_discard_retry(session_id, token, generation=generation)
+        return False
+
+    def _is_known_live_or_buffered_origin_token(session_id: str, token: str) -> bool:
+        active = _acp_active_action_origin.get(session_id)
+        if active is not None and active[0] == token:
+            return True
+        if token in _acp_action_origin_generations.get(session_id, ()):
+            return True
+        return any(
+            _extract_valid_action_origin_token(queued) == token
+            for queued in _session_message_buffers.get(session_id, ())
+        )
+
+    def _schedule_discard_acp_action_origin(session_id: str, token: str | None) -> None:
+        """Untrack an unbound token and discard it in the background with retry."""
+        if token is None:
+            return
+        _untrack_pending_action_origin_token(session_id, token)
+        _schedule_acp_action_origin_discard_retry(session_id, token, immediate=True)
+
+    def _discard_buffered_action_origins(
+        session_id: str,
+        bodies: Iterable[Mapping[str, Any]],
+        *,
+        discard_on_server: bool = True,
+        keep_token: str | None = None,
+    ) -> None:
+        for queued in bodies:
+            token = _extract_valid_action_origin_token(queued)
+            if token is None or token == keep_token:
+                continue
+            if discard_on_server:
+                _schedule_discard_acp_action_origin(session_id, token)
+            else:
+                _untrack_pending_action_origin_token(session_id, token)
+
     def _finish_retired_action_origins(session_id: str, live_generation: str) -> None:
         states = _acp_action_origin_generations.get(session_id, {})
         for token, (origin_generation, _turn_finished) in tuple(states.items()):
@@ -2547,6 +2761,9 @@ def create_runner_app(
         origins = payload.get("origins") if isinstance(payload, dict) else None
         if not isinstance(origins, list):
             raise RuntimeError("server returned a malformed ACP action-origin inventory")
+        raw_unbound_tokens = payload.get("unbound_tokens", []) if isinstance(payload, dict) else []
+        if not isinstance(raw_unbound_tokens, list):
+            raise RuntimeError("server returned a malformed ACP unbound action-origin inventory")
         if (
             process_manager is None
             or process_manager.get_session_report_subscriber_generation(session_id)
@@ -2576,6 +2793,15 @@ def create_runner_app(
                     raise RuntimeError("server returned conflicting ACP action-origin generations")
                 stale[token] = generation
 
+        unbound_candidates: list[str] = []
+        seen_unbound: set[str] = set()
+        for token in raw_unbound_tokens:
+            if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None:
+                raise RuntimeError("server returned an invalid ACP unbound action-origin token")
+            if token not in seen_unbound:
+                seen_unbound.add(token)
+                unbound_candidates.append(token)
+
         # Import every retired server origin into the local retry ledger first,
         # preserving any conflicting local identity fence. The shared settle
         # helper bounds the whole pass to its aggregate deadline and keeps
@@ -2598,6 +2824,47 @@ def create_runner_app(
                 handlers_drained=True,
                 origin_tokens=stale_tokens,
             )
+
+        protected_tokens = set(_acp_pending_action_origin_tokens.get(session_id, ()))
+        protected_tokens.update(states)
+        protected_tokens.update(_acp_origin_discard_retry_tasks.get(session_id, ()))
+        for queued in _session_message_buffers.get(session_id, ()):
+            queued_token = _extract_valid_action_origin_token(queued)
+            if queued_token is not None:
+                protected_tokens.add(queued_token)
+        orphaned_unbound = [token for token in unbound_candidates if token not in protected_tokens]
+        if orphaned_unbound:
+            semaphore = asyncio.Semaphore(8)
+
+            async def _discard_orphan(orphan_token: str) -> tuple[str, str]:
+                async with semaphore:
+                    outcome = await _attempt_discard_acp_action_origin(session_id, orphan_token)
+                    return (orphan_token, outcome)
+
+            discard_tasks = {
+                asyncio.create_task(_discard_orphan(token)): token for token in orphaned_unbound
+            }
+            deadline = max(
+                0.05,
+                float(getattr(app.state, "acp_action_origin_settlement_deadline_s", 2.0)),
+            )
+            done, unfinished = await asyncio.wait(discard_tasks, timeout=deadline)
+            for task in unfinished:
+                task.cancel()
+            if unfinished:
+                await asyncio.gather(*unfinished, return_exceptions=True)
+            retry_orphans: list[str] = [discard_tasks[task] for task in unfinished]
+            for task in done:
+                token = discard_tasks[task]
+                if task.cancelled() or task.exception() is not None:
+                    retry_orphans.append(token)
+                    continue
+                _token, outcome = task.result()
+                if outcome == "retry":
+                    retry_orphans.append(token)
+            for token in retry_orphans:
+                _schedule_acp_action_origin_discard_retry(session_id, token)
+
         if (
             process_manager.get_session_report_subscriber_generation(session_id) == live_generation
             and _acp_session_report_subscribers.get(session_id) is reporter
@@ -2612,7 +2879,7 @@ def create_runner_app(
 
         async def retry_inventory() -> None:
             delay = 0.5
-            for _attempt in range(8):
+            while True:
                 retry_wait = getattr(app.state, "acp_action_origin_retry_wait", asyncio.sleep)
                 await retry_wait(delay)
                 if (
@@ -2663,8 +2930,57 @@ def create_runner_app(
     # Keep an inspectable runner-local state seam for deterministic lifecycle
     # tests. The mapping itself remains private to this app instance in runtime.
     app.state.acp_action_origin_generations = _acp_action_origin_generations
+    app.state.acp_pending_action_origin_tokens = _acp_pending_action_origin_tokens
 
-    async def _settle_finished_action_origins(session_id: str) -> None:
+    def _has_finished_eligible_action_origins(session_id: str) -> bool:
+        reporter = _acp_session_report_subscribers.get(session_id)
+        live_child_origins = reporter.active_origin_tokens if reporter is not None else set()
+        return any(
+            turn_finished and token not in live_child_origins
+            for token, (_origin_generation, turn_finished) in tuple(
+                _acp_action_origin_generations.get(session_id, {}).items()
+            )
+        )
+
+    def _schedule_finished_origin_cleanup_retry(session_id: str) -> None:
+        if not _has_finished_eligible_action_origins(session_id):
+            return
+        current = _acp_origin_cleanup_retry_tasks.get(session_id)
+        if current is not None and not current.done():
+            return
+
+        async def _retry_cleanup() -> None:
+            delay = 0.5
+            for _attempt in range(8):
+                retry_wait = getattr(app.state, "acp_action_origin_retry_wait", asyncio.sleep)
+                await retry_wait(delay)
+                if not _has_finished_eligible_action_origins(session_id):
+                    return
+                if await _settle_finished_action_origins(session_id):
+                    return
+                if not _has_finished_eligible_action_origins(session_id):
+                    return
+                delay = min(delay * 2.0, 30.0)
+
+        task = asyncio.create_task(
+            _retry_cleanup(),
+            name=f"acp-action-origin-cleanup-retry:{session_id}",
+        )
+        _acp_origin_cleanup_retry_tasks[session_id] = task
+
+        def _forget_cleanup_retry(done: asyncio.Task[None]) -> None:
+            if _acp_origin_cleanup_retry_tasks.get(session_id) is done:
+                _acp_origin_cleanup_retry_tasks.pop(session_id, None)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                _logger.warning(
+                    "ACP action-origin cleanup retry failed",
+                    exc_info=(type(error), error, error.__traceback__),
+                    extra={"session_id": session_id},
+                )
+
+        task.add_done_callback(_forget_cleanup_retry)
+
+    async def _settle_finished_action_origins(session_id: str) -> bool:
         """Clean no-child turns after the source high-water and actions settle."""
         process_generation = (
             process_manager.get_session_report_subscriber_generation(session_id)
@@ -2674,7 +2990,7 @@ def create_runner_app(
         reporter = _acp_session_report_subscribers.get(session_id)
         if reporter is not None and reporter.generation == process_generation:
             if not reporter.is_ready or reporter.source_failed:
-                return
+                return False
             try:
                 if await reporter.refresh_source_status():
                     await _recover_acp_failed_report_source(
@@ -2682,7 +2998,7 @@ def create_runner_app(
                         reporter.generation,
                         reporter.source_failure_reason or "ACP report source failed.",
                     )
-                    return
+                    return False
                 if not await reporter.drain_to_high_water(timeout_s=10.0):
                     if reporter.source_failed:
                         await _recover_acp_failed_report_source(
@@ -2690,16 +3006,19 @@ def create_runner_app(
                             reporter.generation,
                             reporter.source_failure_reason or "ACP report source failed.",
                         )
-                    return
+                    else:
+                        _schedule_finished_origin_cleanup_retry(session_id)
+                    return False
             except Exception:
                 _logger.warning(
                     "ACP report high-water drain failed before origin cleanup",
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
-                return
+                _schedule_finished_origin_cleanup_retry(session_id)
+                return False
             if reporter.source_failed:
-                return
+                return False
         live_child_origins = reporter.active_origin_tokens if reporter is not None else set()
         eligible_origins = {
             token
@@ -2712,14 +3031,16 @@ def create_runner_app(
         if action_subscriber is not None and action_subscriber.generation == process_generation:
             try:
                 if not await action_subscriber.drain_origins(eligible_origins, timeout_s=10.0):
-                    return
+                    _schedule_finished_origin_cleanup_retry(session_id)
+                    return False
             except Exception:
                 _logger.warning(
                     "ACP action drain failed before origin cleanup",
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
-                return
+                _schedule_finished_origin_cleanup_retry(session_id)
+                return False
         # Retired generations are safe to clean once their subscribers were
         # stopped; include them here so they cannot be stranded by the current
         # generation filter.
@@ -2729,6 +3050,7 @@ def create_runner_app(
             handlers_drained=True,
             origin_tokens=eligible_origins,
         )
+        return True
 
     def _schedule_finished_origin_cleanup(session_id: str) -> None:
         current = _acp_origin_cleanup_tasks.get(session_id)
@@ -2740,7 +3062,7 @@ def create_runner_app(
         )
         _acp_origin_cleanup_tasks[session_id] = task
 
-        def _forget_origin_cleanup(done: asyncio.Task[None]) -> None:
+        def _forget_origin_cleanup(done: asyncio.Task[bool]) -> None:
             if _acp_origin_cleanup_tasks.get(session_id) is done:
                 _acp_origin_cleanup_tasks.pop(session_id, None)
             if not done.cancelled() and (error := done.exception()) is not None:
@@ -5449,8 +5771,12 @@ def create_runner_app(
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
         resource_registry.note_terminal_control_request(session_id, "delete_session")
-        _cancel_claude_prompt_waiter(session_id)
-        _session_message_buffers.pop(session_id, None)
+        _cancel_claude_prompt_waiter(session_id, discard_buffered_origins=False)
+        _discard_buffered_action_origins(
+            session_id,
+            _session_message_buffers.pop(session_id, ()),
+            discard_on_server=False,
+        )
         # Stop initialization before it can recreate resources during teardown.
         init_tasks = [
             task
@@ -5485,7 +5811,11 @@ def create_runner_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await turn_task
         await mcp_execution_registry.cancel_session(session_id)
-        _session_message_buffers.pop(session_id, None)
+        _discard_buffered_action_origins(
+            session_id,
+            _session_message_buffers.pop(session_id, ()),
+            discard_on_server=False,
+        )
         _live_response_id.pop(session_id, None)
         _turn_occurrences.pop(session_id, None)
         # Clear all desync/turn state so a recreated same-id session starts clean.
@@ -5528,6 +5858,23 @@ def create_runner_app(
         queue = _session_event_queues.get(session_id)
         if queue is not None:
             queue.put_nowait(None)
+
+        _acp_pending_action_origin_tokens.pop(session_id, None)
+        _acp_active_action_origin.pop(session_id, None)
+        origin_cleanup_tasks_to_cancel: list[asyncio.Task[Any]] = []
+        if (cleanup_task := _acp_origin_cleanup_tasks.pop(session_id, None)) is not None:
+            origin_cleanup_tasks_to_cancel.append(cleanup_task)
+        if (
+            cleanup_retry_task := _acp_origin_cleanup_retry_tasks.pop(session_id, None)
+        ) is not None:
+            origin_cleanup_tasks_to_cancel.append(cleanup_retry_task)
+        for discard_retry_task in _acp_origin_discard_retry_tasks.pop(session_id, {}).values():
+            origin_cleanup_tasks_to_cancel.append(discard_retry_task)
+        for origin_task in origin_cleanup_tasks_to_cancel:
+            if not origin_task.done():
+                origin_task.cancel()
+        if origin_cleanup_tasks_to_cancel:
+            await asyncio.gather(*origin_cleanup_tasks_to_cancel, return_exceptions=True)
 
         try:
             if process_manager is not None:
@@ -6034,16 +6381,20 @@ def create_runner_app(
         error: dict[str, Any] | None = None,
         owner_response_id: str | None = None,
         owner_epoch: int | None = None,
+        owner_action_origin: tuple[str, str] | None = None,
         sign_in_hold: bool = False,
         cancelled: bool = False,
     ) -> None:
         # Stale-finalizer guard: when owner_epoch or owner_response_id no longer matches
-        # the live turn, a newer turn has taken over — skip all conversation-state mutations.
+        # the live turn, a newer turn has taken over — skip all conversation-state mutations,
+        # except marking this superseded turn's own action origin finished so it can settle.
         if owner_epoch is not None and _turn_bind_epoch.get(conv_id) != owner_epoch:
+            _mark_action_origin_finished(conv_id, owner_action_origin)
             return
         # Harness children record PRs without a server client; report them as the turn ends.
         pr_reports.notify(conv_id)
         if owner_response_id is not None and _live_response_id.get(conv_id) != owner_response_id:
+            _mark_action_origin_finished(conv_id, owner_action_origin)
             _logger.debug(
                 "proxy stream end for %s ignored: response %s superseded by %s",
                 conv_id,
@@ -6055,15 +6406,9 @@ def create_runner_app(
 
         active_origin = _acp_active_action_origin.pop(conv_id, None)
         if active_origin is not None:
-            origin_token, origin_generation = active_origin
-            origin_states = _acp_action_origin_generations.get(conv_id)
-            if origin_states is not None:
-                bound_generation, _turn_finished = origin_states.get(
-                    origin_token, (origin_generation, False)
-                )
-                if bound_generation == origin_generation:
-                    origin_states[origin_token] = (origin_generation, True)
-            _schedule_finished_origin_cleanup(conv_id)
+            _mark_action_origin_finished(conv_id, active_origin)
+        if owner_action_origin is not None and owner_action_origin != active_origin:
+            _mark_action_origin_finished(conv_id, owner_action_origin)
 
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
@@ -6622,7 +6967,11 @@ def create_runner_app(
             return bridge_dir
         return None
 
-    def _cancel_claude_prompt_waiter(session_id: str) -> None:
+    def _cancel_claude_prompt_waiter(
+        session_id: str,
+        *,
+        discard_buffered_origins: bool = True,
+    ) -> None:
         """Discard waiting input before explicit terminal interruption or teardown."""
         _sign_in_holds.pop(session_id, None)
         # A refusal still streaming can no longer hold the cancelled turn's message.
@@ -6631,7 +6980,11 @@ def create_runner_app(
         if waiter is not None or _session_harness_name(session_id) == "claude-native":
             # Cancel queued work even if the terminal control fails; restoring it
             # could restart work the user explicitly asked to stop.
-            _session_message_buffers.pop(session_id, None)
+            _discard_buffered_action_origins(
+                session_id,
+                _session_message_buffers.pop(session_id, ()),
+                discard_on_server=discard_buffered_origins,
+            )
         if waiter is not None:
             waiter.cancel()
 
@@ -6892,6 +7245,11 @@ def create_runner_app(
                         _history_message_from_body(body)
                     )
                 next_body = all_bodies[-1]
+                _discard_buffered_action_origins(
+                    session_id,
+                    all_bodies[:-1],
+                    keep_token=_extract_valid_action_origin_token(next_body),
+                )
 
             with scheduled_run_scope(_shared_scheduled_run(all_bodies), session_id=session_id):
                 if _is_sdk_compact_body(next_body):
@@ -6914,6 +7272,9 @@ def create_runner_app(
                     for body in all_bodies
                     if isinstance(pending_id := body.get("pending_id"), str)
                 }
+                _track_pending_action_origin_token(
+                    session_id, _extract_valid_action_origin_token(next_body)
+                )
                 _publish_turn_status(session_id, "running")
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(next_body, session_id),
@@ -7531,6 +7892,8 @@ def create_runner_app(
         _own_task = asyncio.current_task()
         _turn_message_bodies[conv] = msg_body
         _own_epoch = _turn_bind_epoch.get(conv)
+        _pending_origin_token = _extract_valid_action_origin_token(msg_body)
+        _track_pending_action_origin_token(conv, _pending_origin_token)
         # A fresh turn is binding: whatever desync the previous turn ended on is
         # resolved now. Also clear a stale publish-once token (e.g. left set by a
         # wedged stream that never reached its own _on_proxy_stream_end) so it
@@ -7621,6 +7984,7 @@ def create_runner_app(
                 # clobber the newer turn (the same class of bug the ExecutorAdapter
                 # identity CAS fixes). When the slot is a None sentinel or a
                 # different task, this turn is already accounted for — skip.
+                _untrack_pending_action_origin_token(conv, _pending_origin_token)
                 if _active_turns.get(conv) is _own_task and _own_task is not None:
                     _on_proxy_stream_end(conv, owner_epoch=_own_epoch)
                 if _turn_message_bodies.get(conv) is msg_body:
@@ -8582,31 +8946,42 @@ def create_runner_app(
             _action_origin_token = cast(str | None, _raw_action_origin_token)
             _action_origin_snapshot: dict[str, Any] | None = None
 
-            async def _settle_action_origin() -> None:
+            def _current_turn_action_origin() -> tuple[str, str] | None:
+                if _action_origin_token is not None and _action_generation is not None:
+                    return (_action_origin_token, _action_generation)
+                return None
+
+            async def _settle_action_origin() -> bool:
                 if _action_origin_token is None or _action_generation is None:
-                    return
-                await _settle_acp_action_origin(
+                    return True
+                settled = await _settle_acp_action_origin(
                     conv_id,
                     _action_origin_token,
                     _action_generation,
                     handlers_drained=True,
                 )
+                if not settled:
+                    _acp_action_origin_generations.setdefault(conv_id, {})[
+                        _action_origin_token
+                    ] = (_action_generation, True)
+                    if _acp_active_action_origin.get(conv_id) == (
+                        _action_origin_token,
+                        _action_generation,
+                    ):
+                        _acp_active_action_origin.pop(conv_id, None)
+                    _schedule_acp_action_origin_retry(
+                        conv_id,
+                        _action_origin_token,
+                        _action_generation,
+                        handlers_drained=True,
+                    )
+                return settled
 
             if _action_origin_token is not None and _action_generation is None:
-                try:
-                    _discard_resp = await server_client.post(
-                        f"/v1/sessions/{conv_id}/action-origins/{_action_origin_token}/discard",
-                        json={},
-                        timeout=10.0,
-                    )
-                    _discard_resp.raise_for_status()
-                except Exception:
-                    _logger.warning(
-                        "ACP action origin discard failed",
-                        exc_info=True,
-                        extra={"session_id": conv_id},
-                    )
+                _discard_token = _action_origin_token
                 _action_origin_token = None
+                _untrack_pending_action_origin_token(conv_id, _discard_token)
+                await _discard_acp_action_origin(conv_id, _discard_token)
 
             if _action_generation is not None and _action_origin_token is not None:
                 try:
@@ -8627,19 +9002,25 @@ def create_runner_app(
                     _acp_action_origin_generations.setdefault(conv_id, {})[
                         _action_origin_token
                     ] = (_action_generation, False)
+                    _untrack_pending_action_origin_token(conv_id, _action_origin_token)
+                    _prev_active_origin = _acp_active_action_origin.get(conv_id)
+                    if _prev_active_origin is not None and _prev_active_origin != (
+                        _action_origin_token,
+                        _action_generation,
+                    ):
+                        _mark_action_origin_finished(conv_id, _prev_active_origin)
                     _acp_active_action_origin[conv_id] = (
                         _action_origin_token,
                         _action_generation,
                     )
                 except Exception:
+                    _untrack_pending_action_origin_token(conv_id, _action_origin_token)
                     with contextlib.suppress(Exception):
-                        _discard_resp = await server_client.post(
-                            f"/v1/sessions/{conv_id}/action-origins/"
-                            f"{_action_origin_token}/discard",
-                            json={},
-                            timeout=10.0,
+                        await _discard_acp_action_origin(
+                            conv_id,
+                            _action_origin_token,
+                            generation=_action_generation,
                         )
-                        _discard_resp.raise_for_status()
                     raise
 
             if _action_generation is not None and _action_origin_token is not None:
@@ -9239,6 +9620,7 @@ def create_runner_app(
                     error=lifecycle_error
                     or (None if holding or cancelled else _stream_failed_error),
                     owner_response_id=_response_id,
+                    owner_action_origin=_current_turn_action_origin(),
                     sign_in_hold=holding,
                     cancelled=cancelled,
                 )
@@ -9288,6 +9670,7 @@ def create_runner_app(
                         _on_proxy_stream_end(
                             conv_id,
                             error=_rejection,
+                            owner_action_origin=_current_turn_action_origin(),
                         )
                         yield _response_failed_event(
                             _rejection,
@@ -9395,6 +9778,7 @@ def create_runner_app(
                                             _m for _m in _buf if _m.get("injection_id") != _inj_id
                                         ]
                                         _session_message_buffers[conv_id] = _remaining
+                                        _discard_buffered_action_origins(conv_id, _consumed)
                                         for _m in _consumed:
                                             _pending_id = _m.get("pending_id")
                                             if isinstance(_pending_id, str):
@@ -9548,6 +9932,7 @@ def create_runner_app(
                                                     "type": _err_type,
                                                 },
                                                 owner_response_id=_response_id,
+                                                owner_action_origin=_current_turn_action_origin(),
                                             )
                                             yield _response_failed_event(
                                                 {"message": _err_msg, "type": _err_type},
@@ -9765,7 +10150,12 @@ def create_runner_app(
                     input_identity=turn_input_identity,
                 )
                 _publish_event(conv_id, _overflow_fail)
-                _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
+                _on_proxy_stream_end(
+                    conv_id,
+                    error=_error,
+                    owner_response_id=_response_id,
+                    owner_action_origin=_current_turn_action_origin(),
+                )
                 yield _response_failed_event(
                     _error,
                     source="llm",
@@ -9784,7 +10174,12 @@ def create_runner_app(
                     and _clean_terminal_exit_responses[conv_id] == _response_id
                 ):
                     _clean_terminal_exit_responses.pop(conv_id)
-                    _on_proxy_stream_end(conv_id, owner_response_id=_response_id, cancelled=True)
+                    _on_proxy_stream_end(
+                        conv_id,
+                        owner_response_id=_response_id,
+                        owner_action_origin=_current_turn_action_origin(),
+                        cancelled=True,
+                    )
                     if _response_id is not None:
                         cancelled_event = {
                             "type": "response.cancelled",
@@ -9851,7 +10246,12 @@ def create_runner_app(
                     input_identity=turn_input_identity,
                 )
                 _publish_event(conv_id, _http_fail)
-                _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
+                _on_proxy_stream_end(
+                    conv_id,
+                    error=_error,
+                    owner_response_id=_response_id,
+                    owner_action_origin=_current_turn_action_origin(),
+                )
                 yield _response_failed_event(
                     _error,
                     source="harness",
@@ -9864,10 +10264,21 @@ def create_runner_app(
                     # still reports its message undelivered. Stop and interrupt don't cancel
                     # this stream; they drop the message and finalization reports it.
                     _report_held_refusal()
+                _mark_action_origin_finished(conv_id, _current_turn_action_origin())
                 raise
 
+        _stream_pending_origin_token = _extract_valid_action_origin_token(body)
+        _track_pending_action_origin_token(conv_id, _stream_pending_origin_token)
+
+        async def _tracked_proxy_stream() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in proxy_stream():
+                    yield chunk
+            finally:
+                _untrack_pending_action_origin_token(conv_id, _stream_pending_origin_token)
+
         return StreamingResponse(
-            proxy_stream(),
+            _tracked_proxy_stream(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -10073,6 +10484,9 @@ def create_runner_app(
                 )
             message_body = _TurnMessage(body, current_scheduled_run())
             message_body["conversation_id"] = conversation_id
+            _incoming_origin_token = _extract_valid_action_origin_token(message_body)
+            _origin_token_handed_off = False
+            _track_pending_action_origin_token(conversation_id, _incoming_origin_token)
 
             if _is_native_harness(conversation_id):
                 resource_registry.note_session_turn_started(conversation_id)
@@ -10083,9 +10497,13 @@ def create_runner_app(
             if _cond is None:
                 _cond = asyncio.Condition()
                 _ingest_cond[conversation_id] = _cond
-            async with _cond:
-                while _ingest_now_serving.get(conversation_id, 0) != _seq:
-                    await _cond.wait()
+            try:
+                async with _cond:
+                    while _ingest_now_serving.get(conversation_id, 0) != _seq:
+                        await _cond.wait()
+            except BaseException:
+                _untrack_pending_action_origin_token(conversation_id, _incoming_origin_token)
+                raise
             try:
                 if _message_already_taken(conversation_id, message_body):
                     _logger.info(
@@ -10094,6 +10512,15 @@ def create_runner_app(
                         message_body.get("pending_id"),
                         extra={"session_id": conversation_id},
                     )
+                    if (
+                        _incoming_origin_token is not None
+                        and not _is_known_live_or_buffered_origin_token(
+                            conversation_id, _incoming_origin_token
+                        )
+                    ):
+                        _schedule_discard_acp_action_origin(
+                            conversation_id, _incoming_origin_token
+                        )
                     return JSONResponse(
                         status_code=202,
                         content={
@@ -10231,13 +10658,16 @@ def create_runner_app(
 
                 if stream:
                     response = await _stream_message_to_harness(message_body, conversation_id)
-                    if not isinstance(response, StreamingResponse):
+                    if isinstance(response, StreamingResponse):
+                        _origin_token_handed_off = True
+                    else:
                         _on_proxy_stream_end(
                             conversation_id,
                             error=_harness_error_response_error(response),
                         )
                     return response
 
+                _origin_token_handed_off = True
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(message_body, conversation_id),
                     name=f"turn-{conversation_id}",
@@ -10256,6 +10686,8 @@ def create_runner_app(
                     },
                 )
             finally:
+                if not _origin_token_handed_off:
+                    _untrack_pending_action_origin_token(conversation_id, _incoming_origin_token)
                 async with _cond:
                     _ingest_now_serving[conversation_id] = _seq + 1
                     _cond.notify_all()
