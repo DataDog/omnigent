@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -116,7 +117,12 @@ from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
 )
-from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.errors import (
+    ErrorCode,
+    OmnigentError,
+    SessionActionOriginCapacityError,
+    StaleCursorError,
+)
 from omnigent.inner.acp_standard_subagents import (
     acp_standard_canonical_tool_item_id,
     acp_standard_tool_entity_id,
@@ -236,7 +242,9 @@ _SESSION_ACTION_ORIGINS_KEY = "_omnigent_private_session_action_origins_v1"
 _SESSION_ACTION_ORIGINS_MAX_COUNT = 128
 _SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT = 64
 _SESSION_ACTION_ORIGIN_MAX_BYTES = 8_192
-_SESSION_ACTION_ORIGINS_MAX_BYTES = 8_192
+_SESSION_ACTION_ORIGINS_MAX_BYTES = 65_536
+_SESSION_ACTION_ORIGIN_UNBOUND_TTL_SECONDS = 1_800
+_SESSION_ACTION_ORIGIN_RETIRED_GENERATION_TTL_SECONDS = 300
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 
@@ -274,7 +282,7 @@ def _decode_session_state_private(
             if not isinstance(token, str) or not isinstance(origin, dict):
                 raise TypeError("session action origin records must be objects keyed by tokens")
             origins[token] = dict(origin)
-        _validate_session_action_origins(origins)
+        _validate_session_action_origins_structure(origins)
     return state, todos, origins
 
 
@@ -305,8 +313,14 @@ def _encode_session_state(
     state: dict[str, Any],
     todos: list[dict[str, Any]] | None,
     origins: dict[str, dict[str, Any]] | None = None,
+    *,
+    validate_origin_limits: bool = True,
 ) -> str:
     """Serialize policy state while preserving private operational snapshots."""
+    if validate_origin_limits:
+        _validate_session_action_origins(origins or {})
+    else:
+        _validate_session_action_origins_structure(origins or {})
     payload = dict(state)
     payload.pop(_SESSION_TODOS_STATE_KEY, None)
     payload.pop(_SESSION_ACTION_ORIGINS_KEY, None)
@@ -314,25 +328,232 @@ def _encode_session_state(
         payload[_SESSION_TODOS_STATE_KEY] = todos
     if origins:
         payload[_SESSION_ACTION_ORIGINS_KEY] = origins
-    encoded = json.dumps(payload, separators=(",", ":"))
-    _validate_session_action_origins(origins or {})
-    return encoded
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _validate_session_action_origins_structure(origins: dict[str, dict[str, Any]]) -> None:
+    """Validate private action-origin map shape without rejecting oversized rows on read."""
+    for token, origin in origins.items():
+        if not isinstance(token, str) or not isinstance(origin, dict):
+            raise TypeError("session action origin records must be objects keyed by tokens")
+        if not token or len(token) > 256:
+            raise ValueError("session action origin token is malformed")
 
 
 def _validate_session_action_origins(origins: dict[str, dict[str, Any]]) -> None:
     """Reject unbounded private action-origin snapshots before persisting them."""
+    _validate_session_action_origins_structure(origins)
     if len(origins) > _SESSION_ACTION_ORIGINS_MAX_COUNT:
-        raise ValueError("session action origin capacity reached")
+        raise SessionActionOriginCapacityError("session action origin capacity reached")
     encoded_origins = json.dumps(origins, separators=(",", ":"))
     if len(encoded_origins.encode("utf-8")) > _SESSION_ACTION_ORIGINS_MAX_BYTES:
-        raise ValueError("session action origin storage limit reached")
-    for token, origin in origins.items():
-        if not token or len(token) > 256:
-            raise ValueError("session action origin token is malformed")
+        raise SessionActionOriginCapacityError("session action origin storage limit reached")
+    for origin in origins.values():
         if len(json.dumps(origin, separators=(",", ":")).encode("utf-8")) > (
             _SESSION_ACTION_ORIGIN_MAX_BYTES
         ):
-            raise ValueError("session action origin record is too large")
+            raise SessionActionOriginCapacityError("session action origin record is too large")
+
+
+def _valid_origin_timestamp(value: Any) -> int | None:
+    """Return a non-negative integer Unix timestamp or None."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _is_unbound_session_action_origin(origin: dict[str, Any]) -> bool:
+    """Return True when an action-origin record has not been bound to a generation."""
+    return (
+        origin.get("bound_runner_id") is None
+        and origin.get("bound_harness_generation") is None
+        and origin.get("bound_credential_principal") is None
+    )
+
+
+def _record_released_session_action_origin(
+    state: dict[str, Any],
+    conversation_id: str,
+    token: str,
+    origin: dict[str, Any],
+) -> None:
+    """Archive a compact FIFO-bounded receipt for a bound origin being released or pruned."""
+    bound_runner = origin.get("bound_runner_id")
+    bound_generation = origin.get("bound_harness_generation")
+    bound_principal = origin.get("bound_credential_principal")
+    bound_context_generation = origin.get("bound_context_generation")
+    if not all(
+        isinstance(value, str) and value
+        for value in (
+            bound_runner,
+            bound_generation,
+            bound_principal,
+            bound_context_generation,
+        )
+    ):
+        return
+    origin_session_id = origin.get("session_id")
+    origin_workspace_id = origin.get("workspace_id")
+    receipt = {
+        "session_id": (
+            origin_session_id
+            if isinstance(origin_session_id, str) and origin_session_id
+            else conversation_id
+        ),
+        "workspace_id": (
+            origin_workspace_id
+            if isinstance(origin_workspace_id, int) and not isinstance(origin_workspace_id, bool)
+            else current_workspace_id()
+        ),
+        "bound_runner_id": bound_runner,
+        "bound_harness_generation": bound_generation,
+        "bound_credential_principal": bound_principal,
+        "bound_context_generation": bound_context_generation,
+    }
+    raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
+    released: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_released, dict):
+        for rel_token, rel_record in raw_released.items():
+            if isinstance(rel_token, str) and isinstance(rel_record, dict):
+                released[rel_token] = dict(rel_record)
+    released.pop(token, None)
+    released[token] = receipt
+    while len(released) > _SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT:
+        oldest_token = next(iter(released))
+        released.pop(oldest_token, None)
+    state[_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY] = released
+
+
+def _prune_stale_session_action_origins(
+    state: dict[str, Any],
+    origins: dict[str, dict[str, Any]],
+    *,
+    conversation_id: str,
+    active_runner_id: str | None,
+    now: int,
+    live_generation: str | None = None,
+    under_pressure: bool = False,
+    allow_legacy_unbound_eviction: bool = False,
+    protected_tokens: set[str] | None = None,
+) -> int:
+    """Prune superseded or expired origins without evicting live current-generation records."""
+    protected = protected_tokens or set()
+    pruned = 0
+    has_active_runner = isinstance(active_runner_id, str) and bool(active_runner_id)
+
+    # 1. Always prune origins belonging to a superseded runner, archiving bound receipts.
+    if has_active_runner:
+        for token, origin in list(origins.items()):
+            if token in protected:
+                continue
+            origin_runner = origin.get("runner_id")
+            bound_runner = origin.get("bound_runner_id")
+            if (
+                isinstance(origin_runner, str)
+                and origin_runner
+                and origin_runner != active_runner_id
+            ) or (
+                isinstance(bound_runner, str) and bound_runner and bound_runner != active_runner_id
+            ):
+                _record_released_session_action_origin(state, conversation_id, token, origin)
+                del origins[token]
+                pruned += 1
+
+    # 2. Always prune timestamped unbound origins past the unbound TTL.
+    for token, origin in list(origins.items()):
+        if token in protected:
+            continue
+        if _is_unbound_session_action_origin(origin):
+            registered_at = _valid_origin_timestamp(origin.get("registered_at"))
+            if (
+                registered_at is not None
+                and (now - registered_at) > _SESSION_ACTION_ORIGIN_UNBOUND_TTL_SECONDS
+            ):
+                del origins[token]
+                pruned += 1
+
+    # 3 & 4. Prune retired-generation bound origins for the active runner.
+    if has_active_runner:
+        has_live_generation = isinstance(live_generation, str) and bool(live_generation)
+        gen_max_ts: dict[tuple[str, str], dict[str, int]] = {}
+        grouped_entries: list[tuple[str, dict[str, Any], tuple[str, str], str]] = []
+        for token, origin in origins.items():
+            bound_runner = origin.get("bound_runner_id")
+            bound_generation = origin.get("bound_harness_generation")
+            bound_principal = origin.get("bound_credential_principal")
+            if (
+                not isinstance(bound_runner, str)
+                or bound_runner != active_runner_id
+                or not isinstance(bound_generation, str)
+                or not bound_generation
+                or not isinstance(bound_principal, str)
+                or not bound_principal
+            ):
+                continue
+            group_key = (bound_runner, bound_principal)
+            entry_ts = _valid_origin_timestamp(origin.get("bound_at"))
+            if entry_ts is None:
+                entry_ts = _valid_origin_timestamp(origin.get("registered_at"))
+            ts_val = entry_ts if entry_ts is not None else -1
+            max_by_gen = gen_max_ts.setdefault(group_key, {})
+            max_by_gen[bound_generation] = max(max_by_gen.get(bound_generation, -1), ts_val)
+            grouped_entries.append((token, origin, group_key, bound_generation))
+
+        # Without an explicit live_generation, skip generation-retirement pruning for
+        # any group whose top timestamps tie (same-second binds or legacy -1 records).
+        unique_top_by_group: dict[tuple[str, str], tuple[str, int]] = {}
+        if not has_live_generation:
+            for group_key, max_by_gen in gen_max_ts.items():
+                if len(max_by_gen) <= 1:
+                    continue
+                top_ts = max(max_by_gen.values())
+                if top_ts < 0:
+                    continue
+                top_gens = [gen for gen, ts in max_by_gen.items() if ts == top_ts]
+                if len(top_gens) == 1:
+                    unique_top_by_group[group_key] = (top_gens[0], top_ts)
+
+        for token, origin, group_key, bound_generation in grouped_entries:
+            if token in protected or token not in origins:
+                continue
+            if has_live_generation:
+                if bound_generation == live_generation:
+                    continue
+            else:
+                top_info = unique_top_by_group.get(group_key)
+                if top_info is None:
+                    continue
+                newest_gen, top_ts = top_info
+                if (
+                    bound_generation == newest_gen
+                    or gen_max_ts[group_key][bound_generation] >= top_ts
+                ):
+                    continue
+            entry_ts = _valid_origin_timestamp(origin.get("bound_at"))
+            if entry_ts is None:
+                entry_ts = _valid_origin_timestamp(origin.get("registered_at"))
+            age_expired = (
+                entry_ts is not None
+                and (now - entry_ts) > _SESSION_ACTION_ORIGIN_RETIRED_GENERATION_TTL_SECONDS
+            )
+            if under_pressure or age_expired:
+                _record_released_session_action_origin(state, conversation_id, token, origin)
+                del origins[token]
+                pruned += 1
+
+    # 5. Under capacity pressure, prune legacy pre-timestamp unbound records.
+    if under_pressure and allow_legacy_unbound_eviction and has_active_runner:
+        for token, origin in list(origins.items()):
+            if token in protected:
+                continue
+            if (
+                _is_unbound_session_action_origin(origin)
+                and _valid_origin_timestamp(origin.get("registered_at")) is None
+            ):
+                del origins[token]
+                pruned += 1
+
+    return pruned
 
 
 # Server-side deadline (ms) for the content-search query in
@@ -2194,6 +2415,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if any(
             key in stable_origin
             for key in (
+                "bound_at",
                 "bound_credential_principal",
                 "bound_context_generation",
                 "bound_runner_id",
@@ -2220,8 +2442,42 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if existing != stable_origin:
                     raise ValueError("session action origin token was rebound")
                 return
+            origin_runner = stable_origin.get("runner_id")
+            active_runner_id = (
+                meta.runner_id
+                if isinstance(meta.runner_id, str) and meta.runner_id
+                else (origin_runner if isinstance(origin_runner, str) and origin_runner else None)
+            )
+            now = int(time.time())
+            _prune_stale_session_action_origins(
+                state,
+                origins,
+                conversation_id=conversation_id,
+                active_runner_id=active_runner_id,
+                now=now,
+                under_pressure=False,
+                protected_tokens={token},
+            )
             origins[token] = stable_origin
-            meta.session_state = _encode_session_state(state, todos, origins)
+            try:
+                meta.session_state = _encode_session_state(state, todos, origins)
+            except SessionActionOriginCapacityError:
+                pruned = _prune_stale_session_action_origins(
+                    state,
+                    origins,
+                    conversation_id=conversation_id,
+                    active_runner_id=active_runner_id,
+                    now=now,
+                    under_pressure=True,
+                    allow_legacy_unbound_eviction=(
+                        bool(active_runner_id)
+                        and _valid_origin_timestamp(stable_origin.get("registered_at")) is not None
+                    ),
+                    protected_tokens={token},
+                )
+                if not pruned:
+                    raise
+                meta.session_state = _encode_session_state(state, todos, origins)
 
         run_write_transaction(self._session_immediate, "register_session_action_origin", write)
 
@@ -2287,15 +2543,53 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if context_generation is not None and previous_context_generation is None:
                     origin["bound_context_generation"] = context_generation
                     origins[token] = origin
-                    meta.session_state = _encode_session_state(state, todos, origins)
+                    try:
+                        meta.session_state = _encode_session_state(state, todos, origins)
+                    except SessionActionOriginCapacityError:
+                        pruned = _prune_stale_session_action_origins(
+                            state,
+                            origins,
+                            conversation_id=conversation_id,
+                            active_runner_id=runner_id,
+                            now=int(time.time()),
+                            live_generation=runner_generation,
+                            under_pressure=True,
+                            allow_legacy_unbound_eviction=(
+                                _valid_origin_timestamp(origin.get("registered_at")) is not None
+                            ),
+                            protected_tokens={token},
+                        )
+                        if not pruned:
+                            raise
+                        meta.session_state = _encode_session_state(state, todos, origins)
                 return dict(origin)
+            now = int(time.time())
             origin["bound_runner_id"] = runner_id
             origin["bound_harness_generation"] = runner_generation
             origin["bound_credential_principal"] = credential_principal
+            origin["bound_at"] = now
             if context_generation is not None:
                 origin["bound_context_generation"] = context_generation
             origins[token] = origin
-            meta.session_state = _encode_session_state(state, todos, origins)
+            try:
+                meta.session_state = _encode_session_state(state, todos, origins)
+            except SessionActionOriginCapacityError:
+                pruned = _prune_stale_session_action_origins(
+                    state,
+                    origins,
+                    conversation_id=conversation_id,
+                    active_runner_id=runner_id,
+                    now=now,
+                    live_generation=runner_generation,
+                    under_pressure=True,
+                    allow_legacy_unbound_eviction=(
+                        _valid_origin_timestamp(origin.get("registered_at")) is not None
+                    ),
+                    protected_tokens={token},
+                )
+                if not pruned:
+                    raise
+                meta.session_state = _encode_session_state(state, todos, origins)
             return dict(origin)
 
         return run_write_transaction(self._session_immediate, "bind_session_action_origin", write)
@@ -2490,41 +2784,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             ):
                 return False
             if runner_generation is not None:
-                bound_context_generation = origin.get("bound_context_generation")
-                if isinstance(bound_context_generation, str) and bound_context_generation:
-                    origin_session_id = origin.get("session_id")
-                    origin_workspace_id = origin.get("workspace_id")
-                    receipt = {
-                        "session_id": (
-                            origin_session_id
-                            if isinstance(origin_session_id, str) and origin_session_id
-                            else conversation_id
-                        ),
-                        "workspace_id": (
-                            origin_workspace_id
-                            if isinstance(origin_workspace_id, int)
-                            and not isinstance(origin_workspace_id, bool)
-                            else current_workspace_id()
-                        ),
-                        "bound_runner_id": bound_runner,
-                        "bound_harness_generation": bound_generation,
-                        "bound_credential_principal": bound_principal,
-                        "bound_context_generation": bound_context_generation,
-                    }
-                    raw_released = state.get(_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY)
-                    released: dict[str, dict[str, Any]] = {}
-                    if isinstance(raw_released, dict):
-                        for rel_token, rel_record in raw_released.items():
-                            if isinstance(rel_token, str) and isinstance(rel_record, dict):
-                                released[rel_token] = dict(rel_record)
-                    released.pop(token, None)
-                    released[token] = receipt
-                    while len(released) > _SESSION_ACTION_RELEASED_ORIGINS_MAX_COUNT:
-                        oldest_token = next(iter(released))
-                        released.pop(oldest_token, None)
-                    state[_acp_ext.ACP_RELEASED_ORIGINS_STATE_KEY] = released
+                _record_released_session_action_origin(state, conversation_id, token, origin)
             del origins[token]
-            meta.session_state = _encode_session_state(state, todos, origins)
+            meta.session_state = _encode_session_state(
+                state, todos, origins, validate_origin_limits=False
+            )
             return True
 
         return run_write_transaction(

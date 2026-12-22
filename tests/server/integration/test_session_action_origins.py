@@ -1421,3 +1421,282 @@ def test_pinned_operator_bundle_fails_closed_after_environment_drift(
             agent_cache=AgentCache(artifact_store, tmp_path / "operator-cache-after-drift"),
         )
     assert exc_info.value.code == ErrorCode.FORBIDDEN
+
+
+@pytest.mark.asyncio
+async def test_post_event_returns_409_session_action_origin_limit_reached_when_live_cap_full(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A genuinely full live origin cap returns non-retryable HTTP 409, never 503."""
+    import time
+
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_module
+
+    bundle = _bundle_bytes("original", harness="acp:gemini")
+    agent_id = _new_agent_id()
+    bundle_location = f"{agent_id}/original.tar.gz"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifact_store.put(bundle_location, bundle)
+    agent = SqlAlchemyAgentStore(db_uri).create(
+        agent_id, "origin cap integration agent", bundle_location
+    )
+    assert auth_app.state.agent_store.get(agent.id) is not None
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conversation = conv_store.create_conversation(
+        agent_id=agent.id,
+        runner_id=RUNNER_ID,
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ACTOR, conversation.id, 3)
+
+    now = int(time.time())
+    live_tokens: list[str] = []
+    # Fill with live bound origins in the active generation until fewer than 400 B remain.
+    index = 0
+    while True:
+        existing = conv_store.list_session_action_origins(conversation.id)
+        remaining = store_module._SESSION_ACTION_ORIGINS_MAX_BYTES - len(
+            json.dumps(existing, separators=(",", ":")).encode("utf-8")
+        )
+        if remaining < 1_200:
+            break
+        payload_len = min(6_000, remaining - 1_100)
+        tok = f"1{index:031x}"
+        live_tokens.append(tok)
+        conv_store.register_session_action_origin(
+            conversation.id,
+            tok,
+            {
+                **_capture_origin(
+                    session_id=conversation.id,
+                    agent_id=agent.id,
+                    bundle_location=bundle_location,
+                    spec_digest="1" * 64,
+                    environment_digest="2" * 64,
+                    selection={},
+                ),
+                "payload": "k" * payload_len,
+                "registered_at": now,
+            },
+        )
+        assert (
+            conv_store.bind_session_action_origin(
+                conversation.id,
+                tok,
+                RUNNER_ID,
+                GENERATION,
+                RUNNER_PRINCIPAL,
+                context_generation=f"cg-{index}",
+            )
+            is not None
+        )
+        index += 1
+
+    runner = _OriginCheckingRunnerClient(conv_store, conversation.id)
+
+    async def _get_runner(*_: Any, **__: Any) -> _OriginCheckingRunnerClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _get_runner)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    response = await auth_client.post(
+        f"/v1/sessions/{conversation.id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Overflow live origins"}],
+            },
+        },
+        headers={"X-Forwarded-Email": ACTOR},
+    )
+
+    assert response.status_code == 409, response.text
+    payload = response.json()
+    assert payload["error"]["code"] == ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED
+    assert runner.token is None
+    assert "content" not in (runner.forwarded or {})
+    for tok in live_tokens:
+        assert conv_store.get_session_action_origin(conversation.id, tok) is not None
+
+
+@pytest.mark.asyncio
+async def test_post_event_recovers_already_wedged_session_by_pruning_stale_origins(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An already-wedged session recovers automatically on the next event."""
+    import time
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_module
+
+    bundle = _bundle_bytes("original", harness="acp:gemini")
+    agent_id = _new_agent_id()
+    bundle_location = f"{agent_id}/original.tar.gz"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifact_store.put(bundle_location, bundle)
+    agent = SqlAlchemyAgentStore(db_uri).create(
+        agent_id, "origin recovery integration agent", bundle_location
+    )
+    assert auth_app.state.agent_store.get(agent.id) is not None
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conversation = conv_store.create_conversation(
+        agent_id=agent.id,
+        runner_id=RUNNER_ID,
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ACTOR, conversation.id, 3)
+
+    now = int(time.time())
+    chunk = "w" * (store_module._SESSION_ACTION_ORIGIN_MAX_BYTES - 700)
+    base_origin = _capture_origin(
+        session_id=conversation.id,
+        agent_id=agent.id,
+        bundle_location=bundle_location,
+        spec_digest="1" * 64,
+        environment_digest="2" * 64,
+        selection={},
+    )
+    live_token = "a" * 32
+    prior_runner_token = "b" * 32
+    legacy_tokens = [f"2{index:031x}" for index in range(9)]
+    with conv_store._session("test_seed_wedged_session_integration") as session:
+        row = session.get(
+            SqlConversationMetadata,
+            (current_workspace_id(), conversation.id),
+        )
+        assert row is not None
+        wedged_map = {tok: {**base_origin, "payload": chunk} for tok in legacy_tokens}
+        wedged_map[prior_runner_token] = {
+            **base_origin,
+            "runner_id": "runner-before-restart",
+            "payload": chunk,
+        }
+        wedged_map[live_token] = {
+            **base_origin,
+            "registered_at": now,
+            "bound_at": now,
+            "bound_runner_id": RUNNER_ID,
+            "bound_harness_generation": GENERATION,
+            "bound_credential_principal": RUNNER_PRINCIPAL,
+        }
+        row.session_state = store_module._encode_session_state(
+            {}, None, wedged_map, validate_origin_limits=False
+        )
+
+    runner = _OriginCheckingRunnerClient(conv_store, conversation.id)
+
+    async def _get_runner(*_: Any, **__: Any) -> _OriginCheckingRunnerClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _get_runner)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    response = await auth_client.post(
+        f"/v1/sessions/{conversation.id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Recover wedged session"}],
+            },
+        },
+        headers={"X-Forwarded-Email": ACTOR},
+    )
+
+    assert response.status_code == 202, response.text
+    assert runner.forwarded is not None
+    assert runner.token is not None
+    assert runner.origin is not None
+    assert isinstance(runner.origin.get("registered_at"), int)
+    assert conv_store.get_session_action_origin(conversation.id, prior_runner_token) is None
+    for tok in legacy_tokens:
+        assert conv_store.get_session_action_origin(conversation.id, tok) is None
+    assert conv_store.get_session_action_origin(conversation.id, live_token) is not None
+
+
+@pytest.mark.asyncio
+async def test_action_origin_inventory_returns_only_eligible_unbound_tokens(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """GET /action-origins exposes only legacy/aged unbound tokens for the active runner."""
+    import time
+
+    from omnigent.server.auth import LEVEL_EDIT
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user(ACTOR)
+    agent_id = _new_agent_id()
+    conversation = conv_store.create_conversation(agent_id=agent_id, runner_id=RUNNER_ID)
+    permission_store.grant(ACTOR, conversation.id, LEVEL_EDIT)
+
+    now = int(time.time())
+    base_origin = _capture_origin(
+        session_id=conversation.id,
+        agent_id=agent_id,
+        bundle_location=f"{agent_id}/bundle",
+        spec_digest="1" * 64,
+        environment_digest="2" * 64,
+        selection={},
+    )
+    bound_token = "a" * 32
+    legacy_unbound = "b" * 32
+    aged_unbound = "c" * 32
+    fresh_unbound = "d" * 32
+    other_runner_unbound = "e" * 32
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_module
+
+    # Seed all five records directly (including a prior-runner unbound origin that
+    # has not yet been pruned by a subsequent event) to verify GET filtering directly.
+    with conv_store._session("test_seed_action_origin_inventory") as session:
+        row = session.get(
+            SqlConversationMetadata,
+            (current_workspace_id(), conversation.id),
+        )
+        assert row is not None
+        row.session_state = store_module._encode_session_state(
+            {},
+            None,
+            {
+                bound_token: {
+                    **base_origin,
+                    "registered_at": now - 120,
+                    "bound_at": now - 120,
+                    "bound_runner_id": RUNNER_ID,
+                    "bound_harness_generation": GENERATION,
+                    "bound_credential_principal": RUNNER_PRINCIPAL,
+                },
+                legacy_unbound: dict(base_origin),
+                aged_unbound: {**base_origin, "registered_at": now - 120},
+                fresh_unbound: {**base_origin, "registered_at": now},
+                other_runner_unbound: {
+                    **base_origin,
+                    "runner_id": "other-runner-id",
+                    "registered_at": now - 120,
+                },
+            },
+        )
+
+    inventory = await auth_client.get(
+        f"/v1/sessions/{conversation.id}/action-origins",
+        headers=_runner_headers(),
+    )
+    assert inventory.status_code == 200, inventory.text
+    body = inventory.json()
+    assert body["origins"] == [{"token": bound_token, "generation": GENERATION}]
+    assert set(body["unbound_tokens"]) == {legacy_unbound, aged_unbound}
