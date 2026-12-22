@@ -20,7 +20,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
@@ -2611,6 +2611,7 @@ def create_runner_app(
         token: str,
         *,
         generation: str | None = None,
+        immediate: bool = False,
     ) -> None:
         retries = _acp_origin_discard_retry_tasks.setdefault(session_id, {})
         current = retries.get(token)
@@ -2619,9 +2620,12 @@ def create_runner_app(
 
         async def _retry_discard() -> None:
             delay = 0.2
-            for _attempt in range(8):
-                retry_wait = getattr(app.state, "acp_action_origin_retry_wait", asyncio.sleep)
-                await retry_wait(delay)
+            attempts = range(9) if immediate else range(1, 9)
+            for attempt in attempts:
+                if attempt > 0:
+                    retry_wait = getattr(app.state, "acp_action_origin_retry_wait", asyncio.sleep)
+                    await retry_wait(delay)
+                    delay = min(delay * 2.0, 30.0)
                 outcome = await _attempt_discard_acp_action_origin(
                     session_id,
                     token,
@@ -2647,7 +2651,6 @@ def create_runner_app(
                             handlers_drained=True,
                         )
                     return
-                delay = min(delay * 2.0, 30.0)
 
         task = asyncio.create_task(
             _retry_discard(),
@@ -2701,6 +2704,40 @@ def create_runner_app(
             return False
         _schedule_acp_action_origin_discard_retry(session_id, token, generation=generation)
         return False
+
+    def _is_known_live_or_buffered_origin_token(session_id: str, token: str) -> bool:
+        active = _acp_active_action_origin.get(session_id)
+        if active is not None and active[0] == token:
+            return True
+        if token in _acp_action_origin_generations.get(session_id, ()):
+            return True
+        return any(
+            _extract_valid_action_origin_token(queued) == token
+            for queued in _session_message_buffers.get(session_id, ())
+        )
+
+    def _schedule_discard_acp_action_origin(session_id: str, token: str | None) -> None:
+        """Untrack an unbound token and discard it in the background with retry."""
+        if token is None:
+            return
+        _untrack_pending_action_origin_token(session_id, token)
+        _schedule_acp_action_origin_discard_retry(session_id, token, immediate=True)
+
+    def _discard_buffered_action_origins(
+        session_id: str,
+        bodies: Iterable[Mapping[str, Any]],
+        *,
+        discard_on_server: bool = True,
+        keep_token: str | None = None,
+    ) -> None:
+        for queued in bodies:
+            token = _extract_valid_action_origin_token(queued)
+            if token is None or token == keep_token:
+                continue
+            if discard_on_server:
+                _schedule_discard_acp_action_origin(session_id, token)
+            else:
+                _untrack_pending_action_origin_token(session_id, token)
 
     def _finish_retired_action_origins(session_id: str, live_generation: str) -> None:
         states = _acp_action_origin_generations.get(session_id, {})
@@ -5734,8 +5771,12 @@ def create_runner_app(
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
         resource_registry.note_terminal_control_request(session_id, "delete_session")
-        _cancel_claude_prompt_waiter(session_id)
-        _session_message_buffers.pop(session_id, None)
+        _cancel_claude_prompt_waiter(session_id, discard_buffered_origins=False)
+        _discard_buffered_action_origins(
+            session_id,
+            _session_message_buffers.pop(session_id, ()),
+            discard_on_server=False,
+        )
         # Stop initialization before it can recreate resources during teardown.
         init_tasks = [
             task
@@ -5770,7 +5811,11 @@ def create_runner_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await turn_task
         await mcp_execution_registry.cancel_session(session_id)
-        _session_message_buffers.pop(session_id, None)
+        _discard_buffered_action_origins(
+            session_id,
+            _session_message_buffers.pop(session_id, ()),
+            discard_on_server=False,
+        )
         _live_response_id.pop(session_id, None)
         _turn_occurrences.pop(session_id, None)
         # Clear all desync/turn state so a recreated same-id session starts clean.
@@ -6922,7 +6967,11 @@ def create_runner_app(
             return bridge_dir
         return None
 
-    def _cancel_claude_prompt_waiter(session_id: str) -> None:
+    def _cancel_claude_prompt_waiter(
+        session_id: str,
+        *,
+        discard_buffered_origins: bool = True,
+    ) -> None:
         """Discard waiting input before explicit terminal interruption or teardown."""
         _sign_in_holds.pop(session_id, None)
         # A refusal still streaming can no longer hold the cancelled turn's message.
@@ -6931,7 +6980,11 @@ def create_runner_app(
         if waiter is not None or _session_harness_name(session_id) == "claude-native":
             # Cancel queued work even if the terminal control fails; restoring it
             # could restart work the user explicitly asked to stop.
-            _session_message_buffers.pop(session_id, None)
+            _discard_buffered_action_origins(
+                session_id,
+                _session_message_buffers.pop(session_id, ()),
+                discard_on_server=discard_buffered_origins,
+            )
         if waiter is not None:
             waiter.cancel()
 
@@ -7192,6 +7245,11 @@ def create_runner_app(
                         _history_message_from_body(body)
                     )
                 next_body = all_bodies[-1]
+                _discard_buffered_action_origins(
+                    session_id,
+                    all_bodies[:-1],
+                    keep_token=_extract_valid_action_origin_token(next_body),
+                )
 
             with scheduled_run_scope(_shared_scheduled_run(all_bodies), session_id=session_id):
                 if _is_sdk_compact_body(next_body):
@@ -9720,6 +9778,7 @@ def create_runner_app(
                                             _m for _m in _buf if _m.get("injection_id") != _inj_id
                                         ]
                                         _session_message_buffers[conv_id] = _remaining
+                                        _discard_buffered_action_origins(conv_id, _consumed)
                                         for _m in _consumed:
                                             _pending_id = _m.get("pending_id")
                                             if isinstance(_pending_id, str):
@@ -10453,6 +10512,15 @@ def create_runner_app(
                         message_body.get("pending_id"),
                         extra={"session_id": conversation_id},
                     )
+                    if (
+                        _incoming_origin_token is not None
+                        and not _is_known_live_or_buffered_origin_token(
+                            conversation_id, _incoming_origin_token
+                        )
+                    ):
+                        _schedule_discard_acp_action_origin(
+                            conversation_id, _incoming_origin_token
+                        )
                     return JSONResponse(
                         status_code=202,
                         content={
