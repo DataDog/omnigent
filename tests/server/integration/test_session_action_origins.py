@@ -1958,6 +1958,9 @@ async def test_ws_tunnel_offline_rolls_back_and_post_enqueue_close_preserves_ori
         async def send_text(self, data: str) -> None:
             del data
 
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
     bundle = _bundle_bytes("original", harness="acp:gemini")
     agent_id = _new_agent_id()
     bundle_location = f"{agent_id}/original.tar.gz"
