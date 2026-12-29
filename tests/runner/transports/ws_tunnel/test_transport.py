@@ -642,3 +642,32 @@ async def test_response_aclose_propagates_cancelled_error_and_closes_slot() -> N
         await close_task
 
     assert session.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_request_not_sent_marker_distinguishes_pre_enqueue_from_post_enqueue() -> None:
+    """WSTunnelTransport marks only provably pre-enqueue failures with request_not_sent."""
+    reg = TunnelRegistry()
+    reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    # Generation mismatch before open_request -> provably never sent.
+    mismatch_req = httpx.Request(
+        "POST",
+        "http://runner/v1/sessions/s1/events",
+        extensions={"runner_tunnel_generation": 999},
+    )
+    with pytest.raises(ConnectionError) as pre_exc:
+        await transport.handle_async_request(mismatch_req)
+    assert getattr(pre_exc.value, "request_not_sent", False) is True
+
+    # Deregister after request frame is enqueued -> ambiguous post-enqueue disconnect.
+    session = reg.get("r1")
+    assert session is not None
+    post_req = httpx.Request("POST", "http://runner/v1/sessions/s1/events", json={"k": "v"})
+    task = asyncio.create_task(transport.handle_async_request(post_req))
+    await asyncio.wait_for(session.outbound_queue.get(), timeout=1.0)
+    reg.deregister("r1", session=session, retire=False)
+    with pytest.raises(ConnectionError) as post_exc:
+        await task
+    assert getattr(post_exc.value, "request_not_sent", False) is False

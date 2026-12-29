@@ -50,6 +50,9 @@ _SESSION_EVENTS_PATH = re.compile(r"^/v1/sessions/[^/]+/events$")
 # Bound best-effort RequestCancelFrame sends so a wedged tunnel cannot hang
 # timeout or cancellation cleanup.
 _CANCEL_SEND_TIMEOUT_S = 1.0
+# Attribute set to True on exceptions proven to fail before the frame was
+# enqueued onto the runner WebSocket (consumed by _forward_event_to_runner).
+REQUEST_NOT_SENT_ATTR = "request_not_sent"
 
 
 def _timeout_value(request: httpx.Request, key: str) -> float | None:
@@ -225,6 +228,11 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             )
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
+        except ConnectionError as exc:
+            # Generation changed before the request was opened or enqueued.
+            with contextlib.suppress(AttributeError, TypeError):
+                setattr(exc, REQUEST_NOT_SENT_ATTR, True)
+            raise
         write_timeout = _timeout_value(request, "write")
         read_timeout = _timeout_value(request, "read")
         request_frame = encode_frame(
@@ -283,7 +291,12 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             # Close the slot before sending cancel so late response heads are ignored
             # and any deferred owner-loop enqueue skips sending the timed-out request.
             self._registry.close_request(self._runner_id, req_id, session=state.session)
-            if (request_sent or state.request_enqueued) and still_open:
+            if not request_sent and not state.request_enqueued:
+                # After close_request pops req_id under the registry lock, a False
+                # request_enqueued guarantees the frame was never placed on the socket.
+                with contextlib.suppress(AttributeError, TypeError):
+                    setattr(exc, REQUEST_NOT_SENT_ATTR, True)
+            elif still_open:
                 cancel_reason = (
                     "timeout"
                     if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout))

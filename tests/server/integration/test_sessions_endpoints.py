@@ -15072,20 +15072,25 @@ async def test_message_forward_failure_surfaces_runner_unavailable(
             f"got {resp.status_code}: {resp.text}"
         )
         assert resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
-        assert "could not be delivered" in resp.json()["error"]["message"]
-        assert "was persisted" not in resp.json()["error"]["message"]
-        # Definite pre-forward transport failure must leave 0 orphaned user items.
         items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
-        assert [it for it in items if it["type"] == "message"] == []
-        snap = (await client.get(f"/v1/sessions/{sid}")).json()
-        assert snap["title"] is None
+        if failure_mode == "transport_error":
+            # Proven pre-send ConnectError rolls back orphaned item and title.
+            assert "could not be delivered" in resp.json()["error"]["message"]
+            assert "was persisted" not in resp.json()["error"]["message"]
+            assert [it for it in items if it["type"] == "message"] == []
+            snap = (await client.get(f"/v1/sessions/{sid}")).json()
+            assert snap["title"] is None
 
-        # Once the runner recovers, resending yields exactly 1 user item.
-        fail_next = False
-        resend = await client.post(f"/v1/sessions/{sid}/events", json=payload)
-        assert resend.status_code == 202, resend.text
-        items_after = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
-        assert len([it for it in items_after if it["type"] == "message"]) == 1
+            # Once the runner recovers, resending yields exactly 1 user item.
+            fail_next = False
+            resend = await client.post(f"/v1/sessions/{sid}/events", json=payload)
+            assert resend.status_code == 202, resend.text
+            items_after = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
+            assert len([it for it in items_after if it["type"] == "message"]) == 1
+        else:
+            # Ambiguous mid-request ConnectionError preserves the persisted item.
+            assert "message was persisted" in resp.json()["error"]["message"]
+            assert len([it for it in items if it["type"] == "message"]) == 1
 
 
 async def test_message_forward_rejection_surfaces_failed_with_reason(

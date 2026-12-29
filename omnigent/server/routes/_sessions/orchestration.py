@@ -8071,19 +8071,25 @@ def _runner_reject_detail(response: httpx.Response) -> str:
 
 
 # Transport exceptions that prove the request never reached the runner's HTTP
-# handler (as opposed to post-send read timeouts where the runner may already
-# have accepted the POST and started the turn).
-_DEFINITE_PRE_FORWARD_ERRORS = (
+# handler (as opposed to post-send disconnects, write failures, or read timeouts
+# where the runner may already have received the POST and started the turn).
+_DEFINITE_PRE_SEND_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
-    httpx.WriteError,
-    httpx.WriteTimeout,
     httpx.ProxyError,
     httpx.UnsupportedProtocol,
     httpx.LocalProtocolError,
-    ConnectionError,
 )
+
+
+def _is_proven_pre_send_error(exc: BaseException) -> bool:
+    """Return True only when *exc* proves the runner never received the request."""
+    from omnigent.runner.transports.ws_tunnel.transport import REQUEST_NOT_SENT_ATTR
+
+    return isinstance(exc, _DEFINITE_PRE_SEND_ERRORS) or bool(
+        getattr(exc, REQUEST_NOT_SENT_ATTR, False)
+    )
 
 
 async def _forward_event_to_runner(
@@ -8792,6 +8798,11 @@ async def _forward_event_to_runner(
         # The runner's sessions-native POST returns 202 immediately
         # and starts the turn as a background task. No streaming
         # response to drain — events flow through GET /stream.
+        # Once we hand the request to runner_client.post, default to NOT rolling
+        # back on ambiguous errors or cancellation (the runner may already have
+        # received the event and started the turn). Only proven pre-send errors
+        # or explicit runner >= 400 rejections roll back.
+        rollback_on_failure = False
         try:
             _forward_kwargs: dict[str, Any] = (
                 {"headers": _acp_forward_headers} if _acp_forward_headers else {}
@@ -8803,22 +8814,16 @@ async def _forward_event_to_runner(
                 **_forward_kwargs,
             )
         except (httpx.HTTPError, ConnectionError) as exc:
-            is_definite_pre_forward = isinstance(exc, _DEFINITE_PRE_FORWARD_ERRORS)
-            if is_definite_pre_forward:
+            is_proven_pre_send = _is_proven_pre_send_error(exc)
+            if is_proven_pre_send:
                 await _rollback_undelivered_forward()
-            else:
-                # Ambiguous post-send failure (e.g. ReadTimeout): the runner may
-                # have already accepted the POST and started the turn, so keep
-                # the persisted item and action origin instead of deleting a live
-                # turn's state.
-                rollback_on_failure = False
             _logger.exception(
                 "Forward to runner failed for session=%s",
                 session_id,
                 extra={"session_id": session_id},
             )
             _publish_status(session_id, "idle")
-            if is_definite_pre_forward:
+            if is_proven_pre_send:
                 raise OmnigentError(
                     "Runner is unreachable; message could not be delivered. "
                     "The runner may be restarting — retry or spawn a new session.",
@@ -8829,6 +8834,10 @@ async def _forward_event_to_runner(
                 "timed out or dropped. Check the session before retrying.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
+        except BaseException as exc:
+            if _is_proven_pre_send_error(exc):
+                await _rollback_undelivered_forward()
+            raise
 
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would

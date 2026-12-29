@@ -346,6 +346,42 @@ async def test_read_timeout_preserves_persisted_item_while_connect_error_rolls_b
 
 
 @pytest.mark.asyncio
+async def test_cancellation_after_post_started_preserves_persisted_item(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation during runner_client.post preserves the item when send status is ambiguous."""
+    import asyncio
+
+    agent = await create_test_agent(client)
+    create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert create.status_code == 201, create.text
+    session_id = create.json()["id"]
+    payload = {"type": "message", "data": _user_message()}
+
+    post_entered = asyncio.Event()
+
+    class _HangingRunner:
+        async def post(self, *_: Any, **__: Any) -> httpx.Response:
+            post_entered.set()
+            await asyncio.Future()
+            raise AssertionError("unreachable")
+
+    async def _get_hanging_runner(*_: Any, **__: Any) -> _HangingRunner:
+        return _HangingRunner()
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _get_hanging_runner)
+    send_task = asyncio.create_task(client.post(f"/v1/sessions/{session_id}/events", json=payload))
+    await asyncio.wait_for(post_entered.wait(), timeout=2.0)
+    send_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await send_task
+
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [it["id"] for it in items if it["type"] == "message"] == [_STABLE_ID]
+
+
+@pytest.mark.asyncio
 async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fresh_id(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

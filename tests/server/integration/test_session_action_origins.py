@@ -1930,3 +1930,136 @@ async def test_create_session_initial_items_acp_inspection_failure_returns_500(
 
     assert resp.status_code == 500, resp.text
     assert resp.json()["error"]["code"] == ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_ws_tunnel_offline_rolls_back_and_post_enqueue_close_preserves_origin_and_item(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real WSTunnelTransport: no-tunnel rolls back item+origin; post-enqueue close keeps both."""
+    import asyncio
+
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        RequestFrame,
+        ResponseEndFrame,
+        ResponseHeadFrame,
+        decode_frame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+
+    class _NoopWS:
+        async def send_text(self, data: str) -> None:
+            del data
+
+    bundle = _bundle_bytes("original", harness="acp:gemini")
+    agent_id = _new_agent_id()
+    bundle_location = f"{agent_id}/original.tar.gz"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifact_store.put(bundle_location, bundle)
+    agent = SqlAlchemyAgentStore(db_uri).create(
+        agent_id, "ws tunnel origin agent", bundle_location
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    # Part 1: Runner has no active tunnel -> WSTunnelTransport raises httpx.ConnectError.
+    # Must roll back BOTH the user item and the captured ACP action-origin token.
+    conv_offline = conv_store.create_conversation(agent_id=agent.id, runner_id=RUNNER_ID)
+    perm_store.grant(ACTOR, conv_offline.id, 3)
+    registry = TunnelRegistry()
+    tunnel_client = httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, RUNNER_ID),
+        base_url="http://runner",
+    )
+
+    async def _get_tunnel_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return tunnel_client
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _get_tunnel_client)
+    try:
+        offline_resp = await auth_client.post(
+            f"/v1/sessions/{conv_offline.id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "runner offline"}],
+                },
+            },
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+        assert offline_resp.status_code == 503, offline_resp.text
+        assert offline_resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+        assert "could not be delivered" in offline_resp.json()["error"]["message"]
+        offline_items = (
+            await auth_client.get(
+                f"/v1/sessions/{conv_offline.id}/items",
+                headers={"X-Forwarded-Email": ACTOR},
+            )
+        ).json()["data"]
+        assert [it for it in offline_items if it["type"] == "message"] == []
+        assert conv_store.list_session_action_origins(conv_offline.id) == {}
+
+        # Part 2: Tunnel is registered and the POST frame is enqueued, then the tunnel
+        # closes mid-request (deregister aborts head_future with ConnectionError).
+        # Must preserve BOTH the persisted user item and the ACP action-origin token.
+        conv_inflight = conv_store.create_conversation(agent_id=agent.id, runner_id=RUNNER_ID)
+        perm_store.grant(ACTOR, conv_inflight.id, 3)
+        hello = HelloFrame(
+            runner_version="0.1.0",
+            frame_protocol_version=1,
+            harnesses=[],
+            envs=[],
+        )
+        runner_session = registry.register(RUNNER_ID, _NoopWS(), hello)
+
+        async def _close_after_enqueue() -> None:
+            while True:
+                outbound = await asyncio.wait_for(runner_session.outbound_queue.get(), timeout=2.0)
+                assert outbound is not None
+                frame = decode_frame(outbound.data)
+                if not isinstance(frame, RequestFrame):
+                    continue
+                if frame.path.endswith("/events"):
+                    registry.deregister(RUNNER_ID, session=runner_session, retire=False)
+                    return
+                registry.route_response_frame(
+                    RUNNER_ID, ResponseHeadFrame(id=frame.id, status=200, headers=[])
+                )
+                registry.route_response_frame(RUNNER_ID, ResponseEndFrame(id=frame.id))
+
+        closer = asyncio.create_task(_close_after_enqueue())
+        inflight_resp = await auth_client.post(
+            f"/v1/sessions/{conv_inflight.id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "tunnel dropped mid-flight"}],
+                },
+            },
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+        await closer
+
+        assert inflight_resp.status_code == 503, inflight_resp.text
+        assert inflight_resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+        assert "message was persisted" in inflight_resp.json()["error"]["message"]
+        inflight_items = (
+            await auth_client.get(
+                f"/v1/sessions/{conv_inflight.id}/items",
+                headers={"X-Forwarded-Email": ACTOR},
+            )
+        ).json()["data"]
+        assert len([it for it in inflight_items if it["type"] == "message"]) == 1
+        assert len(conv_store.list_session_action_origins(conv_inflight.id)) == 1
+    finally:
+        await tunnel_client.aclose()
