@@ -3894,6 +3894,41 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._conv_session_immediate, "mark_item_failed", write)
 
+    def delete_item(self, conversation_id: str, item_id: str) -> bool:
+        """Delete a persisted item and its FTS entry by id.
+
+        :param conversation_id: Conversation identifier, e.g. ``"conv_abc123"``.
+        :param item_id: Item identifier to delete.
+        :returns: ``True`` when the row existed and was deleted, ``False`` otherwise.
+        """
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            row = session.execute(
+                select(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == workspace_id,
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return False
+            session.execute(
+                delete(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == workspace_id,
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == row.id,
+                    SqlConversationItem.created_at == row.created_at,
+                )
+            )
+            delete_fts_by_item_id(session, item_id)
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "delete_conversation_item", write
+        )
+
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.

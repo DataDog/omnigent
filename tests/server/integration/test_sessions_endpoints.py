@@ -15042,8 +15042,10 @@ async def test_message_forward_failure_surfaces_runner_unavailable(
     spawning a fresh session.
     """
 
+    fail_next = True
+
     def _handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path.endswith("/events"):
+        if fail_next and request.method == "POST" and request.url.path.endswith("/events"):
             if failure_mode == "transport_error":
                 raise httpx.ConnectError("runner unreachable")
             # Bare ConnectionError: what WSTunnelTransport raises on tunnel close.
@@ -15058,19 +15060,32 @@ async def test_message_forward_failure_surfaces_runner_unavailable(
         agent = await create_test_agent(client)
         session = await _create_session(client, agent["id"])
         sid = session["id"]
+        payload = {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        }
 
-        resp = await client.post(
-            f"/v1/sessions/{sid}/events",
-            json={
-                "type": "message",
-                "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-            },
-        )
+        resp = await client.post(f"/v1/sessions/{sid}/events", json=payload)
         # Must surface as RUNNER_UNAVAILABLE (503), not a silent 200.
         assert resp.status_code == 503, (
             f"Expected 503 RUNNER_UNAVAILABLE when runner forward fails, "
             f"got {resp.status_code}: {resp.text}"
         )
+        assert resp.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+        assert "could not be delivered" in resp.json()["error"]["message"]
+        assert "was persisted" not in resp.json()["error"]["message"]
+        # Definite pre-forward transport failure must leave 0 orphaned user items.
+        items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
+        assert [it for it in items if it["type"] == "message"] == []
+        snap = (await client.get(f"/v1/sessions/{sid}")).json()
+        assert snap["title"] is None
+
+        # Once the runner recovers, resending yields exactly 1 user item.
+        fail_next = False
+        resend = await client.post(f"/v1/sessions/{sid}/events", json=payload)
+        assert resend.status_code == 202, resend.text
+        items_after = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
+        assert len([it for it in items_after if it["type"] == "message"]) == 1
 
 
 async def test_message_forward_rejection_surfaces_failed_with_reason(
@@ -15125,6 +15140,8 @@ async def test_message_forward_rejection_surfaces_failed_with_reason(
         assert last_error is not None, f"expected a persisted last_task_error, got {snap}"
         assert last_error["code"] == "runner_rejected_event", last_error
         assert "harness_spawn_failed" in last_error["message"], last_error
+        items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
+        assert [it for it in items if it["type"] == "message"] == []
 
 
 async def test_create_child_session_duplicate_title_returns_409(

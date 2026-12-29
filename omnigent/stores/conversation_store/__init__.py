@@ -599,6 +599,10 @@ class ConversationStore(ABC):
         """Mark a persisted user message failed when its turn never reached the agent."""
         return False
 
+    def delete_item(self, conversation_id: str, item_id: str) -> bool:  # noqa: ARG002
+        """Delete a single persisted item when rolling back an undelivered turn."""
+        return False
+
     def list_host_conversation_ids(
         self,
         host_id: str,  # noqa: ARG002

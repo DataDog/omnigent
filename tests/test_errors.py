@@ -84,6 +84,7 @@ def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
         (ErrorCode.ALREADY_EXISTS, 409),
         (ErrorCode.CONFLICT, 409),
         (ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED, 409),
+        (ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED, 500),
         (ErrorCode.INTERNAL_ERROR, 500),
         (ErrorCode.HARNESS_PROTOCOL_VIOLATION, 500),
         (ErrorCode.HOST_OFFLINE, 503),
@@ -119,6 +120,19 @@ def test_session_action_origin_limit_reached_taxonomy_and_exception() -> None:
     assert isinstance(SessionActionOriginCapacityError("storage limit"), ValueError)
 
 
+def test_session_action_origin_capture_failed_taxonomy() -> None:
+    """Non-capacity action-origin capture errors surface as HTTP 500, never 503."""
+    code = ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED
+    assert code == "session_action_origin_capture_failed"
+    err = OmnigentError("capture failed", code=code)
+    assert err.http_status == 500
+    assert _CODE_TO_HTTP_STATUS[code] == 500
+    assert category_for_code(code) is ErrorCategory.SERVER
+    assert impact_for_code(code) is ErrorImpact.BLOCKING
+    assert phase_for_code(code) is ErrorPhase.REQUEST
+    assert is_before_harness_start(phase_for_code(code)) is True
+
+
 def test_every_error_code_has_a_concrete_category() -> None:
     """Anti-rot: a named ErrorCode may never be UNKNOWN or unmapped.
 
@@ -141,6 +155,7 @@ def test_every_error_code_has_a_concrete_category() -> None:
         (ErrorCode.HARNESS_PROTOCOL_VIOLATION, ErrorCategory.SERVER),
         (ErrorCode.WRONG_REPLICA, ErrorCategory.SERVER),
         (ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED, ErrorCategory.SERVER),
+        (ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED, ErrorCategory.SERVER),
         (ErrorCode.RUNNER_UNAVAILABLE, ErrorCategory.CONFIG),
         (ErrorCode.HOST_OFFLINE, ErrorCategory.USER),
         (ErrorCode.HARNESS_NOT_CONFIGURED, ErrorCategory.CONFIG),

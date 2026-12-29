@@ -1524,6 +1524,38 @@ async def test_post_event_returns_409_session_action_origin_limit_reached_when_l
     assert "content" not in (runner.forwarded or {})
     for tok in live_tokens:
         assert conv_store.get_session_action_origin(conversation.id, tok) is not None
+    # Pre-forward 409 rejection must leave 0 orphaned user items.
+    items_after_409 = (
+        await auth_client.get(
+            f"/v1/sessions/{conversation.id}/items",
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+    ).json()["data"]
+    assert [it for it in items_after_409 if it["type"] == "message"] == []
+
+    # Once capacity frees up, resending produces exactly 1 user item.
+    assert conv_store.release_session_action_origin(
+        conversation.id, live_tokens[0], RUNNER_ID, GENERATION, RUNNER_PRINCIPAL
+    )
+    resend = await auth_client.post(
+        f"/v1/sessions/{conversation.id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Overflow live origins"}],
+            },
+        },
+        headers={"X-Forwarded-Email": ACTOR},
+    )
+    assert resend.status_code == 202, resend.text
+    items_after_resend = (
+        await auth_client.get(
+            f"/v1/sessions/{conversation.id}/items",
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+    ).json()["data"]
+    assert len([it for it in items_after_resend if it["type"] == "message"]) == 1
 
 
 @pytest.mark.asyncio
@@ -1700,3 +1732,201 @@ async def test_action_origin_inventory_returns_only_eligible_unbound_tokens(
     body = inventory.json()
     assert body["origins"] == [{"token": bound_token, "generation": GENERATION}]
     assert set(body["unbound_tokens"]) == {legacy_unbound, aged_unbound}
+
+
+@pytest.mark.asyncio
+async def test_post_event_non_capacity_capture_failure_returns_500_without_orphan_item(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-capacity action-origin capture failures return HTTP 500 capture_failed, not 503."""
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+
+    bundle = _bundle_bytes("original", harness="acp:gemini")
+    agent_id = _new_agent_id()
+    bundle_location = f"{agent_id}/original.tar.gz"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifact_store.put(bundle_location, bundle)
+    agent = SqlAlchemyAgentStore(db_uri).create(
+        agent_id, "capture failure integration agent", bundle_location
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conversation = conv_store.create_conversation(agent_id=agent.id, runner_id=RUNNER_ID)
+    SqlAlchemyPermissionStore(db_uri).grant(ACTOR, conversation.id, 3)
+
+    runner = _OriginCheckingRunnerClient(conv_store, conversation.id)
+
+    async def _get_runner(*_: Any, **__: Any) -> _OriginCheckingRunnerClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _get_runner)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    def _boom(*_: Any, **__: Any) -> None:
+        raise RuntimeError("transient db write error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SqlAlchemyConversationStore, "register_session_action_origin", _boom)
+        failed = await auth_client.post(
+            f"/v1/sessions/{conversation.id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "capture boom"}],
+                },
+            },
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["error"]["code"] == ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED
+    assert runner.token is None
+    items_after_fail = (
+        await auth_client.get(
+            f"/v1/sessions/{conversation.id}/items",
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+    ).json()["data"]
+    assert [it for it in items_after_fail if it["type"] == "message"] == []
+
+    # Subsequent resend succeeds with exactly 1 user item.
+    resent = await auth_client.post(
+        f"/v1/sessions/{conversation.id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "capture boom"}],
+            },
+        },
+        headers={"X-Forwarded-Email": ACTOR},
+    )
+    assert resent.status_code == 202, resent.text
+    items_after_resend = (
+        await auth_client.get(
+            f"/v1/sessions/{conversation.id}/items",
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+    ).json()["data"]
+    assert len([it for it in items_after_resend if it["type"] == "message"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_event_action_origin_resolution_failure_returns_500_without_orphan_item(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Action-origin resolution failures return HTTP 500 capture_failed and leave no orphan."""
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+
+    bundle = _bundle_bytes("original", harness="acp:gemini")
+    agent_id = _new_agent_id()
+    bundle_location = f"{agent_id}/original.tar.gz"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifact_store.put(bundle_location, bundle)
+    agent = SqlAlchemyAgentStore(db_uri).create(
+        agent_id, "resolution failure agent", bundle_location
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conversation = conv_store.create_conversation(agent_id=agent.id, runner_id=RUNNER_ID)
+    SqlAlchemyPermissionStore(db_uri).grant(ACTOR, conversation.id, 3)
+
+    runner = _OriginCheckingRunnerClient(conv_store, conversation.id)
+
+    async def _get_runner(*_: Any, **__: Any) -> _OriginCheckingRunnerClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _get_runner)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    from omnigent.server import session_action_origins as origins_mod
+
+    real_eligible = origins_mod.action_origin_eligible_from_spec
+    eligible_calls = 0
+
+    def _fail_on_forward_resolve(spec: Any) -> bool:
+        nonlocal eligible_calls
+        eligible_calls += 1
+        # First call is routes_events (sets action_origin_eligible=True);
+        # second call is inside _forward_event_to_runner.
+        if eligible_calls == 2:
+            raise RuntimeError("corrupt bundle spec")
+        return real_eligible(spec)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(origins_mod, "action_origin_eligible_from_spec", _fail_on_forward_resolve)
+        failed = await auth_client.post(
+            f"/v1/sessions/{conversation.id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "resolve boom"}],
+                },
+            },
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["error"]["code"] == ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED
+    assert runner.token is None
+    items_after_fail = (
+        await auth_client.get(
+            f"/v1/sessions/{conversation.id}/items",
+            headers={"X-Forwarded-Email": ACTOR},
+        )
+    ).json()["data"]
+    assert [it for it in items_after_fail if it["type"] == "message"] == []
+
+
+@pytest.mark.asyncio
+async def test_create_session_initial_items_acp_inspection_failure_returns_500(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_session initial_items ACP inspection failure returns 500 capture_failed."""
+    bundle = _bundle_bytes("original", harness="acp:gemini")
+    agent_id = _new_agent_id()
+    bundle_location = f"{agent_id}/original.tar.gz"
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifact_store.put(bundle_location, bundle)
+    agent = SqlAlchemyAgentStore(db_uri).create(
+        agent_id, "initial items failure agent", bundle_location
+    )
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ACTOR)
+
+    def _boom_load(*_: Any, **__: Any) -> Any:
+        raise OSError("bundle archive unreadable")
+
+    monkeypatch.setattr(AgentCache, "load", _boom_load)
+    resp = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent.id,
+            "initial_items": [
+                {
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello initial"}],
+                    },
+                }
+            ],
+        },
+        headers={"X-Forwarded-Email": ACTOR},
+    )
+
+    assert resp.status_code == 500, resp.text
+    assert resp.json()["error"]["code"] == ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED

@@ -10275,3 +10275,42 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+def test_delete_item_removes_row_and_fts_entry(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``delete_item`` removes the target row and its FTS entry while leaving siblings."""
+    conv = conversation_store.create_conversation()
+    persisted = conversation_store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_del_1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "ephemeral rollback token"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_del_2",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "kept survivor message"}],
+                ),
+            ),
+        ],
+    )
+    first, second = persisted
+    assert [item.id for item in conversation_store.search("ephemeral")] == [first.id]
+
+    assert conversation_store.delete_item(conv.id, first.id) is True
+    assert conversation_store.get_item(conv.id, first.id) is None
+    assert [item.id for item in conversation_store.list_items(conv.id).data] == [second.id]
+    assert conversation_store.search("ephemeral") == []
+    assert [item.id for item in conversation_store.search("survivor")] == [second.id]
+
+    assert conversation_store.delete_item(conv.id, first.id) is False
+    assert conversation_store.delete_item(conv.id, uuid.uuid4().hex) is False

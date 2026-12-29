@@ -176,45 +176,173 @@ async def test_web_send_persists_under_its_stable_id_and_dedupes_a_retry(
 
 
 @pytest.mark.asyncio
-async def test_runner_rejected_send_stays_persisted_without_delivery_acknowledgement(
+async def test_runner_rejected_send_rolls_back_orphan_item_and_clean_resend_succeeds(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A refused forward keeps the item (persist-before-forward) but acknowledges nothing.
+    """A runner-rejected forward rolls back the newly persisted user item.
 
-    The web client leans on this split: a persisted item proves delivery only for a
-    send whose acknowledgement was lost, never for one the server answered with an
-    error -- that draft stays in the composer until a live ``session.input.consumed``.
+    The snapshot still records the refusal against the send's stable id so a
+    client whose 503 was lost can match it, no orphaned item or title is left
+    in the session, and a subsequent resend produces exactly one message item.
     """
     consumed: list[str] = []
     monkeypatch.setattr(
         "omnigent.server.routes._sessions.orchestration._publish_input_consumed",
         lambda _session_id, item, *_args, **_kwargs: consumed.append(item.id),
     )
-    fake_runner = _stub_runner(monkeypatch, status=501)
+    agent = await create_test_agent(client)
+    create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert create.status_code == 201, create.text
+    session_id = create.json()["id"]
+    payload = {"type": "message", "data": _user_message()}
+
+    rejecting_runner = _stub_runner(monkeypatch, status=501)
     try:
-        agent = await create_test_agent(client)
-        create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
-        assert create.status_code == 201, create.text
-        session_id = create.json()["id"]
-        refused = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={"type": "message", "data": _user_message()},
-        )
+        refused = await client.post(f"/v1/sessions/{session_id}/events", json=payload)
     finally:
-        await fake_runner.aclose()
+        await rejecting_runner.aclose()
 
     assert refused.status_code == 503, refused.text
     assert refused.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
     items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
-    assert [it["id"] for it in items if it["type"] == "message"] == [_STABLE_ID]
+    assert [it["id"] for it in items if it["type"] == "message"] == []
     assert consumed == []
-    # The snapshot records the refusal against this very item, so a client whose
-    # 503 was lost can tell its own refused send from another message's rejection.
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["title"] is None
     assert snapshot["status"] == "failed"
     assert snapshot["last_task_error"]["code"] == "runner_rejected_event"
     assert snapshot["last_task_error"]["item_id"] == _STABLE_ID
+
+    accepting_runner = _stub_runner(monkeypatch, status=202)
+    try:
+        resent = await client.post(f"/v1/sessions/{session_id}/events", json=payload)
+    finally:
+        await accepting_runner.aclose()
+
+    assert resent.status_code == 202, resent.text
+    items_after = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [it["id"] for it in items_after if it["type"] == "message"] == [_STABLE_ID]
+    assert consumed == [_STABLE_ID]
+
+
+@pytest.mark.asyncio
+async def test_deduplicated_retry_preserves_persisted_item_on_transport_failure(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost-ack retry hitting a transport failure never deletes the existing item."""
+    agent = await create_test_agent(client)
+    create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert create.status_code == 201, create.text
+    session_id = create.json()["id"]
+    payload = {"type": "message", "data": _user_message()}
+
+    accepting_runner = _stub_runner(monkeypatch, status=202)
+    try:
+        first = await client.post(f"/v1/sessions/{session_id}/events", json=payload)
+        assert first.status_code == 202, first.text
+    finally:
+        await accepting_runner.aclose()
+
+    def _fail_connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("runner unreachable", request=request)
+
+    down_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_fail_connect),
+        base_url="http://runner",
+    )
+
+    async def _get_down_runner(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return down_runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _get_down_runner)
+    try:
+        retry = await client.post(f"/v1/sessions/{session_id}/events", json=payload)
+    finally:
+        await down_runner.aclose()
+
+    assert retry.status_code == 503, retry.text
+    assert retry.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [it["id"] for it in items if it["type"] == "message"] == [_STABLE_ID]
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_preserves_persisted_item_while_connect_error_rolls_back(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ReadTimeout keeps the item (runner may have accepted); ConnectError rolls it back."""
+    agent = await create_test_agent(client)
+    payload = {"type": "message", "data": _user_message()}
+
+    create_a = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert create_a.status_code == 201, create_a.text
+    session_a = create_a.json()["id"]
+    create_b = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert create_b.status_code == 201, create_b.text
+    session_b = create_b.json()["id"]
+
+    # Session A: ambiguous post-send ReadTimeout must preserve the persisted item.
+    def _fail_read_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out waiting for 202", request=request)
+
+    timeout_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_fail_read_timeout),
+        base_url="http://runner",
+    )
+
+    async def _get_timeout_runner(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return timeout_runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _get_timeout_runner)
+    try:
+        resp_a = await client.post(f"/v1/sessions/{session_a}/events", json=payload)
+    finally:
+        await timeout_runner.aclose()
+
+    assert resp_a.status_code == 503, resp_a.text
+    assert resp_a.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+    items_a = (await client.get(f"/v1/sessions/{session_a}/items")).json()["data"]
+    assert [it["id"] for it in items_a if it["type"] == "message"] == [_STABLE_ID]
+
+    # Session B: definite pre-forward ConnectError rolls back item and title.
+
+    def _fail_connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("runner unreachable", request=request)
+
+    down_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_fail_connect),
+        base_url="http://runner",
+    )
+
+    async def _get_down_runner(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return down_runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _get_down_runner)
+    try:
+        resp_b = await client.post(f"/v1/sessions/{session_b}/events", json=payload)
+    finally:
+        await down_runner.aclose()
+
+    assert resp_b.status_code == 503, resp_b.text
+    assert resp_b.json()["error"]["code"] == ErrorCode.RUNNER_UNAVAILABLE
+    assert "could not be delivered" in resp_b.json()["error"]["message"]
+    items_b = (await client.get(f"/v1/sessions/{session_b}/items")).json()["data"]
+    assert [it["id"] for it in items_b if it["type"] == "message"] == []
+    snap_b = (await client.get(f"/v1/sessions/{session_b}")).json()
+    assert snap_b["title"] is None
+
+    accepting_runner = _stub_runner(monkeypatch, status=202)
+    try:
+        resend_b = await client.post(f"/v1/sessions/{session_b}/events", json=payload)
+    finally:
+        await accepting_runner.aclose()
+
+    assert resend_b.status_code == 202, resend_b.text
+    items_b_after = (await client.get(f"/v1/sessions/{session_b}/items")).json()["data"]
+    assert [it["id"] for it in items_b_after if it["type"] == "message"] == [_STABLE_ID]
 
 
 @pytest.mark.asyncio

@@ -8070,6 +8070,22 @@ def _runner_reject_detail(response: httpx.Response) -> str:
     return f"{code}: {detail}" if code else detail
 
 
+# Transport exceptions that prove the request never reached the runner's HTTP
+# handler (as opposed to post-send read timeouts where the runner may already
+# have accepted the POST and started the turn).
+_DEFINITE_PRE_FORWARD_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.WriteError,
+    httpx.WriteTimeout,
+    httpx.ProxyError,
+    httpx.UnsupportedProtocol,
+    httpx.LocalProtocolError,
+    ConnectionError,
+)
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -8163,7 +8179,7 @@ async def _forward_event_to_runner(
                 if action_origin_eligible:
                     raise OmnigentError(
                         "The turn's detached-action context could not be resolved safely.",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                        code=ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED,
                     ) from exc
                 origin_agent = None
                 origin_spec = None
@@ -8186,141 +8202,6 @@ async def _forward_event_to_runner(
         # turn forwards parent-only, without detached-action authority.
 
     turn_id = f"turn_{uuid.uuid4().hex}"
-    # A web send is persisted under its client stable id (see _web_send_stable_id).
-    item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
-    item = item.model_copy(update={"replaces_pending_id": startup_input_id})
-    persisted_items = await asyncio.to_thread(
-        conversation_store.append,
-        session_id,
-        [item],
-    )
-    if (
-        item.stable_id is not None
-        and persisted_items[0].deduplicated
-        and not _stable_id_reuse_is_exact_retry(persisted_items[0], item)
-    ):
-        # A persisted retry may still need forwarding if the first attempt
-        # failed before reaching the runner. A different body under the id
-        # (a pre-adoption web bundle resending an edited restored draft) is a
-        # new message: give it a store-assigned id so it runs under the item
-        # that holds it.
-        item = _build_new_item(body, turn_id, created_by=created_by)
-        persisted_items = await asyncio.to_thread(
-            conversation_store.append,
-            session_id,
-            [item],
-        )
-    await _seed_missing_title_from_user_message(
-        conv,
-        item,
-        conversation_store,
-    )
-    # Don't publish status="running" or input.consumed here —
-    # wait until after the forward to the runner succeeds.
-    # Publishing early causes the REPL to start its streaming
-    # timer before the turn actually starts, showing a
-    # premature "working" phase.
-
-    # Resolve file_id references (input_image, input_file) to
-    # inline base64 data: URIs before forwarding. The runner and
-    # harness don't have access to the server's file store — the
-    # LLM endpoint needs the actual content, not an internal ID.
-    forwarded_data = dict(body.data)
-    if (
-        file_store is not None
-        and artifact_store is not None
-        and "content" in forwarded_data
-        and isinstance(forwarded_data["content"], list)
-    ):
-        from omnigent.runtime.content_resolver import (
-            _resolve_message_content,
-        )
-
-        _unresolved = [
-            b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
-        ]
-        if _unresolved:
-            try:
-                forwarded_data["content"] = _resolve_message_content(
-                    forwarded_data["content"],
-                    file_store,
-                    artifact_store,
-                    session_id=session_id,
-                    preserve_acp_metadata=await _acp_set.is_opted(conversation_store, session_id),
-                )
-                _logger.debug(
-                    "Resolved %d file_id block(s) for session=%s before forwarding",
-                    len(_unresolved),
-                    session_id,
-                    extra={"session_id": session_id},
-                )
-            except (ValueError, KeyError):
-                _logger.warning(
-                    "File reference resolution failed for session=%s "
-                    "(unresolved file_id blocks will reach the runner unresolved — "
-                    "runner will attempt fallback resolution)",
-                    session_id,
-                    exc_info=True,
-                    extra={"session_id": session_id},
-                )
-
-    # Flatten SessionEventInput {type, data} into the runner's
-    # discriminated-union shape {type, ...data_fields}. The runner's
-    # POST handler expects the harness event shape, not the
-    # session-API wrapper. Include agent_id so the runner can
-    # resolve the harness type and spawn environment.
-    runner_body: dict[str, Any] = {
-        "type": body.type,
-        **forwarded_data,
-        "agent_id": conv.agent_id,
-        # model tags the ResponseObject for REPL rendering.
-        # Use the human-readable agent name when available.
-        "model": agent_name or conv.agent_id or "",
-        # Signal to proxy_stream that it should initialise
-        # ProxyMcpManager and fetch MCP tool schemas for this turn.
-        # Only included (and only True) when the agent has MCP
-        # servers — False/absent saves the runner from a no-op spec
-        # load on every turn for agents without MCP servers.
-        "has_mcp_servers": has_mcp_servers,
-        # Whether a live renderer (e.g. the desktop app's embedded
-        # browser) is subscribed to this session's stream right now.
-        # The runner drops the ``browser_*`` tool schemas for the turn
-        # when this is False — a headless session must not advertise
-        # tools that can never be served. Presence heuristic: any stream
-        # subscriber counts (the protocol has no renderer-capability
-        # registration), so a non-renderer viewer keeps tools advertised
-        # — no worse than the pre-hint behavior.
-        "browser_renderer_available": session_stream.has_subscribers(session_id),
-        # Id of the item just persisted for this turn. On a cold runner
-        # cache the runner reloads history (which includes this item in
-        # PRE-resolution form) and drops it by id, appending its own
-        # resolved copy — id-based dedup, not a role/content guess.
-        "persisted_item_id": persisted_items[0].id,
-    }
-    if agent_revision is not None:
-        runner_body["agent_revision"] = agent_revision
-    if caller_user_id is not None:
-        runner_body["caller_user_id"] = caller_user_id
-    # Persist the turn-initiating actor so /policies/evaluate and MCP
-    # tools/call can read it back on any server replica.  Skip system-driven
-    # forwards (sub-agent results, parent-wake carry created_by=None) — they
-    # must not stomp the in-flight turn's actor.
-    # Known gap: a queued message from user B can overwrite this label while
-    # user A's turn is still executing tool calls on a shared session.  The
-    # runner's _active_turns guard prevents two turns from running on the same
-    # session concurrently, but the label is written at server-forward time
-    # (before the runner queues the message), not at runner-turn-start time.
-    # For the common case (sequential users or single-user sessions) this is
-    # correct; strictly concurrent shared-session use is an accepted gap.
-    turn_actor = action_origin_actor if action_origin_actor is not None else created_by
-    if turn_actor is None and local_single_user_enabled():
-        turn_actor = RESERVED_USER_LOCAL
-    if turn_actor is not None:
-        await asyncio.to_thread(
-            conversation_store.set_labels,
-            session_id,
-            {_TURN_ACTOR_LABEL: turn_actor},
-        )
     # Capture the authority and execution snapshot on the server before this
     # turn crosses the runner boundary. The runner receives only the opaque
     # handle; it cannot choose the actor, turn id, bundle, or MCP selection.
@@ -8352,7 +8233,7 @@ async def _forward_event_to_runner(
         ):
             raise OmnigentError(
                 "The turn's detached-action context could not be captured safely.",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
+                code=ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED,
             )
         try:
             base_spec = origin_spec.spec
@@ -8382,7 +8263,6 @@ async def _forward_event_to_runner(
                 action_origin_token,
                 origin_record,
             )
-            runner_body["_omnigent_action_origin_token"] = action_origin_token
         except SessionActionOriginCapacityError as exc:
             action_origin_token = None
             _logger.warning(
@@ -8406,366 +8286,559 @@ async def _forward_event_to_runner(
             )
             raise OmnigentError(
                 "The turn's detached-action context could not be captured safely.",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
+                code=ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED,
             ) from exc
-    # Forward request-supplied client-side tool schemas so non-native
-    # harnesses can emit (and tunnel) the caller's tools — the runner
-    # merges these into the harness tool list (_merge_request_client_tools).
-    # Without this the runner only ever sees the spec's builtin/MCP tools
-    # and the model can't invoke client-side Read/Write/Glob/etc.
-    if body.tools:
-        runner_body["tools"] = body.tools
-    # Per-event override wins; fall back to the persisted column so a
-    # UI / REPL PATCH applies even when the client doesn't repeat
-    # model_override on every event. ``is not None`` over ``or`` per
-    # the no-invented-defaults rule.
-    effective_runner_override = (
-        body.model_override if body.model_override is not None else conv.model_override
-    )
-    # ── Auto-harness resolution ───────────────────────────────────────
-    # When the session was created with harness_override="auto", the real
-    # harness + model are determined here on the first message where user
-    # text is available.  After resolution the sentinel is replaced with
-    # the concrete harness so subsequent turns behave normally.
-    # Tracks whether this block ran the router this turn, so the message
-    # routing block below doesn't re-route the same message (which would
-    # double the judge call, emit two cards, and risk a mismatched pick).
-    _auto_resolved_this_turn = False
-    # Auto-harness verdict captured for card emission AFTER the runner forward
-    # and input.consumed (so the live SSE stream delivers the user bubble
-    # before the routing card, matching the message routing path).
-    _auto_card_model: str | None = None
-    _auto_card_verdict: dict[str, Any] | None = None
-    # Set when the auto-harness routing call itself failed. The card still
-    # says so, but the route-once label is left unclaimed — the same rule the
-    # turn, native-pane and child-spawn paths follow, so one outage at create
-    # cannot be the reason this session never routes again.
-    _auto_route_failed = False
-    # The resolved harness, read back at card-emission time below.
-    _auto_harness: str | None = None
-    if conv.harness_override == "auto" and body.type == "message":
-        from omnigent.server.smart_routing import (
-            _AUTO_ROUTING_HARNESSES,
-            route_session_harness,
-        )
+    newly_persisted_item_id: str | None = None
+    forwarded = False
+    rollback_on_failure = True
 
-        _auto_text = _extract_user_text_for_routing(body)
-        if _auto_text:
-            _auto_resolved_this_turn = True
-            # The router may land this session on any auto-routing harness, so
-            # every one of them must be gateway-backed for the workspace router
-            # to serve the pick; otherwise the built-in judge does.
-            _auto_backed = _gateway_backed(
-                await _session_routing_host(conv, host_store), _AUTO_ROUTING_HARNESSES
-            )
-            # For a forced-auto child, route against the parent's catalog (full
-            # spawnable-worker map) rather than the child's leaf "self" catalog.
-            _auto_harness, _auto_model, _auto_verdict, _auto_error = await route_session_harness(
-                _auto_text,
-                session_id=session_id,
-                catalog_session_id=conv.parent_conversation_id,
-                runner_client=runner_client,
-                gateway_backed=_auto_backed,
-                allow_static_fallback=_auto_backed,
-            )
-            try:
-                # Always clear the "auto" sentinel even when routing
-                # returned no harness (unavailable/failed) so the branch
-                # doesn't re-run on every subsequent turn.
-                _conv_updates: dict[str, Any] = (
-                    {"harness_override": _auto_harness}
-                    if _auto_harness is not None
-                    else {"_unset_harness_override": True}
-                )
-                if _auto_model is not None and effective_runner_override is None:
-                    _conv_updates["model_override"] = _auto_model
-                    effective_runner_override = _auto_model
-                _updated = await asyncio.to_thread(
-                    conversation_store.update_conversation,
-                    session_id,
-                    **_conv_updates,
-                )
-                if _updated is not None:
-                    conv = _updated
-            except (OSError, ValueError):
-                _logger.warning(
-                    "auto-harness: failed to persist resolved harness for session=%s",
-                    session_id,
-                    exc_info=True,
-                    extra={"session_id": session_id},
-                )
-            # Defer card emission until after input.consumed (see below).
-            if _auto_model is not None and _auto_verdict is not None:
-                _auto_card_model = _auto_model
-                _auto_card_verdict = _auto_verdict
-            elif _auto_error is not None:
-                # Routing failed — surface why auto-harness fell back to defaults.
-                _auto_card_model, _auto_card_verdict = _unavailable_routing_card(_auto_error)
-                _auto_route_failed = True
-    # ── Server-side intelligent routing ──────────────────────────────
-    # When the session toggle is ON and no model has been chosen yet,
-    # call the judge LLM on the FIRST message to pick the model for
-    # the entire session.  The verdict is persisted as model_override
-    # on the conversation so subsequent turns reuse it without another
-    # judge call.
-    # Route if: this session's own toggle is on (top-level), OR this is a
-    # sub-agent and its parent's subagent-routing switch is on — the same switch
-    # the native-subagent hook and the child-create path gate on, so one visible
-    # knob governs every spawn.
-    _parent_routing_on = False
-    _parent_conv: Conversation | None = None
-    if conv.parent_conversation_id is not None:
-        _parent_conv = await asyncio.to_thread(
-            conversation_store.get_conversation, conv.parent_conversation_id
-        )
-        _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
-            _parent_conv.subagent_routing_override
-        )
-    _routing_enabled = (
-        conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
-    ) or _parent_routing_on
-    _routed_model: str | None = None
-    _routed_harness: str | None = None
-    _verdict: dict[str, Any] | None = None
-    # Set when the pick has no spelling this session can be switched to, so
-    # nothing was pinned and the chip must say so.
-    _turn_unapplied = False
-    # Set when the routing call itself failed — on either branch below. The
-    # chip then carries the "unavailable" placeholder rather than a model,
-    # nothing is pinned, and the route-once label is left unclaimed.
-    _route_failed = False
-    # The model the orchestrator's ``sys_session_send`` asked for, captured
-    # before routing overwrites it: when the router picks something else the
-    # attempt is recorded on the decision instead of silently vanishing.
-    _attempted_override = effective_runner_override
-    # A child that already carries a routing decision is done: its harness and
-    # model were chosen on its first message and must not move again. Without
-    # this the child clause below (which deliberately routes past an
-    # orchestrator-supplied model) matched on EVERY message, so a follow-up
-    # re-ran the judge and re-persisted ``harness_override`` — a mid-session
-    # harness flip, contradicting the create-time-only contract the
-    # ``harness_override`` forward below documents. The top-level arm's own
-    # once-only gate is ``effective_runner_override is None``; the decision
-    # label is the child's equivalent, because a child's model_override can be
-    # set by ``sys_session_send`` without anything having routed.
-    _child_routed_before = conv.parent_conversation_id is not None and bool(
-        conv.labels.get(ROUTING_DECISION_LABEL_KEY)
-    )
-    # For child sessions, route even when the orchestrator specified a model via
-    # sys_session_send (effective_runner_override is already set). Smart routing
-    # always wins over the LLM's own model choice when the parent toggle is on.
-    _should_route = (
-        _routing_enabled
-        and body.type == "message"
-        # The auto-harness block above already routed this turn (harness +
-        # model) — don't re-run the router for the same message.
-        and not _auto_resolved_this_turn
-        and not _child_routed_before
-        and (effective_runner_override is None or conv.parent_conversation_id is not None)
-    )
-    if _should_route:
-        _user_text = _extract_user_text_for_routing(body)
-        if _user_text:
-            if _parent_routing_on:
-                # Child sessions: use route_session_harness to pick both harness
-                # and model, overriding whatever the orchestrator specified in
-                # sys_session_send.
-                from omnigent.server.smart_routing import (
-                    AUTO_NATIVE_ROUTING_HARNESSES,
-                    route_session_harness,
-                )
-
-                # Confine the pick to the harness this CHILD runs. A child that
-                # reaches here has one: either its sub-agent spec declares it
-                # (a named worker like polly's ``pi``) or the spawn pinned it —
-                # an unpinned child of a Smart Routing parent carries the
-                # "auto" sentinel and was resolved by the auto block above.
-                # Read off the PARENT before, which offered a pi worker the
-                # brain's claude family and a claude worker the codex family;
-                # under an auto parent it dropped the restriction entirely, so
-                # a pi child could be handed a codex verdict it then ran pi on.
-                _child_harness = _resolve_harness(conv)
-                _child_pinned = _child_harness is not None and _child_harness != "auto"
-                _child_family = harness_family(_child_harness) if _child_pinned else None
-                # A single-harness candidate set is the honest offer for a
-                # pinned child: the family filter alone still admits the other
-                # harnesses in that family (a ``codex-native`` child would be
-                # offered SDK ``codex``), and it cannot narrow a harness whose
-                # family is unknown at all.
-                _child_candidates = (_child_harness,) if _child_pinned else None
-                # Which harnesses the pick may land on decides whose gateway
-                # backing must hold: a cross-harness child can go either way, a
-                # pinned one only where it already runs.
-                _child_gateway_harnesses = (
-                    (_child_harness or "",) if _child_pinned else AUTO_NATIVE_ROUTING_HARNESSES
-                )
-                _child_host = await _session_routing_host(conv, host_store)
-                if _child_host is None and _parent_conv is not None:
-                    _child_host = await _session_routing_host(_parent_conv, host_store)
-                _child_backed = _gateway_backed(_child_host, _child_gateway_harnesses)
-                # Route against the PARENT's catalog: it enumerates the
-                # spawnable workers (claude_code/codex/pi) with full model
-                # lists, whereas this child's own leaf catalog is "self"-only
-                # and would force the static fallback (a smaller/different set).
-                _routed_harness, _routed_model, _verdict, _route_err = await route_session_harness(
-                    _user_text,
-                    session_id=session_id,
-                    catalog_session_id=conv.parent_conversation_id,
-                    runner_client=runner_client,
-                    allowed_family=_child_family,
-                    harness_candidates=_child_candidates,
-                    gateway_backed=_child_backed,
-                    allow_static_fallback=_child_backed,
-                )
-                if _routed_model is not None:
-                    effective_runner_override = _routed_model
-                try:
-                    _child_updates: dict[str, Any] = {}
-                    if _routed_model is not None:
-                        _child_updates["model_override"] = _routed_model
-                    if _routed_harness is not None:
-                        _child_updates["harness_override"] = _routed_harness
-                    if _child_updates:
-                        await asyncio.to_thread(
-                            conversation_store.update_conversation,
-                            session_id,
-                            **_child_updates,
-                        )
-                        if _routed_model is not None:
-                            # The child's picker lists catalog ids and its
-                            # harness starts on this pin, so the catalog id
-                            # is the spelling to publish.
-                            _publish_routed_model(session_id, _routed_model)
-                except (OSError, ValueError):
-                    _logger.warning(
-                        "smart_routing: failed to persist harness/model for child session=%s",
-                        session_id,
-                        exc_info=True,
-                        extra={"session_id": session_id},
-                    )
-                if _routed_model is None and _route_err is not None:
-                    # ``route_session_harness`` already fails open, so the spawn
-                    # runs on whatever the orchestrator asked for — but the
-                    # reason was unpacked and dropped, leaving no card and no
-                    # way to tell an outage from a router with no opinion. Say
-                    # it, on the same placeholder the other paths use. Set last
-                    # so nothing above can pin or publish the placeholder.
-                    _routed_model, _verdict = _unavailable_routing_card(_route_err)
-                    _route_failed = True
-            else:
-                # Top-level sessions: model-only routing (harness already fixed by spec).
-                from omnigent.server.smart_routing import route_turn_or_decline
-
-                _harness = _resolve_harness(conv)
-                # A turn cannot change harness, so only this session's own
-                # family has to be gateway-backed for the workspace router.
-                _turn_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
-                )
-                # ``_or_decline``: a routing outage returns an error string
-                # rather than raising. Raised here it became a 500 on the
-                # events POST, so a router that was merely down cost the user
-                # a message that had already been persisted.
-                _routed_model, _verdict, _turn_route_err = await route_turn_or_decline(
-                    _harness,
-                    _user_text,
-                    session_id=session_id,
-                    runner_client=runner_client,
-                    catalog=await _native_turn_catalog(session_id, conv, runner_client),
-                    gateway_backed=_turn_backed,
-                    allow_static_fallback=_turn_backed,
-                )
-                if _turn_route_err is not None:
-                    # Not routed, and visibly so — the turn runs on the
-                    # session's own model with the reason on its card.
-                    _routed_model, _verdict = _unavailable_routing_card(_turn_route_err)
-                    _route_failed = True
-                if _routed_model is not None and not _route_failed:
-                    # Whether the session can actually be switched onto the
-                    # pick decides everything downstream: an unapplicable
-                    # model must not be pinned (the pin disables routing for
-                    # every later turn) nor reported as this turn's model.
-                    _turn_spelling = _routed_turn_model_spelling(session_id, conv, _routed_model)
-                    if _turn_spelling is None:
-                        _turn_unapplied = True
-                    else:
-                        effective_runner_override = _routed_model
-                        # Persist as the session's model_override so all
-                        # subsequent turns use this model automatically.
-                        try:
-                            await asyncio.to_thread(
-                                conversation_store.update_conversation,
-                                session_id,
-                                model_override=_routed_model,
-                            )
-                            _publish_routed_model(session_id, _turn_spelling)
-                        except (OSError, ValueError):
-                            _logger.warning(
-                                "smart_routing: failed to persist model_override "
-                                "for session=%s; turn still uses routed model",
-                                session_id,
-                                exc_info=True,
-                                extra={"session_id": session_id},
-                            )
-    # ────────────────────────────────────────────────────────────────
-    if effective_runner_override is not None:
-        runner_body["model_override"] = effective_runner_override
-    # Forward the persisted create-time effort on every downward event, like
-    # model_override above. Safe and idempotent: the runner reads the body as a
-    # raw dict (extra keys ignored) and the value never changes after create.
-    if conv.reasoning_effort is not None:
-        runner_body["reasoning"] = {"effort": conv.reasoning_effort}
-    # Per-session brain-harness override — create-time only, so no
-    # per-event value exists; the persisted column is the source.
-    # _routed_harness is non-None when the child routing path resolved one
-    # this turn (conv is not refreshed, so we use the in-flight value).
-    _effective_harness = _routed_harness or conv.harness_override
-    if _effective_harness is not None and _effective_harness != "auto":
-        runner_body["harness_override"] = _effective_harness
-    _acp_forward_headers = await _acp_set.attach_init(runner_body, conversation_store, session_id)
-
-    # The runner's sessions-native POST returns 202 immediately
-    # and starts the turn as a background task. No streaming
-    # response to drain — events flow through GET /stream.
     async def _discard_unbound_action_origin() -> None:
-        if action_origin_token is None or conv.runner_id is None or caller_user_id is None:
+        nonlocal action_origin_token
+        token = action_origin_token
+        if token is None or conv.runner_id is None or caller_user_id is None:
             return
+        action_origin_token = None
         with contextlib.suppress(Exception):
             await asyncio.to_thread(
                 conversation_store.release_session_action_origin,
                 session_id,
-                action_origin_token,
+                token,
                 conv.runner_id,
                 None,
                 caller_user_id,
             )
 
+    async def _rollback_undelivered_forward() -> None:
+        nonlocal newly_persisted_item_id
+        await _discard_unbound_action_origin()
+        item_to_delete = newly_persisted_item_id
+        if item_to_delete is None:
+            return
+        newly_persisted_item_id = None
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                conversation_store.delete_item,
+                session_id,
+                item_to_delete,
+            )
+
     try:
-        _forward_kwargs: dict[str, Any] = (
-            {"headers": _acp_forward_headers} if _acp_forward_headers else {}
-        )  # acp-ext: session-settings
-        _forward_resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=runner_body,
-            timeout=_RUNNER_FORWARD_TIMEOUT,
-            **_forward_kwargs,
+        # A web send is persisted under its client stable id (see _web_send_stable_id).
+        item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
+        item = item.model_copy(update={"replaces_pending_id": startup_input_id})
+        persisted_items = await asyncio.to_thread(
+            conversation_store.append,
+            session_id,
+            [item],
         )
+        if (
+            item.stable_id is not None
+            and persisted_items[0].deduplicated
+            and not _stable_id_reuse_is_exact_retry(persisted_items[0], item)
+        ):
+            # A persisted retry may still need forwarding if the first attempt
+            # failed before reaching the runner. A different body under the id
+            # (a pre-adoption web bundle resending an edited restored draft) is a
+            # new message: give it a store-assigned id so it runs under the item
+            # that holds it.
+            item = _build_new_item(body, turn_id, created_by=created_by)
+            persisted_items = await asyncio.to_thread(
+                conversation_store.append,
+                session_id,
+                [item],
+            )
+        if not persisted_items[0].deduplicated and startup_input_id is None:
+            newly_persisted_item_id = persisted_items[0].id
+        # Don't publish status="running" or input.consumed here —
+        # wait until after the forward to the runner succeeds.
+        # Publishing early causes the REPL to start its streaming
+        # timer before the turn actually starts, showing a
+        # premature "working" phase.
+
+        # Resolve file_id references (input_image, input_file) to
+        # inline base64 data: URIs before forwarding. The runner and
+        # harness don't have access to the server's file store — the
+        # LLM endpoint needs the actual content, not an internal ID.
+        forwarded_data = dict(body.data)
+        if (
+            file_store is not None
+            and artifact_store is not None
+            and "content" in forwarded_data
+            and isinstance(forwarded_data["content"], list)
+        ):
+            from omnigent.runtime.content_resolver import (
+                _resolve_message_content,
+            )
+
+            _unresolved = [
+                b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
+            ]
+            if _unresolved:
+                try:
+                    forwarded_data["content"] = _resolve_message_content(
+                        forwarded_data["content"],
+                        file_store,
+                        artifact_store,
+                        session_id=session_id,
+                        preserve_acp_metadata=await _acp_set.is_opted(
+                            conversation_store, session_id
+                        ),
+                    )
+                    _logger.debug(
+                        "Resolved %d file_id block(s) for session=%s before forwarding",
+                        len(_unresolved),
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                except (ValueError, KeyError):
+                    _logger.warning(
+                        "File reference resolution failed for session=%s "
+                        "(unresolved file_id blocks will reach the runner unresolved — "
+                        "runner will attempt fallback resolution)",
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+
+        # Flatten SessionEventInput {type, data} into the runner's
+        # discriminated-union shape {type, ...data_fields}. The runner's
+        # POST handler expects the harness event shape, not the
+        # session-API wrapper. Include agent_id so the runner can
+        # resolve the harness type and spawn environment.
+        runner_body: dict[str, Any] = {
+            "type": body.type,
+            **forwarded_data,
+            "agent_id": conv.agent_id,
+            # model tags the ResponseObject for REPL rendering.
+            # Use the human-readable agent name when available.
+            "model": agent_name or conv.agent_id or "",
+            # Signal to proxy_stream that it should initialise
+            # ProxyMcpManager and fetch MCP tool schemas for this turn.
+            # Only included (and only True) when the agent has MCP
+            # servers — False/absent saves the runner from a no-op spec
+            # load on every turn for agents without MCP servers.
+            "has_mcp_servers": has_mcp_servers,
+            # Whether a live renderer (e.g. the desktop app's embedded
+            # browser) is subscribed to this session's stream right now.
+            # The runner drops the ``browser_*`` tool schemas for the turn
+            # when this is False — a headless session must not advertise
+            # tools that can never be served. Presence heuristic: any stream
+            # subscriber counts (the protocol has no renderer-capability
+            # registration), so a non-renderer viewer keeps tools advertised
+            # — no worse than the pre-hint behavior.
+            "browser_renderer_available": session_stream.has_subscribers(session_id),
+            # Id of the item just persisted for this turn. On a cold runner
+            # cache the runner reloads history (which includes this item in
+            # PRE-resolution form) and drops it by id, appending its own
+            # resolved copy — id-based dedup, not a role/content guess.
+            "persisted_item_id": persisted_items[0].id,
+        }
+        if agent_revision is not None:
+            runner_body["agent_revision"] = agent_revision
+        if caller_user_id is not None:
+            runner_body["caller_user_id"] = caller_user_id
+        if action_origin_token is not None:
+            runner_body["_omnigent_action_origin_token"] = action_origin_token
+        # Persist the turn-initiating actor so /policies/evaluate and MCP
+        # tools/call can read it back on any server replica.  Skip system-driven
+        # forwards (sub-agent results, parent-wake carry created_by=None) — they
+        # must not stomp the in-flight turn's actor.
+        # Known gap: a queued message from user B can overwrite this label while
+        # user A's turn is still executing tool calls on a shared session.  The
+        # runner's _active_turns guard prevents two turns from running on the same
+        # session concurrently, but the label is written at server-forward time
+        # (before the runner queues the message), not at runner-turn-start time.
+        # For the common case (sequential users or single-user sessions) this is
+        # correct; strictly concurrent shared-session use is an accepted gap.
+        turn_actor = action_origin_actor if action_origin_actor is not None else created_by
+        if turn_actor is None and local_single_user_enabled():
+            turn_actor = RESERVED_USER_LOCAL
+        if turn_actor is not None:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {_TURN_ACTOR_LABEL: turn_actor},
+            )
+        # Forward request-supplied client-side tool schemas so non-native
+        # harnesses can emit (and tunnel) the caller's tools — the runner
+        # merges these into the harness tool list (_merge_request_client_tools).
+        # Without this the runner only ever sees the spec's builtin/MCP tools
+        # and the model can't invoke client-side Read/Write/Glob/etc.
+        if body.tools:
+            runner_body["tools"] = body.tools
+        # Per-event override wins; fall back to the persisted column so a
+        # UI / REPL PATCH applies even when the client doesn't repeat
+        # model_override on every event. ``is not None`` over ``or`` per
+        # the no-invented-defaults rule.
+        effective_runner_override = (
+            body.model_override if body.model_override is not None else conv.model_override
+        )
+        # ── Auto-harness resolution ───────────────────────────────────────
+        # When the session was created with harness_override="auto", the real
+        # harness + model are determined here on the first message where user
+        # text is available.  After resolution the sentinel is replaced with
+        # the concrete harness so subsequent turns behave normally.
+        # Tracks whether this block ran the router this turn, so the message
+        # routing block below doesn't re-route the same message (which would
+        # double the judge call, emit two cards, and risk a mismatched pick).
+        _auto_resolved_this_turn = False
+        # Auto-harness verdict captured for card emission AFTER the runner forward
+        # and input.consumed (so the live SSE stream delivers the user bubble
+        # before the routing card, matching the message routing path).
+        _auto_card_model: str | None = None
+        _auto_card_verdict: dict[str, Any] | None = None
+        # Set when the auto-harness routing call itself failed. The card still
+        # says so, but the route-once label is left unclaimed — the same rule the
+        # turn, native-pane and child-spawn paths follow, so one outage at create
+        # cannot be the reason this session never routes again.
+        _auto_route_failed = False
+        # The resolved harness, read back at card-emission time below.
+        _auto_harness: str | None = None
+        if conv.harness_override == "auto" and body.type == "message":
+            from omnigent.server.smart_routing import (
+                _AUTO_ROUTING_HARNESSES,
+                route_session_harness,
+            )
+
+            _auto_text = _extract_user_text_for_routing(body)
+            if _auto_text:
+                _auto_resolved_this_turn = True
+                # The router may land this session on any auto-routing harness, so
+                # every one of them must be gateway-backed for the workspace router
+                # to serve the pick; otherwise the built-in judge does.
+                _auto_backed = _gateway_backed(
+                    await _session_routing_host(conv, host_store), _AUTO_ROUTING_HARNESSES
+                )
+                # For a forced-auto child, route against the parent's catalog (full
+                # spawnable-worker map) rather than the child's leaf "self" catalog.
+                (
+                    _auto_harness,
+                    _auto_model,
+                    _auto_verdict,
+                    _auto_error,
+                ) = await route_session_harness(
+                    _auto_text,
+                    session_id=session_id,
+                    catalog_session_id=conv.parent_conversation_id,
+                    runner_client=runner_client,
+                    gateway_backed=_auto_backed,
+                    allow_static_fallback=_auto_backed,
+                )
+                try:
+                    # Always clear the "auto" sentinel even when routing
+                    # returned no harness (unavailable/failed) so the branch
+                    # doesn't re-run on every subsequent turn.
+                    _conv_updates: dict[str, Any] = (
+                        {"harness_override": _auto_harness}
+                        if _auto_harness is not None
+                        else {"_unset_harness_override": True}
+                    )
+                    if _auto_model is not None and effective_runner_override is None:
+                        _conv_updates["model_override"] = _auto_model
+                        effective_runner_override = _auto_model
+                    _updated = await asyncio.to_thread(
+                        conversation_store.update_conversation,
+                        session_id,
+                        **_conv_updates,
+                    )
+                    if _updated is not None:
+                        conv = _updated
+                except (OSError, ValueError):
+                    _logger.warning(
+                        "auto-harness: failed to persist resolved harness for session=%s",
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+                # Defer card emission until after input.consumed (see below).
+                if _auto_model is not None and _auto_verdict is not None:
+                    _auto_card_model = _auto_model
+                    _auto_card_verdict = _auto_verdict
+                elif _auto_error is not None:
+                    # Routing failed — surface why auto-harness fell back to defaults.
+                    _auto_card_model, _auto_card_verdict = _unavailable_routing_card(_auto_error)
+                    _auto_route_failed = True
+        # ── Server-side intelligent routing ──────────────────────────────
+        # When the session toggle is ON and no model has been chosen yet,
+        # call the judge LLM on the FIRST message to pick the model for
+        # the entire session.  The verdict is persisted as model_override
+        # on the conversation so subsequent turns reuse it without another
+        # judge call.
+        # Route if: this session's own toggle is on (top-level), OR this is a
+        # sub-agent and its parent's subagent-routing switch is on — the same switch
+        # the native-subagent hook and the child-create path gate on, so one visible
+        # knob governs every spawn.
+        _parent_routing_on = False
+        _parent_conv: Conversation | None = None
+        if conv.parent_conversation_id is not None:
+            _parent_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
+            _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
+                _parent_conv.subagent_routing_override
+            )
+        _routing_enabled = (
+            conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
+        ) or _parent_routing_on
+        _routed_model: str | None = None
+        _routed_harness: str | None = None
+        _verdict: dict[str, Any] | None = None
+        # Set when the pick has no spelling this session can be switched to, so
+        # nothing was pinned and the chip must say so.
+        _turn_unapplied = False
+        # Set when the routing call itself failed — on either branch below. The
+        # chip then carries the "unavailable" placeholder rather than a model,
+        # nothing is pinned, and the route-once label is left unclaimed.
+        _route_failed = False
+        # The model the orchestrator's ``sys_session_send`` asked for, captured
+        # before routing overwrites it: when the router picks something else the
+        # attempt is recorded on the decision instead of silently vanishing.
+        _attempted_override = effective_runner_override
+        # A child that already carries a routing decision is done: its harness and
+        # model were chosen on its first message and must not move again. Without
+        # this the child clause below (which deliberately routes past an
+        # orchestrator-supplied model) matched on EVERY message, so a follow-up
+        # re-ran the judge and re-persisted ``harness_override`` — a mid-session
+        # harness flip, contradicting the create-time-only contract the
+        # ``harness_override`` forward below documents. The top-level arm's own
+        # once-only gate is ``effective_runner_override is None``; the decision
+        # label is the child's equivalent, because a child's model_override can be
+        # set by ``sys_session_send`` without anything having routed.
+        _child_routed_before = conv.parent_conversation_id is not None and bool(
+            conv.labels.get(ROUTING_DECISION_LABEL_KEY)
+        )
+        # For child sessions, route even when the orchestrator specified a model via
+        # sys_session_send (effective_runner_override is already set). Smart routing
+        # always wins over the LLM's own model choice when the parent toggle is on.
+        _should_route = (
+            _routing_enabled
+            and body.type == "message"
+            # The auto-harness block above already routed this turn (harness +
+            # model) — don't re-run the router for the same message.
+            and not _auto_resolved_this_turn
+            and not _child_routed_before
+            and (effective_runner_override is None or conv.parent_conversation_id is not None)
+        )
+        if _should_route:
+            _user_text = _extract_user_text_for_routing(body)
+            if _user_text:
+                if _parent_routing_on:
+                    # Child sessions: use route_session_harness to pick both harness
+                    # and model, overriding whatever the orchestrator specified in
+                    # sys_session_send.
+                    from omnigent.server.smart_routing import (
+                        AUTO_NATIVE_ROUTING_HARNESSES,
+                        route_session_harness,
+                    )
+
+                    # Confine the pick to the harness this CHILD runs. A child that
+                    # reaches here has one: either its sub-agent spec declares it
+                    # (a named worker like polly's ``pi``) or the spawn pinned it —
+                    # an unpinned child of a Smart Routing parent carries the
+                    # "auto" sentinel and was resolved by the auto block above.
+                    # Read off the PARENT before, which offered a pi worker the
+                    # brain's claude family and a claude worker the codex family;
+                    # under an auto parent it dropped the restriction entirely, so
+                    # a pi child could be handed a codex verdict it then ran pi on.
+                    _child_harness = _resolve_harness(conv)
+                    _child_pinned = _child_harness is not None and _child_harness != "auto"
+                    _child_family = harness_family(_child_harness) if _child_pinned else None
+                    # A single-harness candidate set is the honest offer for a
+                    # pinned child: the family filter alone still admits the other
+                    # harnesses in that family (a ``codex-native`` child would be
+                    # offered SDK ``codex``), and it cannot narrow a harness whose
+                    # family is unknown at all.
+                    _child_candidates = (_child_harness,) if _child_pinned else None
+                    # Which harnesses the pick may land on decides whose gateway
+                    # backing must hold: a cross-harness child can go either way, a
+                    # pinned one only where it already runs.
+                    _child_gateway_harnesses = (
+                        (_child_harness or "",) if _child_pinned else AUTO_NATIVE_ROUTING_HARNESSES
+                    )
+                    _child_host = await _session_routing_host(conv, host_store)
+                    if _child_host is None and _parent_conv is not None:
+                        _child_host = await _session_routing_host(_parent_conv, host_store)
+                    _child_backed = _gateway_backed(_child_host, _child_gateway_harnesses)
+                    # Route against the PARENT's catalog: it enumerates the
+                    # spawnable workers (claude_code/codex/pi) with full model
+                    # lists, whereas this child's own leaf catalog is "self"-only
+                    # and would force the static fallback (a smaller/different set).
+                    (
+                        _routed_harness,
+                        _routed_model,
+                        _verdict,
+                        _route_err,
+                    ) = await route_session_harness(
+                        _user_text,
+                        session_id=session_id,
+                        catalog_session_id=conv.parent_conversation_id,
+                        runner_client=runner_client,
+                        allowed_family=_child_family,
+                        harness_candidates=_child_candidates,
+                        gateway_backed=_child_backed,
+                        allow_static_fallback=_child_backed,
+                    )
+                    if _routed_model is not None:
+                        effective_runner_override = _routed_model
+                    try:
+                        _child_updates: dict[str, Any] = {}
+                        if _routed_model is not None:
+                            _child_updates["model_override"] = _routed_model
+                        if _routed_harness is not None:
+                            _child_updates["harness_override"] = _routed_harness
+                        if _child_updates:
+                            await asyncio.to_thread(
+                                conversation_store.update_conversation,
+                                session_id,
+                                **_child_updates,
+                            )
+                            if _routed_model is not None:
+                                # The child's picker lists catalog ids and its
+                                # harness starts on this pin, so the catalog id
+                                # is the spelling to publish.
+                                _publish_routed_model(session_id, _routed_model)
+                    except (OSError, ValueError):
+                        _logger.warning(
+                            "smart_routing: failed to persist harness/model for child session=%s",
+                            session_id,
+                            exc_info=True,
+                            extra={"session_id": session_id},
+                        )
+                    if _routed_model is None and _route_err is not None:
+                        # ``route_session_harness`` already fails open, so the spawn
+                        # runs on whatever the orchestrator asked for — but the
+                        # reason was unpacked and dropped, leaving no card and no
+                        # way to tell an outage from a router with no opinion. Say
+                        # it, on the same placeholder the other paths use. Set last
+                        # so nothing above can pin or publish the placeholder.
+                        _routed_model, _verdict = _unavailable_routing_card(_route_err)
+                        _route_failed = True
+                else:
+                    # Top-level sessions: model-only routing (harness already fixed by spec).
+                    from omnigent.server.smart_routing import route_turn_or_decline
+
+                    _harness = _resolve_harness(conv)
+                    # A turn cannot change harness, so only this session's own
+                    # family has to be gateway-backed for the workspace router.
+                    _turn_backed = _gateway_backed(
+                        await _session_routing_host(conv, host_store), (_harness or "",)
+                    )
+                    # ``_or_decline``: a routing outage returns an error string
+                    # rather than raising. Raised here it became a 500 on the
+                    # events POST, so a router that was merely down cost the user
+                    # a message that had already been persisted.
+                    _routed_model, _verdict, _turn_route_err = await route_turn_or_decline(
+                        _harness,
+                        _user_text,
+                        session_id=session_id,
+                        runner_client=runner_client,
+                        catalog=await _native_turn_catalog(session_id, conv, runner_client),
+                        gateway_backed=_turn_backed,
+                        allow_static_fallback=_turn_backed,
+                    )
+                    if _turn_route_err is not None:
+                        # Not routed, and visibly so — the turn runs on the
+                        # session's own model with the reason on its card.
+                        _routed_model, _verdict = _unavailable_routing_card(_turn_route_err)
+                        _route_failed = True
+                    if _routed_model is not None and not _route_failed:
+                        # Whether the session can actually be switched onto the
+                        # pick decides everything downstream: an unapplicable
+                        # model must not be pinned (the pin disables routing for
+                        # every later turn) nor reported as this turn's model.
+                        _turn_spelling = _routed_turn_model_spelling(
+                            session_id, conv, _routed_model
+                        )
+                        if _turn_spelling is None:
+                            _turn_unapplied = True
+                        else:
+                            effective_runner_override = _routed_model
+                            # Persist as the session's model_override so all
+                            # subsequent turns use this model automatically.
+                            try:
+                                await asyncio.to_thread(
+                                    conversation_store.update_conversation,
+                                    session_id,
+                                    model_override=_routed_model,
+                                )
+                                _publish_routed_model(session_id, _turn_spelling)
+                            except (OSError, ValueError):
+                                _logger.warning(
+                                    "smart_routing: failed to persist model_override "
+                                    "for session=%s; turn still uses routed model",
+                                    session_id,
+                                    exc_info=True,
+                                    extra={"session_id": session_id},
+                                )
+        # ────────────────────────────────────────────────────────────────
+        if effective_runner_override is not None:
+            runner_body["model_override"] = effective_runner_override
+        # Forward the persisted create-time effort on every downward event, like
+        # model_override above. Safe and idempotent: the runner reads the body as a
+        # raw dict (extra keys ignored) and the value never changes after create.
+        if conv.reasoning_effort is not None:
+            runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+        # Per-session brain-harness override — create-time only, so no
+        # per-event value exists; the persisted column is the source.
+        # _routed_harness is non-None when the child routing path resolved one
+        # this turn (conv is not refreshed, so we use the in-flight value).
+        _effective_harness = _routed_harness or conv.harness_override
+        if _effective_harness is not None and _effective_harness != "auto":
+            runner_body["harness_override"] = _effective_harness
+        _acp_forward_headers = await _acp_set.attach_init(
+            runner_body, conversation_store, session_id
+        )
+
+        # The runner's sessions-native POST returns 202 immediately
+        # and starts the turn as a background task. No streaming
+        # response to drain — events flow through GET /stream.
+        try:
+            _forward_kwargs: dict[str, Any] = (
+                {"headers": _acp_forward_headers} if _acp_forward_headers else {}
+            )  # acp-ext: session-settings
+            _forward_resp = await runner_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=runner_body,
+                timeout=_RUNNER_FORWARD_TIMEOUT,
+                **_forward_kwargs,
+            )
+        except (httpx.HTTPError, ConnectionError) as exc:
+            is_definite_pre_forward = isinstance(exc, _DEFINITE_PRE_FORWARD_ERRORS)
+            if is_definite_pre_forward:
+                await _rollback_undelivered_forward()
+            else:
+                # Ambiguous post-send failure (e.g. ReadTimeout): the runner may
+                # have already accepted the POST and started the turn, so keep
+                # the persisted item and action origin instead of deleting a live
+                # turn's state.
+                rollback_on_failure = False
+            _logger.exception(
+                "Forward to runner failed for session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            _publish_status(session_id, "idle")
+            if is_definite_pre_forward:
+                raise OmnigentError(
+                    "Runner is unreachable; message could not be delivered. "
+                    "The runner may be restarting — retry or spawn a new session.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                ) from exc
+            raise OmnigentError(
+                "Runner did not confirm delivery; message was persisted but confirmation "
+                "timed out or dropped. Check the session before retrying.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            ) from exc
+
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
         # otherwise read as a started turn: input.consumed would tell the client
         # the runner has the message and the session would sit "running" until
         # something else moved it. The turn's own failures do NOT come back here
         # — the runner accepts with 202 and reports them over the relay — so
-        # this only catches "the runner never took the message". Checked on the
-        # status rather than via ``raise_for_status`` so the runner-client fakes
-        # that only expose ``status_code`` behave as they do in production.
+        # this only catches "the runner never took the message".
         if _forward_resp.status_code >= 400:
-            await _discard_unbound_action_origin()
-            # The live runner took nothing, so ``idle`` would read as a finished
-            # turn that never ran. Persist the reason: the status edge is
-            # SSE-only and would vanish on reload. Not strictly terminal — the
-            # item stays persisted, so a later reconnect can still replay it as
-            # a recovery turn.
+            await _rollback_undelivered_forward()
             _reject_detail = _runner_reject_detail(_forward_resp)
             _logger.warning(
                 "Runner rejected forwarded event for session=%s status=%s detail=%s",
@@ -8780,8 +8853,8 @@ async def _forward_event_to_runner(
                 ),
             )
             _reject_error = ErrorDetail(code="runner_rejected_event", message=_reject_detail)
-            # Persist before publishing: a client that reloads on the ``failed``
-            # edge must not race a snapshot that has no ``last_task_error`` yet.
+            # Persist before publishing: a client that reloads on the failed
+            # edge must not race a snapshot that has no last_task_error yet.
             # The item id lets a client whose 503 was lost match the refusal to
             # its own send instead of to any message the snapshot holds.
             await _persist_session_status_error_labels(
@@ -8801,120 +8874,109 @@ async def _forward_event_to_runner(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
-        # Publish input.consumed AFTER the forward succeeds —
-        # the runner has the message and will start the turn.
-        _publish_input_consumed(session_id, persisted_items[0])
-        _logger.info(
-            "turn dispatched to runner for session=%s",
+        forwarded = True
+    finally:
+        if not forwarded and rollback_on_failure:
+            await _rollback_undelivered_forward()
+
+    await _seed_missing_title_from_user_message(
+        conv,
+        item,
+        conversation_store,
+    )
+    # Publish input.consumed AFTER the forward succeeds —
+    # the runner has the message and will start the turn.
+    _publish_input_consumed(session_id, persisted_items[0])
+    _logger.info(
+        "turn dispatched to runner for session=%s",
+        session_id,
+        extra=debug_event(
+            "turn_dispatched",
+            session_id=session_id,
+            agent=agent_name or conv.agent_id or "",
+            harness=_effective_harness or "",
+        ),
+    )
+    # Emit the routing_decision chip AFTER input.consumed so the
+    # live SSE stream delivers the user bubble before the chip —
+    # matching the store order (user message was persisted first).
+    # Auto-harness card (success or failure) emitted here for the same
+    # ordering reason; it was resolved earlier in the turn.
+    if _auto_card_model is not None and _auto_card_verdict is not None:
+        _auto_decision_id = await _emit_server_routing_decision(
             session_id,
-            extra=debug_event(
-                "turn_dispatched",
-                session_id=session_id,
-                agent=agent_name or conv.agent_id or "",
-                harness=_effective_harness or "",
-            ),
+            conversation_store,
+            _auto_card_model,
+            _auto_card_verdict,
+            scope="session",
+            harness=_auto_harness,
         )
-        # Emit the routing_decision chip AFTER input.consumed so the
-        # live SSE stream delivers the user bubble before the chip —
-        # matching the store order (user message was persisted first).
-        # Auto-harness card (success or failure) emitted here for the same
-        # ordering reason; it was resolved earlier in the turn.
-        if _auto_card_model is not None and _auto_card_verdict is not None:
-            _auto_decision_id = await _emit_server_routing_decision(
-                session_id,
+        if not _auto_route_failed:
+            # A failed call is NOT this session's routing decision: the
+            # label is the route-once gate, so claiming it would make one
+            # create-time outage the reason nothing routes this session
+            # again. The card still shows what happened.
+            await _stamp_routing_decision_label(session_id, conversation_store, _auto_decision_id)
+        if conv.parent_conversation_id is not None:
+            await _emit_server_routing_decision(
+                conv.parent_conversation_id,
                 conversation_store,
                 _auto_card_model,
                 _auto_card_verdict,
+                agent=agent_name or "",
                 scope="session",
                 harness=_auto_harness,
+                decision_id=_auto_decision_id,
             )
-            if not _auto_route_failed:
-                # A failed call is NOT this session's routing decision: the
-                # label is the route-once gate, so claiming it would make one
-                # create-time outage the reason nothing routes this session
-                # again. The card still shows what happened.
-                await _stamp_routing_decision_label(
-                    session_id, conversation_store, _auto_decision_id
-                )
-            if conv.parent_conversation_id is not None:
-                await _emit_server_routing_decision(
-                    conv.parent_conversation_id,
-                    conversation_store,
-                    _auto_card_model,
-                    _auto_card_verdict,
-                    agent=agent_name or "",
-                    scope="session",
-                    harness=_auto_harness,
-                    decision_id=_auto_decision_id,
-                )
-        if _routed_model is not None and _verdict is not None:
-            _decision_scope = "child_session" if _parent_routing_on else "turn"
-            if _turn_unapplied:
-                _verdict = _unapplied_routed_verdict(_routed_model, _verdict)
-            # The router wins over the orchestrator's own pick; the attempt is
-            # recorded so the UI can show what it overrode. Compared on the bare
-            # arm, so another spelling of the same model (a spawn's
-            # ``system.ai.glm-5-2`` against the router's ``databricks-glm-5-2``)
-            # is not reported as an override.
-            from omnigent.server.smart_routing import _bare_id as _bare_model_id
+    if _routed_model is not None and _verdict is not None:
+        _decision_scope = "child_session" if _parent_routing_on else "turn"
+        if _turn_unapplied:
+            _verdict = _unapplied_routed_verdict(_routed_model, _verdict)
+        # The router wins over the orchestrator's own pick; the attempt is
+        # recorded so the UI can show what it overrode. Compared on the bare
+        # arm, so another spelling of the same model (a spawn's
+        # ``system.ai.glm-5-2`` against the router's ``databricks-glm-5-2``)
+        # is not reported as an override.
+        from omnigent.server.smart_routing import _bare_id as _bare_model_id
 
-            _overridden = (
-                _attempted_override
-                if _attempted_override is not None
-                and not _route_failed
-                and _bare_model_id(_attempted_override) != _bare_model_id(_routed_model)
-                else None
-            )
-            _decision_id = await _emit_server_routing_decision(
-                session_id,
+        _overridden = (
+            _attempted_override
+            if _attempted_override is not None
+            and not _route_failed
+            and _bare_model_id(_attempted_override) != _bare_model_id(_routed_model)
+            else None
+        )
+        _decision_id = await _emit_server_routing_decision(
+            session_id,
+            conversation_store,
+            _routed_model,
+            _verdict,
+            scope=_decision_scope,
+            harness=_routed_harness or _resolve_harness(conv),
+            attempted_override=_overridden,
+        )
+        if not _route_failed:
+            # A failed call is NOT this session's routing decision: the
+            # label is the route-once gate, so stamping it would make one
+            # outage the reason the session never routes again. The card
+            # still shows what happened.
+            await _stamp_routing_decision_label(session_id, conversation_store, _decision_id)
+        # Mirror the routing decision into the parent session so the
+        # orchestrator's transcript also shows which model was chosen
+        # for this sub-agent — the decision is otherwise only visible
+        # on the child session screen.
+        if _parent_routing_on and conv.parent_conversation_id is not None:
+            await _emit_server_routing_decision(
+                conv.parent_conversation_id,
                 conversation_store,
                 _routed_model,
                 _verdict,
+                agent=agent_name or "",
                 scope=_decision_scope,
                 harness=_routed_harness or _resolve_harness(conv),
+                decision_id=_decision_id,
                 attempted_override=_overridden,
             )
-            if not _route_failed:
-                # A failed call is NOT this session's routing decision: the
-                # label is the route-once gate, so stamping it would make one
-                # outage the reason the session never routes again. The card
-                # still shows what happened.
-                await _stamp_routing_decision_label(session_id, conversation_store, _decision_id)
-            # Mirror the routing decision into the parent session so the
-            # orchestrator's transcript also shows which model was chosen
-            # for this sub-agent — the decision is otherwise only visible
-            # on the child session screen.
-            if _parent_routing_on and conv.parent_conversation_id is not None:
-                await _emit_server_routing_decision(
-                    conv.parent_conversation_id,
-                    conversation_store,
-                    _routed_model,
-                    _verdict,
-                    agent=agent_name or "",
-                    scope=_decision_scope,
-                    harness=_routed_harness or _resolve_harness(conv),
-                    decision_id=_decision_id,
-                    attempted_override=_overridden,
-                )
-    except (httpx.HTTPError, ConnectionError) as exc:
-        await _discard_unbound_action_origin()
-        # Transport failure — the runner never answered. The message is already
-        # persisted (invariant I1), and a trailing user item is what
-        # ``create_session`` replays as a recovery turn when the runner
-        # reconnects, so this really is a queued message rather than a failure.
-        # Keep publishing ``idle`` so the composer is released for a retry.
-        _logger.exception(
-            "Forward to runner failed for session=%s",
-            session_id,
-            extra={"session_id": session_id},
-        )
-        _publish_status(session_id, "idle")
-        raise OmnigentError(
-            "Runner is unreachable; message was persisted but could not be delivered. "
-            "The runner may be restarting — retry or spawn a new session.",
-            code=ErrorCode.RUNNER_UNAVAILABLE,
-        ) from exc
-
     return persisted_items[0].id
 
 
@@ -13768,7 +13830,7 @@ async def _create_session_from_existing_agent(
                 )
                 raise OmnigentError(
                     "The initial session action context could not be captured safely.",
-                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                    code=ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED,
                 ) from exc
         runner_client = await _get_runner_client(
             conv.id,

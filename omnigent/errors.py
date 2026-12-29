@@ -245,6 +245,13 @@ class ErrorCode:
         after pruning stale entries (HTTP 409). Distinct from
         ``RUNNER_UNAVAILABLE`` so clients do not retry forever against a
         healthy runner.
+    :cvar SESSION_ACTION_ORIGIN_CAPTURE_FAILED: Resolving or capturing the
+        session's private detached-action origin context failed for a
+        non-capacity server reason (HTTP 500). Distinct from
+        ``RUNNER_UNAVAILABLE`` so clients do not mistake a server-side
+        context capture failure for an offline runner and loop retries, and
+        distinct from ``SESSION_ACTION_ORIGIN_LIMIT_REACHED`` (HTTP 409) for
+        capacity exhaustion.
     """
 
     UNAUTHORIZED = "unauthorized"
@@ -270,6 +277,7 @@ class ErrorCode:
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
     SESSION_ACTION_ORIGIN_LIMIT_REACHED = "session_action_origin_limit_reached"
+    SESSION_ACTION_ORIGIN_CAPTURE_FAILED = "session_action_origin_capture_failed"
     PROVIDER_IDENTITY_NOT_SUPPORTED = "provider_identity_not_supported"
     REAUTHENTICATION_REQUIRED = "reauthentication_required"
     # acp-ext: error-codes
@@ -339,6 +347,9 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # 409 Conflict: well-formed request blocked by session resource capacity
     # state; 4xx non-retryable so clients do not loop on runner_unavailable.
     ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: 409,
+    # 500 Internal Server Error: server-side detached-action context resolution
+    # or capture failure (distinct from runner_unavailable and capacity 409).
+    ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED: 500,
     ErrorCode.PROVIDER_IDENTITY_NOT_SUPPORTED: 400,
     ErrorCode.REAUTHENTICATION_REQUIRED: 401,
 }
@@ -391,6 +402,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.STALE_CURSOR: ErrorCategory.USER,
     # Server-managed session-state capacity boundary.
     ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: ErrorCategory.SERVER,
+    # Server-side detached-action context resolution/capture failure.
+    ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED: ErrorCategory.SERVER,
 }
 
 
@@ -440,6 +453,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
     ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: ErrorImpact.BLOCKING,
+    ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED: ErrorImpact.BLOCKING,
 }
 
 
@@ -485,6 +499,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorPhase.UNKNOWN,
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
     ErrorCode.SESSION_ACTION_ORIGIN_LIMIT_REACHED: ErrorPhase.REQUEST,
+    ErrorCode.SESSION_ACTION_ORIGIN_CAPTURE_FAILED: ErrorPhase.REQUEST,
 }
 
 # acp-ext: error-codes
